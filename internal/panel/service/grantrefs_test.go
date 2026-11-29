@@ -48,7 +48,7 @@ func TestOwnSubscriptionKeepsServerKeys(t *testing.T) {
 	alice := must(f.s.CreateUser(f.ctx, ActorCLI, CreateUserInput{Username: "alice"}))
 	c := must(f.s.CreateCascade(f.ctx, ActorCLI, CascadeInput{Name: "nl-de", EntryInboundID: nlIn.ID, ExitInboundID: deIn.ID, Enabled: true}))
 	link := must(f.s.SubscriptionURL(f.ctx, alice))
-	lines := must(f.s.fetchExternal(f.ctx, link, 0))
+	lines := must(f.s.fetchExternal(f.ctx, link, store.FetchIdentity{}, 0))
 	if !strings.Contains(lines, CascadeUUID(alice.UUID, c.ID)) {
 		t.Fatalf("the cascade lost its key:\n%s", lines)
 	}

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -42,6 +43,10 @@ const (
 	externalMaxBody       = 2 << 20
 )
 
+// DefaultExternalUserAgent is what the panel poses as when an external subscription has no
+// User-Agent of its own: an app every panel answers with links.
+const DefaultExternalUserAgent = "v2rayNG/1.10.0"
+
 // RequestDepth reads the depth of a subscription request (0 = an app, not a panel).
 func RequestDepth(header string) int {
 	n, err := strconv.Atoi(strings.TrimSpace(header))
@@ -76,7 +81,7 @@ func (s *Service) refreshExternal(ctx context.Context, id int64, depth int) erro
 	if err != nil {
 		return err
 	}
-	links, ferr := s.fetchExternal(ctx, e.URL, depth)
+	links, ferr := s.fetchExternal(ctx, e.URL, e.FetchIdentity, depth)
 	msg := ""
 	if ferr != nil {
 		msg = ferr.Error()
@@ -179,8 +184,9 @@ func (s *Service) refreshDueExternals(ctx context.Context) {
 
 // fetchExternal returns the links of a subscription, one per line. Server links given instead of
 // a subscription are the links themselves. A link to a subscription of this panel is read
-// directly (no HTTP, and its own merged subscriptions come along).
-func (s *Service) fetchExternal(ctx context.Context, raw string, depth int) (string, error) {
+// directly (no HTTP, and its own merged subscriptions come along). who is the app and device the
+// panel poses as; empty fields keep the defaults.
+func (s *Service) fetchExternal(ctx context.Context, raw string, who store.FetchIdentity, depth int) (string, error) {
 	if !isSubscriptionURL(raw) {
 		return strings.Join(linkLines([]byte(raw)), "\n"), nil
 	}
@@ -214,12 +220,16 @@ func (s *Service) fetchExternal(ctx context.Context, raw string, depth int) (str
 	if err != nil {
 		return "", err
 	}
-	// Ask for links (the format every panel has), as a regular app with a steady device id.
+	// Ask as a regular app (v2rayNG unless the admin chose another) with a steady device id.
 	sum := sha256.Sum256([]byte("vynel-external|" + raw))
-	req.Header.Set("User-Agent", "v2rayNG/1.10.0")
-	req.Header.Set("x-hwid", hex.EncodeToString(sum[:8]))
-	req.Header.Set("x-device-os", "Linux")
-	req.Header.Set("x-device-model", "vynel")
+	ua := cmp.Or(who.UserAgent, DefaultExternalUserAgent)
+	req.Header.Set("User-Agent", ua)
+	req.Header.Set("x-hwid", cmp.Or(who.HWID, hex.EncodeToString(sum[:8])))
+	req.Header.Set("x-device-os", cmp.Or(who.DeviceOS, "Linux"))
+	req.Header.Set("x-device-model", cmp.Or(who.DeviceModel, "vynel"))
+	if who.OSVersion != "" {
+		req.Header.Set("x-ver-os", who.OSVersion)
+	}
 	req.Header.Set(DepthHeader, strconv.Itoa(depth))
 	resp, err := externalClient.Do(req)
 	if err != nil {
@@ -235,7 +245,7 @@ func (s *Service) fetchExternal(ctx context.Context, raw string, depth int) (str
 	}
 	lines := linkLines(body)
 	if len(lines) == 0 {
-		return "", errors.New("no server links in the answer (only links in base64 or plain text are understood)")
+		return "", fmt.Errorf("no server links in the answer to %s (only links in base64 or plain text are understood; this app may get another format, try another User-Agent)", ua)
 	}
 	return strings.Join(lines, "\n"), nil
 }

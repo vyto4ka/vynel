@@ -6,6 +6,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/vyto4ka/vynel/internal/panel/store"
 )
 
 // The panel does not fetch external subscriptions from its own server's networks: the address
@@ -21,19 +23,19 @@ func TestExternalSubscriptionRefusesPrivateAddresses(t *testing.T) {
 	f := newFixture(t)
 
 	FetchPrivate = false
-	if _, err := f.s.fetchExternal(context.Background(), srv.URL+"/sub/abc", 1); err == nil || hits != 0 {
+	if _, err := f.s.fetchExternal(context.Background(), srv.URL+"/sub/abc", store.FetchIdentity{}, 1); err == nil || hits != 0 {
 		t.Fatalf("fetched a loopback subscription: err %v, hits %d", err, hits)
 	}
 	// A redirect into the private range is refused as well.
 	redir := httptest.NewServer(http.RedirectHandler("http://169.254.169.254/latest/meta-data/", http.StatusFound))
 	defer redir.Close()
-	if _, err := f.s.fetchExternal(context.Background(), redir.URL+"/sub/abc", 1); err == nil {
+	if _, err := f.s.fetchExternal(context.Background(), redir.URL+"/sub/abc", store.FetchIdentity{}, 1); err == nil {
 		t.Fatal("followed a redirect to the metadata address")
 	}
 
 	FetchPrivate = true
 	t.Cleanup(func() { FetchPrivate = false })
-	if _, err := f.s.fetchExternal(context.Background(), srv.URL+"/sub/abc", 1); err != nil || hits != 1 {
+	if _, err := f.s.fetchExternal(context.Background(), srv.URL+"/sub/abc", store.FetchIdentity{}, 1); err != nil || hits != 1 {
 		t.Fatalf("test servers must stay reachable with FetchPrivate: err %v, hits %d", err, hits)
 	}
 }

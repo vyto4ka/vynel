@@ -3,6 +3,7 @@ package subscription
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -196,8 +197,9 @@ const extRealityLink = "vless://11111111-2222-4333-8444-555555555555@friend.exam
 func TestExternalSubscription(t *testing.T) {
 	e := newEnv(t)
 	var gotUA, gotDepth string
+	var gotHdr http.Header
 	friend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotUA, gotDepth = r.UserAgent(), r.Header.Get(service.DepthHeader)
+		gotUA, gotDepth, gotHdr = r.UserAgent(), r.Header.Get(service.DepthHeader), r.Header.Clone()
 		body := extRealityLink + "\nvmess://eyJhZGQiOiJ4In0=#VMess\n"
 		_, _ = w.Write([]byte(base64.StdEncoding.EncodeToString([]byte(body))))
 	}))
@@ -206,8 +208,19 @@ func TestExternalSubscription(t *testing.T) {
 	if err != nil || ext.Error != "" || !strings.Contains(ext.Links, "vmess://") {
 		t.Fatalf("external %+v %v", ext, err)
 	}
-	if gotDepth != "1" || !strings.Contains(gotUA, "v2rayNG") {
-		t.Fatalf("request: UA %q depth %q", gotUA, gotDepth)
+	if gotDepth != "1" || !strings.Contains(gotUA, "v2rayNG") || gotHdr.Get("x-device-os") != "Linux" || gotHdr.Get("x-hwid") == "" || gotHdr.Get("x-ver-os") != "" {
+		t.Fatalf("request: UA %q depth %q headers %v", gotUA, gotDepth, gotHdr)
+	}
+	// Posing as another app and device: saving a new identity fetches again with it.
+	happ := store.FetchIdentity{UserAgent: "Happ/5.5.0", HWID: "a1b2c3d4e5f60718", DeviceOS: "iOS", OSVersion: "26.1", DeviceModel: "iPhone 17 Pro"}
+	if _, err := e.svc.UpdateExternalSub(e.ctx, actor, ext.ID, service.ExternalSubInput{Name: "friend", URL: friend.URL + "/sub/abc", FetchIdentity: happ, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := (store.FetchIdentity{UserAgent: gotUA, HWID: gotHdr.Get("x-hwid"), DeviceOS: gotHdr.Get("x-device-os"), OSVersion: gotHdr.Get("x-ver-os"), DeviceModel: gotHdr.Get("x-device-model")}); got != happ {
+		t.Fatalf("pose as Happ on iPhone: sent %+v", got)
+	}
+	if _, err := e.svc.UpdateExternalSub(e.ctx, actor, ext.ID, service.ExternalSubInput{URL: friend.URL, FetchIdentity: store.FetchIdentity{DeviceModel: "bad\nmodel"}, Enabled: true}); !errors.Is(err, service.ErrInvalid) {
+		t.Fatalf("a device model with a line break: %v", err)
 	}
 	main, _ := e.svc.GroupByName(e.ctx, "Основная")
 	future := time.Now().Add(24 * time.Hour)

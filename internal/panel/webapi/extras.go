@@ -95,7 +95,8 @@ func externalDTO(e *store.ExternalSub) map[string]any {
 	for _, h := range servers {
 		names = append(names, h.Remark)
 	}
-	return map[string]any{"id": e.ID, "name": e.Name, "url": e.URL, "enabled": e.Enabled, "fetchedAt": e.FetchedAt, "error": e.Error, "servers": names}
+	return map[string]any{"id": e.ID, "name": e.Name, "url": e.URL, "enabled": e.Enabled, "fetchedAt": e.FetchedAt, "error": e.Error, "servers": names,
+		"userAgent": e.UserAgent, "hwid": e.HWID, "deviceOs": e.DeviceOS, "osVersion": e.OSVersion, "deviceModel": e.DeviceModel}
 }
 
 func (s *Server) externals(r *http.Request) (any, error) {
@@ -112,14 +113,20 @@ func (s *Server) externals(r *http.Request) (any, error) {
 
 func (s *Server) saveExternal(r *http.Request) (any, error) {
 	var in struct {
-		Name    string `json:"name"`
-		URL     string `json:"url"`
-		Enabled bool   `json:"enabled"`
+		Name        string `json:"name"`
+		URL         string `json:"url"`
+		Enabled     bool   `json:"enabled"`
+		UserAgent   string `json:"userAgent"`
+		HWID        string `json:"hwid"`
+		DeviceOS    string `json:"deviceOs"`
+		OSVersion   string `json:"osVersion"`
+		DeviceModel string `json:"deviceModel"`
 	}
 	if err := decode(r, &in); err != nil {
 		return nil, err
 	}
-	ei := service.ExternalSubInput{Name: in.Name, URL: in.URL, Enabled: in.Enabled}
+	ei := service.ExternalSubInput{Name: in.Name, URL: in.URL, Enabled: in.Enabled, FetchIdentity: store.FetchIdentity{
+		UserAgent: in.UserAgent, HWID: in.HWID, DeviceOS: in.DeviceOS, OSVersion: in.OSVersion, DeviceModel: in.DeviceModel}}
 	if r.Method == http.MethodPost {
 		e, err := s.svc.CreateExternalSub(r.Context(), actor(r), ei)
 		if err != nil {

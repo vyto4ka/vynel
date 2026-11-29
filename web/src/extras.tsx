@@ -1,8 +1,9 @@
 import { FormEvent, useState } from 'react'
-import { Cascade, del, ExternalSub, get, GrantRow, Group, Node, patch, post, TemplateGrant, UserGrant } from './api'
+import { Cascade, del, ExternalSub, FetchIdentity, get, GrantRow, Group, Node, patch, post, TemplateGrant, UserGrant } from './api'
 import { ago, date, fromDateInput } from './format'
 import { Badge, Empty, Field, Icon, Info, Loading, Modal, Switch, useAction, useConfirm, useLoad } from './ui'
 import { t, Trans } from './i18n'
+import { modelPresets, osPresets, osVersionPresets, PresetGroup, uaPresets } from './identityPresets'
 
 // ================================================================ каскады
 
@@ -136,7 +137,7 @@ export function ExternalList() {
                     </td>
                     <td>
                       <div>{x.name} <Badge color={x.error ? 'pink' : 'green'}><Trans k="extras.servers" v={{ length: x.servers.length }} /></Badge></div>
-                      <div className="muted small ellipsis mono" style={{ maxWidth: 420 }}>{x.url}</div>
+                      <div className="muted small ellipsis mono" style={{ maxWidth: 420 }}>{[x.url, x.userAgent, x.deviceModel, x.osVersion, x.deviceOs, x.hwid].filter(Boolean).join(' · ')}</div>
                       {x.error && <div className="small pink-text">{x.error}</div>}
                       {x.servers.length > 0 && <div className="small text-2 ellipsis" style={{ maxWidth: 520 }}>{x.servers.join(' · ')}</div>}
                     </td>
@@ -164,10 +165,14 @@ export function ExternalList() {
 function ExternalForm({ x, onClose, onSaved }: { x: ExternalSub | null; onClose: () => void; onSaved: () => void }) {
   const [name, setName] = useState(x?.name || '')
   const [url, setURL] = useState(x?.url || '')
+  const [who, setWho] = useState<FetchIdentity>({
+    userAgent: x?.userAgent || '', hwid: x?.hwid || '', deviceOs: x?.deviceOs || '', osVersion: x?.osVersion || '', deviceModel: x?.deviceModel || '',
+  })
+  const set = (k: keyof FetchIdentity) => (v: string) => setWho((w) => ({ ...w, [k]: v }))
   const act = useAction()
   const submit = async (e: FormEvent) => {
     e.preventDefault()
-    const body = { name, url, enabled: x ? x.enabled : true }
+    const body = { name, url, ...who, enabled: x ? x.enabled : true }
     const r = await act(() => (x ? patch(`externals/${x.id}`, body) : post('externals', body)), t('common.saved'))
     if (r !== undefined) onSaved()
   }
@@ -178,9 +183,52 @@ function ExternalForm({ x, onClose, onSaved }: { x: ExternalSub | null; onClose:
         <Field label={t('extras.link')} help={sourceHelp}>
           <textarea className="input mono" rows={3} autoFocus value={url} onChange={(e) => setURL(e.target.value)} placeholder={sourcePlaceholder} />
         </Field>
+        {/^https?:\/\//.test(url.trim()) && <>
+          <Field label={t('extras.pose_as_app')} help={t('extras.pose_as_app_help')}>
+            <PresetSelect value={who.userAgent} onChange={set('userAgent')} groups={uaPresets} empty={t('extras.by_default', { v: 'v2rayNG/1.10.0' })} placeholder="Happ/4.1.0" />
+          </Field>
+          <details className="form-section" open={!!(x?.hwid || x?.deviceOs || x?.osVersion || x?.deviceModel)}>
+            <summary>{t('extras.device')}<span className="muted small">{t('extras.device_hint')}</span></summary>
+            <div className="form-section-body">
+              <Field label="HWID" help={t('extras.hwid_help')}>
+                <input className="input mono" value={who.hwid} onChange={(e) => set('hwid')(e.target.value)} placeholder="a1b2c3d4e5f60718" />
+              </Field>
+              <div className="grid2">
+                <Field label={t('extras.device_os')}>
+                  <PresetSelect value={who.deviceOs} onChange={set('deviceOs')} groups={osPresets} empty={t('extras.by_default', { v: 'Linux' })} placeholder="Android" />
+                </Field>
+                <Field label={t('extras.os_version')}>
+                  <PresetSelect value={who.osVersion} onChange={set('osVersion')} groups={osVersionPresets} empty={t('extras.not_sent')} placeholder="16" />
+                </Field>
+              </div>
+              <Field label={t('extras.device_model')}>
+                <PresetSelect value={who.deviceModel} onChange={set('deviceModel')} groups={modelPresets} empty={t('extras.by_default', { v: 'vynel' })} placeholder="Google Pixel 10" />
+              </Field>
+            </div>
+          </details>
+        </>}
         <Field label={t('common.name')} help={t('extras.empty_by_address_or_by')}><input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder={t('extras.pete_s_subscription')} /></Field>
       </form>
     </Modal>
+  )
+}
+
+// PresetSelect — значение из списка, своё или пустое (тогда панель шлёт своё по умолчанию).
+function PresetSelect({ value, onChange, groups, empty, placeholder }: { value: string; onChange: (v: string) => void; groups: PresetGroup[]; empty: string; placeholder: string }) {
+  const [own, setOwn] = useState(!!value && !groups.some((g) => g.items.includes(value)))
+  return (
+    <>
+      <select className="input" value={own ? 'own' : value} onChange={(e) => {
+        const v = e.target.value
+        setOwn(v === 'own')
+        if (v !== 'own') onChange(v)
+      }}>
+        <option value="">{empty}</option>
+        {groups.map((g) => <optgroup key={g.title} label={g.title}>{g.items.map((v) => <option key={v} value={v}>{v}</option>)}</optgroup>)}
+        <option value="own">{t('extras.own_value')}</option>
+      </select>
+      {own && <input className="input mono" style={{ marginTop: 8 }} value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder} />}
+    </>
   )
 }
 
