@@ -211,13 +211,46 @@ func (s *Service) NodeConfigPreview(ctx context.Context, nodeID int64, raw strin
 	if err := json.Unmarshal(ds.Config, &cfg); err != nil {
 		return nil, nil, nil, err
 	}
+	injectCompiledClients(cfg, ds)
 	baseMap, err := xrayconf.ParseBase(raw)
 	if err != nil {
 		return nil, nil, nil, invalid("%v", err)
 	}
 	origins := configOrigins(cfg, baseMap)
-	maskConfig(cfg)
+	maskCompiledConfig(cfg)
 	return cfg, ds.Problems, origins, nil
+}
+
+func injectCompiledClients(cfg map[string]any, ds *DesiredState) {
+	inboundMeta := make(map[string]DesiredInbound, len(ds.Inbounds))
+	for _, in := range ds.Inbounds {
+		inboundMeta[in.Tag] = in
+	}
+	ins, ok := cfg["inbounds"].([]any)
+	if !ok {
+		return
+	}
+	for _, rawIn := range ins {
+		in, ok := rawIn.(map[string]any)
+		if !ok {
+			continue
+		}
+		tag, _ := in["tag"].(string)
+		meta, ok := inboundMeta[tag]
+		if !ok || !xrayconf.AcceptsClients(meta.Protocol) {
+			continue
+		}
+		settings, ok := in["settings"].(map[string]any)
+		if !ok {
+			continue
+		}
+		users := ds.Users[tag]
+		clients := make([]any, 0, len(users))
+		for _, c := range users {
+			clients = append(clients, xrayconf.ClientJSON(c, meta.Protocol, meta.Flow))
+		}
+		settings["clients"] = clients
+	}
 }
 
 // NodeBaseConfigInfo describes whether a node inherits the global Xray base config or uses its own.
@@ -474,26 +507,6 @@ func configOrigins(cfg, base map[string]any) []ConfigOrigin {
 		}
 	}
 	return out
-}
-
-// maskConfig hides the Reality private keys, WireGuard secret/preshared keys and Hysteria passwords in place.
-func maskConfig(v any) {
-	switch t := v.(type) {
-	case map[string]any:
-		for k, x := range t {
-			if k == "privateKey" || k == "password" || k == "secretKey" || k == "preSharedKey" {
-				if _, ok := x.(string); ok {
-					t[k] = "•••"
-					continue
-				}
-			}
-			maskConfig(x)
-		}
-	case []any:
-		for _, x := range t {
-			maskConfig(x)
-		}
-	}
 }
 
 // maskCompiledConfig hides private keys, WireGuard keys, passwords, and client UUIDs/auth tokens in place.

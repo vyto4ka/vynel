@@ -32,6 +32,34 @@ type WizardStep struct {
 
 // nodeWizard inspects the node's profiles and templates inside a transaction.
 func (s *Service) nodeWizard(ctx context.Context, q store.DBTX, n *store.Node) (step int, tpls []*xrayconf.Template, ports []string, dns []string, sysctl []string, missing []string, hasProfiles bool, err error) {
+	if nc, ncErr := store.GetNodeConfig(ctx, q, n.ID); ncErr == nil {
+		if doc, pErr := xrayconf.ParseConfigJSON(nc.ConfigJSON); pErr == nil {
+			needs := xrayconf.ComputeNodeNeeds(doc, nc.Ports)
+			for _, pn := range needs.Ports {
+				ports = append(ports, fmt.Sprintf("%d/%s", pn.Port, pn.Proto))
+			}
+			for _, dom := range needs.Domains {
+				dns = append(dns, strings.ReplaceAll(dom, "$NODE_DOMAIN", "${NODE_DOMAIN}"))
+			}
+			sysctl = append(sysctl, needs.Sysctl...)
+			if needs.NeedsDomain && strings.TrimSpace(n.Domain) == "" {
+				missing = append(missing, xrayconf.TokNodeDomain)
+			}
+		}
+		sort.Strings(ports)
+		sort.Strings(dns)
+		switch {
+		case n.Local:
+			return WizardDone, nil, ports, dns, sysctl, nil, true, nil
+		case len(missing) > 0:
+			return WizardVars, nil, ports, dns, sysctl, missing, true, nil
+		case n.RequirementsConfirmedAt == 0:
+			return WizardChecks, nil, ports, dns, sysctl, nil, true, nil
+		default:
+			return WizardDone, nil, ports, dns, sysctl, nil, true, nil
+		}
+	}
+
 	nis, err := store.ListNodeInbounds(ctx, q, n.ID, 0)
 	if err != nil {
 		return 0, nil, nil, nil, nil, nil, false, err
@@ -40,6 +68,9 @@ func (s *Service) nodeWizard(ctx context.Context, q store.DBTX, n *store.Node) (
 	seen := map[string]bool{}
 	missRe := regexp.MustCompile(`^template [^:]+: missing values for (.+)$`)
 	for _, ni := range nis {
+		if ni.ProfileID == 0 {
+			continue
+		}
 		p, err := store.GetProfile(ctx, q, ni.ProfileID)
 		if err != nil {
 			return 0, nil, nil, nil, nil, nil, false, err

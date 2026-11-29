@@ -1,26 +1,60 @@
 import { FormEvent, useState } from 'react'
-import { del, get, GrantRow, Group, Node, patch, post, Profile } from '../api'
+import { del, get, GrantRow, Group, Node, patch, post, XrayTemplateInfo } from '../api'
 import { GroupExtras, useExtras } from '../extras'
-import { Empty, Field, Icon, Loading, Modal, useAction, useConfirm, useLoad } from '../ui'
 import { t, Trans } from '../i18n'
+import { Empty, Field, Icon, Loading, Modal, useAction, useConfirm, useLoad } from '../ui'
 
-const kindLabel: Record<string, string> = { profile: t('groups.profile'), node: t('common.node_2'), node_inbound: t('groups.inbound'), all: t('groups.all') }
+const kindLabel: Record<string, string> = {
+  xray_template: t('groups.template_kind'),
+  template_inbound: t('groups.template_inbound_kind'),
+  profile: t('groups.profile'),
+  node: t('common.node_2'),
+  node_inbound: t('groups.inbound'),
+  all: t('groups.all'),
+}
 
 export function Groups() {
   const groups = useLoad(() => get<Group[]>('groups'), [], 0, { cacheKey: 'groups', staleTimeMs: 20000 })
   const nodes = useLoad(() => get<Node[]>('nodes'), [], 0, { cacheKey: 'nodes', staleTimeMs: 10000 })
-  const profiles = useLoad(() => get<Profile[]>('profiles'), [], 0, { cacheKey: 'profiles', staleTimeMs: 30000 })
+  const templates = useLoad(() => get<XrayTemplateInfo[]>('xray/templates'), [], 0, { cacheKey: 'xray/templates', staleTimeMs: 30000 })
   const grants = useLoad(() => get<GrantRow[]>('grants'), [], 0, { cacheKey: 'grants', staleTimeMs: 20000 })
   const extras = useExtras()
   const [edit, setEdit] = useState<Group | 'new' | null>(null)
   const act = useAction()
   const confirm = useConfirm()
 
-  const options: { kind: string; refId: number; label: string }[] = [
+  const options: { kind: string; refId: number; refKey?: string; label: string }[] = [
     { kind: 'all', refId: 0, label: t('groups.everything_on_the_servers_all') },
-    ...(profiles.data || []).map((p) => ({ kind: 'profile', refId: p.id, label: t('groups.profile_on_all_nodes', { name: p.name }) })),
-    ...(nodes.data || []).map((n) => ({ kind: 'node', refId: n.id, label: t('groups.node_all_its_inbounds', { flag: n.flag, name: n.name, code: n.code }) })),
-    ...(nodes.data || []).flatMap((n) => n.inbounds.map((i) => ({ kind: 'node_inbound', refId: i.id, label: t('groups.inbound_2', { tag: i.tag }) }))),
+    ...(templates.data || [])
+      .filter((tpl) => tpl.nodesTotal > 0)
+      .map((tpl) => ({
+        kind: 'xray_template',
+        refId: 0,
+        refKey: tpl.id,
+        label: t('groups.template_on_all_nodes', { name: tpl.title }),
+      })),
+    ...(templates.data || [])
+      .filter((tpl) => tpl.nodesTotal > 0 && tpl.inbounds.length > 1)
+      .flatMap((tpl) =>
+        tpl.inbounds.map((inb) => ({
+          kind: 'template_inbound',
+          refId: 0,
+          refKey: `${tpl.id}:${inb.tag}`,
+          label: t('groups.template_inbound_on_all_nodes', { tag: inb.tag, name: tpl.title }),
+        })),
+      ),
+    ...(nodes.data || []).map((n) => ({
+      kind: 'node',
+      refId: n.id,
+      label: t('groups.node_all_its_inbounds', { flag: n.flag, name: n.name, code: n.code }),
+    })),
+    ...(nodes.data || []).flatMap((n) =>
+      n.inbounds.map((i) => ({
+        kind: 'node_inbound',
+        refId: i.id,
+        label: `${n.code}/${i.tag}`,
+      })),
+    ),
   ]
 
   return (
@@ -50,22 +84,50 @@ export function Groups() {
               </div>
               <div className="card-pad">
                 <div className="label" style={{ marginBottom: 8 }}>{t('groups.access')}</div>
-                <div className="row" style={{ gap: 6 }}>
+                <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
                   {g.rules.length === 0 && <span className="pink-text small">{t('groups.nothing_members_get_no_servers')}</span>}
                   {g.rules.some((r) => r.kind === 'all') && g.rules.length > 1 && <span className="muted small">{t('groups.all_already_includes_the_rest')}</span>}
                   {g.rules.map((r) => (
-                    <span key={r.kind + r.refId} className="chip">
+                    <span key={`${r.kind}:${r.refId}:${r.refKey || ''}`} className="chip">
                       <span className="muted">{kindLabel[r.kind] || r.kind}</span> {r.label}
-                      <button title={t('common.remove')} onClick={() => act(() => del(`groups/${g.id}/access?kind=${r.kind}&refId=${r.refId}`), t('groups.access_removed')).then(() => groups.reload())}>×</button>
+                      <button
+                        title={t('common.remove')}
+                        onClick={() =>
+                          act(
+                            () =>
+                              del(
+                                `groups/${g.id}/access?kind=${encodeURIComponent(r.kind)}&refId=${r.refId}&refKey=${encodeURIComponent(r.refKey || '')}`,
+                              ),
+                            t('groups.access_removed'),
+                          ).then(() => groups.reload())
+                        }
+                      >
+                        ×
+                      </button>
                     </span>
                   ))}
                 </div>
-                <select className="input" style={{ marginTop: 12 }} value="" onChange={(e) => {
-                  const o = options[Number(e.target.value)]
-                  if (o) act(() => post(`groups/${g.id}/access`, { kind: o.kind, refId: o.refId }), t('groups.access_added')).then(() => groups.reload())
-                }}>
+                <select
+                  className="input"
+                  style={{ marginTop: 12 }}
+                  value=""
+                  onChange={(e) => {
+                    const o = options[Number(e.target.value)]
+                    if (o)
+                      act(
+                        () => post(`groups/${g.id}/access`, { kind: o.kind, refId: o.refId, refKey: o.refKey || '' }),
+                        t('groups.access_added'),
+                      ).then(() => groups.reload())
+                  }}
+                >
                   <option value="">{t('groups.grant_access')}</option>
-                  {options.map((o, i) => g.rules.some((r) => r.kind === o.kind && r.refId === o.refId) ? null : <option key={i} value={i}>{o.label}</option>)}
+                  {options.map((o, i) =>
+                    g.rules.some((r) => r.kind === o.kind && r.refId === o.refId && (r.refKey || '') === (o.refKey || '')) ? null : (
+                      <option key={i} value={i}>
+                        {o.label}
+                      </option>
+                    ),
+                  )}
                 </select>
                 <GroupExtras group={g} grants={grants.data || []} extras={extras} onChanged={grants.reload} />
               </div>

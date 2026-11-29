@@ -1941,7 +1941,9 @@ type Snapshot struct {
 	Part  int32 `protobuf:"varint,7,opt,name=part,proto3" json:"part,omitempty"`
 	Parts int32 `protobuf:"varint,8,opt,name=parts,proto3" json:"parts,omitempty"`
 	// Panel-managed custom or overridden .dat files required by this node's config.
-	GeoAssets     []*GeoAsset `protobuf:"bytes,9,rep,name=geo_assets,json=geoAssets,proto3" json:"geo_assets,omitempty"`
+	GeoAssets []*GeoAsset `protobuf:"bytes,9,rep,name=geo_assets,json=geoAssets,proto3" json:"geo_assets,omitempty"`
+	// Extra firewall ports requested by node port rules (e.g. "5000/udp", "8080/tcp").
+	OpenPorts     []string `protobuf:"bytes,10,rep,name=open_ports,json=openPorts,proto3" json:"open_ports,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2035,6 +2037,13 @@ func (x *Snapshot) GetParts() int32 {
 func (x *Snapshot) GetGeoAssets() []*GeoAsset {
 	if x != nil {
 		return x.GeoAssets
+	}
+	return nil
+}
+
+func (x *Snapshot) GetOpenPorts() []string {
+	if x != nil {
+		return x.OpenPorts
 	}
 	return nil
 }
@@ -2439,7 +2448,7 @@ const file_vynel_node_v1_node_proto_rawDesc = "" +
 	"\x05steal\x18\b \x01(\x01R\x05steal\"2\n" +
 	"\bStatsAck\x12\x14\n" +
 	"\x05epoch\x18\x01 \x01(\tR\x05epoch\x12\x10\n" +
-	"\x03seq\x18\x02 \x01(\x04R\x03seq\"\xbc\x02\n" +
+	"\x03seq\x18\x02 \x01(\x04R\x03seq\"\xdb\x02\n" +
 	"\bSnapshot\x12\x1a\n" +
 	"\brevision\x18\x01 \x01(\x03R\brevision\x12\x12\n" +
 	"\x04hash\x18\x02 \x01(\tR\x04hash\x12\x1f\n" +
@@ -2451,7 +2460,10 @@ const file_vynel_node_v1_node_proto_rawDesc = "" +
 	"\x04part\x18\a \x01(\x05R\x04part\x12\x14\n" +
 	"\x05parts\x18\b \x01(\x05R\x05parts\x126\n" +
 	"\n" +
-	"geo_assets\x18\t \x03(\v2\x17.vynel.node.v1.GeoAssetR\tgeoAssets\"{\n" +
+	"geo_assets\x18\t \x03(\v2\x17.vynel.node.v1.GeoAssetR\tgeoAssets\x12\x1d\n" +
+	"\n" +
+	"open_ports\x18\n" +
+	" \x03(\tR\topenPorts\"{\n" +
 	"\fInboundUsers\x12\x10\n" +
 	"\x03tag\x18\x01 \x01(\tR\x03tag\x12\x1a\n" +
 	"\bprotocol\x18\x02 \x01(\tR\bprotocol\x12\x12\n" +

@@ -65,4 +65,5 @@ export default {
   origin_rule_cascade: 'правило каскада → {note}',
   origin_rule_warp: 'правило WARP → {note}',
   origin_routing: 'routing — пустой раздел: без него API нод не принимает правила',
+  default_routing_tab: 'Маршрутизация по умолчанию',
 }

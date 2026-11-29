@@ -1,0 +1,559 @@
+import { ChangeEvent, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  AnalyzedConfig,
+  get,
+  Node,
+  NodeConfigPreviewResult,
+  PortRule,
+  post,
+  TemplateInboundSummary,
+  XrayTemplateInfo,
+} from '../api'
+import { CodeEditor, pretty } from '../code'
+import { t } from '../i18n'
+import { Badge, CopyField, Field, Icon, Loading, Modal, useAction, useLoad } from '../ui'
+import { extractInboundTagsFromJson, NodeNeedsSummary, PortRulesEditor } from './PortRulesEditor'
+
+export function NodeConfigApplyModal({
+  node,
+  initialMode = 'template',
+  initialTemplateId,
+  onClose,
+  onApplied,
+}: {
+  node: Node
+  initialMode?: 'template' | 'paste'
+  initialTemplateId?: string
+  onClose: () => void
+  onApplied: () => void
+}) {
+  const templates = useLoad(() => get<XrayTemplateInfo[]>('xray/templates'), [], 0, {
+    cacheKey: 'xray/templates',
+    staleTimeMs: 15000,
+  })
+  const [mode, setMode] = useState<'template' | 'paste'>(initialMode)
+  const [selectedId, setSelectedId] = useState<string>(initialTemplateId || node.templateId || '')
+  const [domainDraft, setDomainDraft] = useState<string>(node.domain || '')
+
+  // Paste mode state
+  const [rawPaste, setRawPaste] = useState('')
+  const [analyzed, setAnalyzed] = useState<AnalyzedConfig | null>(null)
+  const [analyzeErr, setAnalyzeErr] = useState<string | null>(null)
+  const [pastePorts, setPastePorts] = useState<PortRule[]>([])
+  const [importClients, setImportClients] = useState(true)
+  const [saveAsTpl, setSaveAsTpl] = useState(false)
+  const [tplTitle, setTplTitle] = useState('')
+  const fileRef = useRef<HTMLInputElement>(null)
+
+  // Preview state
+  const [previewTab, setPreviewTab] = useState<'summary' | 'xray' | 'nginx'>('summary')
+  const [preview, setPreview] = useState<NodeConfigPreviewResult | null>(null)
+  const [previewErr, setPreviewErr] = useState<string | null>(null)
+  const [previewLoading, setPreviewLoading] = useState(false)
+  const [applying, setApplying] = useState(false)
+  const act = useAction()
+
+  useEffect(() => {
+    if (!selectedId && templates.data && templates.data.length > 0) {
+      setSelectedId(initialTemplateId || node.templateId || templates.data[0].id)
+    }
+  }, [templates.data, selectedId, initialTemplateId, node.templateId])
+
+  // Debounced analyze when pasting custom config.json
+  useEffect(() => {
+    if (mode !== 'paste') return
+    if (!rawPaste.trim()) {
+      setAnalyzed(null)
+      setAnalyzeErr(null)
+      setPastePorts([])
+      return
+    }
+    const timer = setTimeout(() => {
+      post<AnalyzedConfig>('xray/analyze', { raw: rawPaste, forTemplate: false })
+        .then((res) => {
+          setAnalyzed(res)
+          setPastePorts(res.ports || [])
+          setAnalyzeErr(null)
+        })
+        .catch((e: any) => {
+          setAnalyzed(null)
+          setAnalyzeErr(e?.message || String(e))
+        })
+    }, 300)
+    return () => clearTimeout(timer)
+  }, [rawPaste, mode])
+
+  const selectedTpl = useMemo(
+    () => (templates.data || []).find((x) => x.id === selectedId) || null,
+    [templates.data, selectedId],
+  )
+
+  const applyPayload = useMemo(() => {
+    const dom = domainDraft.trim()
+    const domainPart = dom && dom !== node.domain ? { domain: dom } : {}
+    if (mode === 'template') {
+      if (!selectedId) return null
+      return {
+        templateId: selectedId,
+        grantDefaultGroup: true,
+        ...domainPart,
+      }
+    }
+    if (!analyzed) return null
+    return {
+      configJson: analyzed.configJson,
+      ports: pastePorts,
+      importClients: importClients && (analyzed.clients?.length || 0) > 0,
+      grantDefaultGroup: true,
+      detachTemplate: !saveAsTpl,
+      ...(saveAsTpl && tplTitle.trim() ? { saveAsTemplate: { id: '', title: tplTitle.trim(), summary: '' } } : {}),
+      ...domainPart,
+    }
+  }, [mode, selectedId, analyzed, pastePorts, importClients, saveAsTpl, tplTitle, domainDraft, node.domain])
+
+  // Live preview of what will happen on the node
+  useEffect(() => {
+    if (!applyPayload) {
+      setPreview(null)
+      setPreviewErr(null)
+      return
+    }
+    setPreviewLoading(true)
+    const timer = setTimeout(() => {
+      post<NodeConfigPreviewResult>(`nodes/${node.id}/xray-config/preview`, applyPayload)
+        .then((res) => {
+          setPreview(res)
+          setPreviewErr(null)
+          setPreviewLoading(false)
+        })
+        .catch((e: any) => {
+          setPreview(null)
+          setPreviewErr(e?.message || String(e))
+          setPreviewLoading(false)
+        })
+    }, 220)
+    return () => clearTimeout(timer)
+  }, [node.id, JSON.stringify(applyPayload)])
+
+  const onPickFile = (e: ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0]
+    if (!f) return
+    const reader = new FileReader()
+    reader.onload = () => setRawPaste(String(reader.result || ''))
+    reader.readAsText(f)
+    e.target.value = ''
+  }
+
+  const needsDomainInput =
+    !node.domain &&
+    ((mode === 'template' && selectedTpl?.needs.needsDomain) || !!preview?.needs.needsDomain)
+
+  const hasBlockingProblem =
+    !applyPayload ||
+    !!previewErr ||
+    (preview?.ruleProblems && preview.ruleProblems.length > 0) ||
+    (needsDomainInput && !domainDraft.trim())
+
+  const submitApply = async () => {
+    if (!applyPayload || hasBlockingProblem) return
+    setApplying(true)
+    const res = await act(
+      () => post(`nodes/${node.id}/xray-config/apply`, applyPayload),
+      t('nodes.config_applied_ok'),
+    )
+    setApplying(false)
+    if (res !== undefined) {
+      onApplied()
+      onClose()
+    }
+  }
+
+  const pasteInboundTags = useMemo(
+    () => (analyzed ? extractInboundTagsFromJson(analyzed.configJson) : []),
+    [analyzed],
+  )
+
+  return (
+    <Modal
+      title={`${node.flag ? node.flag + ' ' : ''}${node.name} · ${t('nodes.apply_config_title')}`}
+      xl
+      onClose={onClose}
+      footer={
+        <>
+          <div className="grow small muted">
+            {previewLoading
+              ? t('nodes.preview_updating')
+              : preview
+                ? t('nodes.preview_ready_hint')
+                : ''}
+          </div>
+          <button type="button" className="btn ghost" onClick={onClose}>
+            {t('common.cancel')}
+          </button>
+          <button
+            type="button"
+            className="btn primary"
+            disabled={applying || hasBlockingProblem}
+            onClick={submitApply}
+          >
+            {applying ? <span className="spinner" /> : <Icon name="check" />} {t('nodes.apply_to_this_node')}
+          </button>
+        </>
+      }
+    >
+      <div className="row between" style={{ marginBottom: 16, gap: 12, flexWrap: 'wrap' }}>
+        <div className="seg">
+          <button type="button" className={mode === 'template' ? 'on' : ''} onClick={() => setMode('template')}>
+            {t('nodes.apply_mode_template')}
+          </button>
+          <button type="button" className={mode === 'paste' ? 'on' : ''} onClick={() => setMode('paste')}>
+            {t('nodes.apply_mode_paste')}
+          </button>
+        </div>
+        {mode === 'paste' && (
+          <div>
+            <input ref={fileRef} type="file" accept=".json,application/json,text/plain" hidden onChange={onPickFile} />
+            <button type="button" className="btn sm" onClick={() => fileRef.current?.click()}>
+              <Icon name="upload" /> {t('nodes.load_json_file')}
+            </button>
+          </div>
+        )}
+      </div>
+
+      <div className="editor-split">
+        {/* Left column: template picker OR paste config.json */}
+        <div>
+          {mode === 'template' ? (
+            !templates.data ? (
+              <Loading error={templates.error} />
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {templates.data.map((tpl) => {
+                  const active = tpl.id === selectedId
+                  return (
+                    <button
+                      key={tpl.id}
+                      type="button"
+                      onClick={() => setSelectedId(tpl.id)}
+                      style={{
+                        textAlign: 'left',
+                        padding: '12px 14px',
+                        borderRadius: 'var(--shape-md)',
+                        background: active ? 'color-mix(in srgb, var(--primary) 10%, var(--container-low))' : 'var(--container-low)',
+                        border: active ? '1px solid var(--primary)' : '1px solid var(--outline-variant)',
+                        cursor: 'pointer',
+                        color: 'inherit',
+                      }}
+                    >
+                      <div className="row between" style={{ gap: 8, marginBottom: 4 }}>
+                        <b style={{ fontSize: 14 }}>{tpl.title}</b>
+                        <div className="row" style={{ gap: 6 }}>
+                          {node.templateId === tpl.id && <Badge color="green">{t('nodes.current_on_node')}</Badge>}
+                          <Badge>{tpl.builtin ? t('profiles.built_in') : t('profiles.own_2')}</Badge>
+                        </div>
+                      </div>
+                      {tpl.summary && (
+                        <div className="small text-2" style={{ marginBottom: 8 }}>
+                          {tpl.summary}
+                        </div>
+                      )}
+                      <div className="row small" style={{ gap: 6, flexWrap: 'wrap' }}>
+                        {tpl.inbounds.map((inb) => (
+                          <span key={inb.tag} className="chip static mono num">
+                            {inb.protocol} · {inb.network}
+                            {inb.security ? ` · ${inb.security}` : ''} · {inb.port}
+                          </span>
+                        ))}
+                        <NodeNeedsSummary needs={tpl.needs} compact />
+                      </div>
+                    </button>
+                  )
+                })}
+              </div>
+            )
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <Field label="config.json" help={t('nodes.paste_json_help')}>
+                <CodeEditor lang="json" value={rawPaste} onChange={setRawPaste} height={240} />
+              </Field>
+              {analyzeErr && <div className="alert pink">{analyzeErr}</div>}
+              {analyzed && (
+                <>
+                  {analyzed.notes && analyzed.notes.length > 0 && (
+                    <div className="alert" style={{ padding: '10px 12px' }}>
+                      <div className="small" style={{ fontWeight: 600, marginBottom: 4 }}>
+                        {t('nodes.analyzed_notes_title')}
+                      </div>
+                      <ul className="list-plain small muted">
+                        {analyzed.notes.map((n, i) => (
+                          <li key={i}>{n}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {(analyzed.clients?.length || 0) > 0 && (
+                    <label className="check">
+                      <input
+                        type="checkbox"
+                        checked={importClients}
+                        onChange={(e) => setImportClients(e.target.checked)}
+                      />{' '}
+                      {t('nodes.import_extracted_clients', { n: analyzed.clients!.length })}
+                    </label>
+                  )}
+
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={saveAsTpl}
+                      onChange={(e) => setSaveAsTpl(e.target.checked)}
+                    />{' '}
+                    {t('nodes.also_save_as_template')}
+                  </label>
+                  {saveAsTpl && (
+                    <Field label={t('profiles.template_title')}>
+                      <input
+                        className="input sm"
+                        value={tplTitle}
+                        placeholder={ `${node.name} Xray` }
+                        onChange={(e) => setTplTitle(e.target.value)}
+                      />
+                    </Field>
+                  )}
+
+                  <PortRulesEditor
+                    rules={pastePorts}
+                    onChange={setPastePorts}
+                    inboundTags={pasteInboundTags}
+                    needs={preview?.needs || analyzed.needs}
+                    problems={preview?.ruleProblems}
+                  />
+                </>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Right column: live "What will happen on the node" preview */}
+        <div className="preview-pane" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          {needsDomainInput && (
+            <div className="card card-pad" style={{ border: '1px solid var(--warning)' }}>
+              <Field label={t('nodes.node_domain')} help={t('nodes.an_a_record_to_the')}>
+                <input
+                  className="input mono"
+                  value={domainDraft}
+                  placeholder="nl.example.com"
+                  onChange={(e) => setDomainDraft(e.target.value)}
+                />
+              </Field>
+            </div>
+          )}
+
+          <div className="card">
+            <div className="card-head">
+              <h3>{t('nodes.what_will_be_on_node')}</h3>
+              <div className="seg sm">
+                <button
+                  type="button"
+                  className={previewTab === 'summary' ? 'on' : ''}
+                  onClick={() => setPreviewTab('summary')}
+                >
+                  {t('nodes.preview_summary')}
+                </button>
+                <button
+                  type="button"
+                  className={previewTab === 'xray' ? 'on' : ''}
+                  onClick={() => setPreviewTab('xray')}
+                >
+                  config.json
+                </button>
+                <button
+                  type="button"
+                  className={previewTab === 'nginx' ? 'on' : ''}
+                  onClick={() => setPreviewTab('nginx')}
+                >
+                  nginx.conf
+                </button>
+              </div>
+            </div>
+
+            <div className="card-pad">
+              {previewErr ? (
+                <div className="alert pink">{previewErr}</div>
+              ) : !preview ? (
+                <div className="muted small">
+                  {mode === 'paste' && !rawPaste.trim() ? t('nodes.paste_to_see_preview') : t('common.loading')}
+                </div>
+              ) : previewTab === 'xray' ? (
+                <CodeEditor lang="json" value={preview.compiledXray} readOnly height={420} />
+              ) : previewTab === 'nginx' ? (
+                <pre className="code" style={{ maxHeight: 420, fontSize: 12.5, lineHeight: 1.55 }}>
+                  {preview.compiledNginx}
+                </pre>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  {preview.problems && preview.problems.length > 0 && (
+                    <div className="alert pink">
+                      <ul className="list-plain" style={{ color: 'inherit' }}>
+                        {preview.problems.map((p, i) => (
+                          <li key={i}>{p}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {preview.removedInbounds && preview.removedInbounds.length > 0 && (
+                    <div className="alert amber">
+                      <div style={{ fontWeight: 600, marginBottom: 4 }}>{t('nodes.removed_inbounds_warn')}</div>
+                      <ul className="list-plain small">
+                        {preview.removedInbounds.map((ri) => (
+                          <li key={ri.id} className="mono">
+                            {ri.tag}
+                            {ri.cascades && ri.cascades.length > 0 ? ` (${t('profiles.cascades')}: ${ri.cascades.join(', ')})` : ''}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  <div>
+                    <div className="label" style={{ marginBottom: 8 }}>
+                      {t('nodes.subscription_endpoints')}
+                    </div>
+                    {preview.inbounds.length === 0 ? (
+                      <div className="muted small">{t('nodes.no_client_inbounds_in_cfg')}</div>
+                    ) : (
+                      preview.inbounds.map((ep) => (
+                        <div key={ep.tag} className="inb">
+                          <div className="row between" style={{ gap: 8 }}>
+                            <div>
+                              <b className="mono">{ep.tag}</b>{' '}
+                              <span className="muted small">
+                                · {ep.protocol}/{ep.network}
+                                {ep.security ? `/${ep.security}` : ''}
+                              </span>
+                              <div className="small text-2 mono num">
+                                {ep.address}:{ep.port}
+                                {ep.sni ? ` · SNI ${ep.sni}` : ''}
+                                {ep.path ? ` · ${ep.path}` : ''}
+                              </div>
+                            </div>
+                            <Badge color="green">{ep.remark}</Badge>
+                          </div>
+                          {ep.sampleLink && (
+                            <div style={{ marginTop: 8 }}>
+                              <CopyField value={ep.sampleLink} />
+                            </div>
+                          )}
+                        </div>
+                      ))
+                    )}
+                  </div>
+
+                  <NodeNeedsSummary needs={preview.needs} checklist={preview.checklist} />
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    </Modal>
+  )
+}
+
+export function InboundPickerModal({
+  onClose,
+  onPick,
+}: {
+  onClose: () => void
+  onPick: (inboundObj: Record<string, any>, ports: PortRule[]) => void
+}) {
+  const templates = useLoad(() => get<XrayTemplateInfo[]>('xray/templates'), [], 0, {
+    cacheKey: 'xray/templates',
+    staleTimeMs: 15000,
+  })
+
+  const pick = (inb: TemplateInboundSummary) => {
+    try {
+      const parsed = JSON.parse(inb.inboundJson)
+      onPick(parsed, inb.ports || [])
+      onClose()
+    } catch {
+      // ignore malformed
+    }
+  }
+
+  return (
+    <Modal title={t('profiles.add_inbound_from_template')} wide onClose={onClose}>
+      {!templates.data ? (
+        <Loading error={templates.error} />
+      ) : (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          {templates.data.map((tpl) => (
+            <div key={tpl.id} className="card card-pad" style={{ background: 'var(--container-low)' }}>
+              <div className="row between" style={{ marginBottom: 8 }}>
+                <b>{tpl.title}</b>
+                <span className="muted mono small">{tpl.id}</span>
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {tpl.inbounds.map((inb) => (
+                  <div key={inb.tag} className="row between inb" style={{ margin: 0 }}>
+                    <div>
+                      <b className="mono">{inb.tag}</b>{' '}
+                      <span className="muted small num">
+                        · {inb.protocol} / {inb.network}
+                        {inb.security ? ` / ${inb.security}` : ''} · {inb.port}
+                      </span>
+                    </div>
+                    <button type="button" className="btn sm primary" onClick={() => pick(inb)}>
+                      <Icon name="plus" /> {t('common.add')}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </Modal>
+  )
+}
+
+export function mergeInboundIntoConfig(
+  currentConfigJson: string,
+  currentPorts: PortRule[],
+  inboundObj: Record<string, any>,
+  inboundPorts: PortRule[],
+): { configJson: string; ports: PortRule[] } {
+  let doc: Record<string, any> = { inbounds: [] }
+  try {
+    const parsed = JSON.parse(currentConfigJson)
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) doc = parsed
+  } catch {
+    // keep fresh object
+  }
+  const list = Array.isArray(doc.inbounds) ? [...doc.inbounds] : []
+  const usedTags = new Set(list.map((x: any) => String(x?.tag || '')))
+  const baseTag = String(inboundObj.tag || inboundObj.protocol || 'inbound')
+  let newTag = baseTag
+  let n = 2
+  while (usedTags.has(newTag)) {
+    newTag = `${baseTag}-${n++}`
+  }
+  const cloned = JSON.parse(JSON.stringify(inboundObj))
+  cloned.tag = newTag
+  list.push(cloned)
+  doc.inbounds = list
+
+  const nextPorts = [...currentPorts]
+  for (const pr of inboundPorts) {
+    const cp: PortRule = { ...pr }
+    if (cp.inboundTag === baseTag) cp.inboundTag = newTag
+    const dup = nextPorts.some(
+      (x) => x.kind === cp.kind && (x.inboundTag || '') === (cp.inboundTag || '') && (x.domain || '') === (cp.domain || '') && (x.port || 0) === (cp.port || 0),
+    )
+    if (!dup) nextPorts.push(cp)
+  }
+  return { configJson: pretty(doc), ports: nextPorts }
+}

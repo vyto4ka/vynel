@@ -1,0 +1,243 @@
+package xrayconf
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+)
+
+func TestLowercaseDirectAndFreedomEgressAndWarp(t *testing.T) {
+	baseRaw := `{
+		"log": { "loglevel": "warning" },
+		"outbounds": [
+			{ "tag": "block", "protocol": "blackhole" },
+			{ "tag": "direct", "protocol": "freedom" }
+		],
+		"routing": {
+			"rules": [
+				{ "ip": ["geoip:private"], "outboundTag": "block" },
+				{ "network": "tcp,udp", "outboundTag": "direct" }
+			]
+		}
+	}`
+	base, err := ParseConfigJSON(baseRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inbounds := []*RenderedInbound{
+		{
+			Tag:      "vless-in",
+			Protocol: "vless",
+			EgressIP: "203.0.113.20",
+			Inbound: map[string]any{
+				"tag":      "vless-in",
+				"port":     443,
+				"listen":   "0.0.0.0",
+				"protocol": "vless",
+				"settings": map[string]any{"clients": []any{}, "decryption": "none"},
+			},
+		},
+	}
+	priv, pub, err := NewX25519()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = pub
+	cfg, err := BuildConfig(NodeConfig{
+		Base:     base,
+		Inbounds: inbounds,
+		APIAddr:  "127.0.0.1:10085",
+		Warp: &WarpConfig{
+			Transport: "wireguard",
+			SecretKey: priv,
+			Addresses: []string{"172.16.0.2/32"},
+			Endpoint:  "162.159.192.1:2408",
+			Domains:   []string{"geosite:openai"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildConfig with lowercase direct failed: %v", err)
+	}
+
+	rules := cfg["routing"].(map[string]any)["rules"].([]any)
+	// Expected order: block rule -> WARP_PROBE -> WARP_DOM -> direct@203.0.113.20 -> catch-all direct.
+	var tags []string
+	for _, r := range rules {
+		tags = append(tags, r.(map[string]any)["outboundTag"].(string))
+	}
+	want := []string{"block", WarpTag, WarpTag, "direct@203.0.113.20", "direct"}
+	if strings.Join(tags, ",") != strings.Join(want, ",") {
+		t.Fatalf("routing rule order = %v, want %v", tags, want)
+	}
+}
+
+func TestAnalyzeConfigPastedRealWorldJSONC(t *testing.T) {
+	raw := `{
+		// Community config with comments, api section, certbot paths, and trailing commas
+		"log": { "loglevel": "warning" },
+		"api": { "tag": "api", "services": ["StatsService"] },
+		"stats": {},
+		"policy": {},
+		"inbounds": [
+			{
+				"tag": "api",
+				"listen": "127.0.0.1",
+				"port": 10085,
+				"protocol": "dokodemo-door",
+				"settings": { "address": "127.0.0.1" }
+			},
+			{
+				"port": 443,
+				"protocol": "vless",
+				"settings": {
+					"clients": [
+						{ "id": "11111111-2222-4333-8444-555555555555", "email": "alice@example.com", "flow": "xtls-rprx-vision" },
+					],
+					"decryption": "none",
+				},
+				"streamSettings": {
+					"network": "xhttp",
+					"security": "tls",
+					"tlsSettings": {
+						"certificates": [
+							{
+								"certificateFile": "/etc/letsencrypt/live/nl.example.com/fullchain.pem",
+								"keyFile": "/etc/letsencrypt/live/nl.example.com/privkey.pem",
+							}
+						]
+					},
+					"xhttpSettings": { "path": "/stream" },
+				},
+			},
+			{
+				"tag": "xhttp-local",
+				"listen": "127.0.0.1",
+				"port": 8085,
+				"protocol": "vless",
+				"settings": { "clients": [], "decryption": "none" },
+				"streamSettings": {
+					"network": "xhttp",
+					"xhttpSettings": { "path": "/cdn" }
+				}
+			}
+		],
+		"outbounds": [
+			{ "protocol": "freedom", "tag": "direct" }
+		],
+		"routing": {
+			"rules": [
+				{ "inboundTag": ["api"], "outboundTag": "api", "type": "field" },
+				{ "network": "tcp,udp", "outboundTag": "direct" }
+			]
+		}
+	}`
+
+	res, err := AnalyzeConfig(raw, false)
+	if err != nil {
+		t.Fatalf("AnalyzeConfig: %v", err)
+	}
+	if len(res.Clients) != 1 || res.Clients[0].ID != "11111111-2222-4333-8444-555555555555" {
+		t.Fatalf("extracted clients = %+v", res.Clients)
+	}
+	if !strings.Contains(res.ConfigJSON, "vynel:cert:nl.example.com") || !strings.Contains(res.ConfigJSON, "vynel:key:nl.example.com") {
+		t.Fatalf("certbot paths not converted:\n%s", res.ConfigJSON)
+	}
+	if strings.Contains(res.ConfigJSON, `"dokodemo-door"`) || strings.Contains(res.ConfigJSON, `"StatsService"`) {
+		t.Fatalf("api sections not stripped:\n%s", res.ConfigJSON)
+	}
+	// Expected rules: cert(nl.example.com), direct(vless-2), nginx_tls(xhttp-local).
+	var kinds []string
+	for _, p := range res.Ports {
+		kinds = append(kinds, p.Kind+":"+p.InboundTag+":"+p.Domain)
+	}
+	want := []string{
+		"cert::nl.example.com",
+		"direct:vless-2:",
+		"nginx_tls:xhttp-local:$NODE_DOMAIN",
+	}
+	if strings.Join(kinds, "|") != strings.Join(want, "|") {
+		t.Fatalf("detected ports = %v, want %v", kinds, want)
+	}
+	if probs := ValidatePortRules(res.Doc, res.Ports); len(probs) != 0 {
+		t.Fatalf("unexpected rule problems: %+v", probs)
+	}
+}
+
+func TestBuiltinPresetsValidateAndRenderWithXray(t *testing.T) {
+	presets := BuiltinPresets()
+	if len(presets) < 5 {
+		t.Fatalf("expected at least 5 presets, got %d", len(presets))
+	}
+	nctx := NodeContext{
+		Code:     "NL",
+		Name:     "Нидерланды",
+		Country:  "NL",
+		Domain:   "nl.example.com",
+		ListenIP: "203.0.113.10",
+	}
+	fallback, err := ParseBase(DefaultBaseJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	xrayBin := os.Getenv("XRAY_BIN")
+
+	for _, p := range presets {
+		t.Run(p.ID, func(t *testing.T) {
+			doc, err := ParseConfigJSON(p.ConfigJSON)
+			if err != nil {
+				t.Fatalf("ParseConfigJSON: %v", err)
+			}
+			if probs := ValidatePortRules(doc, p.Ports); len(probs) > 0 {
+				t.Fatalf("ValidatePortRules: %+v", probs)
+			}
+			bindings := map[string]InboundNodeBinding{}
+			for tag, in := range InboundByTagMap(doc) {
+				vals, _, err := EnsureInboundSecrets(in, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				bindings[tag] = InboundNodeBinding{Enabled: true, Values: vals}
+			}
+			compiled, err := RenderNodeDocument(p.ConfigJSON, p.Ports, fallback, nctx, bindings)
+			if err != nil {
+				t.Fatalf("RenderNodeDocument: %v", err)
+			}
+			uuid, _ := NewUUID()
+			clients := map[string][]Client{}
+			for _, in := range compiled.Inbounds {
+				clients[in.Tag] = []Client{{Email: "1.i1", ID: uuid}}
+			}
+			cfg, err := BuildConfig(NodeConfig{
+				Base:     compiled.Base,
+				Inbounds: compiled.Inbounds,
+				Clients:  clients,
+				APIAddr:  "127.0.0.1:10085",
+			})
+			if err != nil {
+				t.Fatalf("BuildConfig: %v", err)
+			}
+			raw, err := json.Marshal(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(raw), "$NODE_DOMAIN") || strings.Contains(string(raw), "$REALITY_") {
+				t.Fatalf("unexpanded tokens in compiled config:\n%s", raw)
+			}
+			// Skip live Xray binary test on vynel:cert: placeholders unless resolved to real temp cert files;
+			// Reality presets have no vynel:cert: placeholders and can be tested directly!
+			if xrayBin != "" && !strings.Contains(string(raw), "vynel:cert:") {
+				cmd := exec.Command(xrayBin, "run", "-test", "-config", "stdin:")
+				if asset := os.Getenv("XRAY_LOCATION_ASSET"); asset != "" {
+					cmd.Env = append(os.Environ(), "XRAY_LOCATION_ASSET="+asset)
+				}
+				cmd.Stdin = bytes.NewReader(raw)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("xray -test failed: %v\n%s", err, out)
+				}
+			}
+		})
+	}
+}

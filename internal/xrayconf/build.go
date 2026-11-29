@@ -124,7 +124,12 @@ func BuildConfig(nc NodeConfig) (map[string]any, error) {
 		}
 		seenListen[key] = r.Tag
 		in := deepCopy(r.Inbound)
-		if settings, ok := in["settings"].(map[string]any); ok {
+		if AcceptsClients(r.Protocol) {
+			settings, ok := in["settings"].(map[string]any)
+			if !ok {
+				settings = map[string]any{}
+				in["settings"] = settings
+			}
 			settings["clients"] = clientsJSON(nc.Clients[r.Tag], r.Protocol, r.Flow)
 		}
 		inbounds = append(inbounds, in)
@@ -195,11 +200,25 @@ func BuildConfig(nc NodeConfig) (map[string]any, error) {
 	return cfg, nil
 }
 
-// ClientJSON renders one client entry for the inbound's protocol. Hysteria2 users authenticate
-// with a password: the user's UUID is used as one, so a user has a single secret everywhere.
+// AcceptsClients reports whether panel users should be injected into an inbound's settings.clients.
+// Internal helpers like dokodemo-door, socks, http, or wireguard keep their own settings untouched.
+func AcceptsClients(protocol string) bool {
+	switch protocol {
+	case "vless", "vmess", "trojan", "hysteria":
+		return true
+	}
+	return false
+}
+
+// ClientJSON renders one client entry for the inbound's protocol. Hysteria2 and Trojan users
+// authenticate with a password/auth string: the user's UUID is used as one, so a user has a
+// single secret everywhere.
 func ClientJSON(c Client, protocol, flow string) map[string]any {
-	if protocol == "hysteria" {
+	switch protocol {
+	case "hysteria":
 		return map[string]any{"auth": c.ID, "email": c.Email, "level": 0}
+	case "trojan":
+		return map[string]any{"password": c.ID, "email": c.Email, "level": 0}
 	}
 	m := map[string]any{"id": c.ID, "email": c.Email, "level": 0}
 	if c.Flow != "" {
@@ -234,6 +253,9 @@ func listenKey(in map[string]any) string {
 
 // Transport is "udp" for inbounds that listen on UDP (Hysteria, KCP) and "tcp" otherwise.
 func Transport(in map[string]any) string {
+	if proto, _ := in["protocol"].(string); proto == "hysteria" {
+		return "udp"
+	}
 	ss, _ := in["streamSettings"].(map[string]any)
 	switch ss["network"] {
 	case "hysteria", "kcp", "mkcp":
@@ -242,9 +264,37 @@ func Transport(in map[string]any) string {
 	return "tcp"
 }
 
+// findDirectOutbound locates the primary direct outbound in cfg["outbounds"]: matching tag
+// "DIRECT" case-insensitively ("DIRECT", "direct") or an untagged "freedom" outbound.
+func findDirectOutbound(cfg map[string]any) (map[string]any, string) {
+	outbounds, _ := cfg["outbounds"].([]any)
+	for _, o := range outbounds {
+		m, ok := o.(map[string]any)
+		if !ok {
+			continue
+		}
+		if tag, _ := m["tag"].(string); strings.EqualFold(tag, DirectTag) {
+			return m, tag
+		}
+	}
+	for _, o := range outbounds {
+		m, ok := o.(map[string]any)
+		if !ok {
+			continue
+		}
+		proto, _ := m["protocol"].(string)
+		tag, _ := m["tag"].(string)
+		if proto == "freedom" && tag == "" {
+			m["tag"] = DirectTag
+			return m, DirectTag
+		}
+	}
+	return nil, DirectTag
+}
+
 // addEgress makes traffic from inbounds with an egress IP leave through that IP
 // (docs/INBOUNDS.md §2.4): a DIRECT@ip outbound with sendThrough plus an inboundTag rule
-// inserted right before the first rule that routes to DIRECT, so block rules still apply first.
+// inserted right before the first rule that routes to the direct outbound, so block rules still apply first.
 func addEgress(cfg map[string]any, inbounds []*RenderedInbound) error {
 	byIP := map[string][]string{}
 	var ips []string
@@ -263,19 +313,14 @@ func addEgress(cfg map[string]any, inbounds []*RenderedInbound) error {
 	if len(ips) == 0 {
 		return nil
 	}
-	outbounds, _ := cfg["outbounds"].([]any)
-	var direct map[string]any
-	for _, o := range outbounds {
-		if m, ok := o.(map[string]any); ok && m["tag"] == DirectTag {
-			direct = m
-		}
-	}
+	direct, directTag := findDirectOutbound(cfg)
 	if direct == nil {
 		return fmt.Errorf("base config has no %q outbound to clone for egress", DirectTag)
 	}
+	outbounds, _ := cfg["outbounds"].([]any)
 	var rules []any
 	for _, ip := range ips {
-		tag := DirectTag + "@" + ip
+		tag := directTag + "@" + ip
 		o := deepCopy(direct)
 		o["tag"] = tag
 		o["sendThrough"] = ip
@@ -296,9 +341,11 @@ func addEgress(cfg map[string]any, inbounds []*RenderedInbound) error {
 	existing, _ := routing["rules"].([]any)
 	at := len(existing)
 	for i, r := range existing {
-		if m, ok := r.(map[string]any); ok && m["outboundTag"] == DirectTag {
-			at = i
-			break
+		if m, ok := r.(map[string]any); ok {
+			if ot, _ := m["outboundTag"].(string); strings.EqualFold(ot, directTag) {
+				at = i
+				break
+			}
 		}
 	}
 	merged := make([]any, 0, len(existing)+len(rules))
@@ -494,12 +541,15 @@ func addWarp(cfg map[string]any, w *WarpConfig) error {
 			routing["domainStrategy"] = "IPIfNonMatch"
 		}
 	}
+	_, directTag := findDirectOutbound(cfg)
 	existing, _ := routing["rules"].([]any)
 	at := len(existing)
 	for i, r := range existing {
-		if m, ok := r.(map[string]any); ok && m["outboundTag"] == DirectTag {
-			at = i
-			break
+		if m, ok := r.(map[string]any); ok {
+			if ot, _ := m["outboundTag"].(string); strings.EqualFold(ot, directTag) {
+				at = i
+				break
+			}
 		}
 	}
 	merged := make([]any, 0, len(existing)+len(rules))

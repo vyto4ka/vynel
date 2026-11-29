@@ -645,6 +645,28 @@ func (s *Service) renderNodeInboundWith(ctx context.Context, q store.DBTX, ni *s
 	if err != nil {
 		return nil, err
 	}
+	if candidate == nil {
+		if nc, ncErr := store.GetNodeConfig(ctx, q, ni.NodeID); ncErr == nil {
+			addrs, err := store.ListAddresses(ctx, q, ni.NodeID)
+			if err != nil {
+				return nil, err
+			}
+			allNIs, err := store.ListNodeInbounds(ctx, q, ni.NodeID, 0)
+			if err != nil {
+				return nil, err
+			}
+			compiled, err := s.compileNodeConfigDoc(ctx, q, node, nc, addrs, allNIs, false)
+			if err != nil {
+				return nil, err
+			}
+			for _, r := range compiled.Inbounds {
+				if r.Tag == ni.Tag {
+					return r, nil
+				}
+			}
+			return nil, invalid("inbound %s not found in node config", ni.Tag)
+		}
+	}
 	p, err := store.GetProfile(ctx, q, ni.ProfileID)
 	if err != nil {
 		return nil, err

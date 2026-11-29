@@ -225,11 +225,13 @@ func ListAddresses(ctx context.Context, q DBTX, nodeID int64) ([]*Address, error
 	return out, rows.Err()
 }
 
-// NodeInbound is a profile instance on a node ("its own VLESS profile", docs/INBOUNDS.md §1).
+// NodeInbound tracks one proxy inbound of a node's Xray config (secrets, IP bindings, subscription overrides, stats ref).
 type NodeInbound struct {
 	ID              int64
 	NodeID          int64
 	ProfileID       int64
+	TemplateID      string
+	TemplateTag     string
 	Tag             string
 	ListenAddressID *int64
 	EgressAddressID *int64
@@ -243,13 +245,13 @@ type NodeInbound struct {
 	Host            map[string]any // overrides of the connection point (remark, address, port, sni, fingerprint, hidden)
 }
 
-const nodeInboundCols = `id, node_id, profile_id, tag, listen_address_id, egress_address_id, port_override, values_json, override_json, enabled, sort, created_at, updated_at, host_json`
+const nodeInboundCols = `id, node_id, COALESCE(profile_id, 0), template_id, template_tag, tag, listen_address_id, egress_address_id, port_override, values_json, override_json, enabled, sort, created_at, updated_at, host_json`
 
 func scanNodeInbound(sc interface{ Scan(...any) error }) (*NodeInbound, error) {
 	ni := &NodeInbound{}
 	var listen, egress sql.NullInt64
 	var vals, over, host string
-	if err := sc.Scan(&ni.ID, &ni.NodeID, &ni.ProfileID, &ni.Tag, &listen, &egress, &ni.PortOverride, &vals, &over, &ni.Enabled, &ni.Sort, &ni.CreatedAt, &ni.UpdatedAt, &host); err != nil {
+	if err := sc.Scan(&ni.ID, &ni.NodeID, &ni.ProfileID, &ni.TemplateID, &ni.TemplateTag, &ni.Tag, &listen, &egress, &ni.PortOverride, &vals, &over, &ni.Enabled, &ni.Sort, &ni.CreatedAt, &ni.UpdatedAt, &host); err != nil {
 		return nil, mapErr(err)
 	}
 	ni.ListenAddressID, ni.EgressAddressID = ptrInt(listen), ptrInt(egress)
@@ -266,13 +268,25 @@ func scanNodeInbound(sc interface{ Scan(...any) error }) (*NodeInbound, error) {
 	return ni, nil
 }
 
+func nullableProfileID(id int64) sql.NullInt64 {
+	if id <= 0 {
+		return sql.NullInt64{}
+	}
+	return sql.NullInt64{Int64: id, Valid: true}
+}
+
 // CreateNodeInbound inserts a node inbound.
 func CreateNodeInbound(ctx context.Context, q DBTX, ni *NodeInbound) error {
 	now := unix()
 	ni.CreatedAt, ni.UpdatedAt = now, now
-	res, err := q.ExecContext(ctx, `INSERT INTO node_inbounds (node_id, profile_id, tag, listen_address_id, egress_address_id, port_override, values_json, override_json, enabled, sort, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, ni.NodeID, ni.ProfileID, ni.Tag, nullInt(ni.ListenAddressID), nullInt(ni.EgressAddressID),
-		ni.PortOverride, toJSON(ni.Values), toJSON(ni.Override), ni.Enabled, ni.Sort, now, now)
+	if ni.Host == nil {
+		ni.Host = map[string]any{}
+	}
+	res, err := q.ExecContext(ctx, `INSERT INTO node_inbounds (node_id, profile_id, template_id, template_tag, tag, listen_address_id, egress_address_id, port_override, values_json, override_json, enabled, sort, created_at, updated_at, host_json)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		ni.NodeID, nullableProfileID(ni.ProfileID), ni.TemplateID, ni.TemplateTag, ni.Tag,
+		nullInt(ni.ListenAddressID), nullInt(ni.EgressAddressID),
+		ni.PortOverride, toJSON(ni.Values), toJSON(ni.Override), ni.Enabled, ni.Sort, now, now, toJSON(ni.Host))
 	if err != nil {
 		return mapErr(err)
 	}
@@ -286,9 +300,11 @@ func UpdateNodeInbound(ctx context.Context, q DBTX, ni *NodeInbound) error {
 	if ni.Host == nil {
 		ni.Host = map[string]any{}
 	}
-	return execOne(ctx, q, `UPDATE node_inbounds SET tag=?, listen_address_id=?, egress_address_id=?, port_override=?, values_json=?, override_json=?, enabled=?, sort=?, updated_at=?, host_json=?
-		WHERE id=?`, ni.Tag, nullInt(ni.ListenAddressID), nullInt(ni.EgressAddressID), ni.PortOverride, toJSON(ni.Values), toJSON(ni.Override),
-		ni.Enabled, ni.Sort, ni.UpdatedAt, toJSON(ni.Host), ni.ID)
+	return execOne(ctx, q, `UPDATE node_inbounds SET profile_id=?, template_id=?, template_tag=?, tag=?, listen_address_id=?, egress_address_id=?, port_override=?, values_json=?, override_json=?, enabled=?, sort=?, updated_at=?, host_json=?
+		WHERE id=?`,
+		nullableProfileID(ni.ProfileID), ni.TemplateID, ni.TemplateTag, ni.Tag,
+		nullInt(ni.ListenAddressID), nullInt(ni.EgressAddressID), ni.PortOverride,
+		toJSON(ni.Values), toJSON(ni.Override), ni.Enabled, ni.Sort, ni.UpdatedAt, toJSON(ni.Host), ni.ID)
 }
 
 // GetNodeInbound loads a node inbound.
@@ -296,15 +312,43 @@ func GetNodeInbound(ctx context.Context, q DBTX, id int64) (*NodeInbound, error)
 	return scanNodeInbound(q.QueryRowContext(ctx, `SELECT `+nodeInboundCols+` FROM node_inbounds WHERE id=?`, id))
 }
 
-// GetNodeInboundByTag loads a node inbound by tag.
-func GetNodeInboundByTag(ctx context.Context, q DBTX, tag string) (*NodeInbound, error) {
-	return scanNodeInbound(q.QueryRowContext(ctx, `SELECT `+nodeInboundCols+` FROM node_inbounds WHERE tag=?`, tag))
+// GetNodeInboundByNodeAndTag loads a node inbound by (nodeID, tag).
+func GetNodeInboundByNodeAndTag(ctx context.Context, q DBTX, nodeID int64, tag string) (*NodeInbound, error) {
+	return scanNodeInbound(q.QueryRowContext(ctx, `SELECT `+nodeInboundCols+` FROM node_inbounds WHERE node_id=? AND tag=?`, nodeID, tag))
+}
+
+// GetNodeInboundByTag loads a node inbound by "NODE_CODE/tag" or by unambiguous "tag".
+func GetNodeInboundByTag(ctx context.Context, q DBTX, ref string) (*NodeInbound, error) {
+	for i := 0; i < len(ref); i++ {
+		if ref[i] == '/' {
+			code, tag := ref[:i], ref[i+1:]
+			return scanNodeInbound(q.QueryRowContext(ctx, `SELECT `+
+				`ni.id, ni.node_id, COALESCE(ni.profile_id, 0), ni.template_id, ni.template_tag, ni.tag, ni.listen_address_id, ni.egress_address_id, ni.port_override, ni.values_json, ni.override_json, ni.enabled, ni.sort, ni.created_at, ni.updated_at, ni.host_json `+
+				`FROM node_inbounds ni JOIN nodes n ON n.id = ni.node_id WHERE UPPER(n.code)=UPPER(?) AND ni.tag=?`, code, tag))
+		}
+	}
+	rows, err := q.QueryContext(ctx, `SELECT `+nodeInboundCols+` FROM node_inbounds WHERE tag=? ORDER BY id LIMIT 2`, ref)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return nil, ErrNotFound
+	}
+	first, err := scanNodeInbound(rows)
+	if err != nil {
+		return nil, err
+	}
+	if rows.Next() {
+		return nil, ErrConflict
+	}
+	return first, rows.Err()
 }
 
 // ListNodeInbounds returns inbounds filtered by node and/or profile (0 = any).
 func ListNodeInbounds(ctx context.Context, q DBTX, nodeID, profileID int64) ([]*NodeInbound, error) {
 	rows, err := q.QueryContext(ctx, `SELECT `+nodeInboundCols+` FROM node_inbounds
-		WHERE (?=0 OR node_id=?) AND (?=0 OR profile_id=?) ORDER BY node_id, sort, id`, nodeID, nodeID, profileID, profileID)
+		WHERE (?=0 OR node_id=?) AND (?=0 OR COALESCE(profile_id, 0)=?) ORDER BY node_id, sort, id`, nodeID, nodeID, profileID, profileID)
 	if err != nil {
 		return nil, err
 	}
@@ -320,7 +364,14 @@ func ListNodeInbounds(ctx context.Context, q DBTX, nodeID, profileID int64) ([]*
 	return out, rows.Err()
 }
 
-// TagExists reports whether an inbound tag is taken.
+// TagExistsOnNode reports whether an inbound tag is already used on nodeID.
+func TagExistsOnNode(ctx context.Context, q DBTX, nodeID int64, tag string) (bool, error) {
+	var n int
+	err := q.QueryRowContext(ctx, `SELECT count(*) FROM node_inbounds WHERE node_id=? AND tag=?`, nodeID, tag).Scan(&n)
+	return n > 0, err
+}
+
+// TagExists reports whether an inbound tag is taken anywhere (legacy helper).
 func TagExists(ctx context.Context, q DBTX, tag string) (bool, error) {
 	var n int
 	err := q.QueryRowContext(ctx, `SELECT count(*) FROM node_inbounds WHERE tag=?`, tag).Scan(&n)

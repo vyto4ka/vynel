@@ -65,4 +65,5 @@ export default {
   origin_rule_cascade: 'cascade rule → {note}',
   origin_rule_warp: 'WARP rule → {note}',
   origin_routing: 'routing — an empty section: without it the nodes’ API refuses rules',
+  default_routing_tab: 'Default routing',
 }

@@ -83,37 +83,6 @@ func (s *Service) SetupAllInOne(ctx context.Context, actor Actor, in SetupInput)
 		}
 	}
 
-	prof, err := s.ProfileByName(ctx, RealityProfileName)
-	if errors.Is(err, store.ErrNotFound) {
-		if prof, err = s.CreateProfile(ctx, actor, ProfileInput{Name: RealityProfileName, TemplateID: "vless-reality-selfsteal"}); err != nil {
-			return nil, err
-		}
-		res.Created = append(res.Created, "profile "+RealityProfileName)
-		groups, err := s.Groups(ctx)
-		if err != nil {
-			return nil, err
-		}
-		for _, g := range groups {
-			if g.Name == "Основная" {
-				if err := s.GrantAccess(ctx, actor, g.ID, store.AccessProfile, prof.ID); err != nil {
-					return nil, err
-				}
-			}
-		}
-	} else if err != nil {
-		return nil, err
-	}
-	res.Profile = prof
-
-	inbounds, err := s.NodeInbounds(ctx, node.ID)
-	if err != nil {
-		return nil, err
-	}
-	for _, ni := range inbounds {
-		if ni.ProfileID == prof.ID {
-			res.Inbound = ni
-		}
-	}
 	// The VPN address: the node reports its interfaces once it runs; until then it is added here.
 	var listen *int64
 	if ip := strings.TrimSpace(in.VPNIP); ip != "" {
@@ -134,15 +103,41 @@ func (s *Service) SetupAllInOne(ctx context.Context, actor Actor, in SetupInput)
 			listen = &a.ID
 		}
 	}
-	if res.Inbound == nil {
-		if res.Inbound, err = s.AttachProfile(ctx, actor, AttachInput{NodeID: node.ID, ProfileID: prof.ID, ListenAddressID: listen}); err != nil {
-			return nil, fmt.Errorf("attach %s: %w", RealityProfileName, err)
+
+	_, ncErr := store.GetNodeConfig(ctx, s.st.DB, node.ID)
+	inbounds, err := s.NodeInbounds(ctx, node.ID)
+	if err != nil {
+		return nil, err
+	}
+	if errors.Is(ncErr, store.ErrNotFound) && len(inbounds) == 0 {
+		if _, err := s.ApplyNodeConfig(ctx, actor, node.ID, NodeConfigApplyInput{
+			TemplateID:        "vless-reality-selfsteal",
+			GrantDefaultGroup: true,
+		}); err != nil {
+			return nil, fmt.Errorf("apply vless-reality-selfsteal: %w", err)
 		}
-		res.Created = append(res.Created, "inbound "+res.Inbound.Tag)
-	} else if !sameID(res.Inbound.ListenAddressID, listen) {
-		upd := NodeInboundInput{ListenAddressID: listen, ClearAddresses: listen == nil}
-		if res.Inbound, err = s.UpdateNodeInbound(ctx, actor, res.Inbound.ID, upd); err != nil {
+		res.Created = append(res.Created, "template vless-reality-selfsteal")
+		inbounds, err = s.NodeInbounds(ctx, node.ID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(inbounds) > 0 {
+		res.Inbound = inbounds[0]
+		for _, ni := range inbounds {
+			if ni.TemplateID == "vless-reality-selfsteal" || ni.Tag == "vless-reality" {
+				res.Inbound = ni
+				break
+			}
+		}
+	}
+	if res.Inbound != nil && !sameID(res.Inbound.ListenAddressID, listen) {
+		if err := s.SetNodeInboundBinding(ctx, actor, res.Inbound.ID, nil, listen, res.Inbound.EgressAddressID, listen == nil, nil); err != nil {
 			return nil, fmt.Errorf("listen address of %s: %w", res.Inbound.Tag, err)
+		}
+		res.Inbound, err = store.GetNodeInbound(ctx, s.st.DB, res.Inbound.ID)
+		if err != nil {
+			return nil, err
 		}
 	}
 	return res, nil

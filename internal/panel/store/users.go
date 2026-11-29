@@ -18,10 +18,12 @@ type Group struct {
 
 // Access kinds (docs/INBOUNDS.md §1.5).
 const (
-	AccessNodeInbound = "node_inbound"
-	AccessProfile     = "profile"
-	AccessNode        = "node"
-	AccessAll         = "all" // every inbound and every cascade, those added later too (ref 0)
+	AccessNodeInbound     = "node_inbound"
+	AccessProfile         = "profile"
+	AccessNode            = "node"
+	AccessAll             = "all"              // every inbound and every cascade, those added later too (ref 0)
+	AccessXrayTemplate    = "xray_template"    // all inbounds of nodes applied from template (RefKey = templateId)
+	AccessTemplateInbound = "template_inbound" // one inbound tag across nodes applied from template (RefKey = templateId:tag)
 )
 
 // AccessRule grants a group access to inbounds.
@@ -30,6 +32,7 @@ type AccessRule struct {
 	GroupID int64
 	Kind    string
 	RefID   int64
+	RefKey  string
 }
 
 // CreateGroup inserts a group.
@@ -89,19 +92,25 @@ func DeleteGroup(ctx context.Context, q DBTX, id int64) error {
 
 // AddAccessRule adds a rule; adding an existing rule is a no-op.
 func AddAccessRule(ctx context.Context, q DBTX, r *AccessRule) error {
-	err := q.QueryRowContext(ctx, `INSERT INTO group_access (group_id, kind, ref_id) VALUES (?, ?, ?)
-		ON CONFLICT (group_id, kind, ref_id) DO UPDATE SET kind=excluded.kind RETURNING id`, r.GroupID, r.Kind, r.RefID).Scan(&r.ID)
+	err := q.QueryRowContext(ctx, `INSERT INTO group_access (group_id, kind, ref_id, ref_key) VALUES (?, ?, ?, ?)
+		ON CONFLICT (group_id, kind, ref_id, ref_key) DO UPDATE SET kind=excluded.kind RETURNING id`,
+		r.GroupID, r.Kind, r.RefID, r.RefKey).Scan(&r.ID)
 	return mapErr(err)
 }
 
-// RemoveAccessRule deletes a rule.
+// RemoveAccessRule deletes a rule with integer ref_id (and empty ref_key).
 func RemoveAccessRule(ctx context.Context, q DBTX, groupID int64, kind string, refID int64) error {
-	return execOne(ctx, q, `DELETE FROM group_access WHERE group_id=? AND kind=? AND ref_id=?`, groupID, kind, refID)
+	return RemoveAccessRuleFull(ctx, q, groupID, kind, refID, "")
+}
+
+// RemoveAccessRuleFull deletes a rule matching (groupID, kind, refID, refKey).
+func RemoveAccessRuleFull(ctx context.Context, q DBTX, groupID int64, kind string, refID int64, refKey string) error {
+	return execOne(ctx, q, `DELETE FROM group_access WHERE group_id=? AND kind=? AND ref_id=? AND ref_key=?`, groupID, kind, refID, refKey)
 }
 
 // ListAccessRules returns rules of one group (0 = all groups).
 func ListAccessRules(ctx context.Context, q DBTX, groupID int64) ([]*AccessRule, error) {
-	rows, err := q.QueryContext(ctx, `SELECT id, group_id, kind, ref_id FROM group_access WHERE (?=0 OR group_id=?) ORDER BY id`, groupID, groupID)
+	rows, err := q.QueryContext(ctx, `SELECT id, group_id, kind, ref_id, ref_key FROM group_access WHERE (?=0 OR group_id=?) ORDER BY id`, groupID, groupID)
 	if err != nil {
 		return nil, err
 	}
@@ -109,7 +118,7 @@ func ListAccessRules(ctx context.Context, q DBTX, groupID int64) ([]*AccessRule,
 	var out []*AccessRule
 	for rows.Next() {
 		r := &AccessRule{}
-		if err := rows.Scan(&r.ID, &r.GroupID, &r.Kind, &r.RefID); err != nil {
+		if err := rows.Scan(&r.ID, &r.GroupID, &r.Kind, &r.RefID, &r.RefKey); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -117,9 +126,16 @@ func ListAccessRules(ctx context.Context, q DBTX, groupID int64) ([]*AccessRule,
 	return out, rows.Err()
 }
 
-// DeleteAccessRulesByRef removes rules pointing at a deleted object.
+// DeleteAccessRulesByRef removes rules pointing at a deleted integer object.
 func DeleteAccessRulesByRef(ctx context.Context, q DBTX, kind string, refID int64) error {
 	_, err := q.ExecContext(ctx, `DELETE FROM group_access WHERE kind=? AND ref_id=?`, kind, refID)
+	return err
+}
+
+// DeleteAccessRulesByTemplate removes rules pointing at a deleted Xray template id.
+func DeleteAccessRulesByTemplate(ctx context.Context, q DBTX, templateID string) error {
+	_, err := q.ExecContext(ctx, `DELETE FROM group_access WHERE (kind='xray_template' AND ref_key=?) OR (kind='template_inbound' AND ref_key LIKE ? || ':%')`,
+		templateID, templateID)
 	return err
 }
 

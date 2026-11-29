@@ -323,12 +323,11 @@
 <p class="lead" style="margin-top:0">Минимум, чтобы подключиться: всё со стандартными значениями. Подробнее о каждом разделе — во вкладке <a href="#admin">«Администрирование»</a>.</p>
 
 <section id="f-inbound">
-  <h2><span class="sn">01</span> Инбаунд из шаблона</h2>
-  <p>Установщик уже создал профиль <b>«Reality»</b> (VLESS Reality) и поставил его на сервер — можно сразу переходить к шагу 02. Инбаунд — это вход для клиентов на конкретной ноде; профиль — его общие настройки, которые берутся из шаблона.</p>
-  <p>Добавить второй протокол, например Hysteria2 (быстрее на плохих каналах):</p>
-  <div class="step"><span class="num">1</span><div class="step-body"><p>Внизу бокового меню переключите режим на <b>«Инженерный»</b>, затем откройте «Протоколы и Xray → Профили» → <b>«+ Профиль»</b> → название (например <code>Hysteria2</code>) → шаблон <b>«Hysteria2 (сертификат ноды)»</b> → «Создать». Поля с параметрами не трогайте: всё заполнится само.</p></div></div>
-  <div class="step"><span class="num">2</span><div class="step-body"><p>«Ноды» → у своего сервера <b>«+ Профиль»</b> → выберите новый профиль → «Добавить». Порт, ключи и тег создадутся автоматически.</p></div></div>
-  <div class="note tip"><b>Кто его получит:</b> группа «Основная» (в неё попадают все новые пользователи) по умолчанию имеет доступ ко всем серверам и профилям, поэтому новый сервер появится у пользователей сам, с ближайшим обновлением подписки.</div>
+  <h2><span class="sn">01</span> Шаблон Xray или свой конфиг</h2>
+  <p>Установщик уже применил на сервер шаблон <b>VLESS Reality</b> — можно сразу переходить к шагу 02. Если хотите переключить протокол (например на связку <b>VLESS Reality + Hysteria2</b>) или вставить свой готовый <code>config.json</code>:</p>
+  <div class="step"><span class="num">1</span><div class="step-body"><p>Откройте «Ноды» и на карточке сервера нажмите <b>«Применить шаблон»</b> (или <b>«Вставить JSON»</b>, если у вас уже готов свой <code>config.json</code> Xray).</p></div></div>
+  <div class="step"><span class="num">2</span><div class="step-body"><p>Выберите пресет (например <b>«VLESS Reality + Hysteria2»</b>), проверьте превью итогового конфига и ссылок справа и нажмите <b>«Применить на ноду»</b>. Ключи Reality, сертификат и порты настроятся сами.</p></div></div>
+  <div class="note tip"><b>Кто его получит:</b> группа «Основная» (в неё попадают все новые пользователи) по умолчанию имеет доступ ко всем серверам, поэтому входы ноды появятся у пользователей автоматически.</div>
 </section>
 
 <section id="f-user">
@@ -360,8 +359,8 @@
   <li><a href="#u-sub">Подписка</a></li>
   <li><a href="#u-extras">Каскады и внешние</a></li>
   <li><a href="#u-insights">Аналитика</a></li>
-  <li><a href="#u-profiles">Профили</a></li>
-  <li><a href="#u-templates">Шаблоны профилей</a></li>
+  <li><a href="#u-profiles">Конфиги Xray и порты</a></li>
+  <li><a href="#u-templates">Шаблоны Xray</a></li>
   <li><a href="#u-nodes">Ещё сервер</a></li>
   <li><a href="#u-update">Обновление</a></li>
   <li><a href="#u-bot">Telegram-бот</a></li>
@@ -373,24 +372,23 @@
 
 <section id="u-map">
   <h2><span class="sn">00</span> Как устроено</h2>
-  <div class="diagram">Шаблон профиля  ──►  Профиль (общие настройки)  ──►  Инбаунд ноды (VLESS_NL…)
-                                                                 ▲
-Пользователь ──► Группы ──── правила доступа ────────────────────┘
+  <div class="diagram">Шаблон Xray (config.json + порты) ──► Конфиг ноды (своя копия и ключи Reality)
+                                                    ▲
+Пользователь ──► Группы ──── правила доступа ───────┘
        │
        └─► Подписка: одна ссылка → все серверы, доступные через группы</div>
   <div class="table-scroll"><table>
     <thead><tr><th>Понятие</th><th class="wrap">Что это</th></tr></thead>
     <tbody>
       <tr><td>Нода</td><td class="wrap">Сервер, к которому подключаются клиенты (Xray + nginx). В all-in-one живёт на сервере панели, код — <code>NL</code></td></tr>
-      <tr><td>Шаблон профиля</td><td class="wrap">Готовая схема: VLESS + Reality, XHTTP + REALITY, XHTTP + TLS или Hysteria2</td></tr>
-      <tr><td>Профиль</td><td class="wrap">Ваши общие настройки на основе шаблона. Изменение применяется на всех нодах</td></tr>
-      <tr><td>Инбаунд ноды</td><td class="wrap">Профиль на конкретной ноде со своими ключами: <code>VLESS_NL</code></td></tr>
-      <tr><td>Группа</td><td class="wrap">К чему есть доступ: всё сразу, профиль целиком, нода или один инбаунд</td></tr>
+      <tr><td>Шаблон Xray</td><td class="wrap">Чистый <code>config.json</code> Xray + отдельные правила портов рядом: VLESS Reality, XHTTP, Hysteria2 или свой конфиг</td></tr>
+      <tr><td>Конфиг ноды</td><td class="wrap">Собственная копия <code>config.json</code> и правил портов на сервере со своими ключами Reality и доменом</td></tr>
+      <tr><td>Группа</td><td class="wrap">К чему есть доступ: всё сразу, шаблон Xray целиком, нода или отдельный вход ноды</td></tr>
       <tr><td>Шаблон пользователя</td><td class="wrap">Тариф для нового пользователя: срок, лимиты, группы</td></tr>
-      <tr><td>Точка подключения</td><td class="wrap">Как сервер выглядит в приложении: «🇳🇱 Нидерланды»</td></tr>
+      <tr><td>Точка подключения</td><td class="wrap">Как вход ноды выглядит в приложении: «🇳🇱 Нидерланды»</td></tr>
     </tbody>
   </table></div>
-  <div class="note tip"><b>Если вы с Remnawave:</b> профиль + инбаунд ≈ Config Profile, группа ≈ Internal Squad, точка подключения ≈ Host.</div>
+  <div class="note tip"><b>Если вы с Remnawave или 3x-ui:</b> готовый <code>config.json</code> можно вставить на ноду как есть кнопкой «Вставить JSON» (вместе с импортом клиентов и их UUID).</div>
   <p>Всё, что есть в панели, есть и в терминале: <code>vynel admin …</code> на сервере панели. Справка у любой команды: <code>vynel admin user --help</code>.</p>
 </section>
 
@@ -400,8 +398,8 @@
   <div class="grid2">
     <div class="mini"><h4>Обзор</h4><p>«Сводка», «Подключения» и «Серверы» (графики за 24 ч – 90 дней: трафик, онлайн, CPU, steal, RAM, канал), в инж. режиме — «Аналитика».</p></div>
     <div class="mini"><h4>Пользователи</h4><p>Список пользователей, «Группы» и «Тарифы» (шаблоны пользователей); карточка с QR, продлением +1/3/6/12 мес и переносом.</p></div>
-    <div class="mini"><h4>Ноды</h4><p>Серверы, сертификаты, нагрузка, инбаунды, обновления с живым логом, свой <code>Xray Base</code> и вкладка «Оплата хостинга».</p></div>
-    <div class="mini"><h4>Протоколы и Xray (инж.)</h4><p>«Профили», «Шаблоны профилей» с проверкой на лету, «Каскады» и общий базовый конфиг «Xray».</p></div>
+    <div class="mini"><h4>Ноды</h4><p>Серверы, применение шаблона и вставка <code>config.json</code> в два клика, вкладка «Конфиг Xray и порты» с итоговым Xray/nginx, сертификаты, WARP и оплата хостинга.</p></div>
+    <div class="mini"><h4>Протоколы и Xray</h4><p>«Шаблоны Xray» (чистый <code>config.json</code> + правила портов рядом и обновление парка нод), «Каскады» и «Маршрутизация по умолчанию».</p></div>
     <div class="mini"><h4>Подписка</h4><p>Название, объявление, страница с живым превью, приложения, маршруты, внешние подписки, клиенты, заголовки и проверка.</p></div>
     <div class="mini"><h4>Система</h4><p>«Настройки» (тема, домены, IP, скрытие), «Telegram» (бот, бэкапы, Mini App), «API», «Журнал» и «Аккаунт».</p></div>
   </div>
@@ -431,12 +429,12 @@ vynel admin user rm vasya</code></pre></div>
 
 <section id="u-groups">
   <h2><span class="sn">03</span> Группы и шаблоны пользователей</h2>
-  <p><b>Группа</b> («Пользователи → Группы») решает, какие серверы видит пользователь. Установка создаёт «Основную» с доступом ко всему (<code>all</code>): любая новая нода, профиль или каскад сразу появляются у всех в группе. Групп у пользователя может быть несколько — доступы складываются.</p>
+  <p><b>Группа</b> («Пользователи → Группы») решает, какие серверы видит пользователь. Установка создаёт «Основную» с доступом ко всему (<code>all</code>): любая новая нода, шаблон или каскад сразу появляются у всех в группе. Групп у пользователя может быть несколько — доступы складываются.</p>
   <div class="code"><div class="code-bar"><span class="code-name">на сервере</span><button class="copy" type="button">Копировать</button></div>
 <pre><code>vynel admin group add Тест
-vynel admin group grant Тест profile Reality          <span class="c"># весь профиль, включая будущие ноды</span>
-vynel admin group grant Тест node NL                <span class="c"># все инбаунды ноды</span>
-vynel admin group grant Тест inbound VLESS_NL       <span class="c"># один инбаунд</span>
+vynel admin group grant Тест template vless-reality-selfsteal   <span class="c"># шаблон на всех нодах</span>
+vynel admin group grant Тест node NL                            <span class="c"># все входы ноды</span>
+vynel admin group grant Тест inbound NL/vless-reality           <span class="c"># один вход</span>
 vynel admin user groups vasya --group Основная --group Тест</code></pre></div>
   <p><b>Шаблон пользователя</b> («Пользователи → Тарифы») — что получает новый пользователь, если указать только имя. Изменение шаблона не трогает уже созданных.</p>
   <div class="code"><div class="code-bar"><span class="code-name">на сервере</span><button class="copy" type="button">Копировать</button></div>
@@ -473,7 +471,7 @@ vynel admin template add Год --months 12 --group Основная --default</
   <h2><span class="sn">06</span> Аналитика и оплата серверов</h2>
   <p>Вкладка <b>«Обзор → Аналитика»</b> (инженерный режим) — подробности сверх сводных графиков:</p>
   <ul>
-    <li><b>По профилям</b> — сколько трафика ушло через каждый профиль и каскад, всего и у каждого пользователя, графиком по дням.</li>
+    <li><b>По профилям</b> — сколько трафика ушло через каждый вход и каскад, всего и у каждого пользователя, графиком по дням.</li>
     <li><b>Устройства</b> — все HWID всех пользователей: модель, приложение, последний IP, поиск.</li>
     <li><b>IP-адреса</b> — с каких адресов подключались за 90 дней и на какой ноде.</li>
   </ul>
@@ -485,46 +483,44 @@ vynel admin template add Год --months 12 --group Основная --default</
 </section>
 
 <section id="u-profiles">
-  <h2><span class="sn">07</span> Профили и инбаунды</h2>
-  <p>Установка создала профиль «Reality» и инбаунд <code>VLESS_NL</code> — этого достаточно для начала. В инженерном режиме настройка идёт на трёх уровнях:</p>
+  <h2><span class="sn">07</span> Конфиги Xray и порты на нодах</h2>
+  <p>На каждой карточке сервера доступны кнопки <b>«Применить шаблон»</b>, <b>«Вставить JSON»</b> и <b>«Конфиг Xray»</b> (в том числе в обычном режиме интерфейса):</p>
   <div class="table-scroll"><table>
-    <thead><tr><th>Уровень</th><th class="wrap">Что это</th><th>Где</th></tr></thead>
+    <thead><tr><th>Раздел</th><th class="wrap">Что делает</th><th>Где</th></tr></thead>
     <tbody>
-      <tr><td>Шаблон профиля</td><td class="wrap">JSON инбаунда Xray с <code>${ПЕРЕМЕННЫМИ}</code>, точка подключения, раздел nginx, проверки</td><td>Протоколы и Xray → Шаблоны профилей</td></tr>
-      <tr><td>Профиль</td><td class="wrap">Шаблон + ваши значения. Общий для всех нод</td><td>Протоколы и Xray → Профили</td></tr>
-      <tr><td>Инбаунд ноды</td><td class="wrap">Профиль на ноде: ключи, домен, порт, IP входа и выхода</td><td>Ноды → «Настроить»</td></tr>
+      <tr><td>Применить шаблон / Вставить JSON</td><td class="wrap">Выбор готового шаблона или вставка своего <code>config.json</code> с живым превью, ссылками подписки и проверкой Xray/nginx</td><td>Ноды → карточка сервера</td></tr>
+      <tr><td>Конфиг Xray и порты</td><td class="wrap">Полный <code>config.json</code> ноды, правила портов рядом, реальный скомпилированный конфиг Xray (с клиентами) и <code>nginx.conf</code></td><td>Ноды → сервер → «Конфиг Xray и порты»</td></tr>
+      <tr><td>Шаблоны Xray</td><td class="wrap">Пресеты и свои шаблоны (<code>config.json</code> + порты) с кнопкой «Обновить ноды (N)» после правки</td><td>Протоколы и Xray → Шаблоны Xray</td></tr>
     </tbody>
   </table></div>
-  <p>Справа в редакторе — «Что получат ноды»: итоговый конфиг каждой ноды с несохранёнными правками. Если правка ломает хоть одну ноду, сохранить нельзя.</p>
-  <h3>Встроенные протоколы</h3>
+  <h3>Встроенные шаблоны</h3>
   <div class="grid2">
-    <div class="mini"><h4>VLESS + Reality / XHTTP</h4><p>TCP 443, маскировка под свой сайт-заглушку (<code>vless-reality-selfsteal</code>, <code>vless-xhttp-reality-std</code>) или XHTTP на сертификате ноды (<code>vless-xhttp-tls</code>, совместим с Karing 1.2.26+).</p></div>
-    <div class="mini"><h4>Hysteria2</h4><p>UDP 443 рядом с Reality, на сертификате ноды. Хорош на мобильных сетях. Нужен открытый UDP 443.</p></div>
+    <div class="mini"><h4>VLESS + Reality / XHTTP</h4><p>TCP 443 с маскировкой под сайт-заглушку (<code>vless-reality-selfsteal</code>, <code>vless-xhttp-reality-std</code>), XHTTP на сертификате ноды (<code>vless-xhttp-tls</code>) и XHTTP за nginx / CDN (<code>vless-xhttp-nginx</code>).</p></div>
+    <div class="mini"><h4>Hysteria2 и комбо</h4><p>UDP 443 на сертификате домена ноды (<code>hysteria2</code>) или сразу оба протокола на одном домене (<code>reality-and-hysteria2</code>).</p></div>
   </div>
   <div class="code"><div class="code-bar"><span class="code-name">на сервере</span><button class="copy" type="button">Копировать</button></div>
-<pre><code>vynel admin profile templates                         <span class="c"># шаблоны и их переменные</span>
-vynel admin profile add --name Hysteria2 --template hysteria2
-vynel admin inbound attach --node NL --profile Hysteria2
-vynel admin inbound list                              <span class="c"># инбаунды: адрес, ключи pbk/sid</span>
-vynel admin inbound set VLESS_NL --regenerate-keys  <span class="c"># новые ключи Reality</span>
-vynel admin inbound host VLESS_NL --set remark="🇳🇱 Амстердам"</code></pre></div>
+<pre><code>vynel admin node apply NL --template reality-and-hysteria2
+vynel admin node apply NL --file ./config.json --import-clients
+vynel admin inbound list                                  <span class="c"># входы: адрес, ключи pbk/sid</span>
+vynel admin inbound set NL/vless-reality --regenerate-keys
+vynel admin inbound host NL/vless-reality --set remark="🇳🇱 Амстердам"</code></pre></div>
 </section>
 
 <section id="u-templates">
-  <h2><span class="sn">08</span> Свои шаблоны профилей</h2>
-  <p>Обычно не нужны: VLESS + Reality, XHTTP + REALITY, XHTTP + TLS и Hysteria2 уже встроены. Если захочется своё — «Протоколы и Xray → Шаблоны профилей» → <b>«Новый шаблон»</b> (заготовка с пояснениями к каждому разделу) или «Скопировать и изменить» у встроенного. На вкладке «Справка» — все поля, переменные и проверки.</p>
-  <p>Каждая правка проверяется пробной сборкой на тестовой ноде: ошибка YAML, неизвестная <code>${ПЕРЕМЕННАЯ}</code> или ошибка nginx видны сразу. Используемый шаблон нельзя удалить, а правка, которая ломает хоть одну ноду, не сохранится. Формат — <a href="https://github.com/vyto4ka/vynel/blob/main/docs/PROFILES.md">PROFILES.md</a>.</p>
+  <h2><span class="sn">08</span> Свои шаблоны Xray</h2>
+  <p>Шаблон — это обычный <code>config.json</code> Xray (с токенами <code>$NODE_DOMAIN</code>, <code>$NODE_IP</code>, <code>$NODE_CODE</code>, <code>$REALITY_PRIVATE_KEY</code>, <code>$REALITY_SHORT_ID</code>) и отдельная карточка <b>«Порты и проброс»</b> рядом, без выдуманных полей внутри JSON. Кнопка «Из готового config.json» позволяет собрать шаблон прямо из любого рабочего конфига Xray.</p>
+  <p>После правки шаблона кнопка <b>«Обновить ноды»</b> обновляет чистые ноды автоматически с сохранением ключей Reality и статистики, а для нод с ручными правками показывает сравнение JSON. Подробнее — <a href="https://github.com/vyto4ka/vynel/blob/main/docs/PROFILES.md">PROFILES.md</a>.</p>
 </section>
 
 <section id="u-nodes">
   <h2><span class="sn">09</span> Ещё один сервер</h2>
   <div class="step"><span class="num">1</span><div class="step-body"><p>A-запись домена новой ноды → IP <b>нового</b> сервера (в Cloudflare — серое облако).</p></div></div>
-  <div class="step"><span class="num">2</span><div class="step-body"><p>В панели: «Ноды» → «Добавить сервер» → домен, профили. Страну и название можно не заполнять — их определит установщик ноды по IP.</p></div></div>
+  <div class="step"><span class="num">2</span><div class="step-body"><p>В панели: «Ноды» → «Добавить сервер» → выберите шаблон Xray и укажите домен. Страну и название можно не заполнять — их определит установщик ноды по IP.</p></div></div>
   <div class="step"><span class="num">3</span><div class="step-body">
     <p>Панель покажет команду с токеном (одноразовый, 24 часа). Выполните её на новом сервере:</p>
     <div class="code"><div class="code-bar"><span class="code-name">на новом сервере</span></div>
 <pre>bash &lt;(curl -fsSL https://github.com/vyto4ka/vynel/releases/latest/download/install.sh) --mode node --token vyn1.…</pre></div>
-    <p>Через минуту нода станет «работает», и пользователи групп с доступом к её профилям получат новый сервер в подписке сами.</p>
+    <p>Через минуту нода станет «работает», и пользователи групп с доступом к серверу получат его в подписке автоматически.</p>
   </div></div>
   <div class="note warn"><b>Порт 9443</b> на панели открыт только адресам нод. Нода сменила IP и не подключается — на панели <code>vynel firewall gateway open</code>, после подключения <code>vynel firewall gateway nodes</code>.</div>
 </section>

@@ -1,0 +1,237 @@
+package service
+
+import (
+	"bytes"
+	"strings"
+	"testing"
+
+	"github.com/vyto4ka/vynel/internal/panel/store"
+	"github.com/vyto4ka/vynel/internal/xrayconf"
+)
+
+func TestMigrateLegacyNodesByteIdentical(t *testing.T) {
+	f := newFixture(t)
+
+	// Set up multiple nodes with different legacy profiles, custom overrides, nginx, Caddy, and users.
+	nl, _, err := f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "Нидерланды", Country: "nl", Domain: "nl.example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.nginxNode(t, nl)
+
+	de, _, err := f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "Германия", Country: "de", Domain: "de.example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.nginxNode(t, de)
+
+	fi, _, err := f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "Финляндия", Country: "fi", Domain: "fi.example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// fi stays on Caddy (legacy agent without CapNginx) to test Caddy byte-identity too!
+
+	pReality := must(f.s.CreateProfile(f.ctx, ActorCLI, ProfileInput{Name: "Reality", TemplateID: "vless-reality-selfsteal"}))
+	pHy2 := must(f.s.CreateProfile(f.ctx, ActorCLI, ProfileInput{Name: "Hysteria2", TemplateID: "hysteria2"}))
+	pXHTTPTLS := must(f.s.CreateProfile(f.ctx, ActorCLI, ProfileInput{Name: "XHTTP TLS", TemplateID: "vless-xhttp-tls"}))
+
+	niNL1 := must(f.s.AttachProfile(f.ctx, ActorCLI, AttachInput{NodeID: nl.ID, ProfileID: pReality.ID}))
+	niNL2 := must(f.s.AttachProfile(f.ctx, ActorCLI, AttachInput{NodeID: nl.ID, ProfileID: pHy2.ID}))
+	niDE := must(f.s.AttachProfile(f.ctx, ActorCLI, AttachInput{NodeID: de.ID, ProfileID: pXHTTPTLS.ID}))
+	niFI := must(f.s.AttachProfile(f.ctx, ActorCLI, AttachInput{NodeID: fi.ID, ProfileID: pReality.ID}))
+
+	// Create an active user + cascade so DesiredState includes real user maps and cascade outbounds/rules.
+	alice := must(f.s.CreateUser(f.ctx, ActorCLI, CreateUserInput{Username: "alice"}))
+	casc := must(f.s.CreateCascade(f.ctx, ActorCLI, CascadeInput{
+		Name:           "NL -> DE",
+		EntryInboundID: niNL1.ID,
+		ExitInboundID:  niDE.ID,
+		Enabled:        true,
+	}))
+	_ = casc
+
+	beforeStates := must(f.s.DesiredStates(f.ctx))
+	beforeHosts := must(f.s.UserHosts(f.ctx, alice.ID))
+
+	// Run one-time migration into node_configs.
+	if err := f.s.MigrateLegacyToNodeConfigs(f.ctx); err != nil {
+		t.Fatalf("MigrateLegacyToNodeConfigs: %v", err)
+	}
+
+	// Verify node_configs exist for all 3 nodes and node_inbounds IDs are untouched.
+	for _, n := range []*store.Node{nl, de, fi} {
+		if _, err := store.GetNodeConfig(f.ctx, f.s.st.DB, n.ID); err != nil {
+			t.Fatalf("node %s missing node_configs after migration: %v", n.Code, err)
+		}
+	}
+	afterNL := must(f.s.NodeInbounds(f.ctx, nl.ID))
+	if len(afterNL) != 2 || afterNL[0].ID != niNL1.ID || afterNL[1].ID != niNL2.ID {
+		t.Fatalf("node_inbounds IDs changed on NL: got %+v", afterNL)
+	}
+	afterFI := must(f.s.NodeInbounds(f.ctx, fi.ID))
+	if len(afterFI) != 1 || afterFI[0].ID != niFI.ID {
+		t.Fatalf("node_inbounds ID changed on FI: got %+v", afterFI)
+	}
+
+	afterStates := must(f.s.DesiredStates(f.ctx))
+	for _, n := range []*store.Node{nl, de, fi} {
+		b := beforeStates[n.ID]
+		a := afterStates[n.ID]
+		if len(a.Problems) > 0 {
+			t.Fatalf("node %s problems after migration: %v", n.Code, a.Problems)
+		}
+		if !bytes.Equal(b.Config, a.Config) {
+			t.Fatalf("node %s Config differs!\nbefore:\n%s\nafter:\n%s", n.Code, b.Config, a.Config)
+		}
+		if b.Nginx != a.Nginx {
+			t.Fatalf("node %s Nginx differs!\nbefore:\n%s\nafter:\n%s", n.Code, b.Nginx, a.Nginx)
+		}
+		if !bytes.Equal(b.Caddy, a.Caddy) {
+			t.Fatalf("node %s Caddy differs!\nbefore:\n%s\nafter:\n%s", n.Code, b.Caddy, a.Caddy)
+		}
+		if b.Hash != a.Hash {
+			t.Fatalf("node %s DesiredState Hash changed: %s -> %s", n.Code, b.Hash, a.Hash)
+		}
+	}
+
+	afterHosts := must(f.s.UserHosts(f.ctx, alice.ID))
+	if len(beforeHosts) != len(afterHosts) {
+		t.Fatalf("UserHosts count changed: %d -> %d", len(beforeHosts), len(afterHosts))
+	}
+	for i := range beforeHosts {
+		bh := HostLink(beforeHosts[i], alice.UUID)
+		ah := HostLink(afterHosts[i], alice.UUID)
+		if bh != ah {
+			t.Fatalf("subscription link[%d] changed!\nbefore: %s\nafter:  %s", i, bh, ah)
+		}
+	}
+}
+
+func TestApplyTemplateFleetUpdateAndPasteConfig(t *testing.T) {
+	f := newFixture(t)
+
+	nl, _, err := f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "Нидерланды", Country: "nl", Domain: "nl.example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	de, _, err := f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "Германия", Country: "de", Domain: "de.example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.nginxNode(t, nl)
+	f.nginxNode(t, de)
+
+	alice := must(f.s.CreateUser(f.ctx, ActorCLI, CreateUserInput{Username: "alice"}))
+
+	// 1. Apply built-in combo template (Reality + Hysteria2) to both NL and DE (same tags on both nodes!).
+	detNL := must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, nl.ID, NodeConfigApplyInput{TemplateID: "reality-and-hysteria2"}))
+	detDE := must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, de.ID, NodeConfigApplyInput{TemplateID: "reality-and-hysteria2"}))
+	if len(detNL.Inbounds) != 2 || len(detDE.Inbounds) != 2 {
+		t.Fatalf("expected 2 inbounds per node, got NL=%d DE=%d", len(detNL.Inbounds), len(detDE.Inbounds))
+	}
+
+	nisNLBefore := must(f.s.NodeInbounds(f.ctx, nl.ID))
+	origPrivKey := nisNLBefore[0].Values[xrayconf.TokRealityPrivateKey].(string)
+	origInboundID := nisNLBefore[0].ID
+
+	// Subscription should contain 4 endpoints (2 on NL + 2 on DE).
+	hosts := must(f.s.UserHosts(f.ctx, alice.ID))
+	if len(hosts) != 4 {
+		t.Fatalf("expected 4 hosts in subscription, got %d", len(hosts))
+	}
+
+	// 2. Manually edit DE's node config so DE becomes "modified", while NL stays "clean".
+	customDE := strings.Replace(detDE.ConfigJSON, `"loglevel": "warning"`, `"loglevel": "info"`, 1)
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, de.ID, NodeConfigApplyInput{
+		TemplateID: "reality-and-hysteria2",
+		ConfigJSON: customDE,
+		Ports:      detDE.Ports,
+	}))
+	// Wait: ApplyNodeConfig from template sets AppliedHash to template's hash, so DE's curHash != AppliedHash -> Modified == true!
+	deCheck := must(f.s.GetNodeXrayConfig(f.ctx, de.ID, false))
+	if !deCheck.Modified {
+		t.Fatalf("expected DE to be marked Modified after custom ConfigJSON")
+	}
+
+	// 3. Edit the template -> NL is clean outdated, DE is modified outdated.
+	tpl := must(f.s.GetXrayTemplate(f.ctx, "reality-and-hysteria2"))
+	updatedTplCfg := strings.Replace(tpl.ConfigJSON, `"udpIdleTimeout": 60`, `"udpIdleTimeout": 120`, 1)
+	must(f.s.SaveXrayTemplate(f.ctx, ActorCLI, "reality-and-hysteria2", XrayTemplateInput{
+		Title:      tpl.Title,
+		Summary:    tpl.Summary,
+		ConfigJSON: updatedTplCfg,
+		Ports:      tpl.Ports,
+	}, false))
+
+	fleetPrev := must(f.s.PreviewTemplateFleetUpdate(f.ctx, "reality-and-hysteria2"))
+	if len(fleetPrev.Nodes) != 2 {
+		t.Fatalf("expected 2 nodes in fleet preview, got %d", len(fleetPrev.Nodes))
+	}
+
+	// Run fleet update WITHOUT overwriting modified nodes -> NL updates, DE skipped!
+	updRes := must(f.s.UpdateNodesFromTemplate(f.ctx, ActorCLI, "reality-and-hysteria2", nil, nil))
+	if strings.Join(updRes.Updated, ",") != "NL" || len(updRes.Skipped) != 1 {
+		t.Fatalf("fleet update result = %+v", updRes)
+	}
+
+	// Verify NL kept its exact node_inbounds.id and Reality private key!
+	nisNLAfter := must(f.s.NodeInbounds(f.ctx, nl.ID))
+	if nisNLAfter[0].ID != origInboundID || nisNLAfter[0].Values[xrayconf.TokRealityPrivateKey] != origPrivKey {
+		t.Fatalf("NL lost inbound ID or Reality private key across template update!")
+	}
+	nlAfterCfg := must(f.s.GetNodeXrayConfig(f.ctx, nl.ID, false))
+	if !strings.Contains(nlAfterCfg.ConfigJSON, `"udpIdleTimeout": 120`) {
+		t.Fatalf("NL did not receive updated udpIdleTimeout")
+	}
+
+	// 4. Paste raw config.json onto a 3rd node with SaveAsTemplate + ImportClients!
+	fr, _, err := f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "Франция", Country: "fr"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	frDom := "fr.example.com"
+	pastedRaw := `{
+		"inbounds": [
+			{
+				"tag": "custom-hy2",
+				"port": 8443,
+				"protocol": "hysteria",
+				"settings": {
+					"version": 2,
+					"clients": [
+						{ "auth": "99999999-8888-4777-8666-555555555555", "email": "imported_bob" }
+					]
+				},
+				"streamSettings": {
+					"network": "hysteria",
+					"security": "tls",
+					"tlsSettings": {
+						"alpn": ["h3"],
+						"certificates": [
+							{
+								"certificateFile": "/etc/letsencrypt/live/fr.example.com/fullchain.pem",
+								"keyFile": "/etc/letsencrypt/live/fr.example.com/privkey.pem"
+							}
+						]
+					}
+				}
+			}
+		],
+		"outbounds": [{ "tag": "direct", "protocol": "freedom" }]
+	}`
+	frDet := must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, fr.ID, NodeConfigApplyInput{
+		ConfigJSON:    pastedRaw,
+		Domain:        &frDom,
+		ImportClients: true,
+		SaveAsTemplate: &SaveAsTemplateSpec{
+			Title: "Мой Hysteria 8443",
+		},
+	}))
+	if frDet.TemplateID == "" || frDet.NodeDomain != "fr.example.com" {
+		t.Fatalf("expected SaveAsTemplate and inline Domain to apply, got %+v", frDet)
+	}
+	bob, err := store.GetUserByUsername(f.ctx, f.s.st.DB, "imported_bob")
+	if err != nil || bob.UUID != "99999999-8888-4777-8666-555555555555" {
+		t.Fatalf("expected imported_bob with preserved UUID, got %+v err=%v", bob, err)
+	}
+}

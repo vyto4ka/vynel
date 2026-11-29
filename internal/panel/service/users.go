@@ -45,8 +45,14 @@ func (s *Service) DeleteGroup(ctx context.Context, actor Actor, id int64) error 
 
 // GrantAccess adds an access rule to a group (docs/INBOUNDS.md §1.5).
 func (s *Service) GrantAccess(ctx context.Context, actor Actor, groupID int64, kind string, refID int64) error {
+	return s.GrantAccessFull(ctx, actor, groupID, kind, refID, "")
+}
+
+// GrantAccessFull adds an access rule to a group, supporting both integer refID and string refKey targets.
+func (s *Service) GrantAccessFull(ctx context.Context, actor Actor, groupID int64, kind string, refID int64, refKey string) error {
+	refKey = strings.TrimSpace(refKey)
 	return s.mutate(ctx, change{actor: actor, action: "group.grant", entity: "group", entityID: func() int64 { return groupID }, event: EvGroupChanged,
-		diff: map[string]any{"kind": kind, "ref": refID}},
+		diff: map[string]any{"kind": kind, "ref": refID, "refKey": refKey}},
 		func(q store.DBTX) error {
 			if _, err := store.GetGroup(ctx, q, groupID); err != nil {
 				return err
@@ -54,28 +60,54 @@ func (s *Service) GrantAccess(ctx context.Context, actor Actor, groupID int64, k
 			var err error
 			switch kind {
 			case store.AccessNodeInbound:
+				refKey = ""
 				_, err = store.GetNodeInbound(ctx, q, refID)
 			case store.AccessProfile:
+				refKey = ""
 				_, err = store.GetProfile(ctx, q, refID)
 			case store.AccessNode:
+				refKey = ""
 				_, err = store.GetNode(ctx, q, refID)
 			case store.AccessAll:
+				refID, refKey = 0, ""
+			case store.AccessXrayTemplate:
 				refID = 0
+				if refKey == "" {
+					return invalid("template id is required")
+				}
+				if !xrayconf.IsBuiltinPreset(refKey) {
+					_, err = store.GetXrayTemplate(ctx, q, refKey)
+				}
+			case store.AccessTemplateInbound:
+				refID = 0
+				tplID, tag, ok := strings.Cut(refKey, ":")
+				if !ok || tplID == "" || tag == "" {
+					return invalid("expected templateId:inboundTag")
+				}
+				if !xrayconf.IsBuiltinPreset(tplID) {
+					_, err = store.GetXrayTemplate(ctx, q, tplID)
+				}
 			default:
 				return invalid("unknown access kind %q", kind)
 			}
 			if err != nil {
-				return fmt.Errorf("%s %d: %w", kind, refID, err)
+				return fmt.Errorf("%s %d %s: %w", kind, refID, refKey, err)
 			}
-			return store.AddAccessRule(ctx, q, &store.AccessRule{GroupID: groupID, Kind: kind, RefID: refID})
+			return store.AddAccessRule(ctx, q, &store.AccessRule{GroupID: groupID, Kind: kind, RefID: refID, RefKey: refKey})
 		})
 }
 
-// RevokeAccess removes an access rule.
+// RevokeAccess removes an access rule with integer refID.
 func (s *Service) RevokeAccess(ctx context.Context, actor Actor, groupID int64, kind string, refID int64) error {
+	return s.RevokeAccessFull(ctx, actor, groupID, kind, refID, "")
+}
+
+// RevokeAccessFull removes an access rule matching (kind, refID, refKey).
+func (s *Service) RevokeAccessFull(ctx context.Context, actor Actor, groupID int64, kind string, refID int64, refKey string) error {
+	refKey = strings.TrimSpace(refKey)
 	return s.mutate(ctx, change{actor: actor, action: "group.revoke", entity: "group", entityID: func() int64 { return groupID }, event: EvGroupChanged,
-		diff: map[string]any{"kind": kind, "ref": refID}},
-		func(q store.DBTX) error { return store.RemoveAccessRule(ctx, q, groupID, kind, refID) })
+		diff: map[string]any{"kind": kind, "ref": refID, "refKey": refKey}},
+		func(q store.DBTX) error { return store.RemoveAccessRuleFull(ctx, q, groupID, kind, refID, refKey) })
 }
 
 // Groups lists groups.
@@ -104,11 +136,17 @@ func ResolveAccess(rules []*store.AccessRule, inbounds []*store.NodeInbound) map
 			out[r.GroupID] = set
 		}
 		for _, ni := range inbounds {
+			tTag := ni.TemplateTag
+			if tTag == "" {
+				tTag = ni.Tag
+			}
 			switch {
 			case r.Kind == store.AccessAll,
 				r.Kind == store.AccessNodeInbound && ni.ID == r.RefID,
-				r.Kind == store.AccessProfile && ni.ProfileID == r.RefID,
-				r.Kind == store.AccessNode && ni.NodeID == r.RefID:
+				r.Kind == store.AccessProfile && ni.ProfileID > 0 && ni.ProfileID == r.RefID,
+				r.Kind == store.AccessNode && ni.NodeID == r.RefID,
+				r.Kind == store.AccessXrayTemplate && ni.TemplateID != "" && ni.TemplateID == r.RefKey,
+				r.Kind == store.AccessTemplateInbound && ni.TemplateID != "" && (ni.TemplateID+":"+tTag == r.RefKey || ni.TemplateID+":"+ni.Tag == r.RefKey):
 				set[ni.ID] = true
 			}
 		}

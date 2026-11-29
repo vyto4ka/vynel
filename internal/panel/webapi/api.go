@@ -176,11 +176,16 @@ type Node struct {
 	Addresses    []Address `json:"addresses"`
 	// SetupStep is the node's place in the setup wizard: 0 = finished, 2 = choose profiles,
 	// 3 = node variables, 4 = requirements. -1 = unknown (the step could not be computed).
-	SetupStep      int                      `json:"setupStep"`
-	Provider       *Provider                `json:"provider"` // where the node is rented, nil = not set
-	Certs          []service.SelfCert       `json:"certs,omitempty"`
-	CertsSupported bool                     `json:"certsSupported,omitempty"`
-	Warp           *service.NodeWarpSummary `json:"warp,omitempty"`
+	SetupStep        int                      `json:"setupStep"`
+	HasConfig        bool                     `json:"hasConfig"`
+	TemplateID       string                   `json:"templateId,omitempty"`
+	TemplateTitle    string                   `json:"templateTitle,omitempty"`
+	TemplateOutdated bool                     `json:"templateOutdated,omitempty"`
+	ConfigModified   bool                     `json:"configModified,omitempty"`
+	Provider         *Provider                `json:"provider"` // where the node is rented, nil = not set
+	Certs            []service.SelfCert       `json:"certs,omitempty"`
+	CertsSupported   bool                     `json:"certsSupported,omitempty"`
+	Warp             *service.NodeWarpSummary `json:"warp,omitempty"`
 }
 
 // Metrics are the latest host numbers of a node.
@@ -205,11 +210,12 @@ type Address struct {
 	Primary     bool   `json:"primary"`
 }
 
-// Inbound is a profile on a node.
+// Inbound is a proxy inbound on a node.
 type Inbound struct {
 	ID           int64          `json:"id"`
 	NodeID       int64          `json:"nodeId"`
 	ProfileID    int64          `json:"profileId"`
+	TemplateID   string         `json:"templateId,omitempty"`
 	ProfileName  string         `json:"profileName"`
 	Tag          string         `json:"tag"`
 	Listen       string         `json:"listen"`
@@ -686,21 +692,39 @@ func (s *Server) groups(r *http.Request) (any, error) {
 		}
 		rl := make([]map[string]any, 0, len(rules))
 		for _, ru := range rules {
-			label, ok := labels[ru.Kind+":"+strconv.FormatInt(ru.RefID, 10)]
-			if !ok {
-				label = fmt.Sprintf("удалено (#%d)", ru.RefID)
+			lookupKey := ru.Kind + ":" + strconv.FormatInt(ru.RefID, 10)
+			if ru.RefKey != "" {
+				lookupKey = ru.Kind + ":" + ru.RefKey
 			}
-			rl = append(rl, map[string]any{"kind": ru.Kind, "refId": ru.RefID, "label": label})
+			label, ok := labels[lookupKey]
+			if !ok {
+				if ru.RefKey != "" {
+					label = ru.RefKey
+				} else {
+					label = fmt.Sprintf("удалено (#%d)", ru.RefID)
+				}
+			}
+			rl = append(rl, map[string]any{"kind": ru.Kind, "refId": ru.RefID, "refKey": ru.RefKey, "label": label})
 		}
 		out = append(out, map[string]any{"id": g.ID, "name": g.Name, "description": g.Description, "users": counts[g.ID], "rules": rl})
 	}
 	return localize(r, out, "label"), nil
 }
 
-// refLabels names access rule targets: profile names, node codes, inbound tags.
+// refLabels names access rule targets: templates, template inbounds, profile names, node codes, inbound tags.
 func (s *Server) refLabels(r *http.Request) (map[string]string, error) {
 	ctx := r.Context()
+	lang := i18n.FromRequest(r)
 	out := map[string]string{store.AccessAll + ":0": "все серверы и каскады, и новые тоже"}
+	if xtpls, err := s.svc.XrayTemplates(ctx); err == nil {
+		for _, xt := range xtpls {
+			title := i18n.T(lang, xt.Title)
+			out[store.AccessXrayTemplate+":"+xt.ID] = title
+			for _, inb := range xt.Inbounds {
+				out[store.AccessTemplateInbound+":"+xt.ID+":"+inb.Tag] = title + " · " + inb.Tag
+			}
+		}
+	}
 	ps, err := s.svc.Profiles(ctx)
 	if err != nil {
 		return nil, err
@@ -712,7 +736,9 @@ func (s *Server) refLabels(r *http.Request) (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	nodeCode := map[int64]string{}
 	for _, n := range ns {
+		nodeCode[n.ID] = n.Code
 		out[store.AccessNode+":"+strconv.FormatInt(n.ID, 10)] = xrayconf.CountryFlag(n.Country) + " " + n.Name + " (" + n.Code + ")"
 	}
 	is, err := s.svc.NodeInbounds(ctx, 0)
@@ -720,7 +746,11 @@ func (s *Server) refLabels(r *http.Request) (map[string]string, error) {
 		return nil, err
 	}
 	for _, i := range is {
-		out[store.AccessNodeInbound+":"+strconv.FormatInt(i.ID, 10)] = i.Tag
+		lbl := i.Tag
+		if code := nodeCode[i.NodeID]; code != "" && !strings.Contains(i.Tag, code) {
+			lbl = code + "/" + i.Tag
+		}
+		out[store.AccessNodeInbound+":"+strconv.FormatInt(i.ID, 10)] = lbl
 	}
 	return out, nil
 }
@@ -759,8 +789,9 @@ func (s *Server) deleteGroup(r *http.Request) (any, error) {
 }
 
 type accessIn struct {
-	Kind  string `json:"kind"`
-	RefID int64  `json:"refId"`
+	Kind   string `json:"kind"`
+	RefID  int64  `json:"refId"`
+	RefKey string `json:"refKey"`
 }
 
 func (s *Server) grant(r *http.Request) (any, error) {
@@ -772,7 +803,7 @@ func (s *Server) grant(r *http.Request) (any, error) {
 	if err := decode(r, &in); err != nil {
 		return nil, err
 	}
-	return nil, s.svc.GrantAccess(r.Context(), actor(r), id, in.Kind, in.RefID)
+	return nil, s.svc.GrantAccessFull(r.Context(), actor(r), id, in.Kind, in.RefID, in.RefKey)
 }
 
 func (s *Server) revoke(r *http.Request) (any, error) {
@@ -780,11 +811,15 @@ func (s *Server) revoke(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	ref, err := strconv.ParseInt(r.URL.Query().Get("refId"), 10, 64)
-	if err != nil {
-		return nil, badRequest("bad refId")
+	refKey := strings.TrimSpace(r.URL.Query().Get("refKey"))
+	var ref int64
+	if rawRef := r.URL.Query().Get("refId"); rawRef != "" {
+		ref, err = strconv.ParseInt(rawRef, 10, 64)
+		if err != nil {
+			return nil, badRequest("bad refId")
+		}
 	}
-	return nil, s.svc.RevokeAccess(r.Context(), actor(r), id, r.URL.Query().Get("kind"), ref)
+	return nil, s.svc.RevokeAccessFull(r.Context(), actor(r), id, r.URL.Query().Get("kind"), ref, refKey)
 }
 
 // ---- user templates ----
@@ -964,6 +999,11 @@ func (s *Server) nodeList(r *http.Request, details bool) ([]Node, error) {
 			profSecrets[p.ID] = secretNames(s.templateOf(ctx, p.TemplateID))
 		}
 	}
+	cfgSummaries, err := s.svc.NodeConfigSummaries(ctx)
+	if err != nil {
+		return nil, err
+	}
+	lang := i18n.FromRequest(r)
 	var providers map[int64]*store.Provider
 	var warps map[int64]*service.NodeWarpSummary
 	if details {
@@ -977,10 +1017,17 @@ func (s *Server) nodeList(r *http.Request, details bool) ([]Node, error) {
 	out := make([]Node, 0, len(sts))
 	for _, ns := range sts {
 		n := ns.Node
+		cs := cfgSummaries[n.ID]
+		tplTitle := cs.TemplateTitle
+		if tplTitle != "" {
+			tplTitle = i18n.T(lang, tplTitle)
+		}
 		d := Node{ID: n.ID, Code: n.Code, Name: n.Name, Country: n.Country, Flag: xrayconf.CountryFlag(n.Country), Domain: n.Domain, DecoyPath: n.DecoyPath,
 			Local: n.Local, Manual: n.Manual, Enabled: n.Enabled, State: ns.State(), LastSeenAt: n.LastSeenAt, XrayVersion: n.XrayVersion,
 			AgentVersion: n.AgentVersion, CaddyVersion: n.CaddyVersion, NginxVersion: n.NginxVersion, TodayBytes: ns.TodayBytes, Problems: []string{},
-			Inbounds: []Inbound{}, Addresses: []Address{}, SetupStep: -1, Warp: warps[n.ID]}
+			Inbounds: []Inbound{}, Addresses: []Address{}, SetupStep: -1, Warp: warps[n.ID],
+			HasConfig: cs.HasConfig, TemplateID: cs.TemplateID, TemplateTitle: tplTitle,
+			TemplateOutdated: cs.TemplateOutdated, ConfigModified: cs.ConfigModified}
 		if details {
 			if step, err := s.svc.NodeSetupStep(ctx, n.ID); err == nil {
 				d.SetupStep = step
@@ -1004,7 +1051,7 @@ func (s *Server) nodeList(r *http.Request, details bool) ([]Node, error) {
 				return nil, err
 			}
 			for _, ni := range nis {
-				d.Inbounds = append(d.Inbounds, s.inboundDTO(r, ni, profiles, profSecrets[ni.ProfileID]))
+				d.Inbounds = append(d.Inbounds, s.inboundDTO(r, ni, profiles, profSecrets[ni.ProfileID], tplTitle))
 			}
 			addrs, err := s.svc.Addresses(ctx, n.ID)
 			if err != nil {
@@ -1027,8 +1074,18 @@ func (s *Server) nodeList(r *http.Request, details bool) ([]Node, error) {
 	return out, nil
 }
 
-func (s *Server) inboundDTO(r *http.Request, ni *store.NodeInbound, profiles map[int64]string, secret map[string]bool) Inbound {
-	d := Inbound{ID: ni.ID, NodeID: ni.NodeID, ProfileID: ni.ProfileID, ProfileName: profiles[ni.ProfileID], Tag: ni.Tag,
+func (s *Server) inboundDTO(r *http.Request, ni *store.NodeInbound, profiles map[int64]string, secret map[string]bool, tplTitle string) Inbound {
+	pname := profiles[ni.ProfileID]
+	if pname == "" {
+		if tplTitle != "" {
+			pname = tplTitle
+		} else if ni.TemplateID != "" {
+			pname = ni.TemplateID
+		} else {
+			pname = ni.Tag
+		}
+	}
+	d := Inbound{ID: ni.ID, NodeID: ni.NodeID, ProfileID: ni.ProfileID, TemplateID: ni.TemplateID, ProfileName: pname, Tag: ni.Tag,
 		Enabled: ni.Enabled, Values: publicValues(ni.Values, secret), HostOverride: ni.Host}
 	if d.HostOverride == nil {
 		d.HostOverride = map[string]any{}
@@ -1072,7 +1129,9 @@ type nodeIn struct {
 	Code      string  `json:"code"`
 	// Manual: the panel manages only the Xray config; nginx and the network are the admin's.
 	Manual bool `json:"manual"`
-	// Attach these profiles to a new node right away.
+	// TemplateID applies an Xray template directly onto the new node.
+	TemplateID string `json:"templateId"`
+	// Attach these legacy profiles to a new node right away (compatibility).
 	ProfileIDs []int64 `json:"profileIds"`
 }
 
@@ -1087,6 +1146,14 @@ func (s *Server) createNode(r *http.Request) (any, error) {
 		return nil, err
 	}
 	var warnings []string
+	if strings.TrimSpace(in.TemplateID) != "" {
+		if _, err := s.svc.ApplyNodeConfig(ctx, a, n.ID, service.NodeConfigApplyInput{
+			TemplateID:        strings.TrimSpace(in.TemplateID),
+			GrantDefaultGroup: true,
+		}); err != nil {
+			warnings = append(warnings, err.Error())
+		}
+	}
 	for _, pid := range in.ProfileIDs {
 		if _, err := s.svc.AttachProfile(ctx, a, service.AttachInput{NodeID: n.ID, ProfileID: pid}); err != nil {
 			warnings = append(warnings, err.Error())
@@ -1436,42 +1503,34 @@ func (s *Server) setupAutoAccess(r *http.Request) (any, error) {
 		return nil, err
 	}
 	if len(inbounds) > 0 {
-		return map[string]any{"nodeId": node.ID, "profileId": inbounds[0].ProfileID, "tag": inbounds[0].Tag, "created": false}, nil
+		return map[string]any{"nodeId": node.ID, "templateId": inbounds[0].TemplateID, "tag": inbounds[0].Tag, "created": false}, nil
 	}
 
-	prof, err := s.svc.ProfileByName(ctx, service.RealityProfileName)
-	if errors.Is(err, store.ErrNotFound) {
-		prof, err = s.svc.CreateProfile(ctx, a, service.ProfileInput{Name: service.RealityProfileName, TemplateID: "vless-reality-selfsteal"})
-		if err != nil {
-			return nil, err
-		}
-		groups, err := s.svc.Groups(ctx)
-		if err != nil {
-			return nil, err
-		}
-		for _, g := range groups {
-			if g.Name == "Основная" {
-				if err := s.svc.GrantAccess(ctx, a, g.ID, store.AccessProfile, prof.ID); err != nil {
-					return nil, err
-				}
-			}
-		}
-	} else if err != nil {
-		return nil, err
-	}
-
-	ni, err := s.svc.AttachProfile(ctx, a, service.AttachInput{NodeID: node.ID, ProfileID: prof.ID})
+	det, err := s.svc.ApplyNodeConfig(ctx, a, node.ID, service.NodeConfigApplyInput{
+		TemplateID:        "vless-reality-selfsteal",
+		GrantDefaultGroup: true,
+	})
 	if err != nil {
 		return nil, err
 	}
-	// Конфиг уйдёт на ноду сам через reconciler; resync — ускорить, ошибка не критична.
+	tag := "vless-reality"
+	if len(det.Inbounds) > 0 {
+		tag = det.Inbounds[0].Tag
+	}
 	resynced := false
 	if s.cfg.NodeAction != nil {
 		if _, err := s.cfg.NodeAction(ctx, node.ID, "resync"); err == nil {
 			resynced = true
 		}
 	}
-	return map[string]any{"nodeId": node.ID, "profileId": prof.ID, "profileName": prof.Name, "tag": ni.Tag, "created": true, "resynced": resynced}, nil
+	return map[string]any{
+		"nodeId":      node.ID,
+		"templateId":  det.TemplateID,
+		"profileName": det.TemplateTitle,
+		"tag":         tag,
+		"created":     true,
+		"resynced":    resynced,
+	}, nil
 }
 
 // ---- settings ----

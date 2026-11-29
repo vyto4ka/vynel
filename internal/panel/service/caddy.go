@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"fmt"
-	"net"
 	"slices"
 	"strconv"
 	"strings"
@@ -36,6 +35,12 @@ type realityFront struct {
 // the subscription site. Sites that want a public (IP, port) taken by a Reality inbound are
 // moved behind it: Reality passes everything that is not a VPN client to its local target.
 func (s *Service) caddySpec(ctx context.Context, n *store.Node, inbounds []*xrayconf.RenderedInbound) (caddyconf.Spec, []string, error) {
+	rules, problems := legacyRulesFromInbounds(inbounds)
+	spec, specProbs, err := s.caddySpecWithRules(ctx, n, inbounds, rules)
+	return spec, append(problems, specProbs...), err
+}
+
+func (s *Service) caddySpecWithRules(ctx context.Context, n *store.Node, inbounds []*xrayconf.RenderedInbound, rules []xrayconf.PortRule) (caddyconf.Spec, []string, error) {
 	var problems []string
 	enabled, err := s.nodeSetting(ctx, SettingCaddyEnabled, n.Code, "true")
 	if err != nil {
@@ -58,7 +63,9 @@ func (s *Service) caddySpec(ctx context.Context, n *store.Node, inbounds []*xray
 	type listener struct{ ip, port string }
 	var fronts []realityFront
 	xrayListens := map[listener]string{}
+	byTag := map[string]*xrayconf.RenderedInbound{}
 	for _, r := range inbounds {
+		byTag[r.Tag] = r
 		listen, _ := r.Inbound["listen"].(string)
 		if listen == "" {
 			listen = "0.0.0.0"
@@ -72,8 +79,8 @@ func (s *Service) caddySpec(ctx context.Context, n *store.Node, inbounds []*xray
 		if ss["security"] == "reality" {
 			rs, _ := ss["realitySettings"].(map[string]any)
 			f := realityFront{tag: r.Tag, listen: listen, port: port}
-			if host, p, err := net.SplitHostPort(str(rs["target"])); err == nil && (host == "127.0.0.1" || host == "localhost") {
-				f.localPort, _ = strconv.Atoi(p)
+			if lp := xrayconf.LocalTargetPort(xrayconf.RealityTarget(rs)); lp > 0 {
+				f.localPort = lp
 				// Reality hands the client's address to our Caddy (PROXY v2), so subscriptions, the
 				// panel and the firewall see who connects instead of 127.0.0.1.
 				rs["xver"] = 2
@@ -83,50 +90,64 @@ func (s *Service) caddySpec(ctx context.Context, n *store.Node, inbounds []*xray
 	}
 
 	var sites []caddyconf.Site
-	for _, r := range inbounds {
-		if r.Template == nil || r.Template.Web() == nil {
-			continue
+	for _, rule := range rules {
+		tagLabel := rule.InboundTag
+		if tagLabel == "" {
+			tagLabel = rule.Domain
 		}
-		vals := copyMap(r.Values)
-		vals["INBOUND_PORT"], _ = r.Inbound["port"].(int)
-		cm, err := xrayconf.ExpandTree(r.Template.Web(), vals)
-		if err != nil {
-			problems = append(problems, fmt.Sprintf("%s: caddy: %v", r.Tag, err))
-			continue
-		}
-		dn, dp := nodeDecoy(r.Tag, cm, n.DecoyPath, &problems)
+		dn, dp := nodeDecoyRule(tagLabel, rule.Decoy, rule.DecoyPath, n.DecoyPath, &problems)
 		decoyRoute := caddyconf.Route{Kind: caddyconf.KindDecoy, Decoy: dn, DecoyPath: dp}
-		switch str(cm["role"]) {
-		case "selfsteal":
-			// Only when this inbound's Reality target really is the local Caddy.
+		switch rule.Kind {
+		case xrayconf.RuleRealityFallback:
 			var front *realityFront
 			for i := range fronts {
-				if fronts[i].tag == r.Tag {
+				if fronts[i].tag == rule.InboundTag {
 					front = &fronts[i]
 				}
 			}
 			if front == nil || front.localPort == 0 {
-				continue // e.g. a profile override points Reality at a foreign site
+				continue
 			}
-			sites = append(sites, caddyconf.Site{Domain: str(cm["domain"]), LocalPort: front.localPort, ProxyProtocol: true,
+			dom := strings.TrimSpace(rule.Domain)
+			if dom == "" {
+				if r := byTag[rule.InboundTag]; r != nil {
+					if ss, _ := r.Inbound["streamSettings"].(map[string]any); ss != nil {
+						if rs, _ := ss["realitySettings"].(map[string]any); rs != nil {
+							dom = firstString(rs["serverNames"])
+						}
+					}
+				}
+			}
+			sites = append(sites, caddyconf.Site{Domain: dom, LocalPort: front.localPort, ProxyProtocol: true,
 				Routes: []caddyconf.Route{decoyRoute}})
-		case "certificate":
-			// The inbound needs Caddy's certificate for the domain (Hysteria2 uses it directly).
-			// The site lives on 127.0.0.1 only: the certificate comes over HTTP-01 on :80, and when a
-			// Reality inbound on the same node targets this port, browsers see the same decoy there.
-			port, _ := strconv.Atoi(str(cm["local_port"]))
+		case xrayconf.RuleCert:
+			port := rule.LocalPort
 			if port == 0 {
 				port = 8443
 			}
-			sites = append(sites, caddyconf.Site{Domain: str(cm["domain"]), LocalPort: port,
+			sites = append(sites, caddyconf.Site{Domain: rule.Domain, LocalPort: port,
 				Routes: []caddyconf.Route{decoyRoute}})
-		case "reverse_proxy_xhttp":
-			bind := str(vals["LISTEN_IP"])
+		case xrayconf.RuleNginxTLS:
+			r := byTag[rule.InboundTag]
+			if r == nil {
+				continue
+			}
+			bind := str(r.Values["LISTEN_IP"])
 			if bind == "0.0.0.0" {
 				bind = ""
 			}
-			sites = append(sites, caddyconf.Site{Domain: str(cm["domain"]), Bind: bind, Port: 443, Routes: []caddyconf.Route{
-				{Kind: caddyconf.KindStream, Upstream: str(cm["upstream"]), PathPrefix: str(cm["path"])},
+			inPort, _ := r.Inbound["port"].(int)
+			upstream := fmt.Sprintf("127.0.0.1:%d", inPort)
+			pathPrefix := strings.TrimSpace(rule.Path)
+			if pathPrefix == "" {
+				pathPrefix = xrayconf.InboundHTTPPath(r.Inbound)
+			}
+			extPort := rule.Port
+			if extPort == 0 {
+				extPort = 443
+			}
+			sites = append(sites, caddyconf.Site{Domain: rule.Domain, Bind: bind, Port: extPort, Routes: []caddyconf.Route{
+				{Kind: caddyconf.KindStream, Upstream: upstream, PathPrefix: pathPrefix},
 				decoyRoute,
 			}})
 		}
@@ -312,11 +333,10 @@ func (s *Service) PanelCaddyConfig(ctx context.Context) ([]byte, error) {
 	return caddyconf.Build(spec)
 }
 
-// nodeDecoy is the decoy route of a node site: the inbound's own decoy_path first, then the
-// node-level DecoyPath, then the built-in site; a bad path becomes a problem and falls back.
-func nodeDecoy(tag string, cm map[string]any, nodePath string, problems *[]string) (name, path string) {
-	name = decoyName(str(cm["decoy"]))
-	if raw := strings.TrimSpace(str(cm["decoy_path"])); raw != "" {
+// nodeDecoyRule resolves the decoy site name and optional custom filesystem path for a port rule.
+func nodeDecoyRule(tag, ruleDecoy, ruleDecoyPath, nodePath string, problems *[]string) (name, path string) {
+	name = decoyName(ruleDecoy)
+	if raw := strings.TrimSpace(ruleDecoyPath); raw != "" {
 		p, err := decoy.ValidateCustomPath(raw)
 		if err == nil {
 			return name, p
@@ -331,6 +351,76 @@ func nodeDecoy(tag string, cm map[string]any, nodePath string, problems *[]strin
 		*problems = append(*problems, fmt.Sprintf("%s: node decoy_path: %v", tag, err))
 	}
 	return name, ""
+}
+
+// legacyRulesFromInbounds converts legacy YAML Template.Web() definitions on rendered inbounds
+// into exact PortRule items so both legacy fixtures and migrated node_configs run through one pipeline.
+func legacyRulesFromInbounds(inbounds []*xrayconf.RenderedInbound) ([]xrayconf.PortRule, []string) {
+	var rules []xrayconf.PortRule
+	var problems []string
+	for _, r := range inbounds {
+		listen, _ := r.Inbound["listen"].(string)
+		if !xrayconf.IsLoopbackHost(listen) {
+			rules = append(rules, xrayconf.PortRule{Kind: xrayconf.RuleDirect, InboundTag: r.Tag})
+		}
+		if r.Template == nil || r.Template.Web() == nil {
+			continue
+		}
+		vals := copyMap(r.Values)
+		vals["INBOUND_PORT"], _ = r.Inbound["port"].(int)
+		cm, err := xrayconf.ExpandTree(r.Template.Web(), vals)
+		if err != nil {
+			problems = append(problems, fmt.Sprintf("%s: nginx: %v", r.Tag, err))
+			continue
+		}
+		var names []string
+		for _, x := range anyList(cm["server_names"]) {
+			if v := str(x); v != "" {
+				names = append(names, v)
+			}
+		}
+		decoySite := str(cm["decoy"])
+		decoyPath := str(cm["decoy_path"])
+		serverSnip := str(cm["server"])
+		switch str(cm["role"]) {
+		case "selfsteal":
+			rules = append(rules, xrayconf.PortRule{
+				Kind:          xrayconf.RuleRealityFallback,
+				InboundTag:    r.Tag,
+				Domain:        str(cm["domain"]),
+				ExtraDomains:  names,
+				Decoy:         decoySite,
+				DecoyPath:     decoyPath,
+				ServerSnippet: serverSnip,
+			})
+		case "certificate":
+			lp, _ := strconv.Atoi(str(cm["local_port"]))
+			rules = append(rules, xrayconf.PortRule{
+				Kind:          xrayconf.RuleCert,
+				InboundTag:    r.Tag,
+				Domain:        str(cm["domain"]),
+				ExtraDomains:  names,
+				LocalPort:     lp,
+				Decoy:         decoySite,
+				DecoyPath:     decoyPath,
+				ServerSnippet: serverSnip,
+			})
+		case "reverse_proxy_xhttp":
+			rules = append(rules, xrayconf.PortRule{
+				Kind:            xrayconf.RuleNginxTLS,
+				InboundTag:      r.Tag,
+				Port:            443,
+				Domain:          str(cm["domain"]),
+				ExtraDomains:    names,
+				Path:            str(cm["path"]),
+				Decoy:           decoySite,
+				DecoyPath:       decoyPath,
+				ServerSnippet:   serverSnip,
+				LocationSnippet: str(cm["location"]),
+			})
+		}
+	}
+	return rules, problems
 }
 
 func decoyName(n string) string {
