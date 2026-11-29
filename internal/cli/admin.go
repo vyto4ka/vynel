@@ -249,7 +249,49 @@ func adminNodeCmd() *cobra.Command {
 			return nil
 		}),
 	}
-	c.AddCommand(add, list, token, rm, addrs)
+
+	var applyTpl, applyFile, applyDomain string
+	var importClients bool
+	apply := &cobra.Command{
+		Use: "apply CODE", Short: "Apply an Xray template or config.json file to a node", Args: cobra.ExactArgs(1),
+		RunE: withService(func(ctx context.Context, s *service.Service, cmd *cobra.Command, args []string) error {
+			n, err := s.NodeByCode(ctx, args[0])
+			if err != nil {
+				return err
+			}
+			req := service.NodeConfigApplyInput{
+				TemplateID:        strings.TrimSpace(applyTpl),
+				ImportClients:     importClients,
+				GrantDefaultGroup: true,
+			}
+			if strings.TrimSpace(applyDomain) != "" {
+				d := strings.TrimSpace(applyDomain)
+				req.Domain = &d
+			}
+			if strings.TrimSpace(applyFile) != "" {
+				b, err := os.ReadFile(strings.TrimSpace(applyFile))
+				if err != nil {
+					return err
+				}
+				req.ConfigJSON = string(b)
+			}
+			if req.TemplateID == "" && req.ConfigJSON == "" {
+				return fmt.Errorf("specify --template ID or --file PATH")
+			}
+			det, err := s.ApplyNodeConfig(ctx, service.ActorCLI, n.ID, req)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "applied config to %s (%d inbound(s))\n", n.Code, len(det.Inbounds))
+			return nil
+		}),
+	}
+	apply.Flags().StringVar(&applyTpl, "template", "", "Xray template ID (e.g. vless-reality-selfsteal, reality-and-hysteria2)")
+	apply.Flags().StringVar(&applyFile, "file", "", "path to a ready Xray config.json")
+	apply.Flags().StringVar(&applyDomain, "domain", "", "set node domain before applying")
+	apply.Flags().BoolVar(&importClients, "import-clients", false, "import settings.clients into panel users with preserved UUIDs")
+
+	c.AddCommand(add, list, token, rm, addrs, apply)
 	return c
 }
 
@@ -480,11 +522,17 @@ func adminInboundCmd() *cobra.Command {
 	var setVals []string
 	var regen bool
 	set := &cobra.Command{
-		Use: "set TAG", Short: "Change node variables or regenerate keys", Args: cobra.ExactArgs(1),
+		Use: "set TAG", Short: "Change node variables or regenerate keys (TAG or CODE/tag)", Args: cobra.ExactArgs(1),
 		RunE: withService(func(ctx context.Context, s *service.Service, _ *cobra.Command, args []string) error {
 			ni, err := s.NodeInboundByTag(ctx, args[0])
 			if err != nil {
 				return err
+			}
+			if ni.ProfileID == 0 {
+				if regen {
+					return s.RegenerateNodeInboundKeys(ctx, service.ActorCLI, ni.ID)
+				}
+				return nil
 			}
 			vals, err := parseSets(setVals)
 			if err != nil {
@@ -577,9 +625,9 @@ func adminGroupCmd() *cobra.Command {
 		}),
 	}
 	grant := func(revoke bool) *cobra.Command {
-		use, short := "grant", "Grant access: profile NAME | node CODE | inbound TAG | all - (every server and cascade)"
+		use, short := "grant", "Grant access: template ID[:TAG] | profile NAME | node CODE | inbound [CODE/]TAG | all -"
 		if revoke {
-			use, short = "revoke", "Revoke access: profile NAME | node CODE | inbound TAG | all -"
+			use, short = "revoke", "Revoke access: template ID[:TAG] | profile NAME | node CODE | inbound [CODE/]TAG | all -"
 		}
 		return &cobra.Command{
 			Use: use + " GROUP KIND REF", Short: short, Args: cobra.ExactArgs(3),
@@ -588,14 +636,14 @@ func adminGroupCmd() *cobra.Command {
 				if err != nil {
 					return fmt.Errorf("group %q: %w", args[0], err)
 				}
-				kind, ref, err := resolveRef(ctx, s, args[1], args[2])
+				kind, refID, refKey, err := resolveRef(ctx, s, args[1], args[2])
 				if err != nil {
 					return err
 				}
 				if revoke {
-					return s.RevokeAccess(ctx, service.ActorCLI, g.ID, kind, ref)
+					return s.RevokeAccessFull(ctx, service.ActorCLI, g.ID, kind, refID, refKey)
 				}
-				return s.GrantAccess(ctx, service.ActorCLI, g.ID, kind, ref)
+				return s.GrantAccessFull(ctx, service.ActorCLI, g.ID, kind, refID, refKey)
 			}),
 		}
 	}
@@ -614,7 +662,11 @@ func adminGroupCmd() *cobra.Command {
 				}
 				var rs []string
 				for _, r := range rules {
-					rs = append(rs, fmt.Sprintf("%s:%d", r.Kind, r.RefID))
+					if r.RefKey != "" {
+						rs = append(rs, fmt.Sprintf("%s:%s", r.Kind, r.RefKey))
+					} else {
+						rs = append(rs, fmt.Sprintf("%s:%d", r.Kind, r.RefID))
+					}
 				}
 				rows = append(rows, []string{strconv.FormatInt(g.ID, 10), g.Name, strings.Join(rs, " ")})
 			}
@@ -626,30 +678,35 @@ func adminGroupCmd() *cobra.Command {
 	return c
 }
 
-func resolveRef(ctx context.Context, s *service.Service, kind, ref string) (string, int64, error) {
+func resolveRef(ctx context.Context, s *service.Service, kind, ref string) (string, int64, string, error) {
 	switch kind {
 	case "all":
-		return store.AccessAll, 0, nil
+		return store.AccessAll, 0, "", nil
+	case "template":
+		if strings.Contains(ref, ":") {
+			return store.AccessTemplateInbound, 0, ref, nil
+		}
+		return store.AccessXrayTemplate, 0, ref, nil
 	case "profile":
 		p, err := s.ProfileByName(ctx, ref)
 		if err != nil {
-			return "", 0, fmt.Errorf("profile %q: %w", ref, err)
+			return "", 0, "", fmt.Errorf("profile %q: %w", ref, err)
 		}
-		return store.AccessProfile, p.ID, nil
+		return store.AccessProfile, p.ID, "", nil
 	case "node":
 		n, err := s.NodeByCode(ctx, ref)
 		if err != nil {
-			return "", 0, fmt.Errorf("node %q: %w", ref, err)
+			return "", 0, "", fmt.Errorf("node %q: %w", ref, err)
 		}
-		return store.AccessNode, n.ID, nil
+		return store.AccessNode, n.ID, "", nil
 	case "inbound":
 		ni, err := s.NodeInboundByTag(ctx, ref)
 		if err != nil {
-			return "", 0, fmt.Errorf("inbound %q: %w", ref, err)
+			return "", 0, "", fmt.Errorf("inbound %q: %w", ref, err)
 		}
-		return store.AccessNodeInbound, ni.ID, nil
+		return store.AccessNodeInbound, ni.ID, "", nil
 	}
-	return "", 0, fmt.Errorf("kind must be profile, node, inbound or all")
+	return "", 0, "", fmt.Errorf("kind must be template, profile, node, inbound or all")
 }
 
 func groupIDs(ctx context.Context, s *service.Service, names []string) ([]int64, error) {

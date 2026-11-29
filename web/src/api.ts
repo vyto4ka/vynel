@@ -130,7 +130,7 @@ export interface Group {
   name: string
   description: string
   users: number
-  rules: { kind: string; refId: number; label: string }[]
+  rules: { kind: string; refId: number; refKey?: string; label: string }[]
 }
 
 export interface Template {
@@ -171,6 +171,8 @@ export interface Inbound {
   nodeId: number
   profileId: number
   profileName: string
+  templateId?: string
+  templateTag?: string
   tag: string
   listen: string
   port: number
@@ -195,6 +197,11 @@ export interface Node {
   state: string
   // Step in the setup wizard: 0 = finished, 2 = profiles, 3 = node variables, 4 = requirements, -1 = unknown.
   setupStep: number
+  hasConfig?: boolean
+  templateId?: string
+  templateTitle?: string
+  templateOutdated?: boolean
+  configModified?: boolean
   lastSeenAt: number | null
   xrayVersion: string
   agentVersion: string
@@ -881,3 +888,217 @@ export interface Integrations {
   webhooks: Webhook[]
   headers: { signature: string; timestamp: string; event: string; delivery: string }
 }
+
+// ---- шаблоны Xray (config.json + правила портов) и конфиги нод ----
+
+export type PortRuleKind = 'direct' | 'nginx_tls' | 'reality_fallback' | 'cert' | 'open_port'
+
+export interface PortRule {
+  kind: PortRuleKind
+  inboundTag?: string
+  port?: number
+  proto?: 'tcp' | 'udp' | 'both' | ''
+  domain?: string
+  serverNames?: string[]
+  path?: string
+  decoy?: string
+  nginxLocation?: string
+  nginxServer?: string
+  note?: string
+}
+
+export interface PortNeed {
+  port: number
+  proto: string
+  reason: string
+  auto: boolean
+}
+
+export interface NodeNeeds {
+  needsDomain: boolean
+  domains?: string[]
+  ports?: PortNeed[]
+  sysctl?: string[]
+}
+
+export interface RuleProblem {
+  index: number
+  field?: string
+  message: string
+}
+
+export interface TemplateInboundSummary {
+  tag: string
+  protocol: string
+  network: string
+  security: string
+  port: number
+  listen: string
+  inboundJson: string
+  ports: PortRule[]
+}
+
+export interface TemplateNodeStatus {
+  nodeId: number
+  nodeCode: string
+  nodeName: string
+  flag: string
+  appliedVersion: number
+  latestVersion: number
+  outdated: boolean
+  modified: boolean
+}
+
+export interface XrayTemplateInfo {
+  id: string
+  title: string
+  summary: string
+  configJson: string
+  ports: PortRule[]
+  client: ProfileClient
+  needs: NodeNeeds
+  tokens: string[]
+  inbounds: TemplateInboundSummary[]
+  version: number
+  builtin: boolean
+  overridden: boolean
+  nodesTotal: number
+  nodesOutdated: number
+  nodesModified: number
+  nodes: TemplateNodeStatus[]
+  warnings?: string[]
+  updatedAt: number
+}
+
+export interface XrayTemplateCheckResult {
+  ok: boolean
+  error?: string
+  tested?: boolean
+  needs?: NodeNeeds
+  tokens?: string[]
+  inbounds?: TemplateInboundSummary[]
+  sampleXray?: string
+  sampleNginx?: string
+  warnings?: string[]
+  ruleProblems?: RuleProblem[]
+}
+
+export interface ExtractedClient {
+  id: string
+  email?: string
+  flow?: string
+  inboundTag?: string
+}
+
+export interface AnalyzedConfig {
+  configJson: string
+  ports: PortRule[]
+  needs: NodeNeeds
+  clients?: ExtractedClient[]
+  notes?: string[]
+  warnings?: string[]
+}
+
+export interface PreviewInboundEndpoint {
+  nodeInboundId?: number
+  tag: string
+  protocol: string
+  network: string
+  security: string
+  address: string
+  port: number
+  sni?: string
+  path?: string
+  remark: string
+  enabled: boolean
+  hidden: boolean
+  sampleLink?: string
+  hostOverrides?: Record<string, any>
+  listenAddressId?: number
+  egressAddressId?: number
+  portOverride?: number
+  hasRealityKey?: boolean
+}
+
+export interface RemovedInboundWarning {
+  id: number
+  tag: string
+  cascades?: string[]
+}
+
+export interface NodeConfigPreviewResult {
+  templateId?: string
+  templateTitle?: string
+  templateVersion?: number
+  nodeDomain: string
+  configJson: string
+  previousConfig?: string
+  ports: PortRule[]
+  needs: NodeNeeds
+  checklist: WizardCheck[]
+  compiledXray: string
+  compiledNginx: string
+  inbounds: PreviewInboundEndpoint[]
+  internalInbounds?: string[]
+  addedTags?: string[]
+  keptTags?: string[]
+  removedInbounds?: RemovedInboundWarning[]
+  extractedClients?: ExtractedClient[]
+  notes?: string[]
+  ruleProblems?: RuleProblem[]
+  problems?: string[]
+}
+
+export interface NodeXrayConfigDetail {
+  nodeId: number
+  hasConfig: boolean
+  nodeDomain: string
+  configJson: string
+  ports: PortRule[]
+  client: ProfileClient
+  templateId?: string
+  templateTitle?: string
+  templateVersion?: number
+  latestTemplateVersion?: number
+  templateOutdated: boolean
+  modified: boolean
+  needs: NodeNeeds
+  tokens: string[]
+  checklist: WizardCheck[]
+  inbounds: PreviewInboundEndpoint[]
+  internalInbounds?: string[]
+  compiledXray: string
+  compiledNginx: string
+  problems?: string[]
+  revision: string
+  appliedRevision: string
+  lastError: string
+}
+
+export interface FleetUpdateNodeDiff {
+  nodeId: number
+  nodeCode: string
+  nodeName: string
+  flag: string
+  appliedVersion: number
+  latestVersion: number
+  outdated: boolean
+  modified: boolean
+  oldConfigJson: string
+  newConfigJson: string
+  oldPorts: PortRule[]
+  newPorts: PortRule[]
+}
+
+export interface FleetUpdatePreview {
+  templateId: string
+  templateTitle: string
+  latestVersion: number
+  nodes: FleetUpdateNodeDiff[]
+}
+
+export interface FleetUpdateResult {
+  updated: string[]
+  skipped: string[]
+}
+

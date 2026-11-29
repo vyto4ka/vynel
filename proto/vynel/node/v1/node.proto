@@ -240,6 +240,8 @@ message Snapshot {
   int32 parts = 8;
   // Panel-managed custom or overridden .dat files required by this node's config.
   repeated GeoAsset geo_assets = 9;
+  // Extra firewall ports requested by node port rules (e.g. "5000/udp", "8080/tcp").
+  repeated string open_ports = 10;
 }
 
 message InboundUsers {

@@ -409,6 +409,27 @@ func (s *Server) checkUpdates(r *http.Request) (any, error) {
 	return s.localUpdateInfo(r)
 }
 
+func normalizeBranchRef(raw string) string {
+	s := strings.TrimSpace(raw)
+	for _, prefix := range []string{"https://github.com/", "http://github.com/"} {
+		if rest, ok := strings.CutPrefix(s, prefix); ok {
+			if _, tail, hasTree := strings.Cut(rest, "/tree/"); hasTree {
+				if cut, _, hasQ := strings.Cut(tail, "?"); hasQ {
+					tail = cut
+				}
+				if cut, _, hasH := strings.Cut(tail, "#"); hasH {
+					tail = cut
+				}
+				s = tail
+			}
+			break
+		}
+	}
+	s = strings.TrimPrefix(s, "refs/heads/")
+	s = strings.Trim(s, "/")
+	return strings.TrimSpace(s)
+}
+
 // setUpdateChannel is POST /api/updates/channel {"channel": "stable" | "dev", "ref": "..."}:
 // switches the release channel this panel (and its nodes on update) follows.
 func (s *Server) setUpdateChannel(r *http.Request) (any, error) {
@@ -420,7 +441,7 @@ func (s *Server) setUpdateChannel(r *http.Request) (any, error) {
 		return nil, err
 	}
 	ch := strings.TrimSpace(in.Channel)
-	ref := strings.TrimSpace(in.Ref)
+	ref := normalizeBranchRef(in.Ref)
 	switch ch {
 	case update.ChannelStable:
 		ref = ""
@@ -507,13 +528,14 @@ func (s *Server) updateLog(r *http.Request) (any, error) {
 	return nil, service.ErrNotFound
 }
 
-// runUpdates: {"target": "all" | "panel" | "node", "id": N}. "all" starts every outdated remote
-// node at once and then the panel, so the servers are down together for a minute instead of one
-// after another.
+// runUpdates: {"target": "all" | "panel" | "node", "id": N, "force": bool}. "all" starts every
+// outdated remote node (or every online remote node when force is true) at once and then the
+// panel, so the servers are down together for a minute instead of one after another.
 func (s *Server) runUpdates(r *http.Request) (any, error) {
 	var in struct {
 		Target string `json:"target"`
 		ID     int64  `json:"id"`
+		Force  bool   `json:"force"`
 	}
 	if err := decode(r, &in); err != nil {
 		return nil, err
@@ -586,14 +608,14 @@ func (s *Server) runUpdates(r *http.Request) (any, error) {
 	case "all":
 		var wg sync.WaitGroup
 		for _, n := range info.Nodes {
-			if n.Available && n.Online && !n.Updating {
+			if (in.Force || n.Available) && n.Online && !n.Updating {
 				wg.Add(1)
 				go func() { defer wg.Done(); nodeUpdate(n) }()
 			}
 		}
 		wg.Wait()
 		// The panel last: once it restarts, this request and the page go down with it.
-		if info.Panel.Available && !info.Panel.Updating {
+		if (in.Force || info.Panel.Available) && !info.Panel.Updating {
 			panelUpdate()
 		}
 	default:

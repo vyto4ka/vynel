@@ -45,6 +45,7 @@ type State struct {
 	Caddy     []byte     `json:"caddy,omitempty"`
 	Nginx     string     `json:"nginx,omitempty"`
 	GeoAssets []GeoAsset `json:"geoAssets,omitempty"`
+	OpenPorts []string   `json:"openPorts,omitempty"`
 }
 
 // Inbound returns the inbound with tag, or nil.

@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"fmt"
-	"net"
 	"slices"
 	"strconv"
 	"strings"
@@ -46,6 +45,12 @@ func (f *nginxFront) covers(site nginxconf.Site) bool {
 // The rendered Reality inbounds are changed in place (listen, port, PROXY), so call this
 // before building the Xray config.
 func (s *Service) nginxSpec(ctx context.Context, n *store.Node, inbounds []*xrayconf.RenderedInbound) (nginxconf.Spec, []string, error) {
+	rules, problems := legacyRulesFromInbounds(inbounds)
+	spec, specProbs, err := s.nginxSpecWithRules(ctx, n, inbounds, rules)
+	return spec, append(problems, specProbs...), err
+}
+
+func (s *Service) nginxSpecWithRules(ctx context.Context, n *store.Node, inbounds []*xrayconf.RenderedInbound, rules []xrayconf.PortRule) (nginxconf.Spec, []string, error) {
 	var problems []string
 	enabled, err := s.nodeSetting(ctx, SettingCaddyEnabled, n.Code, "true")
 	if err != nil || enabled == "false" {
@@ -61,7 +66,9 @@ func (s *Service) nginxSpec(ctx context.Context, n *store.Node, inbounds []*xray
 	type listener struct{ ip, port string }
 	var fronts []*nginxFront
 	xrayListens := map[listener]string{}
+	byTag := map[string]*xrayconf.RenderedInbound{}
 	for _, r := range inbounds {
+		byTag[r.Tag] = r
 		listen, _ := r.Inbound["listen"].(string)
 		if listen == "" {
 			listen = "0.0.0.0"
@@ -82,8 +89,8 @@ func (s *Service) nginxSpec(ctx context.Context, n *store.Node, inbounds []*xray
 				f.names = append(f.names, v)
 			}
 		}
-		if host, p, err := net.SplitHostPort(str(rs["target"])); err == nil && (host == "127.0.0.1" || host == "localhost") {
-			f.localPort, _ = strconv.Atoi(p)
+		if lp := xrayconf.LocalTargetPort(xrayconf.RealityTarget(rs)); lp > 0 {
+			f.localPort = lp
 			// Reality hands the client's address to nginx (PROXY v2).
 			rs["xver"] = 2
 		}
@@ -99,55 +106,65 @@ func (s *Service) nginxSpec(ctx context.Context, n *store.Node, inbounds []*xray
 	}
 
 	var sites []nginxconf.Site
-	for _, r := range inbounds {
-		if r.Template == nil || r.Template.Web() == nil {
-			continue
+	for _, rule := range rules {
+		tagLabel := rule.InboundTag
+		if tagLabel == "" {
+			tagLabel = rule.Domain
 		}
-		vals := copyMap(r.Values)
-		vals["INBOUND_PORT"], _ = r.Inbound["port"].(int)
-		cm, err := xrayconf.ExpandTree(r.Template.Web(), vals)
-		if err != nil {
-			problems = append(problems, fmt.Sprintf("%s: nginx: %v", r.Tag, err))
-			continue
-		}
-		var names []string
-		for _, x := range anyList(cm["server_names"]) {
-			if v := str(x); v != "" {
-				names = append(names, v)
-			}
-		}
-		dn, dp := nodeDecoy(r.Tag, cm, n.DecoyPath, &problems)
+		dn, dp := nodeDecoyRule(tagLabel, rule.Decoy, rule.DecoyPath, n.DecoyPath, &problems)
 		decoyRoute := nginxconf.Route{Kind: nginxconf.KindDecoy, Decoy: dn, DecoyPath: dp}
-		switch str(cm["role"]) {
-		case "selfsteal":
-			front := frontOf(r.Tag)
+		switch rule.Kind {
+		case xrayconf.RuleRealityFallback:
+			front := frontOf(rule.InboundTag)
 			if front == nil || front.localPort == 0 {
-				continue // e.g. a profile override points Reality at a foreign site
+				continue // e.g. Reality points at an external site
 			}
-			sites = append(sites, nginxconf.Site{Domain: str(cm["domain"]), Names: names, LocalPort: front.localPort, ProxyProtocol: true,
-				Server: str(cm["server"]), Routes: []nginxconf.Route{decoyRoute}})
-		case "certificate":
-			// The inbound needs the certificate of the domain (Hysteria2 reads the files). The site
-			// lives on 127.0.0.1 only; a Reality inbound targeting the same port shares it.
-			port, _ := strconv.Atoi(str(cm["local_port"]))
+			dom := strings.TrimSpace(rule.Domain)
+			if dom == "" && len(front.names) > 0 {
+				dom = front.names[0]
+			}
+			sites = append(sites, nginxconf.Site{
+				Domain: dom, Names: rule.ExtraDomains, LocalPort: front.localPort, ProxyProtocol: true,
+				Server: rule.ServerSnippet, Routes: []nginxconf.Route{decoyRoute},
+			})
+		case xrayconf.RuleCert:
+			port := rule.LocalPort
 			if port == 0 {
 				port = 8443
 			}
-			sites = append(sites, nginxconf.Site{Domain: str(cm["domain"]), Names: names, LocalPort: port,
-				Server: str(cm["server"]), Routes: []nginxconf.Route{decoyRoute}})
-		case "reverse_proxy_xhttp":
-			bind := str(vals["LISTEN_IP"])
+			sites = append(sites, nginxconf.Site{
+				Domain: rule.Domain, Names: rule.ExtraDomains, LocalPort: port,
+				Server: rule.ServerSnippet, Routes: []nginxconf.Route{decoyRoute},
+			})
+		case xrayconf.RuleNginxTLS:
+			r := byTag[rule.InboundTag]
+			if r == nil {
+				continue
+			}
+			bind := str(r.Values["LISTEN_IP"])
 			if bind == "0.0.0.0" {
 				bind = ""
 			}
-			route := nginxconf.Route{Kind: nginxconf.KindStream, Upstream: str(cm["upstream"]), PathPrefix: str(cm["path"])}
-			if loc := str(cm["location"]); loc != "" {
-				route = nginxconf.Route{Kind: nginxconf.KindRaw, Raw: loc, PathPrefix: str(cm["path"])}
+			inPort, _ := r.Inbound["port"].(int)
+			upstream := fmt.Sprintf("127.0.0.1:%d", inPort)
+			pathPrefix := strings.TrimSpace(rule.Path)
+			if pathPrefix == "" {
+				pathPrefix = xrayconf.InboundHTTPPath(r.Inbound)
+			}
+			extPort := rule.Port
+			if extPort == 0 {
+				extPort = 443
+			}
+			route := nginxconf.Route{Kind: nginxconf.KindStream, Upstream: upstream, PathPrefix: pathPrefix}
+			if loc := strings.TrimSpace(rule.LocationSnippet); loc != "" {
+				route = nginxconf.Route{Kind: nginxconf.KindRaw, Raw: loc, PathPrefix: pathPrefix}
 			}
 			// A CDN origin answers any name and connections without SNI: CDNs may come with
 			// their own domain in SNI and Host, or with none.
-			sites = append(sites, nginxconf.Site{Domain: str(cm["domain"]), Names: names, Bind: bind, Port: 443, Default: true,
-				Server: str(cm["server"]), Routes: []nginxconf.Route{route, decoyRoute}})
+			sites = append(sites, nginxconf.Site{
+				Domain: rule.Domain, Names: rule.ExtraDomains, Bind: bind, Port: extPort, Default: true,
+				Server: rule.ServerSnippet, Routes: []nginxconf.Route{route, decoyRoute},
+			})
 		}
 	}
 	if n.Local {

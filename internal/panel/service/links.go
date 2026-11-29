@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -104,10 +106,15 @@ func (s *Service) UserHosts(ctx context.Context, userID int64) ([]Host, error) {
 
 // HostFor builds the connection point of one node inbound.
 func (s *Service) HostFor(ctx context.Context, ni *store.NodeInbound) (Host, error) {
+	q := s.st.DB
+	if nc, err := store.GetNodeConfig(ctx, q, ni.NodeID); err == nil {
+		return s.hostFromNodeConfig(ctx, q, ni, nc)
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return Host{}, err
+	}
 	if err := s.syncTemplates(ctx); err != nil {
 		return Host{}, err
 	}
-	q := s.st.DB
 	r, err := s.renderNodeInbound(ctx, q, ni)
 	if err != nil {
 		return Host{}, err
@@ -205,6 +212,348 @@ func (s *Service) HostFor(ctx context.Context, ni *store.NodeInbound) (Host, err
 	return h, nil
 }
 
+func (s *Service) hostFromNodeConfig(ctx context.Context, q store.DBTX, ni *store.NodeInbound, nc *store.NodeXrayConfig) (Host, error) {
+	node, err := store.GetNode(ctx, q, ni.NodeID)
+	if err != nil {
+		return Host{}, err
+	}
+	addrs, err := store.ListAddresses(ctx, q, ni.NodeID)
+	if err != nil {
+		return Host{}, err
+	}
+	allNIs, err := store.ListNodeInbounds(ctx, q, ni.NodeID, 0)
+	if err != nil {
+		return Host{}, err
+	}
+	compiled, err := s.compileNodeConfigDoc(ctx, q, node, nc, addrs, allNIs, false)
+	if err != nil {
+		return Host{}, err
+	}
+	var target *xrayconf.RenderedInbound
+	subCount := 0
+	for _, r := range compiled.Inbounds {
+		if !xrayconf.IsInternalInbound(r.Inbound, compiled.Ports) {
+			subCount++
+		}
+		if r.Tag == ni.Tag {
+			target = r
+		}
+	}
+	if target == nil {
+		return Host{}, fmt.Errorf("inbound %s not found in node config", ni.Tag)
+	}
+	fallbackIP := nodePrimaryOrListenIP(ni, addrs)
+	return DeriveHostFromInbound(node, fallbackIP, target, compiled.Ports, subCount, nc.ClientJSON, ni.Host)
+}
+
+func nodePrimaryOrListenIP(ni *store.NodeInbound, addrs []*store.Address) string {
+	if ni != nil && ni.ListenAddressID != nil {
+		for _, a := range addrs {
+			if a.ID == *ni.ListenAddressID {
+				return a.IP
+			}
+		}
+	}
+	for _, a := range addrs {
+		if a.IsPrimary && a.OnInterface {
+			return a.IP
+		}
+	}
+	for _, a := range addrs {
+		if a.OnInterface {
+			return a.IP
+		}
+	}
+	if len(addrs) > 0 {
+		return addrs[0].IP
+	}
+	return ""
+}
+
+// serverOnlyXHTTPKeys are Xray server-side xhttpSettings.extra fields that must not be sent to clients.
+var serverOnlyXHTTPKeys = map[string]bool{
+	"serverMaxHeaderBytes": true,
+	"scMaxBufferedPosts":   true,
+	"scStreamUpServerSecs": true,
+	"scMaxEachPostBytes":   true,
+	"scMinPostsIntervalMs": true,
+}
+
+// DeriveHostFromInbound builds a client subscription Host directly from a rendered inbound JSON,
+// sidecar PortRule slice, node metadata, and optional per-inbound Host overrides.
+func DeriveHostFromInbound(
+	node *store.Node,
+	fallbackIP string,
+	r *xrayconf.RenderedInbound,
+	ports []xrayconf.PortRule,
+	totalSubInbounds int,
+	clientJSON string,
+	hostOverrides map[string]any,
+) (Host, error) {
+	if xrayconf.IsInternalInbound(r.Inbound, ports) {
+		return Host{}, fmt.Errorf("inbound %s is internal (127.0.0.1) and not exposed in subscription", r.Tag)
+	}
+	ss, _ := r.Inbound["streamSettings"].(map[string]any)
+	netw := str(ss["network"])
+	if netw == "" || netw == "raw" {
+		netw = "tcp"
+	}
+
+	h := Host{
+		Tag:      r.Tag,
+		NodeCode: node.Code,
+		Protocol: r.Protocol,
+		Network:  netw,
+		Flow:     r.Flow,
+	}
+
+	var nginxRule *xrayconf.PortRule
+	for i := range ports {
+		if ports[i].Kind == xrayconf.RuleNginxTLS && ports[i].InboundTag == r.Tag {
+			nginxRule = &ports[i]
+			break
+		}
+	}
+
+	if nginxRule != nil {
+		extPort := nginxRule.Port
+		if extPort == 0 {
+			extPort = 443
+		}
+		addr := strings.TrimSpace(nginxRule.Domain)
+		if len(nginxRule.ExtraDomains) > 0 && strings.TrimSpace(nginxRule.ExtraDomains[0]) != "" {
+			// When CDN extraDomains are configured, clients connect to the first CDN domain unless overridden.
+			addr = strings.TrimSpace(nginxRule.ExtraDomains[0])
+		}
+		if addr == "" {
+			addr = firstNonEmpty(node.Domain, fallbackIP)
+		}
+		h.Port = extPort
+		h.Security = "tls"
+		h.Address = addr
+		h.SNI = addr
+		h.HostHeader = addr
+		h.ALPN = []string{"h2", "http/1.1"}
+		h.Fingerprint = "firefox"
+		h.Mihomo = (netw == "xhttp")
+	} else {
+		h.Port = toInt(r.Inbound["port"])
+		sec := str(ss["security"])
+		switch sec {
+		case "reality":
+			rs, _ := ss["realitySettings"].(map[string]any)
+			h.Security = "reality"
+			h.SNI = firstString(rs["serverNames"])
+			if node.Domain != "" && (strings.EqualFold(h.SNI, node.Domain) || xrayconf.LocalTargetPort(xrayconf.RealityTarget(rs)) > 0) {
+				h.Address = node.Domain
+			} else {
+				h.Address = firstNonEmpty(fallbackIP, node.Domain)
+			}
+			h.ShortID = firstString(rs["shortIds"])
+			if pub, err := xrayconf.X25519Public(str(rs["privateKey"])); err == nil {
+				h.PublicKey = pub
+			}
+			h.SpiderX = str(rs["spiderX"])
+			h.PQV = str(rs["mldsa65Verify"])
+			h.Fingerprint = "firefox"
+			h.MLKEM = true
+			h.Mihomo = (netw == "xhttp")
+
+		case "tls":
+			ts, _ := ss["tlsSettings"].(map[string]any)
+			h.Security = "tls"
+			certDom := certDomainFromTLS(ts)
+			h.Address = firstNonEmpty(certDom, firstNonEmpty(node.Domain, fallbackIP))
+			h.SNI = firstNonEmpty(str(ts["serverName"]), firstNonEmpty(certDom, node.Domain))
+			for _, a := range anyList(ts["alpn"]) {
+				if as := str(a); as != "" {
+					h.ALPN = append(h.ALPN, as)
+				}
+			}
+			if r.Protocol != "hysteria" {
+				h.Fingerprint = "firefox"
+				if netw == "xhttp" || netw == "ws" || netw == "httpupgrade" {
+					h.HostHeader = h.SNI
+				}
+			}
+			h.Mihomo = (netw == "xhttp")
+
+		default:
+			h.Security = sec
+			h.Address = firstNonEmpty(fallbackIP, node.Domain)
+		}
+	}
+
+	switch netw {
+	case "xhttp", "splithttp":
+		xs, _ := ss["xhttpSettings"].(map[string]any)
+		if xs == nil {
+			xs, _ = ss["splithttpSettings"].(map[string]any)
+		}
+		h.Network = "xhttp"
+		h.Mode = str(xs["mode"])
+		xp := str(xs["path"])
+		if h.Security == "tls" && xp != "" && xp != "/" && !strings.HasSuffix(xp, "/") && !strings.Contains(xp, "?") {
+			xp += "/"
+		}
+		h.Path = xp
+		if xh := str(xs["host"]); xh != "" {
+			h.HostHeader = xh
+		}
+		if extra, ok := xs["extra"].(map[string]any); ok && len(extra) > 0 {
+			h.Extra = map[string]any{}
+			for k, v := range extra {
+				if !serverOnlyXHTTPKeys[k] {
+					h.Extra[k] = v
+				}
+			}
+		}
+	case "ws":
+		ws, _ := ss["wsSettings"].(map[string]any)
+		h.Path = str(ws["path"])
+		if wh := str(ws["host"]); wh != "" {
+			h.HostHeader = wh
+		} else if hdrs, ok := ws["headers"].(map[string]any); ok {
+			if wh := str(hdrs["Host"]); wh != "" {
+				h.HostHeader = wh
+			}
+		}
+	case "grpc":
+		gs, _ := ss["grpcSettings"].(map[string]any)
+		h.Path = str(gs["serviceName"])
+	case "httpupgrade":
+		hs, _ := ss["httpupgradeSettings"].(map[string]any)
+		h.Path = str(hs["path"])
+		if hh := str(hs["host"]); hh != "" {
+			h.HostHeader = hh
+		}
+	}
+
+	baseRemark := strings.TrimSpace(xrayconf.CountryFlag(node.Country) + " " + node.Name)
+	if baseRemark == "" {
+		baseRemark = node.Code
+	}
+	h.Remark = defaultInboundRemark(baseRemark, r.Protocol, h.Network, h.Security, r.Tag, totalSubInbounds)
+
+	if clientJSON != "" {
+		var c ProfileClient
+		if json.Unmarshal([]byte(clientJSON), &c) == nil && c.Custom {
+			h.Client = &c
+		}
+	}
+
+	// Apply explicit per-inbound connection point overrides (host_json).
+	if len(hostOverrides) > 0 {
+		if v, ok := hostOverrides["remark"]; ok && v != nil {
+			if s := str(v); s != "" {
+				h.Remark = s
+			}
+		}
+		if v, ok := hostOverrides["address"]; ok && v != nil {
+			h.Address = str(v)
+		}
+		if v, ok := hostOverrides["port"]; ok && v != nil {
+			if p := toInt(v); p > 0 {
+				h.Port = p
+			}
+		}
+		if v, ok := hostOverrides["security"]; ok && v != nil {
+			h.Security = str(v)
+		}
+		if v, ok := hostOverrides["sni"]; ok && v != nil {
+			h.SNI = str(v)
+		}
+		if v, ok := hostOverrides["host"]; ok && v != nil {
+			h.HostHeader = str(v)
+		}
+		if v, ok := hostOverrides["path"]; ok && v != nil {
+			h.Path = str(v)
+		}
+		if v, ok := hostOverrides["fingerprint"]; ok && v != nil {
+			h.Fingerprint = str(v)
+		}
+		if v, ok := hostOverrides["flow"]; ok && v != nil {
+			h.Flow = str(v)
+		}
+		if v, ok := hostOverrides["hidden"]; ok && v != nil {
+			h.Hidden = v == true
+		}
+		if v, ok := hostOverrides["mihomo"]; ok && v != nil {
+			h.Mihomo = v == true
+		}
+		if v, ok := hostOverrides["mihomo_x25519mlkem768"]; ok && v != nil {
+			h.MLKEM = v == true
+		}
+		if l, ok := hostOverrides["alpn"].([]any); ok {
+			h.ALPN = nil
+			for _, a := range l {
+				if as := str(a); as != "" {
+					h.ALPN = append(h.ALPN, as)
+				}
+			}
+		}
+		if fm, ok := hostOverrides["finalmask"].(map[string]any); ok && len(fm) > 0 {
+			h.FinalMask = copyMap(fm)
+		}
+		if full, ok := hostOverrides["xhttp_client_extra"].(map[string]any); ok {
+			h.Extra = copyMap(full)
+		}
+		if co, ok := hostOverrides["xhttp_client_only"].(map[string]any); ok {
+			if h.Extra == nil {
+				h.Extra = map[string]any{}
+			}
+			for k, v := range co {
+				h.Extra[k] = v
+			}
+		}
+	}
+
+	if h.Address == "" || h.Port == 0 {
+		return Host{}, fmt.Errorf("inbound %s: connection point has no address or port", r.Tag)
+	}
+	return h, nil
+}
+
+func certDomainFromTLS(ts map[string]any) string {
+	if ts == nil {
+		return ""
+	}
+	certs, _ := ts["certificates"].([]any)
+	for _, raw := range certs {
+		cm, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		cf := str(cm["certificateFile"])
+		if strings.HasPrefix(cf, "vynel:cert:") {
+			return strings.TrimSpace(strings.TrimPrefix(cf, "vynel:cert:"))
+		}
+	}
+	return ""
+}
+
+func defaultInboundRemark(base, proto, netw, sec, tag string, total int) string {
+	if total <= 1 {
+		return base
+	}
+	switch {
+	case proto == "hysteria":
+		return base + " · Hysteria2"
+	case netw == "xhttp" && sec == "tls":
+		return base + " · XHTTP TLS"
+	case netw == "xhttp":
+		return base + " · XHTTP"
+	case netw == "ws":
+		return base + " · WS"
+	case netw == "grpc":
+		return base + " · gRPC"
+	case sec == "reality":
+		return base
+	default:
+		return base + " · " + tag
+	}
+}
+
 func xhttpOverrideHas(override map[string]any, key string) bool {
 	ss, _ := override["streamSettings"].(map[string]any)
 	xs, _ := ss["xhttpSettings"].(map[string]any)
@@ -213,10 +562,14 @@ func xhttpOverrideHas(override map[string]any, key string) bool {
 }
 
 // SetHostOverride changes the connection point overrides of a node inbound
-// (keys: remark, address, port, sni, host, path, fingerprint, hidden; null deletes).
+// (keys: remark, address, port, security, sni, host, path, fingerprint, flow, hidden, alpn, mihomo, ...; null deletes).
 func (s *Service) SetHostOverride(ctx context.Context, actor Actor, niID int64, patch map[string]any) error {
-	allowed := map[string]bool{"remark": true, "address": true, "port": true, "sni": true, "host": true, "path": true, "fingerprint": true, "hidden": true, "alpn": true,
-		"mihomo": true, "mihomo_x25519mlkem768": true, "finalmask": true}
+	allowed := map[string]bool{
+		"remark": true, "address": true, "port": true, "security": true,
+		"sni": true, "host": true, "path": true, "fingerprint": true, "flow": true,
+		"hidden": true, "alpn": true, "mihomo": true, "mihomo_x25519mlkem768": true,
+		"finalmask": true, "xhttp_client_extra": true, "xhttp_client_only": true,
+	}
 	for k := range patch {
 		if !allowed[k] {
 			return invalid("connection point field %q cannot be overridden", k)

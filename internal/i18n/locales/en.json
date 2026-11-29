@@ -494,5 +494,8 @@
  "эту настройку нельзя менять отсюда": "this setting cannot be changed from here",
  "недопустимое значение настройки": "invalid setting value",
  "ожидается корректное доменное имя без http://, порта и пути": "a valid domain name without http://, port or path is expected",
- "отклонён редирект с HTTPS на незашифрованный HTTP": "refused redirect from HTTPS to plain HTTP"
+ "отклонён редирект с HTTPS на незашифрованный HTTP": "refused redirect from HTTPS to plain HTTP",
+ "VLESS XHTTP за nginx / CDN": "VLESS XHTTP behind nginx / CDN",
+ "XHTTP на локальном порту за TLS-прокси nginx. Подходит для CDN и совместной работы с сайтами на 443.": "XHTTP on a loopback port behind nginx TLS reverse proxy. Fits CDNs and sharing port 443 with web sites.",
+ "Два протокола в одном конфиге: VLESS Reality на TCP 443 и Hysteria2 QUIC на UDP 443 с общим доменом и сертификатом.": "Two protocols in one config: VLESS Reality on TCP 443 and Hysteria2 QUIC on UDP 443 sharing one domain and certificate."
 }

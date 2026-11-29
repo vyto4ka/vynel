@@ -16,7 +16,7 @@ import { Users } from './pages/Users'
 import { Groups } from './pages/Groups'
 import { Templates } from './pages/Templates'
 import { Nodes } from './pages/Nodes'
-import { ProfileList, TemplateList } from './pages/Profiles'
+import { XrayTemplatesPage } from './pages/Profiles'
 import { CascadeList } from './extras'
 import { Xray } from './pages/Xray'
 import { Settings } from './pages/Settings'
@@ -55,11 +55,11 @@ function prefetchSection(id: string) {
     case 'nodes':
       prefetch('nodes', () => get('nodes'), 10000)
       prefetch('self-host', () => get('self-host'), 20000)
-      prefetch('profiles', () => get('profiles'), 30000)
+      prefetch('xray/templates', () => get('xray/templates'), 30000)
       break
     case 'protocols':
-      prefetch('profiles', () => get('profiles'), 30000)
-      prefetch('profile-templates', () => get('profile-templates'), 30000)
+      prefetch('xray/templates', () => get('xray/templates'), 30000)
+      prefetch('nodes', () => get('nodes'), 15000)
       break
     case 'subscription':
       prefetch('subscription', () => get('subscription'), 30000)
@@ -78,7 +78,7 @@ const navPages: PageDef[] = [
   { id: 'overview', title: t('main.dashboard'), icon: 'dashboard', el: (sub) => <OverviewHub initialTab={sub} /> },
   { id: 'users', title: t('common.users'), icon: 'users', el: (sub) => <UsersHub initialTab={sub} /> },
   { id: 'nodes', title: t('common.nodes'), icon: 'nodes', el: (sub) => <NodesHub initialTab={sub} /> },
-  { id: 'protocols', title: t('main.protocols'), short: t('main.protocols_short'), icon: 'profiles', min: 'engineer', el: (sub) => <ProtocolsHub initialTab={sub} /> },
+  { id: 'protocols', title: t('main.protocols'), short: t('main.protocols_short'), icon: 'profiles', el: (sub) => <ProtocolsHub initialTab={sub} /> },
   { id: 'subscription', title: t('common.subscription'), icon: 'sub', el: () => <Subscription /> },
   { id: 'system', title: t('main.system'), icon: 'settings', el: (sub) => <SystemHub initialTab={sub} /> },
 ]
@@ -90,7 +90,7 @@ const legacyMap: Record<string, RouteTarget> = {
   groups: { page: 'users', sub: 'groups' },
   templates: { page: 'users', sub: 'tariffs' },
   billing: { page: 'nodes', sub: 'billing' },
-  profiles: { page: 'protocols', sub: 'profiles' },
+  profiles: { page: 'protocols', sub: 'templates' },
   xray: { page: 'protocols', sub: 'xray' },
   externals: { page: 'subscription', sub: 'externals' },
   settings: { page: 'system', sub: 'settings' },
@@ -175,7 +175,7 @@ function UsersHub({ initialTab }: { initialTab?: string }) {
           if (id === 'groups') {
             prefetch('groups', () => get('groups'), 20000)
             prefetch('nodes', () => get('nodes'), 10000)
-            prefetch('profiles', () => get('profiles'), 30000)
+            prefetch('xray/templates', () => get('xray/templates'), 30000)
             prefetch('grants', () => get('grants'), 20000)
           }
           if (id === 'tariffs') {
@@ -224,12 +224,15 @@ function NodesHub({ initialTab }: { initialTab?: string }) {
 }
 
 function ProtocolsHub({ initialTab }: { initialTab?: string }) {
-  const valid = new Set(['profiles', 'templates', 'cascades', 'xray'])
-  const saved = getUIState('hub.protocols', 'profiles')
-  const [tab, setTabState] = useState(initialTab && valid.has(initialTab) ? initialTab : valid.has(saved) ? saved : 'profiles')
+  const norm = (x?: string) => (x === 'profiles' ? 'templates' : x)
+  const valid = new Set(['templates', 'cascades', 'xray'])
+  const saved = norm(getUIState('hub.protocols', 'templates')) || 'templates'
+  const init = norm(initialTab)
+  const [tab, setTabState] = useState(init && valid.has(init) ? init : valid.has(saved) ? saved : 'templates')
   const setTab = (next: string) => { setUIState('hub.protocols', next); setTabState(next) }
   useEffect(() => {
-    if (initialTab && valid.has(initialTab)) setTab(initialTab)
+    const n = norm(initialTab)
+    if (n && valid.has(n)) setTab(n)
   }, [initialTab])
   return (
     <>
@@ -237,7 +240,7 @@ function ProtocolsHub({ initialTab }: { initialTab?: string }) {
         value={tab}
         onChange={setTab}
         onHover={(id) => {
-          if (id === 'profiles' || id === 'templates') prefetchSection('protocols')
+          if (id === 'templates') prefetchSection('protocols')
           if (id === 'cascades') {
             prefetch('cascades', () => get('cascades'), 30000)
             prefetch('nodes', () => get('nodes'), 10000)
@@ -245,14 +248,12 @@ function ProtocolsHub({ initialTab }: { initialTab?: string }) {
           if (id === 'xray') prefetch('xray/base', () => get('xray/base'), 30000)
         }}
         items={[
-          { id: 'profiles', label: t('common.profiles') },
-          { id: 'templates', label: t('profiles.profile_templates') },
+          { id: 'templates', label: t('profiles.xray_templates_tab') },
           { id: 'cascades', label: t('profiles.cascades') },
-          { id: 'xray', label: 'Xray' },
+          { id: 'xray', label: t('xray.default_routing_tab') },
         ]}
       />
-      {tab === 'profiles' && <ProfileList />}
-      {tab === 'templates' && <TemplateList />}
+      {tab === 'templates' && <XrayTemplatesPage />}
       {tab === 'cascades' && <CascadeList />}
       {tab === 'xray' && <Xray />}
     </>

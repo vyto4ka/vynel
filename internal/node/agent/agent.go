@@ -744,7 +744,14 @@ func (a *Agent) command(ctx context.Context, c *nodev1.Command) (res *nodev1.Com
 // ApplySnapshot makes the node run the snapshot. Same structure: users are changed through the
 // Xray API without a restart. Different structure (or API failure): full config and restart.
 func (a *Agent) ApplySnapshot(ctx context.Context, s *nodev1.Snapshot) error {
-	next := &state.State{Revision: s.Revision, Hash: s.Hash, Config: s.XrayConfig, Caddy: s.CaddyConfig, Nginx: s.NginxConfig}
+	next := &state.State{
+		Revision:  s.Revision,
+		Hash:      s.Hash,
+		Config:    s.XrayConfig,
+		Caddy:     s.CaddyConfig,
+		Nginx:     s.NginxConfig,
+		OpenPorts: append([]string(nil), s.OpenPorts...),
+	}
 	for _, g := range s.GeoAssets {
 		next.GeoAssets = append(next.GeoAssets, state.GeoAsset{Name: g.Name, SHA256: g.Sha256, Size: g.Size})
 	}
@@ -860,6 +867,12 @@ func (a *Agent) FirewallPorts() []firewall.Port {
 	}
 	if a.cur != nil {
 		ports = append(ports, firewall.XrayPorts(a.cur.Config)...)
+		for _, spec := range a.cur.OpenPorts {
+			if p, err := firewall.ParsePort(spec); err == nil {
+				p.Why = "port rule"
+				ports = append(ports, p)
+			}
+		}
 	}
 	ports = append(ports, firewall.CaddyPorts(a.caddyCfg)...)
 	return append(ports, firewall.NginxPorts(a.nginxCfg)...)

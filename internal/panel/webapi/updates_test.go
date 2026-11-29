@@ -293,6 +293,57 @@ func TestUpdateLogLocalNodeIDAndDismissReset(t *testing.T) {
 	if state, _, _, _ := fresh.state(rem.ID, nil, true, "v0.3.1", time.Now()); state != UpdSent {
 		t.Fatalf("expected hydrated state %q after dismiss+run, got %q", UpdSent, state)
 	}
+	// Without force=true, target=all skips nodes and panel already on latest (v0.3.1).
+	prevLog, prevRes := update.LogFile, update.ResultFile
+	tmpUpd := t.TempDir()
+	update.LogFile = filepath.Join(tmpUpd, "vynel-update.log")
+	update.ResultFile = filepath.Join(tmpUpd, "last.json")
+	t.Cleanup(func() { update.LogFile, update.ResultFile = prevLog, prevRes })
+
+	if err := store.SetNodeRuntime(ctx, st.DB, rem.ID, store.NodeRuntime{AgentVersion: "v0.3.1"}); err != nil {
+		t.Fatal(err)
+	}
+	if w := c.do("POST", "/api/updates/dismiss", `{"id":`+strconv.FormatInt(rem.ID, 10)+`}`, true); w.Code != http.StatusOK {
+		t.Fatalf("dismiss before force check: %d %s", w.Code, w.Body.String())
+	}
+	srv.upd.mu.Lock()
+	delete(srv.upd.jobs, rem.ID)
+	srv.upd.mu.Unlock()
+
+	w = c.do("POST", "/api/updates/run", `{"target":"all"}`, true)
+	if w.Code != http.StatusOK {
+		t.Fatalf("run all without force: %d %s", w.Code, w.Body.String())
+	}
+	var noForceResp struct {
+		StartedIDs []int64           `json:"startedIds"`
+		Failed     map[string]string `json:"failed"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &noForceResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(noForceResp.StartedIDs) != 0 || len(noForceResp.Failed) != 0 {
+		t.Fatalf("expected nothing started without force, got %+v", noForceResp)
+	}
+
+	// With force=true, target=all dispatches update to online remote node and panel even when versions match.
+	w = c.do("POST", "/api/updates/run", `{"target":"all","force":true}`, true)
+	if w.Code != http.StatusOK {
+		t.Fatalf("run all with force: %d %s", w.Code, w.Body.String())
+	}
+	var forceResp struct {
+		StartedIDs   []int64           `json:"startedIds"`
+		PanelStarted bool              `json:"panelStarted"`
+		Failed       map[string]string `json:"failed"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &forceResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(forceResp.StartedIDs) == 0 || forceResp.StartedIDs[0] != rem.ID {
+		t.Fatalf("expected remote node %d started with force=true, got %+v", rem.ID, forceResp)
+	}
+	if !forceResp.PanelStarted && forceResp.Failed["Панель"] == "" {
+		t.Fatalf("expected panel update to be triggered with force=true, got %+v", forceResp)
+	}
 }
 
 func TestSetUpdateChannelAndCommitInfo(t *testing.T) {
@@ -373,13 +424,29 @@ func TestSetUpdateChannelAndCommitInfo(t *testing.T) {
 		t.Fatalf("persisted source mismatch: %+v", got)
 	}
 
-	// Switch to custom branch and back to stable.
+	// Switch to custom branch (plain name, GitHub tree URL, and refs/heads/ prefix) and back to stable.
 	w = c.do("POST", "/api/updates/channel", `{"channel":"dev","ref":"feat/test"}`, true)
 	if w.Code != http.StatusOK {
 		t.Fatalf("set channel dev/feat/test: %d %s", w.Code, w.Body.String())
 	}
 	if got := update.LoadSource(); got.Release != "edge-feat-test" || got.Ref != "feat/test" {
 		t.Fatalf("persisted custom branch mismatch: %+v", got)
+	}
+
+	w = c.do("POST", "/api/updates/channel", `{"channel":"dev","ref":"https://github.com/vyto4ka/vynel/tree/feat/xray-templates-and-node-configs?tab=1#readme"}`, true)
+	if w.Code != http.StatusOK {
+		t.Fatalf("set channel dev from GitHub URL: %d %s", w.Code, w.Body.String())
+	}
+	if got := update.LoadSource(); got.Release != "edge-feat-xray-templates-and-node-configs" || got.Ref != "feat/xray-templates-and-node-configs" {
+		t.Fatalf("persisted GitHub URL branch mismatch: %+v", got)
+	}
+
+	w = c.do("POST", "/api/updates/channel", `{"channel":"dev","ref":"refs/heads/fix/branch-upd/"}`, true)
+	if w.Code != http.StatusOK {
+		t.Fatalf("set channel dev from refs/heads: %d %s", w.Code, w.Body.String())
+	}
+	if got := update.LoadSource(); got.Release != "edge-fix-branch-upd" || got.Ref != "fix/branch-upd" {
+		t.Fatalf("persisted refs/heads branch mismatch: %+v", got)
 	}
 
 	w = c.do("POST", "/api/updates/channel", `{"channel":"stable"}`, true)

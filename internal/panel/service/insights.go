@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/vyto4ka/vynel/internal/panel/store"
+	"github.com/vyto4ka/vynel/internal/xrayconf"
 )
 
 // The «Аналитика» page: each user's traffic by profile, every device, every address users came
@@ -129,13 +130,32 @@ func (s *Service) refLabels(ctx context.Context) (func(ref string) refLabel, err
 	for _, p := range profiles {
 		pname[p.ID] = p.Name
 	}
+	tname := map[string]string{}
+	for _, preset := range xrayconf.BuiltinPresets() {
+		tname[preset.ID] = preset.Title
+	}
+	xtpls, err := store.ListXrayTemplates(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	for _, xt := range xtpls {
+		tname[xt.ID] = xt.Title
+	}
+	nodes, err := store.ListNodes(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	nname := map[int64]string{}
+	for _, n := range nodes {
+		nname[n.ID] = n.Name
+	}
 	inbounds, err := store.ListNodeInbounds(ctx, q, 0, 0)
 	if err != nil {
 		return nil, err
 	}
-	profileOf := map[int64]int64{}
+	niByID := map[int64]*store.NodeInbound{}
 	for _, ni := range inbounds {
-		profileOf[ni.ID] = ni.ProfileID
+		niByID[ni.ID] = ni
 	}
 	cascades, err := store.ListCascades(ctx, q)
 	if err != nil {
@@ -156,10 +176,23 @@ func (s *Service) refLabels(ctx context.Context) (func(ref string) refLabel, err
 		}
 		switch ref[0] {
 		case 'i':
-			if pid, ok := profileOf[id]; ok {
-				if name, ok := pname[pid]; ok {
-					return refLabel{"p" + strconv.FormatInt(pid, 10), name, "profile"}
+			if ni, ok := niByID[id]; ok {
+				if ni.ProfileID > 0 {
+					if name, ok := pname[ni.ProfileID]; ok {
+						return refLabel{"p" + strconv.FormatInt(ni.ProfileID, 10), name, "profile"}
+					}
 				}
+				if ni.TemplateID != "" {
+					if title, ok := tname[ni.TemplateID]; ok {
+						return refLabel{"t:" + ni.TemplateID, title, "profile"}
+					}
+					return refLabel{"t:" + ni.TemplateID, ni.TemplateID, "profile"}
+				}
+				label := ni.Tag
+				if nn := nname[ni.NodeID]; nn != "" {
+					label = nn + " · " + ni.Tag
+				}
+				return refLabel{"i" + strconv.FormatInt(ni.ID, 10), label, "profile"}
 			}
 		case 'c':
 			if name, ok := cname[id]; ok {

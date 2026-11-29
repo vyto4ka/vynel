@@ -355,6 +355,9 @@ func (s *Service) retagNode(ctx context.Context, q store.DBTX, n *store.Node, ol
 		return err
 	}
 	for _, ni := range inbounds {
+		if ni.ProfileID == 0 {
+			continue
+		}
 		p, err := store.GetProfile(ctx, q, ni.ProfileID)
 		if err != nil {
 			return err

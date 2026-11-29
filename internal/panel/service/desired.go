@@ -38,6 +38,7 @@ type DesiredState struct {
 	Inbounds  []DesiredInbound
 	Users     map[string][]xrayconf.Client // by inbound tag, sorted by email
 	GeoAssets []DesiredGeoAsset            // panel-managed .dat files required by this node
+	OpenPorts []string                     // extra nftables ports from RuleOpenPort ("5000/udp")
 	Hash      string
 	Problems  []string // inbounds skipped because they failed to render
 }
@@ -83,6 +84,27 @@ func (s *Service) desiredStatesWithOverrides(ctx context.Context, baseJSON *stri
 	if err != nil {
 		return nil, err
 	}
+	nodeConfigs, err := store.ListNodeConfigs(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	cfgByNode := make(map[int64]*store.NodeXrayConfig, len(nodeConfigs))
+	for _, nc := range nodeConfigs {
+		cfgByNode[nc.NodeID] = nc
+	}
+	allAddrs, err := store.ListAddresses(ctx, q, 0)
+	if err != nil {
+		return nil, err
+	}
+	addrsByNode := make(map[int64][]*store.Address, len(nodes))
+	for _, a := range allAddrs {
+		addrsByNode[a.NodeID] = append(addrsByNode[a.NodeID], a)
+	}
+	nisByNode := make(map[int64][]*store.NodeInbound, len(nodes))
+	for _, ni := range inbounds {
+		nisByNode[ni.NodeID] = append(nisByNode[ni.NodeID], ni)
+	}
+
 	rules, err := store.ListAccessRules(ctx, q, 0)
 	if err != nil {
 		return nil, err
@@ -142,19 +164,162 @@ func (s *Service) desiredStatesWithOverrides(ctx context.Context, baseJSON *stri
 			return nil, err
 		}
 		apiAddr := "127.0.0.1:" + nodePort
-		var base *store.BaseConfig
-		if raw, ok := nodeOverrides[n.ID]; ok {
-			base = &store.BaseConfig{JSON: raw}
-		} else if baseJSON != nil {
-			base = &store.BaseConfig{JSON: *baseJSON}
-		} else if base, err = store.GetBaseConfig(ctx, q, n.BaseConfigID); errors.Is(err, store.ErrNotFound) {
-			base = &store.BaseConfig{JSON: xrayconf.DefaultBaseJSON}
-		} else if err != nil {
-			return nil, err
+
+		var baseMap map[string]any
+		var rendered []*xrayconf.RenderedInbound
+		var activeRules []xrayconf.PortRule
+		hasNodeConfig := cfgByNode[n.ID] != nil
+
+		if hasNodeConfig {
+			nc := cfgByNode[n.ID]
+			var fallbackMap map[string]any
+			if raw, ok := nodeOverrides[n.ID]; ok {
+				if fallbackMap, err = xrayconf.ParseBase(raw); err != nil {
+					return nil, fmt.Errorf("node %s: %w", n.Code, err)
+				}
+			} else if baseJSON != nil {
+				if fallbackMap, err = xrayconf.ParseBase(*baseJSON); err != nil {
+					return nil, fmt.Errorf("node %s: %w", n.Code, err)
+				}
+			} else {
+				if fallbackMap, err = s.defaultBaseMap(ctx, q); err != nil {
+					return nil, fmt.Errorf("node %s: %w", n.Code, err)
+				}
+			}
+
+			addrs := addrsByNode[n.ID]
+			addrByID := map[int64]string{}
+			var primaryIP string
+			for _, a := range addrs {
+				addrByID[a.ID] = a.IP
+				if primaryIP == "" && a.IsPrimary && a.OnInterface {
+					primaryIP = a.IP
+				}
+			}
+			if primaryIP == "" && len(addrs) > 0 {
+				primaryIP = addrs[0].IP
+			}
+			niByTag := map[string]*store.NodeInbound{}
+			bindings := map[string]xrayconf.InboundNodeBinding{}
+			for _, ni := range nisByNode[n.ID] {
+				niByTag[ni.Tag] = ni
+				b := xrayconf.InboundNodeBinding{
+					Enabled:      ni.Enabled,
+					PortOverride: ni.PortOverride,
+					Values:       ni.Values,
+				}
+				if ni.ListenAddressID != nil {
+					b.ListenIP = addrByID[*ni.ListenAddressID]
+				}
+				if ni.EgressAddressID != nil {
+					b.EgressIP = addrByID[*ni.EgressAddressID]
+				}
+				if ni.Host != nil {
+					if f, ok := ni.Host["flow"]; ok && f != nil {
+						fs := str(f)
+						b.FlowOverride = &fs
+					}
+				}
+				bindings[ni.Tag] = b
+			}
+			nctx := xrayconf.NodeContext{
+				Code:     n.Code,
+				Name:     n.Name,
+				Country:  n.Country,
+				Domain:   n.Domain,
+				ListenIP: primaryIP,
+			}
+			compiled, cErr := xrayconf.RenderNodeDocument(nc.ConfigJSON, nc.Ports, fallbackMap, nctx, bindings)
+			if cErr != nil {
+				ds.Problems = append(ds.Problems, cErr.Error())
+				baseMap = fallbackMap
+			} else {
+				baseMap = compiled.Base
+				if raw, ok := nodeOverrides[n.ID]; ok {
+					if ov, pErr := xrayconf.ParseBase(raw); pErr == nil {
+						for k, v := range ov {
+							baseMap[k] = v
+						}
+					}
+				} else if baseJSON != nil {
+					if ov, pErr := xrayconf.ParseBase(*baseJSON); pErr == nil {
+						for k, v := range ov {
+							baseMap[k] = v
+						}
+					}
+				}
+				if n.Enabled {
+					rendered = compiled.Inbounds
+					activeRules = compiled.Ports
+					for _, pr := range activeRules {
+						if pr.Kind == xrayconf.RuleOpenPort && pr.Port > 0 {
+							proto := strings.ToLower(strings.TrimSpace(pr.Proto))
+							if proto == "" {
+								proto = "tcp"
+							}
+							ds.OpenPorts = append(ds.OpenPorts, strconv.Itoa(pr.Port)+"/"+proto)
+						}
+					}
+					sort.Strings(ds.OpenPorts)
+					for _, r := range rendered {
+						if !xrayconf.AcceptsClients(r.Protocol) {
+							continue
+						}
+						ds.Inbounds = append(ds.Inbounds, DesiredInbound{Tag: r.Tag, Protocol: r.Protocol, Flow: r.Flow})
+						ni := niByTag[r.Tag]
+						if ni == nil {
+							continue
+						}
+						clients := make([]xrayconf.Client, 0, len(usersByInbound[ni.ID])+len(casc.clients[ni.ID]))
+						for uid, uuid := range usersByInbound[ni.ID] {
+							clients = append(clients, xrayconf.Client{Email: InboundEmail(uid, ni.ID), ID: uuid})
+						}
+						clients = append(clients, casc.clients[ni.ID]...)
+						sort.Slice(clients, func(i, j int) bool { return clients[i].Email < clients[j].Email })
+						ds.Users[r.Tag] = clients
+					}
+				}
+			}
+		} else {
+			var base *store.BaseConfig
+			if raw, ok := nodeOverrides[n.ID]; ok {
+				base = &store.BaseConfig{JSON: raw}
+			} else if baseJSON != nil {
+				base = &store.BaseConfig{JSON: *baseJSON}
+			} else if base, err = store.GetBaseConfig(ctx, q, n.BaseConfigID); errors.Is(err, store.ErrNotFound) {
+				base = &store.BaseConfig{JSON: xrayconf.DefaultBaseJSON}
+			} else if err != nil {
+				return nil, err
+			}
+			baseMap, err = xrayconf.ParseBase(base.JSON)
+			if err != nil {
+				return nil, fmt.Errorf("node %s: %w", n.Code, err)
+			}
+			if n.Enabled {
+				for _, ni := range nisByNode[n.ID] {
+					if !ni.Enabled {
+						continue
+					}
+					r, err := s.renderNodeInbound(ctx, q, ni)
+					if err != nil {
+						ds.Problems = append(ds.Problems, fmt.Sprintf("%s: %v", ni.Tag, err))
+						continue
+					}
+					rendered = append(rendered, r)
+					ds.Inbounds = append(ds.Inbounds, DesiredInbound{Tag: r.Tag, Protocol: r.Protocol, Flow: r.Flow})
+					clients := make([]xrayconf.Client, 0, len(usersByInbound[ni.ID])+len(casc.clients[ni.ID]))
+					for uid, uuid := range usersByInbound[ni.ID] {
+						clients = append(clients, xrayconf.Client{Email: InboundEmail(uid, ni.ID), ID: uuid})
+					}
+					clients = append(clients, casc.clients[ni.ID]...)
+					sort.Slice(clients, func(i, j int) bool { return clients[i].Email < clients[j].Email })
+					ds.Users[r.Tag] = clients
+				}
+			}
 		}
-		baseMap, err := xrayconf.ParseBase(base.JSON)
-		if err != nil {
-			return nil, fmt.Errorf("node %s: %w", n.Code, err)
+
+		if baseMap == nil {
+			baseMap = map[string]any{}
 		}
 		if !hasNonEmptyLog(baseMap) {
 			logLevel, err := s.nodeSetting(ctx, SettingXrayLog, n.Code, DefaultXrayLog)
@@ -163,28 +328,7 @@ func (s *Service) desiredStatesWithOverrides(ctx context.Context, baseJSON *stri
 			}
 			baseMap["log"] = XrayLog(logLevel)
 		}
-		var rendered []*xrayconf.RenderedInbound
-		if n.Enabled {
-			for _, ni := range inbounds {
-				if ni.NodeID != n.ID || !ni.Enabled {
-					continue
-				}
-				r, err := s.renderNodeInbound(ctx, q, ni)
-				if err != nil {
-					ds.Problems = append(ds.Problems, fmt.Sprintf("%s: %v", ni.Tag, err))
-					continue
-				}
-				rendered = append(rendered, r)
-				ds.Inbounds = append(ds.Inbounds, DesiredInbound{Tag: r.Tag, Protocol: r.Protocol, Flow: r.Flow})
-				clients := make([]xrayconf.Client, 0, len(usersByInbound[ni.ID])+len(casc.clients[ni.ID]))
-				for uid, uuid := range usersByInbound[ni.ID] {
-					clients = append(clients, xrayconf.Client{Email: InboundEmail(uid, ni.ID), ID: uuid})
-				}
-				clients = append(clients, casc.clients[ni.ID]...)
-				sort.Slice(clients, func(i, j int) bool { return clients[i].Email < clients[j].Email })
-				ds.Users[r.Tag] = clients
-			}
-		}
+
 		// The web server first: it changes Reality inbounds that front it or sit behind its SNI
 		// router. Agents that can run nginx get nginx; older ones keep getting Caddy. A manual
 		// node gets neither: its nginx and certificates are the admin's.
@@ -194,9 +338,17 @@ func (s *Service) desiredStatesWithOverrides(ctx context.Context, baseJSON *stri
 		useNginx := !n.Manual && n.Can(CapNginx)
 		useCaddy := !n.Manual && !useNginx
 		if useNginx {
-			nginxSpec, problems, err = s.nginxSpec(ctx, n, rendered)
+			if hasNodeConfig {
+				nginxSpec, problems, err = s.nginxSpecWithRules(ctx, n, rendered, activeRules)
+			} else {
+				nginxSpec, problems, err = s.nginxSpec(ctx, n, rendered)
+			}
 		} else if useCaddy {
-			caddySpec, problems, err = s.caddySpec(ctx, n, rendered)
+			if hasNodeConfig {
+				caddySpec, problems, err = s.caddySpecWithRules(ctx, n, rendered, activeRules)
+			} else {
+				caddySpec, problems, err = s.caddySpec(ctx, n, rendered)
+			}
 		}
 		if err != nil {
 			return nil, err
@@ -296,6 +448,12 @@ func hashState(ds *DesiredState) string {
 			h.Write([]byte("\x01" + a.Name + "\x02" + a.SHA256))
 		}
 	}
+	if len(ds.OpenPorts) > 0 {
+		h.Write([]byte("\x00ports"))
+		for _, p := range ds.OpenPorts {
+			h.Write([]byte("\x01" + p))
+		}
+	}
 	tags := make([]string, 0, len(ds.Users))
 	for t := range ds.Users {
 		tags = append(tags, t)
@@ -310,10 +468,11 @@ func hashState(ds *DesiredState) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// EnsureDefaults creates the default base config, group and user template on a fresh database.
+// EnsureDefaults creates the default base config, group and user template on a fresh database,
+// and performs the one-time lossless migration of legacy YAML profile inbounds to node_configs.
 func (s *Service) EnsureDefaults(ctx context.Context) error {
 	defer s.Invalidate()
-	return s.st.Tx(ctx, func(q store.DBTX) error {
+	err := s.st.Tx(ctx, func(q store.DBTX) error {
 		if _, err := store.GetBaseConfig(ctx, q, nil); errors.Is(err, store.ErrNotFound) {
 			if err := store.UpsertBaseConfig(ctx, q, &store.BaseConfig{Name: "default", JSON: xrayconf.DefaultBaseJSON, IsDefault: true}); err != nil {
 				return err
@@ -347,12 +506,18 @@ func (s *Service) EnsureDefaults(ctx context.Context) error {
 			return err
 		}
 		if len(tpls) == 0 {
-			return store.CreateUserTemplate(ctx, q, &store.UserTemplate{
+			if err := store.CreateUserTemplate(ctx, q, &store.UserTemplate{
 				Name: "Стандарт", IsDefault: true, ExpireMonths: 3, ResetStrategy: "month", ClientType: "auto", GroupIDs: groupIDs,
-			})
+			}); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	return s.MigrateLegacyToNodeConfigs(ctx)
 }
 
 // adoptRetiredTemplates stores a template that is no longer built in as a custom one when

@@ -271,6 +271,12 @@ func (a *Agent) servedPortsLocked() []firewall.Port {
 	var ports []firewall.Port
 	if a.cur != nil {
 		ports = append(ports, firewall.XrayPorts(a.cur.Config)...)
+		for _, spec := range a.cur.OpenPorts {
+			if p, err := firewall.ParsePort(spec); err == nil {
+				p.Why = "port rule"
+				ports = append(ports, p)
+			}
+		}
 	}
 	ports = append(ports, firewall.CaddyPorts(a.caddyCfg)...)
 	return append(ports, firewall.NginxPorts(a.nginxCfg)...)

@@ -50,13 +50,13 @@
 | У нас | В Remnawave | Что это |
 |-------|-------------|---------|
 | **Нода** | Node | Сервер с агентом и Xray |
-| **Базовый конфиг** | часть Config Profile | log, dns, outbounds, routing — общие для нод |
-| **Профиль** | — (нет общего уровня) | Общие настройки входа (порт, sockopt, sniffing, fingerprint, `extra`, шаблон тега) для многих нод. Создаётся из шаблона (PROFILES.md) |
-| **Инбаунд ноды** | Config Profile ноды с её инбаундом (`NL` / `VLESS_NL`) | «Свой VLESS-профиль» ноды: тег, ключи, домен, IP. Создаётся сам из профиля, хранит только отличия |
-| **Адрес ноды** | — (нет) | IP сервера. На одном сервере их может быть несколько: панель, подписки, VLESS (INBOUNDS.md §2) |
-| **Группа** | Internal Squad | Правила доступа: конкретный инбаунд ноды, профиль целиком (включая будущие ноды) или нода целиком |
-| **Точка подключения** | Host | Строка в подписке: как клиент видит сервер (название, адрес, порт, SNI, fingerprint). Создаётся автоматически, руками только правится |
-| **Шаблон пользователя** | — (нет) | Пресет: срок, группы, лимит трафика, лимит HWID, стратегия сброса |
+| **Шаблон Xray** | Config Profile (общий) | Обычный `config.json` Xray + правила портов рядом (`PortRule`). Встроены готовые пресеты, можно добавлять свои (PROFILES.md) |
+| **Конфиг ноды** | Config Profile ноды | Собственная копия `config.json` + правил портов на конкретной ноде (`node_configs`) с отслеживанием версии шаблона |
+| **Вход ноды** | Inbound в Config Profile | Уникальные ключи Reality и `shortId` ноды, привязка к IP, переопределения подписки и учёт трафика (`node_inbounds`) |
+| **Адрес ноды** | нет аналога | IP сервера. На одном сервере их может быть несколько: панель, подписки, VLESS (INBOUNDS.md §2) |
+| **Группа** | Internal Squad | Правила доступа: всё сразу, шаблон Xray целиком (включая будущие ноды), вход шаблона, нода целиком или один вход ноды |
+| **Точка подключения** | Host | Строка в подписке: как клиент видит сервер (название, адрес, порт, SNI, fingerprint). Вычисляется из конфига автоматически, вручную только переопределяется |
+| **Шаблон пользователя** | нет аналога | Пресет тарифа: срок, группы, лимит трафика, лимит HWID, стратегия сброса |
 | **Правило ответа** | Response Rules | Какой формат отдать клиенту по User-Agent и заголовкам |
 | **Шаблон подписки** | Subscription Template | Тело ответа для формата (Mihomo YAML, sing-box JSON, Xray JSON и т.д.) |
 
@@ -97,22 +97,22 @@ flowchart LR
 
 ```
 internal/panel/
-  service/        ← ВСЯ бизнес-логика (users, groups, nodes, profiles, hosts, devices, backup)
+  service/        ← ВСЯ бизнес-логика (users, groups, nodes, xray_templates, node_configs, backup)
   events/         ← доменные события + outbox (user.created, node.offline, ...)
   transport/
     webapi/       ← REST для веб-интерфейса (сессия + CSRF)
     bot/          ← Telegram-бот (тот же service)
-    publicapi/    ← (позже) внешний API для биллинга, токены со скоупами
+    publicapi/    ← внешний API для биллинга, токены со скоупами
   subscription/   ← правила ответа, рендер форматов, HWID-проверка
   gateway/        ← gRPC для нод
   reconciler/     ← desired state → дельты для нод
   scheduler/      ← истечения, сбросы, свёртка статистики, ночной бэкап
-  xrayconf/       ← рендер и валидация конфигов Xray (общий код с нодой)
+  xrayconf/       ← рендер и валидация конфигов Xray, токенов и правил портов
   ca/             ← внутренний CA
   store/          ← SQLite, миграции
 ```
 
-Главное правило: **транспорты не содержат логики.** Веб, бот и будущий API вызывают одни и те же методы `service.*`. Поэтому API для биллинга добавляется как ещё один тонкий транспорт (§12).
+Главное правило: **транспорты не содержат логики.** Веб, бот и внешний API вызывают одни и те же методы `service.*` (§12).
 
 ### 4.2 Нода (`vynel node`)
 
@@ -120,26 +120,26 @@ internal/panel/
 
 - держит стрим с панелью;
 - применяет снапшоты и дельты к Xray;
-- пишет `config.json` Xray и `nginx.conf`, которые прислала панель (рендерит панель; нода подставляет только свои пути), и получает сертификаты для доменов из `nginx.conf`;
+- пишет `config.json` Xray и `nginx.conf`, которые прислала панель (рендерит панель, нода подставляет только свои пути), открывает порты из снапшота в `nftables` и получает сертификаты для доменов;
 - снимает статистику и метрики;
 - хранит в `/var/lib/vynel-node/state.db` (bbolt) последний снапшот и неотправленную статистику.
 
 ### 4.3 Xray
 
-- Это дочерний процесс агента. Gracefull-рестарт нужен только при смене профиля или инбаундов.
+- Это дочерний процесс агента. Graceful-рестарт нужен только при смене конфига ноды или входов.
 - Пользователи меняются через `HandlerService.AlterInbound` без рестарта.
 - API Xray слушает только `127.0.0.1`.
 
 ### 4.4 nginx
 
-Пакет дистрибутива (`nginx` + `libnginx-mod-stream`), но свой экземпляр: агент (на панели без ноды — сама панель) запускает его дочерним процессом со своим конфигом; системный `nginx.service` выключен. До этой версии здесь был Caddy — переход описан в [MIGRATION_NGINX.md](MIGRATION_NGINX.md).
+Пакет дистрибутива (`nginx` + `libnginx-mod-stream`), но свой экземпляр: агент (на панели без ноды — сама панель) запускает его дочерним процессом со своим конфигом, системный `nginx.service` выключен. До этой версии здесь был Caddy (переход описан в [MIGRATION_NGINX.md](MIGRATION_NGINX.md)).
 
-- **Конфиг собирает панель** (`internal/nginxconf`), нода подставляет только свои пути (`@@CERTS@@`, `@@DECOY@@`, модуль stream, IPv6). Перед каждым применением `nginx -t`; отвергнутый конфиг не применяется, ошибка видна в панели; перезагрузка — SIGHUP, без обрыва соединений.
-- **Сертификаты получает vynel** (`internal/certs`): сначала временный самоподписанный, затем Let's Encrypt по HTTP-01 (webroot на `:80`), продление за 30 дней. Hysteria2 берёт те же файлы.
-- **Порт 443** (INBOUNDS.md §2.3): один Reality — он на 443, nginx за ним на `127.0.0.1:8443`. Reality и HTTPS-сайты на одном IP:443 — 443 занимает `stream {}` nginx и разводит по SNI: имена Reality → Xray на `127.0.0.1:10443` (PROXY), остальное и соединения без SNI → сайты.
-- **Строгий SNI.** Соединение с чужим именем или без SNI обрывается на рукопожатии (`ssl_reject_handshake`; на nginx 1.18 — пустой самоподписанный сертификат и закрытие), запрос с чужим Host остаётся без ответа: сканер по IP не узнаёт домен. Исключение — CDN-источник (роль `reverse_proxy_xhttp`): он сервер по умолчанию своего листенера и отвечает на любое имя и без SNI, как nginx из гайда VK. TLS 1.2/1.3, HSTS, `:80` — ACME и 301 на https.
+- **Конфиг собирает панель** (`internal/nginxconf`), нода подставляет только свои пути (`@@CERTS@@`, `@@DECOY@@`, модуль stream, IPv6). Перед каждым применением запускается `nginx -t`, перезагрузка идёт по SIGHUP без обрыва соединений.
+- **Сертификаты получает vynel** (`internal/certs`): сначала временный самоподписанный, затем Let's Encrypt по HTTP-01 (webroot на `:80`), продление за 30 дней. Hysteria2 и Xray TLS берут те же файлы через метки `vynel:cert:<домен>`.
+- **Порт 443** (INBOUNDS.md §2.3): один Reality слушает 443 напрямую, nginx стоит за ним на `127.0.0.1:8443`. Если Reality и HTTPS-сайты делят один IP:443, порт 443 занимает `stream {}` nginx и разводит соединения по SNI.
+- **Строгий SNI.** Соединение с чужим именем или без SNI обрывается на рукопожатии (`ssl_reject_handshake`), запрос с чужим Host остаётся без ответа. Исключение составляет CDN-источник (`nginx_tls` с `serverNames`).
 - **На сервере панели:** сертификаты для `panel.*` и `sub.*`, reverse proxy в листенеры панели.
-- **На ноде:** сайты-заглушки (пять многостраничных, случайный на ноду), self-steal-цель для Reality, TLS-терминация WS/gRPC/XHTTP, CDN-источники.
+- **На ноде:** сайты-заглушки, self-steal-цель для Reality (`reality_fallback`), TLS-терминация XHTTP/WS/gRPC (`nginx_tls`).
 
 ---
 
@@ -147,34 +147,29 @@ internal/panel/
 
 ```
 ── администрирование ───────────────────────────────────────────────
-admins              id, display_name, telegram_id, password_hash(null = вход паролем выкл), created_at   -- ролей нет
+admins              id, display_name, telegram_id, password_hash(null = вход паролем выкл), created_at
 sessions, login_tokens, admin_bind_codes, pending_confirms   -- вход через Telegram, см. STEALTH.md §4
 install_jobs, node_ssh                                        -- установка нод, см. INSTALL.md §4.3
 audit_log           id, actor(admin|bot|system|api), actor_id, action, entity, entity_id, diff_json, ts
 settings            key, value_json          -- домены, HWID-политика, бот, бэкап и т.д.
 
 ── xray / ноды ──────────────────────────────────────────────────────
--- профили, инбаунды нод, адреса и домены: подробно в INBOUNDS.md §3
-base_configs        id, name, json, is_default
-profiles            id, name, template_id, template_version, defaults_json, override_json,
-                    tag_pattern, host_remark_pattern
+-- шаблоны Xray, конфиги нод, входы и адреса: подробно в PROFILES.md и INBOUNDS.md
+base_configs        id, name, json, is_default               -- маршрутизация и выходы по умолчанию
+xray_templates      id, title, summary, config_json, ports_json, client_json, version
+node_configs        node_id, config_json, ports_json, client_json, template_id, template_version, applied_hash
 node_addresses      id, node_id, ip, family, interface, on_interface, is_primary, label
 domains             id, name, address_id, purpose(panel|sub|inbound|cdn_origin), dns_ok
-node_inbounds       id, node_id, profile_id, tag, listen_address_id, egress_address_id,
-                    port_override, variables_json, override_json, enabled, sort
+node_inbounds       id, node_id, profile_id(nullable), template_id, template_tag, tag,
+                    listen_address_id, egress_address_id, port_override, values_json, host_json, enabled, sort
 
 nodes               id, name, code('NL'), country_code, base_config_id, tags[],
-                    sysctl_state_json,        -- BBR/fq/TFO/время: что агент нашёл на ноде (PROFILES.md §6)
+                    sysctl_state_json,
                     status(pending|installing|online|offline|error|disabled),
                     cert_serial, agent_version, xray_version, last_seen_at,
                     traffic_limit_bytes, traffic_used_bytes, traffic_reset_day,
                     desired_revision, applied_revision, sort, created_at
 node_install_tokens id, node_id, token_hash, expires_at, used_at
-
-hosts               id, node_inbound_id,      -- по умолчанию одна точка на инбаунд ноды
-                    remark, address, port, sni, host, path, alpn, fingerprint,
-                    override_json,            -- любые поля поверх автоматически вычисленных
-                    hidden, sort, enabled
 
 ── пользователи ─────────────────────────────────────────────────────
 groups              id, name, description, sort

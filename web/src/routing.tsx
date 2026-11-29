@@ -1,4 +1,4 @@
-import { ClientRouting, get, Profile } from './api'
+import { ClientRouting, get, XrayTemplateInfo } from './api'
 import { Field, Icon, Info, Switch, useLoad } from './ui'
 import { t, Trans } from './i18n'
 
@@ -99,8 +99,8 @@ export function RoutingForm({ r, set }: { r: ClientRouting; set: (r: ClientRouti
 // RoutingChain — постоянная схема «кто кого перекрывает» над формой маршрутов:
 // базовые маршруты подписки → профили со своими маршрутами → ограничения приложений.
 export function RoutingChain({ r, onTest }: { r: ClientRouting; onTest?: () => void }) {
-  const profiles = useLoad(() => get<Profile[]>('profiles'), [], 0, { cacheKey: 'profiles', staleTimeMs: 30000 })
-  const custom = (profiles.data || []).filter((p) => p.clientCustom)
+  const templates = useLoad(() => get<XrayTemplateInfo[]>('xray/templates'), [], 0, { cacheKey: 'xray/templates', staleTimeMs: 30000 })
+  const custom = (templates.data || []).filter((p) => p.client?.custom)
   return (
     <div className="card card-pad">
       <div className="row between" style={{ marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
@@ -121,7 +121,7 @@ export function RoutingChain({ r, onTest }: { r: ClientRouting; onTest?: () => v
             {custom.length === 0 ? t('routing.chain_profiles_none') : (
               <>
                 {t('routing.chain_profiles_override')}{' '}
-                {custom.map((p) => <a key={p.id} className="chip" href="#/profiles">{p.name}</a>)}
+                {custom.map((p) => <a key={p.id} className="chip" href="#/protocols">{p.title}</a>)}
               </>
             )}
           </div>

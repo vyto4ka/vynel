@@ -1,28 +1,15 @@
-import { FormEvent, useEffect, useState } from 'react'
-import { CertInfo, get, Inbound, Node, NodeInventoryView, NodeNetInterface, patch, post, Provider, put } from '../api'
+import { FormEvent, useEffect, useMemo, useState } from 'react'
+import { AnalyzedConfig, CertInfo, get, Inbound, Node, NodeInventoryView, NodeNetInterface, NodeXrayConfigDetail, patch, PortRule, post, Provider } from '../api'
 import { CodeEditor, parseObject, pretty } from '../code'
+import { InboundPickerModal, mergeInboundIntoConfig, NodeConfigApplyModal } from '../components/NodeConfigApplyModal'
 import { NodeWarpPanel } from '../components/NodeWarpModal'
+import { extractInboundTagsFromJson, NodeNeedsSummary, PortRulesEditor, TokenBar } from '../components/PortRulesEditor'
 import { ago, bps, bytes, date, dateTime, fmtVersion, nodeStateInfo, uptime } from '../format'
 import { t, Trans } from '../i18n'
-import { useAdvanced } from '../mode'
 import { ProviderIcon } from './Billing'
-import { Badge, Bar, copyText, Empty, Field, Icon, Loading, Menu, MenuItem, Switch, Tabs, useAction, useConfirm, useEscape, useLoad, useToast } from '../ui'
+import { Badge, Bar, CopyField, copyText, Field, Icon, Loading, Menu, MenuItem, Switch, Tabs, useAction, useConfirm, useEscape, useLoad, useToast } from '../ui'
 
-export type NodeDetailTab = 'system' | 'interfaces' | 'warp' | 'settings' | 'certs' | 'inbounds' | 'base' | 'compiled'
-
-type NodeXrayBaseResp = {
-  mode: 'inherit' | 'custom'
-  nodeJson?: string
-  globalJson: string
-}
-
-type NodeCompiledResp = {
-  xrayConfig: string
-  nginxConfig: string
-  revision?: string
-  appliedRevision?: string
-  lastError?: string
-}
+export type NodeDetailTab = 'system' | 'interfaces' | 'warp' | 'settings' | 'certs' | 'xray' | 'inbounds' | 'base' | 'compiled'
 
 export function certRoleLabel(role: string): string {
   if (role === 'panel') return t('nodes.cert_role_panel')
@@ -125,28 +112,25 @@ export function NodeInspector({
   initialTab = 'system',
   actionsMenu,
   onBack,
-  onAttach,
   onEditHost,
-  onEditConfig,
   onReload,
 }: {
   node: Node
   initialTab?: NodeDetailTab
   actionsMenu?: MenuItem[]
   onBack: () => void
-  onAttach: () => void
+  onAttach?: () => void
   onEditHost: (inb: Inbound) => void
-  onEditConfig: (inb: Inbound) => void
+  onEditConfig?: (inb: Inbound) => void
   onReload: () => void
 }) {
-  const engineer = useAdvanced()
   const act = useAction()
   const confirm = useConfirm()
   const toast = useToast()
 
   const normalizeTab = (want: NodeDetailTab): NodeDetailTab => {
     if (want === 'certs' && node.manual) return 'settings'
-    if ((want === 'inbounds' || want === 'base' || want === 'compiled') && !engineer) return 'system'
+    if (want === 'inbounds' || want === 'base' || want === 'compiled') return 'xray'
     return want
   }
 
@@ -155,12 +139,6 @@ export function NodeInspector({
     setTab(normalizeTab(initialTab))
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialTab, node.id])
-
-  useEffect(() => {
-    if (!engineer && (tab === 'inbounds' || tab === 'base' || tab === 'compiled')) {
-      setTab('system')
-    }
-  }, [engineer, tab])
 
   useEscape(true, onBack)
 
@@ -249,60 +227,6 @@ export function NodeInspector({
     }
   }
 
-  // Engineer tabs: per-node Xray base & compiled Xray + Nginx
-  const [compiledView, setCompiledView] = useState<'xray' | 'nginx'>('xray')
-  const [showSecrets, setShowSecrets] = useState(false)
-  const base = useLoad<NodeXrayBaseResp>(async () => {
-    try {
-      return await get<NodeXrayBaseResp>(`nodes/${node.id}/xray-base`)
-    } catch {
-      const g = await get<{ json: string }>('xray/base')
-      return { mode: 'inherit', globalJson: g.json || '{}' }
-    }
-  }, [node.id, tab === 'base'], 0, { enabled: tab === 'base' })
-
-  const [baseMode, setBaseMode] = useState<'inherit' | 'custom'>('inherit')
-  const [baseText, setBaseText] = useState('')
-  const [baseDirty, setBaseDirty] = useState(false)
-
-  useEffect(() => {
-    if (!base.data) return
-    setBaseMode(base.data.mode)
-    setBaseText(base.data.mode === 'custom' && base.data.nodeJson ? base.data.nodeJson : base.data.globalJson)
-    setBaseDirty(false)
-  }, [base.data])
-
-  const compiled = useLoad<NodeCompiledResp>(async () => {
-    try {
-      return await get<NodeCompiledResp>(`nodes/${node.id}/compiled?secrets=${showSecrets ? 1 : 0}`)
-    } catch {
-      const eff = await get<{ json: string }>(`xray/effective?nodeId=${node.id}`)
-      return {
-        xrayConfig: eff.json || '{}',
-        nginxConfig: '# nginx.conf preview requires updated panel backend (GET /api/nodes/:id/compiled)',
-      }
-    }
-  }, [node.id, showSecrets, tab === 'compiled'], 0, { enabled: tab === 'compiled' })
-
-  const saveBase = async () => {
-    if (baseMode === 'custom') {
-      const parsed = parseObject(baseText)
-      if ('error' in parsed) {
-        await act(() => Promise.reject(new Error(parsed.error)))
-        return
-      }
-    }
-    const r = await act(
-      () => put(`nodes/${node.id}/xray-base`, { mode: baseMode, json: baseMode === 'custom' ? baseText : '' }),
-      t('common.saved'),
-    )
-    if (r !== undefined) {
-      setBaseDirty(false)
-      base.reload()
-      onReload()
-    }
-  }
-
   const memTotal = hw?.memTotal || m?.memTotal || 0
   const memUsed = m?.memUsed ?? hw?.memUsed ?? 0
   const uptimeSec = m?.uptime ?? os?.uptime ?? 0
@@ -322,6 +246,9 @@ export function NodeInspector({
               {!node.enabled && <Badge color="amber">{t('nodes.node_turned_off')}</Badge>}
               {node.local && <Badge>{t('nodes.on_the_panel_server')}</Badge>}
               {node.manual && <Badge>{t('nodes.manual_node')}</Badge>}
+              {node.templateTitle && <Badge>{node.templateTitle}</Badge>}
+              {node.templateOutdated && <Badge color="amber">{t('nodes.template_outdated_badge')}</Badge>}
+              {node.configModified && <Badge>{t('nodes.config_modified_badge')}</Badge>}
               {node.warp?.enabled && (
                 <Badge color="green" dot>
                   {node.warp.ruleMode === 'all' ? t('warp.badge_all') : t('warp.badge_rules', { count: node.warp.rulesCount })}
@@ -359,16 +286,12 @@ export function NodeInspector({
         value={tab}
         onChange={(v) => setTab(v as NodeDetailTab)}
         items={[
+          { id: 'xray', label: t('nodes.tab_xray_config'), count: node.inbounds.length || undefined },
           { id: 'system', label: t('nodes.tab_system') },
           { id: 'interfaces', label: t('nodes.tab_interfaces'), count: ifaceCount },
           { id: 'warp', label: t('nodes.tab_warp') },
           { id: 'settings', label: t('nodes.tab_settings') },
           ...(!node.manual ? [{ id: 'certs', label: t('nodes.certs_title'), count: certs.length }] : []),
-          ...(engineer ? [
-            { id: 'inbounds', label: t('nodes.tab_inbounds'), count: node.inbounds.length },
-            { id: 'base', label: t('nodes.tab_xray_base') },
-            { id: 'compiled', label: t('nodes.tab_compiled') },
-          ] : []),
         ]}
       />
 
@@ -844,127 +767,417 @@ export function NodeInspector({
         </div>
       )}
 
-      {tab === 'inbounds' && (
+      {tab === 'xray' && (
+        <NodeXrayConfigTab node={node} onEditHost={onEditHost} onReload={onReload} />
+      )}
+    </div>
+  )
+}
+
+function NodeXrayConfigTab({
+  node,
+  onEditHost,
+  onReload,
+}: {
+  node: Node
+  onEditHost: (inb: Inbound) => void
+  onReload: () => void
+}) {
+  const [showSecrets, setShowSecrets] = useState(false)
+  const detail = useLoad<NodeXrayConfigDetail>(
+    () => get<NodeXrayConfigDetail>(`nodes/${node.id}/xray-config?secrets=${showSecrets ? 1 : 0}`),
+    [node.id, showSecrets],
+    0,
+  )
+  const [view, setView] = useState<'edit' | 'compiled' | 'nginx'>('edit')
+  const [configText, setConfigText] = useState('')
+  const [ports, setPorts] = useState<PortRule[]>([])
+  const [dirty, setDirty] = useState(false)
+  const [syntaxErr, setSyntaxErr] = useState<string | null>(null)
+  const [saving, setSaving] = useState(false)
+  const [detecting, setDetecting] = useState(false)
+  const [applyModal, setApplyModal] = useState<'template' | 'paste' | null>(null)
+  const [pickerOpen, setPickerOpen] = useState(false)
+  const act = useAction()
+  const confirm = useConfirm()
+
+  useEffect(() => {
+    if (!detail.data || dirty) return
+    setConfigText(detail.data.configJson || '{\n  "inbounds": []\n}')
+    setPorts(detail.data.ports || [])
+  }, [detail.data, dirty])
+
+  const inboundTags = useMemo(() => extractInboundTagsFromJson(configText), [configText])
+
+  const saveConfig = async () => {
+    if (syntaxErr || saving) return
+    setSaving(true)
+    const res = await act(
+      () => post(`nodes/${node.id}/xray-config/apply`, { configJson: configText, ports, grantDefaultGroup: true }),
+      t('nodes.config_applied_ok'),
+    )
+    setSaving(false)
+    if (res !== undefined) {
+      setDirty(false)
+      detail.reload()
+      onReload()
+    }
+  }
+
+  useEffect(() => {
+    const h = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault()
+        if (dirty && !syntaxErr && !saving) void saveConfig()
+      }
+    }
+    window.addEventListener('keydown', h)
+    return () => window.removeEventListener('keydown', h)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dirty, syntaxErr, saving, configText, ports])
+
+  const detectRules = async () => {
+    setDetecting(true)
+    const res = await act(() => post<AnalyzedConfig>('xray/analyze', { raw: configText, forTemplate: false }))
+    setDetecting(false)
+    if (res) {
+      setPorts(res.ports || [])
+      setDirty(true)
+    }
+  }
+
+  const formatJson = () => {
+    const p = parseObject(configText)
+    if (!('error' in p) && p.value) {
+      setConfigText(pretty(p.value))
+      setDirty(true)
+    }
+  }
+
+  if (!detail.data) return <div className="card card-pad"><Loading error={detail.error} /></div>
+  const d = detail.data
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      {/* Action toolbar */}
+      <div className="card card-pad" style={{ padding: '12px 16px' }}>
+        <div className="row between" style={{ gap: 12, flexWrap: 'wrap' }}>
+          <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+            {d.templateId ? (
+              <>
+                <span className="muted small">{t('common.template')}:</span>
+                <b>{d.templateTitle || d.templateId}</b>
+                {d.templateVersion ? <span className="muted mono small">v{d.templateVersion}</span> : null}
+                {d.templateOutdated && (
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={() => setApplyModal('template')}
+                  >
+                    <Icon name="refresh" /> {t('nodes.update_from_template_btn', { v: d.latestTemplateVersion || '' })}
+                  </button>
+                )}
+                {d.modified && <Badge>{t('nodes.config_modified_badge')}</Badge>}
+              </>
+            ) : d.hasConfig ? (
+              <span className="muted small">{t('nodes.custom_node_config_label')}</span>
+            ) : (
+              <span className="amber-text small">{t('nodes.no_xray_config_yet')}</span>
+            )}
+          </div>
+
+          <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+            <button type="button" className="btn sm" onClick={() => setApplyModal('template')}>
+              <Icon name="profiles" /> {t('nodes.apply_template_btn')}
+            </button>
+            <button type="button" className="btn sm" onClick={() => setApplyModal('paste')}>
+              <Icon name="code" /> {t('nodes.paste_config_btn')}
+            </button>
+            <button type="button" className="btn sm" onClick={() => setPickerOpen(true)}>
+              <Icon name="plus" /> {t('profiles.add_inbound_from_template')}
+            </button>
+            {dirty && (
+              <button
+                type="button"
+                className="btn sm ghost"
+                onClick={() => {
+                  setConfigText(d.configJson || '{\n  "inbounds": []\n}')
+                  setPorts(d.ports || [])
+                  setDirty(false)
+                }}
+              >
+                {t('common.revert')}
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn sm primary"
+              disabled={!dirty || !!syntaxErr || saving}
+              onClick={saveConfig}
+            >
+              {saving ? <span className="spinner" /> : <Icon name="check" />} {t('common.save')}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {d.lastError && <div className="alert pink">{d.lastError}</div>}
+
+      <div className="editor-split">
+        {/* Left: node config.json / compiled xray / compiled nginx */}
         <div className="card">
           <div className="card-head">
-            <div>
-              <h3>{t('nodes.tab_inbounds')}</h3>
-              <div className="card-sub">{node.domain || node.addresses?.[0]?.ip || ''}</div>
+            <div className="seg sm">
+              <button type="button" className={view === 'edit' ? 'on' : ''} onClick={() => setView('edit')}>
+                {t('nodes.node_config_json')}
+              </button>
+              <button type="button" className={view === 'compiled' ? 'on' : ''} onClick={() => setView('compiled')}>
+                {t('nodes.compiled_xray_on_node')}
+              </button>
+              <button type="button" className={view === 'nginx' ? 'on' : ''} onClick={() => setView('nginx')}>
+                nginx.conf
+              </button>
             </div>
-            <button className="btn sm primary" onClick={onAttach}><Icon name="plus" /> {t('common.profile')}</button>
+            <div className="row" style={{ gap: 8 }}>
+              {view === 'edit' && (
+                <button type="button" className="btn sm ghost" onClick={formatJson}>
+                  {t('nodes.format_json_btn')}
+                </button>
+              )}
+              {view === 'compiled' && (
+                <label className="check small">
+                  <input
+                    type="checkbox"
+                    checked={showSecrets}
+                    onChange={(e) => setShowSecrets(e.target.checked)}
+                  />
+                  <span>{t('nodes.show_keys_and_uuids')}</span>
+                </label>
+              )}
+              {d.revision && (
+                <span className="muted mono small">rev {d.revision.slice(0, 8)}</span>
+              )}
+            </div>
           </div>
-          {node.inbounds.length === 0 ? (
-            <Empty>{t('nodes.without_profiles')}</Empty>
-          ) : (
-            <div className="table-wrap">
-              <table className="table">
-                <thead>
-                  <tr>
-                    <th>{t('common.tag')}</th>
-                    <th>{t('common.profiles')}</th>
-                    <th>{t('nodes.port')} / SNI</th>
-                    <th style={{ width: 180 }} />
-                  </tr>
-                </thead>
-                <tbody>
-                  {node.inbounds.map((inb) => (
-                    <tr key={inb.id}>
-                      <td className="mono">{inb.tag}</td>
-                      <td>
-                        <div className="row" style={{ gap: 6 }}>
-                          <span>{inb.profileName || `#${inb.profileId}`}</span>
-                          {!inb.enabled && <Badge color="amber">off</Badge>}
-                        </div>
-                      </td>
-                      <td className="mono small text-2">
-                        {inb.port} {inb.host?.sni ? `· ${inb.host.sni}` : ''}
-                      </td>
-                      <td className="nowrap" style={{ textAlign: 'right' }}>
-                        <div className="row" style={{ justifyContent: 'flex-end', gap: 6 }}>
-                          <button className="btn sm ghost" onClick={() => onEditHost(inb)}>{t('nodes.connection_point')}</button>
-                          <button className="btn sm" onClick={() => onEditConfig(inb)}>
-                            <Icon name="code" /> JSON
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
-      )}
-
-      {tab === 'base' && (
-        <div className="card card-pad">
-          {!base.data ? <Loading error={base.error} /> : (
-            <>
-              <div className="row between" style={{ marginBottom: 16 }}>
-                <div className="seg sm">
-                  <button type="button" className={baseMode === 'inherit' ? 'on' : ''} onClick={() => { setBaseMode('inherit'); setBaseText(base.data!.globalJson); setBaseDirty(base.data!.mode !== 'inherit') }}>
-                    Inherit global Xray base
-                  </button>
-                  <button type="button" className={baseMode === 'custom' ? 'on' : ''} onClick={() => { setBaseMode('custom'); setBaseDirty(true) }}>
-                    Custom per-node Xray base
-                  </button>
-                </div>
-                <div className="row" style={{ gap: 8 }}>
-                  {baseMode === 'custom' && (
-                    <button className="btn sm ghost" onClick={() => {
-                      const p = parseObject(baseText)
-                      if (!('error' in p)) setBaseText(pretty(p.value))
-                    }}>Format JSON</button>
-                  )}
-                  <button className="btn sm primary" disabled={!baseDirty} onClick={saveBase}>
-                    {t('common.save')}
-                  </button>
-                </div>
-              </div>
+          <div className="card-pad">
+            {view === 'edit' ? (
+              <>
+                <TokenBar />
+                <CodeEditor
+                  lang="json"
+                  value={configText}
+                  onChange={(v) => {
+                    setConfigText(v)
+                    setDirty(true)
+                  }}
+                  onValidity={setSyntaxErr}
+                  height="max(440px, calc(100vh - 340px))"
+                />
+                {syntaxErr && (
+                  <div className="small pink-text" style={{ marginTop: 6 }}>
+                    {syntaxErr}
+                  </div>
+                )}
+              </>
+            ) : view === 'compiled' ? (
               <CodeEditor
                 lang="json"
-                value={baseText}
-                onChange={(v) => { setBaseText(v); setBaseDirty(true) }}
-                readOnly={baseMode === 'inherit'}
-                height={460}
+                value={d.compiledXray}
+                readOnly
+                height="max(440px, calc(100vh - 340px))"
               />
-            </>
-          )}
+            ) : (
+              <pre className="code" style={{ maxHeight: 'calc(100vh - 340px)', fontSize: 12.5, lineHeight: 1.55 }}>
+                {d.compiledNginx}
+              </pre>
+            )}
+          </div>
         </div>
+
+        {/* Right: Ports & Forwarding + Node Needs + Subscription Endpoints */}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <PortRulesEditor
+            rules={ports}
+            onChange={(next) => {
+              setPorts(next)
+              setDirty(true)
+            }}
+            inboundTags={inboundTags}
+            needs={d.needs}
+            onDetect={detectRules}
+            detecting={detecting}
+          />
+
+          <NodeNeedsSummary needs={d.needs} checklist={d.checklist} />
+
+          <div className="card">
+            <div className="card-head">
+              <h3>{t('nodes.subscription_endpoints')}</h3>
+            </div>
+            <div className="card-pad">
+              {d.inbounds.length === 0 ? (
+                <div className="muted small">{t('nodes.none_nothing_to_connect_to')}</div>
+              ) : (
+                d.inbounds.map((ep) => {
+                  const fullInb = node.inbounds.find((x) => x.id === ep.nodeInboundId || x.tag === ep.tag)
+                  return (
+                    <div key={ep.tag} className="inb">
+                      <div className="row between" style={{ gap: 8 }}>
+                        <div>
+                          <b className="mono">{ep.tag}</b>{' '}
+                          <span className="muted small">
+                            · {ep.protocol}/{ep.network}
+                            {ep.security ? `/${ep.security}` : ''}
+                          </span>
+                          <div className="small text-2 mono num">
+                            {ep.address}:{ep.port}
+                            {ep.sni ? ` · SNI ${ep.sni}` : ''}
+                          </div>
+                          <div className="small muted">
+                            «{ep.remark}»{ep.hidden ? t('nodes.hidden_from_subscriptions') : ''}
+                          </div>
+                        </div>
+                        {ep.nodeInboundId ? (
+                          <Switch
+                            checked={ep.enabled}
+                            onChange={(v) =>
+                              act(
+                                () => patch(`inbounds/${ep.nodeInboundId}/binding`, { enabled: v }),
+                                v ? t('nodes.inbound_turned_on') : t('nodes.inbound_turned_off'),
+                              ).then(() => {
+                                detail.reload()
+                                onReload()
+                              })
+                            }
+                          />
+                        ) : null}
+                      </div>
+
+                      {node.addresses.length > 1 && ep.nodeInboundId && (
+                        <div className="grid2" style={{ gap: 8, marginTop: 8 }}>
+                          <Field label={t('nodes.listen_ip')}>
+                            <select
+                              className="input sm"
+                              value={ep.listenAddressId || 0}
+                              onChange={(e) => {
+                                const lid = Number(e.target.value)
+                                act(
+                                  () =>
+                                    patch(`inbounds/${ep.nodeInboundId}/binding`, {
+                                      clearAddresses: true,
+                                      ...(lid ? { listenAddressId: lid } : {}),
+                                      ...(ep.egressAddressId ? { egressAddressId: ep.egressAddressId } : {}),
+                                    }),
+                                  t('common.saved'),
+                                ).then(() => {
+                                  detail.reload()
+                                  onReload()
+                                })
+                              }}
+                            >
+                              <option value={0}>{t('common.all_addresses')}</option>
+                              {node.addresses.map((a) => (
+                                <option key={a.id} value={a.id}>
+                                  {a.ip}
+                                  {a.primary ? t('nodes.primary') : ''}
+                                </option>
+                              ))}
+                            </select>
+                          </Field>
+                          <Field label={t('nodes.exit_ip')}>
+                            <select
+                              className="input sm"
+                              value={ep.egressAddressId || 0}
+                              onChange={(e) => {
+                                const eid = Number(e.target.value)
+                                act(
+                                  () =>
+                                    patch(`inbounds/${ep.nodeInboundId}/binding`, {
+                                      clearAddresses: true,
+                                      ...(ep.listenAddressId ? { listenAddressId: ep.listenAddressId } : {}),
+                                      ...(eid ? { egressAddressId: eid } : {}),
+                                    }),
+                                  t('common.saved'),
+                                ).then(() => {
+                                  detail.reload()
+                                  onReload()
+                                })
+                              }}
+                            >
+                              <option value={0}>{t('common.default')}</option>
+                              {node.addresses.map((a) => (
+                                <option key={a.id} value={a.id}>
+                                  {a.ip}
+                                </option>
+                              ))}
+                            </select>
+                          </Field>
+                        </div>
+                      )}
+
+                      {ep.sampleLink && (
+                        <div style={{ marginTop: 8 }}>
+                          <CopyField value={ep.sampleLink} />
+                        </div>
+                      )}
+
+                      <div className="row" style={{ marginTop: 8, gap: 6 }}>
+                        {fullInb && (
+                          <button type="button" className="btn sm" onClick={() => onEditHost(fullInb)}>
+                            <Icon name="edit" /> {t('nodes.connection_point')}
+                          </button>
+                        )}
+                        {ep.hasRealityKey && ep.nodeInboundId && (
+                          <button
+                            type="button"
+                            className="btn sm ghost"
+                            onClick={async () => {
+                              if (await confirm(t('nodes.generate_new_reality_keys_and'), t('nodes.generate'))) {
+                                act(() => post(`inbounds/${ep.nodeInboundId}/rekey`), t('nodes.keys_updated')).then(() => {
+                                  detail.reload()
+                                  onReload()
+                                })
+                              }
+                            }}
+                          >
+                            <Icon name="key" /> {t('nodes.new_keys')}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )
+                })
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {applyModal && (
+        <NodeConfigApplyModal
+          node={node}
+          initialMode={applyModal}
+          initialTemplateId={d.templateId}
+          onClose={() => setApplyModal(null)}
+          onApplied={() => {
+            setDirty(false)
+            detail.reload()
+            onReload()
+          }}
+        />
       )}
 
-      {tab === 'compiled' && (
-        <div className="card card-pad">
-          {!compiled.data ? <Loading error={compiled.error} /> : (
-            <>
-              <div className="row between" style={{ marginBottom: 14 }}>
-                <div className="seg sm">
-                  <button type="button" className={compiledView === 'xray' ? 'on' : ''} onClick={() => setCompiledView('xray')}>xray/config.json</button>
-                  <button type="button" className={compiledView === 'nginx' ? 'on' : ''} onClick={() => setCompiledView('nginx')}>nginx.conf</button>
-                </div>
-                <div className="row" style={{ gap: 12 }}>
-                  {compiledView === 'xray' && (
-                    <label className="check small">
-                      <input type="checkbox" checked={showSecrets} onChange={(e) => setShowSecrets(e.target.checked)} />
-                      <span>Show keys &amp; UUIDs</span>
-                    </label>
-                  )}
-                  {compiled.data.revision && (
-                    <span className="muted mono small">rev {compiled.data.revision.slice(0, 8)}</span>
-                  )}
-                </div>
-              </div>
-              {compiled.data.lastError && (
-                <div className="alert pink" style={{ marginBottom: 12 }}>{compiled.data.lastError}</div>
-              )}
-              {compiledView === 'xray' ? (
-                <CodeEditor lang="json" value={compiled.data.xrayConfig} readOnly height={500} />
-              ) : (
-                <pre className="code" style={{ maxHeight: 500, fontSize: 12.5, lineHeight: 1.55 }}>{compiled.data.nginxConfig}</pre>
-              )}
-            </>
-          )}
-        </div>
+      {pickerOpen && (
+        <InboundPickerModal
+          onClose={() => setPickerOpen(false)}
+          onPick={(inbObj, inbPorts) => {
+            const merged = mergeInboundIntoConfig(configText, ports, inbObj, inbPorts)
+            setConfigText(merged.configJson)
+            setPorts(merged.ports)
+            setDirty(true)
+            setView('edit')
+          }}
+        />
       )}
     </div>
   )

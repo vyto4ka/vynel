@@ -21,6 +21,7 @@ func (s *Server) xrayRoutes() {
 	s.handle("GET /api/nodes/{id}/xray-base", s.nodeXrayBase)
 	s.handle("PUT /api/nodes/{id}/xray-base", s.nodeXrayBaseSave)
 	s.handle("GET /api/nodes/{id}/compiled", s.nodeCompiled)
+	s.xrayTemplateRoutes()
 }
 
 func (s *Server) xrayBase(r *http.Request) (any, error) {
