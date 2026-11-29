@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from 'react'
 import { get, Network, NetRole, post, put, Setting, UpdateInfo } from '../api'
 import { getCacheEntry, setCacheEntry } from '../cache'
 import { fmtVersion } from '../format'
-import { useEngineer } from '../mode'
 import { LogTarget, UpdateChip, UpdateLog, useCheckUpdates, useRunUpdate, useUpdates } from '../updates'
 import { Badge, Field, Icon, Info, Loading, Modal, Switch, useAction, useConfirm, useLoad, useToast } from '../ui'
 import { t, Trans } from '../i18n'
@@ -236,13 +235,25 @@ function SettingRow({ s, hasLocalNode, onSaved }: { s: Setting; hasLocalNode: bo
   )
 }
 
+function cleanBranchRef(raw: string): string {
+  let s = raw.trim()
+  for (const prefix of ['https://github.com/', 'http://github.com/']) {
+    if (s.startsWith(prefix)) {
+      const idx = s.indexOf('/tree/')
+      if (idx !== -1) s = s.slice(idx + 6).split('?')[0].split('#')[0]
+      break
+    }
+  }
+  if (s.startsWith('refs/heads/')) s = s.slice(11)
+  return s.replace(/^\/+|\/+$/g, '').trim()
+}
+
 // Сведения о сборке панели, ссылки на исходный код и переключение канала обновлений (stable / dev).
 function AboutCard() {
   const updates = useUpdates(60000)
   const checkUpd = useCheckUpdates()
   const [logTargets, setLogTargets] = useState<LogTarget[] | null>(null)
   const upd = useRunUpdate(updates.data, updates.reload, (targets) => setLogTargets(targets))
-  const engineer = useEngineer()
   const act = useAction()
   const confirm = useConfirm()
   const toast = useToast()
@@ -259,6 +270,7 @@ function AboutCard() {
   const [branch, setBranch] = useState(isCustomBranch ? curRef : '')
   const [switching, setSwitching] = useState(false)
   const [modalOpen, setModalOpen] = useState(false)
+  const branchInputRef = useRef<HTMLInputElement | null>(null)
   const taps = useRef(0)
   const tapTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
 
@@ -286,21 +298,25 @@ function AboutCard() {
     tapTimer.current = setTimeout(() => { taps.current = 0 }, 2000)
   }
 
-  const switchChannel = async (channel: 'stable' | 'dev', ref: string) => {
-    if (switching) return
-    if (channel === curChannel && (channel === 'stable' || ref === curRef)) {
-      if (channel === 'stable' || ref === 'main') setCustomMode(false)
-      return
+  const switchChannel = async (channel: 'stable' | 'dev', ref: string): Promise<boolean> => {
+    if (switching) return false
+    const cleanRef = channel === 'dev' ? cleanBranchRef(ref) : ''
+    if (channel === curChannel && (channel === 'stable' || cleanRef === curRef)) {
+      if (channel === 'stable' || cleanRef === 'main') setCustomMode(false)
+      else setBranch(cleanRef)
+      return true
     }
     setSwitching(true)
     try {
-      const next = await act(() => post<UpdateInfo>('updates/channel', { channel, ref }))
-      if (!next) return
+      const next = await act(() => post<UpdateInfo>('updates/channel', { channel, ref: cleanRef }))
+      if (!next) return false
       setCacheEntry('updates', next)
+      if (channel === 'dev' && next.ref && next.ref !== 'main') setBranch(next.ref)
       toast(channel === 'stable'
         ? t('settings.channel_switched_stable')
-        : t('settings.channel_switched_dev', { ref: next.ref || ref }))
+        : t('settings.channel_switched_dev', { ref: next.ref || cleanRef }))
       if (next.checkError) toast(next.checkError, true)
+      return true
     } finally {
       setSwitching(false)
     }
@@ -315,9 +331,23 @@ function AboutCard() {
     }
   }
 
+  const updateFromBranch = async (targetRef: string) => {
+    const cleanRef = cleanBranchRef(targetRef)
+    if (!cleanRef || switching || upd.waiting) return
+    const onlineNodes = (info?.nodes || []).filter((n) => n.online && !n.updating)
+    const what = [t('common.panel'), onlineNodes.length > 0 && t('common.nodes_count', { n: onlineNodes.length })].filter(Boolean).join(t('updates.and'))
+    if (!(await confirm(<><Trans k="settings.update_from_branch_confirm" v={{ ref: cleanRef, what }} /></>, t('settings.update_from_branch'), false))) {
+      return
+    }
+    if (curChannel !== 'dev' || curRef !== cleanRef) {
+      const ok = await switchChannel('dev', cleanRef)
+      if (!ok) return
+    }
+    await upd.run('all', undefined, true)
+  }
+
   const panelUpd = info?.panel
-  const showBranchOpt = engineer || isCustomBranch || customMode
-  const branchClean = branch.trim()
+  const branchClean = cleanBranchRef(branch)
   const branchDirty = customMode && branchClean.length > 0 && (curChannel !== 'dev' || branchClean !== curRef)
 
   return (
@@ -376,7 +406,7 @@ function AboutCard() {
                   type="button"
                   disabled={switching}
                   className={!customMode && curChannel === 'stable' ? 'on' : ''}
-                  onClick={() => { setCustomMode(false); switchChannel('stable', '') }}
+                  onClick={() => { setCustomMode(false); void switchChannel('stable', '') }}
                 >
                   {t('settings.channel_stable')}
                 </button>
@@ -384,33 +414,46 @@ function AboutCard() {
                   type="button"
                   disabled={switching}
                   className={!customMode && curChannel === 'dev' && curRef === 'main' ? 'on' : ''}
-                  onClick={() => { setCustomMode(false); switchChannel('dev', 'main') }}
+                  onClick={() => { setCustomMode(false); void switchChannel('dev', 'main') }}
                 >
                   {t('settings.channel_main')}
                 </button>
-                {showBranchOpt && (
-                  <button
-                    type="button"
-                    disabled={switching}
-                    className={customMode ? 'on' : ''}
-                    onClick={() => { setCustomMode(true); if (!branch) setBranch(isCustomBranch ? curRef : '') }}
-                  >
-                    {isCustomBranch && !customMode ? curRef : t('settings.channel_branch')}
-                  </button>
-                )}
+                <button
+                  type="button"
+                  disabled={switching}
+                  className={customMode ? 'on' : ''}
+                  onClick={() => {
+                    setCustomMode(true)
+                    if (!branch && isCustomBranch) setBranch(curRef)
+                    requestAnimationFrame(() => branchInputRef.current?.focus())
+                  }}
+                >
+                  {isCustomBranch && !customMode ? curRef : t('settings.channel_branch')}
+                </button>
               </div>
               {customMode && (
                 <>
                   <input
+                    ref={branchInputRef}
                     className="input mono"
                     value={branch}
                     placeholder={t('settings.branch_placeholder')}
                     onChange={(e) => setBranch(e.target.value)}
-                    onKeyDown={(e) => e.key === 'Enter' && branchDirty && switchChannel('dev', branchClean)}
+                    onKeyDown={(e) => e.key === 'Enter' && branchDirty && void switchChannel('dev', branchClean)}
                   />
                   {branchDirty && (
-                    <button type="button" className="btn primary sm" disabled={switching} onClick={() => switchChannel('dev', branchClean)}>
+                    <button type="button" className="btn ghost sm" disabled={switching} onClick={() => void switchChannel('dev', branchClean)}>
                       {t('common.save')}
+                    </button>
+                  )}
+                  {branchClean.length > 0 && !upd.waiting && (
+                    <button
+                      type="button"
+                      className={branchDirty || (info?.count || 0) > 0 ? 'btn primary sm' : 'btn sm'}
+                      disabled={switching}
+                      onClick={() => void updateFromBranch(branchClean)}
+                    >
+                      {t('settings.update_from_branch')}
                     </button>
                   )}
                 </>

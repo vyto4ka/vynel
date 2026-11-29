@@ -53,10 +53,12 @@ export default {
   channel_stable: 'Releases',
   channel_main: 'main',
   channel_branch: 'Branch…',
-  branch_placeholder: 'branch name',
+  branch_placeholder: 'branch name (e.g. feat/my-branch)',
   channel_stable_hint: 'Stable releases: updates arrive only when a new version is published.',
-  channel_dev_hint: 'Per-commit builds of branch {ref}.',
+  channel_dev_hint: 'Per-commit builds of branch {ref} without merging into main.',
   channel_switched_stable: 'Update channel switched to releases (stable)',
   channel_switched_dev: 'Update channel switched to branch {ref}',
+  update_from_branch: 'Update from branch',
+  update_from_branch_confirm: 'Install the build of branch <code>{ref}</code> on {what} now? Everything updates <b>at once</b>: connections will not work for about a minute, then everything comes back by itself. If the new version does not start, the previous one is restored.',
 }
 

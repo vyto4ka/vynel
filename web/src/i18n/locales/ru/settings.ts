@@ -53,10 +53,12 @@ export default {
   channel_stable: 'Релизы',
   channel_main: 'main',
   channel_branch: 'Ветка…',
-  branch_placeholder: 'имя ветки',
+  branch_placeholder: 'имя ветки (напр. feat/my-branch)',
   channel_stable_hint: 'Стабильные релизы: обновления приходят только при выходе новой версии.',
-  channel_dev_hint: 'Сборки ветки {ref} с каждого коммита.',
+  channel_dev_hint: 'Сборки ветки {ref} с каждого коммита без вливания в main.',
   channel_switched_stable: 'Канал обновлений переключён на релизы (stable)',
   channel_switched_dev: 'Канал обновлений переключён на ветку {ref}',
+  update_from_branch: 'Обновить с ветки',
+  update_from_branch_confirm: 'Установить сборку ветки <code>{ref}</code> на {what} сейчас? Всё обновляется <b>одновременно</b>: около минуты подключения не будут работать, затем всё поднимется само. Если новая версия не запустится, вернётся прежняя.',
 }
 

@@ -80,9 +80,9 @@ export function useRunUpdate(info: UpdateInfo | null, reload: () => void, onStar
   return {
     waiting,
     panelUpdated,
-    run: async (target: 'all' | 'panel' | 'node', id?: number) => {
+    run: async (target: 'all' | 'panel' | 'node', id?: number, force?: boolean) => {
       const prePanelVer = info?.panel.version || ''
-      const r = await act(() => post<RunResult>('updates/run', { target, id }))
+      const r = await act(() => post<RunResult>('updates/run', { target, id, ...(force ? { force: true } : {}) }))
       if (!r) return
       if (r.started.length) toast(t('updates.command_sent_to', { v: r.started.join(', ') }))
       for (const [name, err] of Object.entries(r.failed)) toast(`${name}: ${err}`, true)
