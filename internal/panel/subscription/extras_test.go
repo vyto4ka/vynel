@@ -3,6 +3,7 @@ package subscription
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -208,6 +209,13 @@ func TestExternalSubscription(t *testing.T) {
 	}
 	if gotDepth != "1" || !strings.Contains(gotUA, "v2rayNG") {
 		t.Fatalf("request: UA %q depth %q", gotUA, gotDepth)
+	}
+	// Posing as another app: saving a new User-Agent fetches again with it.
+	if _, err := e.svc.UpdateExternalSub(e.ctx, actor, ext.ID, service.ExternalSubInput{Name: "friend", URL: friend.URL + "/sub/abc", UserAgent: "Happ/4.8.0", Enabled: true}); err != nil || gotUA != "Happ/4.8.0" {
+		t.Fatalf("pose as Happ: UA %q, %v", gotUA, err)
+	}
+	if _, err := e.svc.UpdateExternalSub(e.ctx, actor, ext.ID, service.ExternalSubInput{URL: friend.URL, UserAgent: "bad\nua", Enabled: true}); !errors.Is(err, service.ErrInvalid) {
+		t.Fatalf("a User-Agent with a line break: %v", err)
 	}
 	main, _ := e.svc.GroupByName(e.ctx, "Основная")
 	future := time.Now().Add(24 * time.Hour)

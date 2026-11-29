@@ -136,7 +136,7 @@ export function ExternalList() {
                     </td>
                     <td>
                       <div>{x.name} <Badge color={x.error ? 'pink' : 'green'}><Trans k="extras.servers" v={{ length: x.servers.length }} /></Badge></div>
-                      <div className="muted small ellipsis mono" style={{ maxWidth: 420 }}>{x.url}</div>
+                      <div className="muted small ellipsis mono" style={{ maxWidth: 420 }}>{x.url}{x.userAgent && ` · ${x.userAgent}`}</div>
                       {x.error && <div className="small pink-text">{x.error}</div>}
                       {x.servers.length > 0 && <div className="small text-2 ellipsis" style={{ maxWidth: 520 }}>{x.servers.join(' · ')}</div>}
                     </td>
@@ -164,10 +164,12 @@ export function ExternalList() {
 function ExternalForm({ x, onClose, onSaved }: { x: ExternalSub | null; onClose: () => void; onSaved: () => void }) {
   const [name, setName] = useState(x?.name || '')
   const [url, setURL] = useState(x?.url || '')
+  const [ua, setUA] = useState(x?.userAgent || '')
+  const [own, setOwn] = useState(!!ua && !uaPresets.some((g) => g.items.includes(ua)))
   const act = useAction()
   const submit = async (e: FormEvent) => {
     e.preventDefault()
-    const body = { name, url, enabled: x ? x.enabled : true }
+    const body = { name, url, userAgent: ua, enabled: x ? x.enabled : true }
     const r = await act(() => (x ? patch(`externals/${x.id}`, body) : post('externals', body)), t('common.saved'))
     if (r !== undefined) onSaved()
   }
@@ -178,6 +180,20 @@ function ExternalForm({ x, onClose, onSaved }: { x: ExternalSub | null; onClose:
         <Field label={t('extras.link')} help={sourceHelp}>
           <textarea className="input mono" rows={3} autoFocus value={url} onChange={(e) => setURL(e.target.value)} placeholder={sourcePlaceholder} />
         </Field>
+        {/^https?:\/\//.test(url.trim()) && (
+          <Field label={t('extras.pose_as_app')} help={t('extras.pose_as_app_help')}>
+            <select className="input" value={own ? 'own' : ua} onChange={(e) => {
+              const v = e.target.value
+              setOwn(v === 'own')
+              if (v !== 'own') setUA(v)
+            }}>
+              <option value="">{t('extras.pose_as_default', { ua: defaultUA })}</option>
+              {uaPresets.map((g) => <optgroup key={g.title} label={g.title}>{g.items.map((v) => <option key={v} value={v}>{v}</option>)}</optgroup>)}
+              <option value="own">{t('extras.pose_as_own')}</option>
+            </select>
+            {own && <input className="input mono" style={{ marginTop: 8 }} value={ua} onChange={(e) => setUA(e.target.value)} placeholder="Happ/4.1.0" />}
+          </Field>
+        )}
         <Field label={t('common.name')} help={t('extras.empty_by_address_or_by')}><input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder={t('extras.pete_s_subscription')} /></Field>
       </form>
     </Modal>
@@ -186,6 +202,21 @@ function ExternalForm({ x, onClose, onSaved }: { x: ExternalSub | null; onClose:
 
 const sourceHelp = t('extras.a_subscription_link_https_the')
 const sourcePlaceholder = t('extras.https_sub_example_com_s')
+
+// Кем панель представляется, скачивая внешнюю подписку (по умолчанию — v2rayNG, как на сервере).
+// Список — ClientUaPresets из KeqDroid (lib/utils/identity_presets.dart, 0.40.2) и сам KeqDroid.
+const defaultUA = 'v2rayNG/1.10.0'
+const uaPresets: { title: string; items: string[] }[] = [
+  { title: t('extras.ua_android'), items: ['keqdroid/0.40.2', 'Happ/4.1.0', 'INCY/3.6.5', 'v2RayTun/5.25.82', 'v2rayNG/2.2.6', 'FlClashX/0.4.2',
+    'ClashMetaForAndroid/2.11.33', 'FlClash/0.8.97', 'Surfboard/2.34.4', 'Hiddify/4.1.1 (android)', 'husi/2.1.2', 'NekoBox/1.4.2', 'Exclave/0.17.56',
+    'SFA/1.14.0 (5014; sing-box 1.14.0)', 'Karing/1.2.25.2802', 'VPN4TV/5.2.6'] },
+  // у Happ и INCY на каждой платформе своя нумерация
+  { title: t('extras.ua_apple'), items: ['Happ/5.5.0', 'INCY/2.6.1', 'Streisand/1.6.76', 'Shadowrocket/2.2.92', 'ClashMi/1.0.29.1503', 'RabbitHole/1.5.0',
+    'V2Box/10.1.7', 'Hiddify/4.1.1 (ios)', 'SFI/1.14.0 (1; sing-box 1.14.0)', 'Quantumult%20X/1.7.0', 'Loon/3.5.0', 'Stash/3.4.1', 'Surge/5.22.0'] },
+  { title: t('extras.ua_desktop'), items: ['Happ/3.3.6', 'INCY/3.8.6', 'clash-verge/v2.5.2', 'Koala Clash/1.4.1', 'Prizrak-Box/1.0.21', 'Mihomo Party/2.0.2',
+    'Sparkle/1.26.8', 'ClashX Meta/1.4.44', 'v2rayN/7.24.9', 'v2RayTun/3.10.15', 'Hiddify/4.1.1 (windows)', 'Throne/1.2.4', 'SFM/1.14.0 (1; sing-box 1.14.0)'] },
+  { title: t('extras.ua_cores'), items: ['sing-box', 'sing-box 1.14.0', 'mihomo/1.19.30', 'Xray/26.9.9', 'v2ray/5.53.0', 'curl/8.22.0', 'Go-http-client/2.0'] },
+]
 
 // PasteExternal — вставить чужую подписку или ссылки серверов прямо на месте: она создаётся
 // в общем списке «Внешних» и сразу отдаётся тому, кто вызвал (пользователю или шаблону).

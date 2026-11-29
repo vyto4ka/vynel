@@ -803,6 +803,7 @@ export interface ExternalSub {
   id: number
   name: string
   url: string
+  userAgent: string // каким приложением панель представляется при скачивании ('' — v2rayNG)
   enabled: boolean
   fetchedAt: number | null
   error: string

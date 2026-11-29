@@ -89,6 +89,7 @@
  "telegram_id — положительное число": "telegram_id must be a positive number",
  "warp: включён, но ключи не настроены": "warp: enabled, but credentials are not configured",
  "warp: не заданы адреса интерфейса": "warp: interface addresses are not configured",
+ "«User-Agent»: до 200 символов, только латиница, цифры и знаки": "“User-Agent”: up to 200 characters, Latin letters, digits and punctuation only",
  "«%s» — не адрес и не сеть (1.2.3.4 или 10.0.0.0/24)": "«%s» is not an address or a network (1.2.3.4 or 10.0.0.0/24)",
  "«%s», строка %d": "“%s”, line %d",
  "«%s»: начало диапазона больше конца": "“%s”: the start of the range is greater than the end",

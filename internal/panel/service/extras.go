@@ -148,17 +148,21 @@ func (s *Service) CascadeRemark(ctx context.Context, q store.DBTX, c *store.Casc
 
 // ExternalSubInput creates or edits an external subscription.
 type ExternalSubInput struct {
-	Name    string
-	URL     string
-	Enabled bool
+	Name      string
+	URL       string
+	UserAgent string // "" = DefaultExternalUserAgent; only for a subscription link
+	Enabled   bool
 }
 
 // checkExternal validates the source: a subscription link (https://…) or server links themselves
 // (vless://, hysteria2://, …, one per line). An empty name is made from the source.
 func checkExternal(in *ExternalSubInput) error {
-	in.Name, in.URL = strings.TrimSpace(in.Name), strings.TrimSpace(in.URL)
+	in.Name, in.URL, in.UserAgent = strings.TrimSpace(in.Name), strings.TrimSpace(in.URL), strings.TrimSpace(in.UserAgent)
 	if in.URL == "" {
 		return invalid("«Ссылка»: вставьте ссылку на подписку или ссылки серверов")
+	}
+	if len(in.UserAgent) > 200 || strings.ContainsFunc(in.UserAgent, func(r rune) bool { return r < ' ' || r > '~' }) {
+		return invalid("«User-Agent»: до 200 символов, только латиница, цифры и знаки")
 	}
 	if isSubscriptionURL(in.URL) {
 		u, err := url.Parse(in.URL)
@@ -179,7 +183,7 @@ func checkExternal(in *ExternalSubInput) error {
 	if len(links) == 0 {
 		return invalid("«Ссылка»: нет ни одной ссылки сервера")
 	}
-	in.URL = strings.Join(links, "\n")
+	in.URL, in.UserAgent = strings.Join(links, "\n"), "" // nothing is downloaded
 	if in.Name == "" {
 		in.Name = ParseLinks(links[0])[0].Remark
 		if len(links) > 1 {
@@ -222,7 +226,7 @@ func (s *Service) CreateExternalSub(ctx context.Context, actor Actor, in Externa
 	if err := checkExternal(&in); err != nil {
 		return nil, err
 	}
-	e := &store.ExternalSub{Name: in.Name, URL: in.URL, Enabled: in.Enabled}
+	e := &store.ExternalSub{Name: in.Name, URL: in.URL, UserAgent: in.UserAgent, Enabled: in.Enabled}
 	err := s.mutate(ctx, change{actor: actor, action: "external.create", entity: "external_sub", entityID: idOf(&e.ID), event: EvUserChanged,
 		diff: map[string]string{"name": in.Name}},
 		func(q store.DBTX) error {
@@ -243,14 +247,14 @@ func (s *Service) UpdateExternalSub(ctx context.Context, actor Actor, id int64, 
 	}
 	refetch := false
 	err := s.mutate(ctx, change{actor: actor, action: "external.update", entity: "external_sub", entityID: func() int64 { return id }, event: EvUserChanged,
-		diff: map[string]any{"name": in.Name, "enabled": in.Enabled}},
+		diff: map[string]any{"name": in.Name, "enabled": in.Enabled, "userAgent": in.UserAgent}},
 		func(q store.DBTX) error {
 			e, err := store.GetExternalSub(ctx, q, id)
 			if err != nil {
 				return err
 			}
-			refetch = e.URL != in.URL
-			e.Name, e.URL, e.Enabled = in.Name, in.URL, in.Enabled
+			refetch = e.URL != in.URL || e.UserAgent != in.UserAgent
+			e.Name, e.URL, e.UserAgent, e.Enabled = in.Name, in.URL, in.UserAgent, in.Enabled
 			return store.UpdateExternalSub(ctx, q, e)
 		})
 	if err != nil {

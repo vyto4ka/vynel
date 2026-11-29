@@ -83,18 +83,19 @@ type ExternalSub struct {
 	Name      string
 	URL       string
 	Enabled   bool
+	UserAgent string // which app the panel poses as when it downloads ("" = the default)
 	Links     string // the last good copy: one link per line
 	FetchedAt *int64
 	Error     string // the last fetch error ("" = fine)
 	CreatedAt int64
 }
 
-const externalCols = `id, name, url, enabled, links, fetched_at, error, created_at`
+const externalCols = `id, name, url, enabled, links, fetched_at, error, created_at, user_agent`
 
 func scanExternal(sc interface{ Scan(...any) error }) (*ExternalSub, error) {
 	e := &ExternalSub{}
 	var at sql.NullInt64
-	if err := sc.Scan(&e.ID, &e.Name, &e.URL, &e.Enabled, &e.Links, &at, &e.Error, &e.CreatedAt); err != nil {
+	if err := sc.Scan(&e.ID, &e.Name, &e.URL, &e.Enabled, &e.Links, &at, &e.Error, &e.CreatedAt, &e.UserAgent); err != nil {
 		return nil, mapErr(err)
 	}
 	e.FetchedAt = ptrInt(at)
@@ -104,8 +105,8 @@ func scanExternal(sc interface{ Scan(...any) error }) (*ExternalSub, error) {
 // CreateExternalSub inserts an external subscription.
 func CreateExternalSub(ctx context.Context, q DBTX, e *ExternalSub) error {
 	e.CreatedAt = unix()
-	res, err := q.ExecContext(ctx, `INSERT INTO external_subs (name, url, enabled, links, fetched_at, error, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		e.Name, e.URL, e.Enabled, e.Links, nullInt(e.FetchedAt), e.Error, e.CreatedAt)
+	res, err := q.ExecContext(ctx, `INSERT INTO external_subs (name, url, enabled, links, fetched_at, error, created_at, user_agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		e.Name, e.URL, e.Enabled, e.Links, nullInt(e.FetchedAt), e.Error, e.CreatedAt, e.UserAgent)
 	if err != nil {
 		return mapErr(err)
 	}
@@ -113,9 +114,9 @@ func CreateExternalSub(ctx context.Context, q DBTX, e *ExternalSub) error {
 	return err
 }
 
-// UpdateExternalSub saves name, link and switch.
+// UpdateExternalSub saves name, link, User-Agent and switch.
 func UpdateExternalSub(ctx context.Context, q DBTX, e *ExternalSub) error {
-	return execOne(ctx, q, `UPDATE external_subs SET name=?, url=?, enabled=? WHERE id=?`, e.Name, e.URL, e.Enabled, e.ID)
+	return execOne(ctx, q, `UPDATE external_subs SET name=?, url=?, enabled=?, user_agent=? WHERE id=?`, e.Name, e.URL, e.Enabled, e.UserAgent, e.ID)
 }
 
 // SetExternalFetch records a fetch: new links (when err is "") or the error, keeping the last
