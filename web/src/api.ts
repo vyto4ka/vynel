@@ -798,12 +798,20 @@ export interface Cascade {
   problem?: string // почему его нет в подписках (или есть не везде)
 }
 
+// Кем панель представляется, скачивая внешнюю подписку ('' — значение панели по умолчанию).
+export interface FetchIdentity {
+  userAgent: string
+  hwid: string
+  deviceOs: string
+  osVersion: string
+  deviceModel: string
+}
+
 // Чужая подписка, чьи серверы добавляются в наши.
-export interface ExternalSub {
+export interface ExternalSub extends FetchIdentity {
   id: number
   name: string
   url: string
-  userAgent: string // каким приложением панель представляется при скачивании ('' — v2rayNG)
   enabled: boolean
   fetchedAt: number | null
   error: string

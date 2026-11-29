@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -80,7 +81,7 @@ func (s *Service) refreshExternal(ctx context.Context, id int64, depth int) erro
 	if err != nil {
 		return err
 	}
-	links, ferr := s.fetchExternal(ctx, e.URL, e.UserAgent, depth)
+	links, ferr := s.fetchExternal(ctx, e.URL, e.FetchIdentity, depth)
 	msg := ""
 	if ferr != nil {
 		msg = ferr.Error()
@@ -183,9 +184,9 @@ func (s *Service) refreshDueExternals(ctx context.Context) {
 
 // fetchExternal returns the links of a subscription, one per line. Server links given instead of
 // a subscription are the links themselves. A link to a subscription of this panel is read
-// directly (no HTTP, and its own merged subscriptions come along). ua is the app the panel poses
-// as ("" = DefaultExternalUserAgent).
-func (s *Service) fetchExternal(ctx context.Context, raw, ua string, depth int) (string, error) {
+// directly (no HTTP, and its own merged subscriptions come along). who is the app and device the
+// panel poses as; empty fields keep the defaults.
+func (s *Service) fetchExternal(ctx context.Context, raw string, who store.FetchIdentity, depth int) (string, error) {
 	if !isSubscriptionURL(raw) {
 		return strings.Join(linkLines([]byte(raw)), "\n"), nil
 	}
@@ -221,13 +222,14 @@ func (s *Service) fetchExternal(ctx context.Context, raw, ua string, depth int) 
 	}
 	// Ask as a regular app (v2rayNG unless the admin chose another) with a steady device id.
 	sum := sha256.Sum256([]byte("vynel-external|" + raw))
-	if ua == "" {
-		ua = DefaultExternalUserAgent
-	}
+	ua := cmp.Or(who.UserAgent, DefaultExternalUserAgent)
 	req.Header.Set("User-Agent", ua)
-	req.Header.Set("x-hwid", hex.EncodeToString(sum[:8]))
-	req.Header.Set("x-device-os", "Linux")
-	req.Header.Set("x-device-model", "vynel")
+	req.Header.Set("x-hwid", cmp.Or(who.HWID, hex.EncodeToString(sum[:8])))
+	req.Header.Set("x-device-os", cmp.Or(who.DeviceOS, "Linux"))
+	req.Header.Set("x-device-model", cmp.Or(who.DeviceModel, "vynel"))
+	if who.OSVersion != "" {
+		req.Header.Set("x-ver-os", who.OSVersion)
+	}
 	req.Header.Set(DepthHeader, strconv.Itoa(depth))
 	resp, err := externalClient.Do(req)
 	if err != nil {
