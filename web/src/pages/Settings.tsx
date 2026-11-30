@@ -5,7 +5,7 @@ import { fmtVersion } from '../format'
 import { LogTarget, UpdateChip, UpdateLog, useCheckUpdates, useRunUpdate, useUpdates } from '../updates'
 import { Badge, Field, Icon, Info, Loading, Modal, Switch, useAction, useConfirm, useLoad, useToast } from '../ui'
 import { t, Trans } from '../i18n'
-import { applyTheme, loadTheme, themes } from '../theme'
+import { applyTheme, CustomColors, loadCustom, loadTheme, saveCustom, Theme, themes } from '../theme'
 
 const REPO_URL = 'https://github.com/vyto4ka/vynel'
 
@@ -51,8 +51,17 @@ const value = (all: Setting[], key: string) => {
 
 // ThemeCard — the panel palette. Меняется сразу и без перезагрузки; сохраняется в браузере,
 // как режим интерфейса и язык. Catppuccin — https://github.com/catppuccin/catppuccin (MIT).
+// «Своя» тема берёт нейтральные цвета Miku и два акцента, выбранных здесь.
 function ThemeCard() {
   const [theme, setTheme] = useState(loadTheme)
+  const [custom, setCustom] = useState(loadCustom)
+  const pick = (id: Theme) => { setTheme(id); applyTheme(id) }
+  const recolor = (k: keyof CustomColors) => (e: React.ChangeEvent<HTMLInputElement>) => {
+    const next = { ...custom, [k]: e.target.value }
+    setCustom(next)
+    saveCustom(next)
+    applyTheme('custom')
+  }
   return (
     <div className="card">
       <div className="card-head">
@@ -61,9 +70,20 @@ function ThemeCard() {
       <div className="card-pad">
         <div className="seg" role="group" aria-label={t('settings.theme')}>
           {themes.map((x) => (
-            <button key={x.id} className={theme === x.id ? 'on' : ''} onClick={() => { setTheme(x.id); applyTheme(x.id) }}>{x.name}</button>
+            <button key={x.id} className={theme === x.id ? 'on' : ''} onClick={() => pick(x.id)}>{x.name}</button>
           ))}
+          <button className={theme === 'custom' ? 'on' : ''} onClick={() => pick('custom')}>{t('settings.theme_custom')}</button>
         </div>
+        {theme === 'custom' && (
+          <div className="grid2" style={{ marginTop: 14 }}>
+            <Field label={t('settings.theme_primary')}>
+              <input type="color" value={custom.primary} onChange={recolor('primary')} style={{ width: '100%', height: 36, border: 0, background: 'none', padding: 0 }} />
+            </Field>
+            <Field label={t('settings.theme_secondary')}>
+              <input type="color" value={custom.secondary} onChange={recolor('secondary')} style={{ width: '100%', height: 36, border: 0, background: 'none', padding: 0 }} />
+            </Field>
+          </div>
+        )}
       </div>
     </div>
   )

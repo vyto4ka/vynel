@@ -165,6 +165,23 @@
   color-scheme: light;
 }
 
+/* Custom: Miku neutrals, accents derived from the two colors theme.ts puts on <html>. */
+:root[data-theme='custom'] {
+  --primary: var(--custom-primary); --on-primary: var(--custom-on-primary);
+  --primary-container: color-mix(in srgb, var(--custom-primary) 42%, var(--base));
+  --primary-container-dim: color-mix(in srgb, var(--custom-primary) 22%, var(--base));
+  --on-primary-container: color-mix(in srgb, var(--custom-primary) 18%, #fff);
+  --secondary-container: var(--primary-container-dim); --on-secondary-container: var(--on-primary-container);
+  --tertiary: var(--custom-secondary); --on-tertiary: var(--custom-on-secondary);
+  --tertiary-container: color-mix(in srgb, var(--custom-secondary) 42%, var(--base));
+  --on-tertiary-container: color-mix(in srgb, var(--custom-secondary) 18%, #fff);
+  --miku: var(--custom-primary); --miku-2: color-mix(in srgb, var(--custom-primary) 60%, #fff);
+  --miku-deep: var(--primary-container); --miku-soft: color-mix(in srgb, var(--custom-primary) 14%, transparent);
+  --pink: var(--custom-secondary); --pink-soft: color-mix(in srgb, var(--custom-secondary) 15%, transparent);
+  --s1: var(--custom-primary); --s2: var(--custom-secondary); --s3: var(--miku-2);
+  --syntax-keyword: var(--custom-secondary);
+}
+
 * { box-sizing: border-box; }
 html, body, #root { height: 100%; }
 body {
