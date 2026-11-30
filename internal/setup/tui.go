@@ -29,6 +29,7 @@ import (
 
 	"github.com/vyto4ka/vynel/internal/node/agent"
 	"github.com/vyto4ka/vynel/internal/node/firewall"
+	"github.com/vyto4ka/vynel/internal/panel/backup"
 	"github.com/vyto4ka/vynel/internal/termui"
 	"github.com/vyto4ka/vynel/internal/xrayconf"
 )
@@ -42,6 +43,7 @@ type Options struct {
 	Domain    string // prefilled from flags
 	Email     string
 	Token     string
+	Restore   string // prefilled from --restore
 	State     string // file that keeps the answers between runs ("" — do not keep)
 }
 
@@ -196,7 +198,7 @@ func Run(o Options) (*Answers, error) {
 	// Never ask the terminal for its background colour: some SSH clients do not answer and the
 	// form would hang before it is drawn. Servers are administered from dark terminals anyway.
 	lipgloss.SetHasDarkBackground(true)
-	a := &Answers{Domain: o.Domain, Email: o.Email, Token: o.Token, PublicIP: o.PublicIP, Country: strings.ToUpper(o.Country),
+	a := &Answers{Domain: o.Domain, Email: o.Email, Token: o.Token, Restore: o.Restore, PublicIP: o.PublicIP, Country: strings.ToUpper(o.Country),
 		AdminLogin: "admin", GatewayListen: ":9443", LoginMode: "password"}
 	nodes := true
 	var sec []string
@@ -247,8 +249,12 @@ func Run(o Options) (*Answers, error) {
 		modes = append(modes,
 			huh.NewOption("Всё на этом сервере: панель + VPN   · проще всего начать с этого", "aio"),
 			huh.NewOption("Только панель                       · VPN-ноды на других серверах", "panel"),
+			huh.NewOption("Восстановить из бэкапа              · переезд или возврат 1 в 1 (.tar.gz / .age)", "restore"),
 			huh.NewOption("Только VPN-нода                     · нужен токен из панели", "node"),
 			huh.NewOption("Нода (ручная)                       · nginx и сеть вы настраиваете сами", "node-manual"))
+		if strings.TrimSpace(o.Restore) != "" {
+			a.Mode = "restore"
+		}
 	} else {
 		modes = append(modes,
 			huh.NewOption("Обновить                            · данные сохранятся", "update"),
@@ -268,7 +274,7 @@ func Run(o Options) (*Answers, error) {
 	if o.Version != "" {
 		header += " · " + o.Version
 	}
-	if saved != nil && saved.Mode != "update" && saved.Mode != "uninstall" {
+	if saved != nil && saved.Mode != "update" && saved.Mode != "uninstall" && o.Restore == "" {
 		for _, m := range modes {
 			if m.Value == saved.Mode {
 				a.Mode = saved.Mode
@@ -285,7 +291,7 @@ func Run(o Options) (*Answers, error) {
 	// Pre-flight: a fresh aio/panel/node install puts vynel's own nginx on ports 80 and 443.
 	// If a system nginx or apache already holds them, stop here with a readable error instead
 	// of failing after apt-get. Manual nodes and reinstalls are exempt.
-	if (a.Mode == "aio" || a.Mode == "panel" || a.Mode == "node") && !installed && saved == nil {
+	if (a.Mode == "aio" || a.Mode == "panel" || a.Mode == "restore" || a.Mode == "node") && !installed && saved == nil {
 		if err := CheckPortsFree(); err != nil {
 			skipSave = true
 			_ = run(huh.NewGroup(
@@ -331,6 +337,11 @@ func Run(o Options) (*Answers, error) {
 		return ip
 	}
 
+	selectedMode := a.Mode
+	if selectedMode == "restore" && strings.TrimSpace(a.Restore) == "" {
+		a.Restore = detectBackupCandidate()
+	}
+
 	// A domain found on the server is offered greyed out: Enter keeps it, typing replaces it.
 	found := ""
 	if a.Mode == "aio" || a.Mode == "panel" {
@@ -340,9 +351,64 @@ func Run(o Options) (*Answers, error) {
 
 	for {
 		var groups []*huh.Group
+		var restored *backup.SetupInfo
 
 		// 2. Server and domains.
 		switch a.Mode {
+		case "restore":
+			fields := []huh.Field{
+				huh.NewInput().Title("Публичный IP нового сервера").Value(&a.PublicIP).Validate(func(s string) error {
+					if net.ParseIP(strings.TrimSpace(s)).To4() == nil {
+						return errors.New("нужен IPv4-адрес")
+					}
+					return nil
+				}),
+			}
+			if len(ips) > 1 {
+				opts := []huh.Option[string]{huh.NewOption("все адреса", "")}
+				for i, ip := range ips {
+					label := ip
+					if i == 0 {
+						label += "  · основной"
+					}
+					if isPrivate(ip) {
+						label += "  · за NAT"
+					}
+					opts = append(opts, huh.NewOption(label, ip))
+				}
+				fields = append(fields,
+					huh.NewSelect[string]().Title("IP для VPN").Options(opts...).Value(&a.VPNIP),
+					huh.NewSelect[string]().Title("IP для подписок и веб-панели").Options(opts...).Value(&a.SubIP))
+			}
+			fields = append(fields,
+				huh.NewInput().Title("Файл бэкапа (.tar.gz или .age)").
+					Placeholder("/root/vynel-migration-….tar.gz").
+					Description("Домены, пользователи, ссылки подписок, секретный путь и Telegram подтянутся 1 в 1 из архива").
+					Value(&a.Restore).
+					Validate(func(s string) error {
+						s = strings.TrimSpace(s)
+						if s == "" {
+							return errors.New("укажите путь к файлу бэкапа")
+						}
+						if _, err := os.Stat(s); err != nil {
+							return errors.New("файла нет по указанному пути")
+						}
+						return nil
+					}),
+			)
+			groups = append(groups, huh.NewGroup(fields...).Title("Восстановление из бэкапа"))
+			groups = append(groups, huh.NewGroup(
+				huh.NewInput().Title("Пароль зашифрованного бэкапа (.age)").EchoMode(huh.EchoModePassword).
+					Value(&a.BackupPassword).
+					Description("Пароль шифрования бэкапов, заданный на старой панели"),
+			).Title("Пароль бэкапа").WithHideFunc(func() bool {
+				p := strings.TrimSpace(a.Restore)
+				if strings.HasSuffix(strings.ToLower(p), ".age") {
+					return false
+				}
+				enc, _ := backup.IsEncrypted(p)
+				return !enc
+			}))
 		case "aio", "panel":
 			fields := []huh.Field{
 				huh.NewInput().Title("Публичный IP сервера").Value(&a.PublicIP).Validate(func(s string) error {
@@ -620,14 +686,33 @@ func Run(o Options) (*Answers, error) {
 			}
 		}
 
+		if selectedMode == "restore" {
+			info, err := backup.InspectSetup(context.Background(), strings.TrimSpace(a.Restore), a.BackupPassword)
+			if err != nil {
+				_ = run(huh.NewGroup(
+					huh.NewNote().Title("Не удалось прочитать бэкап").Next(true).Description(err.Error()),
+				))
+				a.Mode = "restore"
+				continue
+			}
+			applyBackupSetup(a, info)
+			restored = info
+		} else if p := strings.TrimSpace(a.Restore); p != "" {
+			if info, err := backup.InspectSetup(context.Background(), p, a.BackupPassword); err == nil {
+				restored = info
+			}
+		}
+
 		// 5. Summary — run as its own single-select form after answers are finalized so huh never
 		// clips a Note+Confirm pair in small viewports or drops Enter on the final group.
 		action := "install"
 		title, yesLabel := "Проверьте параметры установки", "Установить"
 		if a.Mode == "harden" {
 			title, yesLabel = "Применить защиту сервера?", "Применить"
+		} else if selectedMode == "restore" {
+			title, yesLabel = "Проверьте параметры восстановления 1 в 1", "Восстановить и запустить"
 		}
-		sum := summary(a, domainOf(), nodes, sec, cache, publicOf)
+		sum := summary(a, domainOf(), nodes, sec, cache, publicOf, restored)
 		if err := run(huh.NewGroup(
 			huh.NewSelect[string]().Title(title).Description(sum).Value(&action).Options(
 				huh.NewOption(yesLabel, "install"),
@@ -638,6 +723,9 @@ func Run(o Options) (*Answers, error) {
 			return nil, err
 		}
 		if action == "edit" {
+			if selectedMode == "restore" {
+				a.Mode = "restore"
+			}
 			continue
 		}
 		if action != "install" {
@@ -679,7 +767,58 @@ func Run(o Options) (*Answers, error) {
 	return a, nil
 }
 
-func summary(a *Answers, domain string, nodes bool, sec []string, cache *dnsCache, publicOf func(string) string) string {
+func applyBackupSetup(a *Answers, info *backup.SetupInfo) {
+	if info == nil {
+		return
+	}
+	a.Mode = info.Mode
+	a.Domain = info.Domain
+	if info.SubDomain != "" && info.SubDomain != info.Domain {
+		a.SubDomain = info.SubDomain
+	} else {
+		a.SubDomain = ""
+	}
+	a.Email = info.Email
+	if info.NodeName != "" {
+		a.Name = info.NodeName
+	}
+	if info.Country != "" {
+		a.Country = info.Country
+	}
+	if info.AdminLogin != "" {
+		a.AdminLogin = info.AdminLogin
+	}
+	if info.LoginMode != "" {
+		a.LoginMode = info.LoginMode
+	}
+	if info.SessionPaths {
+		a.SessionPaths = "yes"
+	} else {
+		a.SessionPaths = ""
+	}
+}
+
+func detectBackupCandidate() string {
+	var best string
+	var bestTime time.Time
+	for _, dir := range []string{".", "/root"} {
+		for _, pat := range []string{"vynel-migration-*.tar.gz*", "vynel-backup-*.tar.gz*"} {
+			matches, _ := filepath.Glob(filepath.Join(dir, pat))
+			for _, m := range matches {
+				st, err := os.Stat(m)
+				if err != nil || st.IsDir() {
+					continue
+				}
+				if best == "" || st.ModTime().After(bestTime) {
+					best, bestTime = m, st.ModTime()
+				}
+			}
+		}
+	}
+	return best
+}
+
+func summary(a *Answers, domain string, nodes bool, sec []string, cache *dnsCache, publicOf func(string) string, restored *backup.SetupInfo) string {
 	var b strings.Builder
 	line := func(k, v string) { fmt.Fprintf(&b, "%-12s %s\n", k, v) }
 	switch a.Mode {
@@ -700,18 +839,37 @@ func summary(a *Answers, domain string, nodes bool, sec []string, cache *dnsCach
 		if subDom != "" && subDom != domain && (a.Mode == "panel" || a.VPNIP == a.SubIP) {
 			line("Домен панели", domain+"  (панель остаётся на нём)")
 		}
-		line("Подписки", "https://"+or(subDom, domain)+or(cleanSubPath(a.SubPath), "/s/")+"<токен>")
+		subPrefix := cleanSubPath(a.SubPath)
+		if subPrefix == "" && restored != nil {
+			subPrefix = restored.SubPrefix
+		}
+		line("Подписки", "https://"+or(subDom, domain)+or(subPrefix, "/s/")+"<токен>")
 		switch a.LoginMode {
 		case "link":
 			line("Панель", "вход по одноразовой ссылке (бот, vynel admin login-link)"+map[bool]string{true: ", адрес случайный на каждую сессию", false: ""}[a.SessionPaths == "yes"])
 		case "miniapp":
 			line("Панель", "вход только через Telegram (кнопка «Панель» в боте)")
 		default:
-			line("Панель", "путь "+or(cleanPath(a.PanelPath), "случайный")+", логин "+a.AdminLogin+", пароль покажем в конце")
+			if restored != nil {
+				line("Панель", "путь "+or(cleanPath(a.PanelPath), or(restored.WebPath, "прежний"))+", логин "+a.AdminLogin+", пароль прежний из бэкапа")
+			} else {
+				line("Панель", "путь "+or(cleanPath(a.PanelPath), "случайный")+", логин "+a.AdminLogin+", пароль покажем в конце")
+			}
 		}
-		line("Бот", map[bool]string{true: "настроен", false: "потом, в панели"}[a.BotToken != ""])
+		switch {
+		case a.BotToken != "":
+			line("Бот", "настроен")
+		case restored != nil && restored.HasBot:
+			line("Бот", "из бэкапа")
+		default:
+			line("Бот", "потом, в панели")
+		}
 		if a.Restore != "" {
-			line("Бэкап", a.Restore)
+			if restored != nil {
+				line("Бэкап", fmt.Sprintf("%s (пользователей: %d)", a.Restore, restored.Meta.Users))
+			} else {
+				line("Бэкап", a.Restore)
+			}
 		}
 		if a.UsersFile != "" {
 			line("Пользователи", a.UsersFile)

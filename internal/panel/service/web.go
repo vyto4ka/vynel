@@ -240,13 +240,18 @@ const SettingInstallCommand = "install.command"
 // DefaultInstallCommand is used until the installer has stored its own.
 const DefaultInstallCommand = "bash <(curl -fsSL https://github.com/vyto4ka/vynel/releases/latest/download/install.sh)"
 
-// NodeInstallCommand is the one-liner that installs a node with a join token.
-func (s *Service) NodeInstallCommand(ctx context.Context, token string) string {
+// InstallCommand returns the base one-liner that runs the installer on a server.
+func (s *Service) InstallCommand(ctx context.Context) string {
 	cmd, _ := s.Setting(ctx, SettingInstallCommand, "")
 	if strings.TrimSpace(cmd) == "" {
-		cmd = DefaultInstallCommand
+		return DefaultInstallCommand
 	}
-	return cmd + " --mode node --token " + token
+	return cmd
+}
+
+// NodeInstallCommand is the one-liner that installs a node with a join token.
+func (s *Service) NodeInstallCommand(ctx context.Context, token string) string {
+	return s.InstallCommand(ctx) + " --mode node --token " + token
 }
 
 // JoinToken builds the node join token for an install secret (CA fingerprint from the caller).

@@ -1,17 +1,19 @@
 import { useEffect, useRef, useState } from 'react'
-import { get, Network, NetRole, post, put, Setting, UpdateInfo } from '../api'
+import { BackupInfo, get, Network, NetRole, post, put, Setting, UpdateInfo } from '../api'
 import { getCacheEntry, setCacheEntry } from '../cache'
 import { fmtVersion } from '../format'
 import { LogTarget, UpdateChip, UpdateLog, useCheckUpdates, useRunUpdate, useUpdates } from '../updates'
-import { Badge, Field, Icon, Info, Loading, Modal, Switch, useAction, useConfirm, useLoad, useToast } from '../ui'
+import { Badge, CopyField, Field, Icon, Info, Loading, Modal, Switch, useAction, useConfirm, useLoad, useToast } from '../ui'
 import { t, Trans } from '../i18n'
 import { applyTheme, loadTheme, themes } from '../theme'
 
 const REPO_URL = 'https://github.com/vyto4ka/vynel'
+const DEFAULT_INSTALL_CMD = 'bash <(curl -fsSL https://github.com/vyto4ka/vynel/releases/latest/download/install.sh)'
 
 export function Settings() {
   const settings = useLoad(() => get<Setting[]>('settings'), [], 0, { cacheKey: 'settings', staleTimeMs: 30000 })
   const network = useLoad(() => get<Network>('network'), [], 0, { cacheKey: 'network', staleTimeMs: 5 * 60 * 1000 })
+  const backupInfo = useLoad(() => get<BackupInfo>('backup/info'), [], 0, { cacheKey: 'backup:info', staleTimeMs: 30000 })
   if (!settings.data) return <Loading error={settings.error} />
   const data = settings.data
   const sections = [...new Set(data.map((s) => s.section))]
@@ -34,6 +36,7 @@ export function Settings() {
         {leftSections.map(renderSection)}
       </div>
       <div className="settings-col">
+        <BackupCard info={backupInfo.data} settings={data} />
         <NetworkCard data={network.data} error={network.error} reload={network.reload} />
         {rightSections.map(renderSection)}
       </div>
@@ -102,6 +105,64 @@ function Stealth({ settings }: { settings: Setting[] }) {
             <div><div>{title}</div><div className="muted small">{sub}</div></div>
           </div>
         ))}
+      </div>
+    </div>
+  )
+}
+
+function safeBackupHost(s: string): string {
+  return s.replace(/[^A-Za-z0-9._-]/g, '').slice(0, 128).replace(/^[._-]+|[._-]+$/g, '')
+}
+
+function BackupCard({ info, settings }: { info: BackupInfo | null; settings: Setting[] }) {
+  const [migration, setMigration] = useState(true)
+  const rawDomain = info?.domain || value(settings, 'sub.domain') || value(settings, 'web.domain')
+  const dom = safeBackupHost(rawDomain)
+  const prefix = migration ? 'vynel-migration' : 'vynel-backup'
+  const ext = info?.backupEncrypted ? '.tar.gz.age' : '.tar.gz'
+  const pattern = `${prefix}${dom ? '-' + dom : ''}-*${ext}`
+  const installCmd = (info?.installCommand || DEFAULT_INSTALL_CMD).trim()
+  const restoreCmd = `${installCmd} --restore /root/${pattern}`
+
+  return (
+    <div className="card">
+      <div className="card-head">
+        <div>
+          <h3>{t('settings.backup_title')}</h3>
+          <div className="card-sub">{t('settings.backup_sub')}</div>
+        </div>
+        {info?.backupEncrypted && <Badge color="green">{t('settings.backup_encrypted_badge')}</Badge>}
+      </div>
+      <div className="card-pad">
+        <div className="field">
+          <div className="row between" style={{ flexWrap: 'nowrap', gap: 12 }}>
+            <div style={{ minWidth: 0 }}>
+              <div>{t('settings.backup_exclude_nodes')}</div>
+              <div className="help muted small" style={{ marginTop: 4 }}>
+                {migration ? t('settings.backup_migration_hint') : t('settings.backup_full_hint')}
+              </div>
+            </div>
+            <Switch checked={migration} onChange={setMigration} />
+          </div>
+        </div>
+        <div className="row" style={{ marginTop: 12, gap: 12 }}>
+          <a className="btn primary" href={migration ? 'api/backup?migration=1' : 'api/backup'} download>
+            <Icon name="download" />{' '}{migration ? t('settings.download_migration_backup') : t('settings.download_full_backup')}
+          </a>
+          {migration && (info?.remoteNodes || 0) > 0 && (
+            <span className="muted small" style={{ fontVariantNumeric: 'tabular-nums' }}>
+              {t('settings.backup_remote_nodes_skipped', { n: info!.remoteNodes })}
+            </span>
+          )}
+        </div>
+        <div style={{ marginTop: 16 }}>
+          <Field
+            label={t('settings.backup_restore_cmd_label')}
+            help={migration ? t('settings.backup_restore_cmd_migration_help') : t('settings.backup_restore_cmd_full_help')}
+          >
+            <CopyField value={restoreCmd} wrap />
+          </Field>
+        </div>
       </div>
     </div>
   )

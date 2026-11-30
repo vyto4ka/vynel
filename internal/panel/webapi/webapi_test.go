@@ -14,6 +14,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/vyto4ka/vynel/internal/panel/backup"
 	"github.com/vyto4ka/vynel/internal/panel/service"
 	"github.com/vyto4ka/vynel/internal/panel/store"
 )
@@ -452,5 +453,60 @@ func TestSecurityHardeningWebAPI(t *testing.T) {
 	replayClient := &client{srv: c.srv, base: c.base, addr: "203.0.113.88:5000"}
 	if w := replayClient.do("POST", "/api/login/telegram", string(tgBody), true); w.Code != 401 {
 		t.Fatalf("replayed telegram initData accepted: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestBackupEndpoints(t *testing.T) {
+	c, svc, pw := newServer(t)
+	ctx := context.Background()
+	if _, err := svc.EnsureLocalNode(ctx, service.NodeInput{Name: "NL", Country: "nl", Domain: "nl.example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.CreateNode(ctx, service.ActorCLI, service.NodeInput{Name: "DE", Country: "de", Domain: "de.example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SetSetting(ctx, service.ActorCLI, service.SettingSubDomain, "sub.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreateUser(ctx, service.ActorCLI, service.CreateUserInput{Username: "alice"}); err != nil {
+		t.Fatal(err)
+	}
+	if w := c.do("POST", "/api/login", `{"login":"boss","password":"`+pw+`"}`, true); w.Code != 200 {
+		t.Fatalf("login: %d", w.Code)
+	}
+
+	wInfo := c.do("GET", "/api/backup/info", "", false)
+	if wInfo.Code != 200 {
+		t.Fatalf("backup/info: %d %s", wInfo.Code, wInfo.Body.String())
+	}
+	var info struct {
+		InstallCommand  string `json:"installCommand"`
+		BackupEncrypted bool   `json:"backupEncrypted"`
+		RemoteNodes     int    `json:"remoteNodes"`
+		Domain          string `json:"domain"`
+	}
+	if err := json.Unmarshal(wInfo.Body.Bytes(), &info); err != nil {
+		t.Fatal(err)
+	}
+	if info.RemoteNodes != 1 || info.Domain != "sub.example.com" || info.BackupEncrypted || info.InstallCommand == "" {
+		t.Fatalf("unexpected backup/info: %+v", info)
+	}
+
+	wFull := c.do("GET", "/api/backup", "", false)
+	if wFull.Code != 200 || !strings.Contains(wFull.Header().Get("Content-Disposition"), "vynel-backup-sub.example.com-") {
+		t.Fatalf("full backup: %d cd=%q", wFull.Code, wFull.Header().Get("Content-Disposition"))
+	}
+	fullMeta, err := backup.Inspect(strings.NewReader(wFull.Body.String()))
+	if err != nil || fullMeta.Nodes != 2 || fullMeta.Migration {
+		t.Fatalf("full backup meta: %v %+v", err, fullMeta)
+	}
+
+	wMig := c.do("GET", "/api/backup?migration=1", "", false)
+	if wMig.Code != 200 || !strings.Contains(wMig.Header().Get("Content-Disposition"), "vynel-migration-sub.example.com-") {
+		t.Fatalf("migration backup: %d cd=%q", wMig.Code, wMig.Header().Get("Content-Disposition"))
+	}
+	migMeta, err := backup.Inspect(strings.NewReader(wMig.Body.String()))
+	if err != nil || migMeta.Nodes != 1 || !migMeta.Migration || migMeta.Users != 1 {
+		t.Fatalf("migration backup meta: %v %+v", err, migMeta)
 	}
 }
