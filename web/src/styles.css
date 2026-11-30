@@ -145,8 +145,8 @@
   --s1: #20a197; --s2: #9074f0; --s3: #d9558f; --s4: #bb8b1e; --s5: #528ae8; --s6: #58a872;
   --syntax-keyword: #9a7df0;
 }
-:root[data-theme='latte'] { --syntax-keyword: #7a5fd6; }
 :root[data-theme='latte'] {
+  --syntax-keyword: #7a5fd6;
   --crust: #dce0e8; --mantle: #e6e9ef; --base: #eff1f5; --container-low: #e6e9ef; --container: #ffffff;
   --container-high: #f2f4f8; --container-highest: #e9edf4; --surface-1: #bcc0cc; --overlay: #8c8fa1;
   --subtext: #5c5f77; --on-surface-variant: #6c6f85; --on-surface: #36394c; --outline: #7c7f93; --outline-variant: #d4d8e2;
@@ -522,9 +522,9 @@ input[type="checkbox"]:disabled { opacity: .38; cursor: default; }
   background: var(--container-high); color: var(--subtext);
 }
 .badge.green { background: color-mix(in srgb, var(--primary) 16%, transparent); color: var(--primary); }
-.badge.pink { background: var(--badge-pink-bg); color: var(--badge-pink-fg); }
+.badge.pink { background: color-mix(in srgb, var(--tertiary) 16%, transparent); color: var(--tertiary); }
 .badge.amber { background: color-mix(in srgb, var(--warning) 16%, transparent); color: var(--warning); }
-.badge.red { background: var(--badge-red-bg); color: var(--badge-red-fg); }
+.badge.red { background: color-mix(in srgb, var(--error) 16%, transparent); color: var(--error); }
 .badge .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .badges { display: inline-flex; flex-wrap: wrap; gap: 5px; vertical-align: middle; }
 .chip {

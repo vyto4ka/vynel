@@ -1,6 +1,6 @@
 import { FormEvent, useState } from 'react'
 import { Billing as BillingT, BillingNode, del, get, patch, post, Provider, put } from '../api'
-import { bytes, date, fromDateInput, GiB, toDateInput } from '../format'
+import { addMonths, bytes, date, fromDateInput, GiB, toDateInput } from '../format'
 import { Bar, Empty, Field, Icon, Info, Loading, Menu, Modal, useAction, useConfirm, useLoad } from '../ui'
 import { t, Trans } from '../i18n'
 
@@ -195,8 +195,7 @@ function NodeBillingForm({ n, providers, margin, remindDays, onClose, onSaved, o
   // «+1 месяц» / «+1 год» от текущей даты оплаты (или от сегодня).
   const extend = (months: number) => {
     const base = paid ? new Date(paid + 'T12:00:00') : new Date()
-    base.setMonth(base.getMonth() + months)
-    setPaid(toDateInput(Math.floor(base.getTime() / 1000)))
+    setPaid(toDateInput(Math.floor(addMonths(base, months).getTime() / 1000)))
   }
   const submit = async (e: FormEvent) => {
     e.preventDefault()

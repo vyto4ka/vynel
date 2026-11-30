@@ -125,3 +125,14 @@ export function fromDateInput(v: string): number | null {
   const [y, m, d] = v.split('-').map(Number)
   return Math.floor(new Date(y, m - 1, d, 23, 59, 0).getTime() / 1000)
 }
+
+// addMonths moves a date by whole months and clamps to the end of a shorter month:
+// 31 Jan + 1 → 28/29 Feb, where Date.setMonth would roll over to 2/3 Mar.
+export function addMonths(d: Date, months: number): Date {
+  const r = new Date(d)
+  const day = r.getDate()
+  r.setDate(1)
+  r.setMonth(r.getMonth() + months)
+  r.setDate(Math.min(day, new Date(r.getFullYear(), r.getMonth() + 1, 0).getDate()))
+  return r
+}
