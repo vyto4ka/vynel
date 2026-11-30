@@ -4,6 +4,7 @@ import { UserExtras } from '../extras'
 import { ago, bytes, clientTypes, date, dateTime, fromDateInput, GiB, isOnline, left, resetLabels, statusInfo, toDateInput } from '../format'
 import { Badge, Bar, ChartLegend, CopyField, copyText, Drawer, Empty, Field, Icon, Info, isEditable, Loading, Menu, Modal, SplitButton, Switch, Tabs, TrafficChart, useAction, useConfirm, useEscape, useLoad, useRangeSelection, useToast } from '../ui'
 import { t as tr, Trans } from '../i18n'
+import { useEngineer } from '../mode'
 
 const pageSize = 200
 
@@ -150,7 +151,7 @@ export function Users() {
               {Object.entries(statusInfo).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
             </select>
             {(groups.data?.length ?? 0) > 0 && (
-              <select className="input hide-sm" style={{ width: 'auto' }} value={groupFilter} onChange={(e) => setGroupFilter(Number(e.target.value))}>
+              <select className="input" style={{ width: 'auto', maxWidth: '100%' }} value={groupFilter} onChange={(e) => setGroupFilter(Number(e.target.value))}>
                 <option value={0}>{tr('users.filter_all_groups')}</option>
                 {groups.data!.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
               </select>
@@ -179,7 +180,7 @@ export function Users() {
             <button className="btn sm" onClick={() => runBulk({ action: 'enable' })}>{tr('users.bulk_enable')}</button>
             <button className="btn sm" onClick={() => runBulk({ action: 'disable' })}>{tr('users.bulk_disable')}</button>
             {(groups.data?.length ?? 0) > 0 && (
-              <select className="input" style={{ width: 'auto', height: 30, padding: '0 32px 0 10px' }} value="" onChange={(e) => {
+              <select className="input sm" style={{ width: 'auto', maxWidth: '100%' }} value="" onChange={(e) => {
                 const gid = Number(e.target.value)
                 if (gid > 0) runBulk({ action: 'addGroup', groupId: gid })
               }}>
@@ -194,7 +195,7 @@ export function Users() {
 
       <div className="card">
         {!users.data ? <Loading error={users.error} /> : users.data.length === 0 ? (
-          <Empty icon="🌱" action={!(search || statusFilter || groupFilter) && (
+          <Empty icon="users" action={!(search || statusFilter || groupFilter) && (
             <button className="btn primary" onClick={() => setCreating(true)}><Icon name="plus" />{' '}{tr('common.user')}</button>
           )}>
             {search || statusFilter || groupFilter ? tr('users.nobody_found') : <>{tr('users.no_users_yet')}<br />{tr('users.press_user_a_name_is')}</>}
@@ -597,6 +598,7 @@ export function templateSummary(t: Template, groups: Group[]): string {
 }
 
 function UserDrawer({ id, groups, onClose, onChanged }: { id: number; groups: Group[]; onClose: () => void; onChanged: () => void }) {
+  const eng = useEngineer()
   const { data, error, reload } = useLoad(() => get<UserDetails>(`users/${id}`), [id], 20000)
   const act = useAction()
   const confirm = useConfirm()
@@ -816,7 +818,7 @@ function UserDrawer({ id, groups, onClose, onChanged }: { id: number; groups: Gr
                   {data.trafficByNode.map((t) => <span key={t.code} className="chip static">{t.code}: {bytes(t.bytes)}</span>)}
                 </div>
               )}
-              <a className="small" href={`#/insights/traffic/${id}`} style={{ display: 'inline-block', marginTop: 8 }}>{tr('users.traffic_by_profile')}</a>
+              {eng && <a className="small" href={`#/insights/traffic/${id}`} style={{ display: 'inline-block', marginTop: 8 }}>{tr('users.traffic_by_profile')}</a>}
             </div>
           </div>
         </>

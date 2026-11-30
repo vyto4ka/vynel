@@ -101,6 +101,7 @@ export function PortRulesEditor({
               return (
                 <div
                   key={idx}
+                  className="port-rule-card"
                   style={{
                     padding: 12,
                     borderRadius: 'var(--shape-md)',
@@ -111,7 +112,7 @@ export function PortRulesEditor({
                   <div className="row between" style={{ gap: 8, marginBottom: 8 }}>
                     <select
                       className="input sm"
-                      style={{ maxWidth: 260, fontWeight: 500 }}
+                      style={{ maxWidth: 'min(260px, 100%)', fontWeight: 500 }}
                       value={r.kind}
                       onChange={(e) => changeKind(idx, e.target.value as PortRuleKind)}
                     >

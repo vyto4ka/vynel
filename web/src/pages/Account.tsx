@@ -1,7 +1,7 @@
 import { FormEvent, useState } from 'react'
 import { del, get, post, put } from '../api'
 import { ago, fmtVersion } from '../format'
-import { Badge, CopyField, Field, Info, Loading, Switch, useAction, useConfirm, useLoad } from '../ui'
+import { Badge, CopyField, Field, Icon, Info, Loading, Switch, useAction, useConfirm, useLoad } from '../ui'
 import { t, Trans } from '../i18n'
 
 interface WebSession { id: string; method: string; actor: string; ip: string; userAgent: string; createdAt: number; lastSeenAt: number; current: boolean }
@@ -44,7 +44,7 @@ function Sessions() {
                   <td className="mono small">{s.ip}</td>
                   <td className="small text-2 nowrap"><Trans k="account.activity" v={{ v: ago(s.lastSeenAt) }} /></td>
                   <td style={{ width: 50 }}>
-                    {!s.current && <button className="btn ghost icon sm" title={t('account.end')} onClick={() => act(() => del(`sessions/${s.id}`), t('account.session_ended')).then(reload)}>✕</button>}
+                    {!s.current && <button className="btn ghost icon sm" title={t('account.end')} onClick={() => act(() => del(`sessions/${s.id}`), t('account.session_ended')).then(reload)}><Icon name="close" /></button>}
                   </td>
                 </tr>
               ))}

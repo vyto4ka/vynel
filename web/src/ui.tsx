@@ -54,6 +54,8 @@ const paths: Record<string, ReactNode> = {
   shield: <path d="M12 3 5 6v6c0 4.5 3 7.7 7 9 4-1.3 7-4.5 7-9V6l-7-3z" />,
   globe: <><circle cx="12" cy="12" r="9" /><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" /></>,
   cloud: <path d="M17.5 19H7a4.5 4.5 0 0 1-.5-8.97A5.5 5.5 0 0 1 17.2 8.6 4 4 0 0 1 17.5 19z" />,
+  'arrow-up': <path d="M12 19V5M6 11l6-6 6 6" />,
+  'arrow-down': <path d="M12 5v14M6 13l6 6 6-6" />,
 }
 
 export function Icon({ name, size }: { name: string; size?: number }) {
@@ -403,7 +405,8 @@ function useMenuPos(open: boolean, anchor: React.RefObject<HTMLElement | null>, 
       const h = pop.current?.offsetHeight || 200
       const left = Math.max(8, Math.min(r.right - w, window.innerWidth - w - 8))
       const up = r.bottom + 6 + h > window.innerHeight - 8 && r.top - 6 - h > 8
-      const top = up ? Math.max(8, r.top - 6 - h) : Math.min(r.bottom + 6, window.innerHeight - h - 8)
+      const rawTop = up ? r.top - 6 - h : r.bottom + 6
+      const top = Math.max(8, Math.min(rawTop, Math.max(8, window.innerHeight - h - 8)))
       setPos({ left, top })
     }
     place()
@@ -458,14 +461,21 @@ export function SideTooltip({ label, active, slim, children }: { label: string; 
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null)
   const wrap = useRef<HTMLDivElement>(null)
   const show = () => {
-    if (!active || !wrap.current) return
+    if (!active || !wrap.current || window.innerWidth <= 860) return
     const r = wrap.current.getBoundingClientRect()
     const side = wrap.current.closest('.sidebar')
     const edge = side ? Math.min(side.getBoundingClientRect().right, 64) : r.right
-    setPos({ left: edge + 10, top: r.top + r.height / 2 })
+    const top = Math.max(16, Math.min(r.top + r.height / 2, window.innerHeight - 16))
+    setPos({ left: edge + 10, top })
   }
   const hide = () => setPos(null)
   useEffect(() => { setPos(null) }, [active, label])
+  useEffect(() => {
+    if (!pos) return
+    const onResize = () => { if (window.innerWidth <= 860) setPos(null) }
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [pos])
   return (
     <div ref={wrap} className={'side-tip-wrap' + (slim ? ' slim' : '')} onMouseEnter={show} onMouseLeave={hide} onFocus={show} onBlur={hide} onPointerDown={hide} onClick={hide}>
       {children}
@@ -492,11 +502,24 @@ export function Info({ children, label = t('ui.what_is_this') }: { children: Rea
   useEscape(open === 'click', () => setOpen(null))
   useLayoutEffect(() => {
     if (!open || !btn.current) return setPos(null)
-    const r = btn.current.getBoundingClientRect()
-    const w = Math.min(320, window.innerWidth - 16)
-    const h = pop.current?.offsetHeight || 0
-    const up = r.bottom + 8 + h > window.innerHeight && r.top - 8 - h > 0
-    setPos({ left: Math.max(8, Math.min(r.left + r.width / 2 - w / 2, window.innerWidth - w - 8)), top: up ? r.top - 8 - h : r.bottom + 8, up })
+    const place = () => {
+      if (!btn.current) return
+      const r = btn.current.getBoundingClientRect()
+      const w = pop.current?.offsetWidth || Math.min(320, window.innerWidth - 16)
+      const h = pop.current?.offsetHeight || 0
+      const up = r.bottom + 8 + h > window.innerHeight - 8 && r.top - 8 - h > 8
+      const rawTop = up ? r.top - 8 - h : r.bottom + 8
+      const top = Math.max(8, Math.min(rawTop, Math.max(8, window.innerHeight - h - 8)))
+      const left = Math.max(8, Math.min(r.left + r.width / 2 - w / 2, Math.max(8, window.innerWidth - w - 8)))
+      setPos({ left, top, up })
+    }
+    place()
+    window.addEventListener('resize', place)
+    window.addEventListener('scroll', place, true)
+    return () => {
+      window.removeEventListener('resize', place)
+      window.removeEventListener('scroll', place, true)
+    }
   }, [open])
   useEffect(() => {
     if (open !== 'click') return
@@ -504,10 +527,8 @@ export function Info({ children, label = t('ui.what_is_this') }: { children: Rea
       if (!btn.current?.contains(e.target as Node) && !pop.current?.contains(e.target as Node)) setOpen(null)
     }
     document.addEventListener('pointerdown', close)
-    window.addEventListener('scroll', close as any, true)
     return () => {
       document.removeEventListener('pointerdown', close)
-      window.removeEventListener('scroll', close as any, true)
     }
   }, [open])
   return (
@@ -517,7 +538,8 @@ export function Info({ children, label = t('ui.what_is_this') }: { children: Rea
         onMouseEnter={() => { if (!open && matchMedia('(hover: hover)').matches) setOpen('hover') }}
         onMouseLeave={() => { if (open === 'hover') setOpen(null) }}>i</button>
       {open && createPortal(
-        <div ref={pop} className="info-pop" role="tooltip" style={pos ? { left: pos.left, top: pos.top } : { visibility: 'hidden', left: 0, top: 0 }}
+        <div ref={pop} className={'info-pop' + (open === 'hover' ? ' hover' : '')} role="tooltip"
+          style={pos ? { left: pos.left, top: pos.top } : { visibility: 'hidden', left: 0, top: 0 }}
           onClick={(e) => e.stopPropagation()}>{children}</div>,
         document.body,
       )}
@@ -584,7 +606,7 @@ export function SplitButton({ label, onClick, items, primary, disabled }: {
           style={pos ? { left: pos.left, top: pos.top } : { left: -9999, top: -9999, visibility: 'hidden' }}>
           {items.map((it, i) => (
             <button key={i} type="button" role="menuitem" className="menu-item"
-              onClick={() => { setOpen(false); it.onClick() }}>{it.label}</button>
+              onClick={() => { setOpen(false); it.onClick() }}><span>{it.label}</span></button>
           ))}
         </div>,
         document.body,
@@ -645,7 +667,13 @@ export function Bar({ value, max }: { value: number; max: number | null }) {
 }
 
 export function Empty({ icon, action, children }: { icon?: string; action?: ReactNode; children: ReactNode }) {
-  return <div className="empty">{icon && <div className="big">{icon}</div>}{children}{action && <div style={{ marginTop: 14 }}>{action}</div>}</div>
+  return (
+    <div className="empty">
+      {icon && (paths[icon] ? <div className="empty-icon"><Icon name={icon} size={22} /></div> : <div className="big">{icon}</div>)}
+      {children}
+      {action && <div style={{ marginTop: 14 }}>{action}</div>}
+    </div>
+  )
 }
 
 export function TrafficChart({ days }: { days: Day[] }) {

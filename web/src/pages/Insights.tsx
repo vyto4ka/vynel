@@ -113,7 +113,7 @@ function ProfileTraffic({ user, setUser }: { user: number; setUser: (id: number)
         <Segmented value={range} options={ranges} onChange={setRange} />
       </div>
       {!data ? <Loading error={error} /> : data.profiles.length === 0 ? (
-        <div className="card"><Empty icon="📊"><Trans k="insights.no_traffic" v={{ v: rangeWord[range] }} />{user ? t('insights.for_this_user') : ''}</Empty></div>
+        <div className="card"><Empty icon="chart"><Trans k="insights.no_traffic" v={{ v: rangeWord[range] }} />{user ? t('insights.for_this_user') : ''}</Empty></div>
       ) : (
         <div style={loading || data.range !== range ? { opacity: 0.72, transition: 'opacity .15s' } : undefined}>
           <div className="card">
@@ -271,7 +271,7 @@ function Devices() {
           <span className="muted search-icon"><Icon name="search" size={18} /></span>
         </div>
       </div>
-      {!list.data ? <Loading error={list.error} /> : list.data.items.length === 0 ? <Empty icon="📱">{search ? t('insights.nothing_found_2') : t('common.no_devices_yet')}</Empty> : (
+      {!list.data ? <Loading error={list.error} /> : list.data.items.length === 0 ? <Empty icon="sub">{search ? t('insights.nothing_found_2') : t('common.no_devices_yet')}</Empty> : (
         <div className="table-wrap">
           <table className="table">
             <thead><tr><th>{t('common.user')}</th><th>{t('insights.device')}</th><th className="hide-sm">HWID</th><th className="hide-sm">{t('insights.app')}</th><th className="hide-sm">IP</th><th className="hide-sm">{t('insights.first_seen')}</th><th>{t('insights.last_seen')}</th></tr></thead>
@@ -312,7 +312,7 @@ function IPs() {
             <span className="muted search-icon"><Icon name="search" size={18} /></span>
           </div>
         </div>
-        {!list.data ? <Loading error={list.error} /> : list.data.items.length === 0 ? <Empty icon="🌐">{search ? t('insights.nothing_found_2') : t('insights.no_connections_yet')}</Empty> : (
+        {!list.data ? <Loading error={list.error} /> : list.data.items.length === 0 ? <Empty icon="globe">{search ? t('insights.nothing_found_2') : t('insights.no_connections_yet')}</Empty> : (
           <div className="table-wrap">
             <table className="table">
               <thead><tr><th>IP</th><th>{t('common.user')}</th><th className="hide-sm">{t('common.node')}</th><th className="hide-sm">{t('insights.first_seen')}</th><th>{t('insights.last_seen')}</th></tr></thead>

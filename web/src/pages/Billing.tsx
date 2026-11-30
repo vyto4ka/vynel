@@ -66,7 +66,7 @@ export function Billing() {
       <div className="card section-gap">
         <div className="card-head"><div><h3>{t('billing.providers')}</h3><div className="card-sub">{t('billing.icon_and_name_come_from')}</div></div></div>
         {data.providers.length === 0 ? (
-          <Empty icon="🏢">{t('billing.no_providers_yet_press_provider')}</Empty>
+          <Empty icon="wallet">{t('billing.no_providers_yet_press_provider')}</Empty>
         ) : (
           <div className="provider-grid card-pad">
             {data.providers.map((p) => {
@@ -213,12 +213,12 @@ function NodeBillingForm({ n, providers, margin, remindDays, onClose, onSaved, o
       footer={<><button className="btn ghost" onClick={onClose}>{t('common.cancel')}</button><button className="btn primary" form="node-billing">{t('common.save')}</button></>}>
       <form id="node-billing" onSubmit={submit}>
         <Field label={t('common.provider')}>
-          <div className="row" style={{ flexWrap: 'nowrap' }}>
+          <div className="input-row">
             <select className="input" value={providerId} onChange={(e) => setProviderId(Number(e.target.value))}>
               <option value={0}>{t('common.not_set')}</option>
               {providers.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
             </select>
-            <button type="button" className="btn ghost" onClick={onNewProvider}><Icon name="plus" /> <span className="hide-sm">{t('billing.new')}</span></button>
+            <button type="button" className="btn ghost" onClick={onNewProvider}><Icon name="plus" /> {t('billing.new')}</button>
           </div>
         </Field>
         <div className="grid3">
@@ -232,7 +232,7 @@ function NodeBillingForm({ n, providers, margin, remindDays, onClose, onSaved, o
         </div>
         <datalist id="currencies"><option value="₽" /><option value="$" /><option value="€" /></datalist>
         <Field label={t('billing.paid_until')} help={t('billing.the_bot_reminds_you_days', { remindDays })}>
-          <div className="row" style={{ flexWrap: 'nowrap' }}>
+          <div className="input-row">
             <input className="input" type="date" value={paid} onChange={(e) => setPaid(e.target.value)} />
             <button type="button" className="btn ghost" onClick={() => extend(period === 'year' ? 12 : 1)}>+1 {period === 'year' ? t('billing.year') : t('billing.mo')}</button>
           </div>

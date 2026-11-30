@@ -72,7 +72,7 @@ export function Events({ d }: { d: Integrations }) {
       </div>
       <div className="card">
         <div className="card-head"><h3>{t('integrations.types_title')}</h3></div>
-        <div className="card-pad">
+        <div className="table-wrap">
           <table className="table">
             <tbody>
               {d.events.map((e) => (

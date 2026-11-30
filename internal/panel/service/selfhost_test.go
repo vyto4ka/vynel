@@ -12,7 +12,7 @@ func TestSelfHost(t *testing.T) {
 
 	// No settings, no nodes: the panel host is there but without domains or certificates.
 	sh := must(f.s.SelfHost(f.ctx))
-	if len(sh.Domains) != 0 || len(sh.Certs) != 0 {
+	if sh.Domains == nil || sh.Certs == nil || len(sh.Domains) != 0 || len(sh.Certs) != 0 {
 		t.Fatalf("empty settings: %+v", sh)
 	}
 	if sh.WithNode {

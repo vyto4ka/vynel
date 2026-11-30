@@ -776,7 +776,7 @@ function FleetUpdateModal({
               <div className="label" style={{ marginBottom: 8 }}>{t('profiles.fleet_clean_nodes')}</div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                 {cleanNodes.map((n) => (
-                  <label key={n.nodeId} className="row between inb" style={{ margin: 0, cursor: 'pointer' }}>
+                  <label key={n.nodeId} className="row between inb pick-row" style={{ margin: 0, cursor: 'pointer' }}>
                     <div className="row" style={{ gap: 8 }}>
                       <input
                         type="checkbox"

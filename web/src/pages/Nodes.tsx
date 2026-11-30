@@ -397,13 +397,13 @@ export function Nodes() {
                     </div>
                   )}
 
-                  <div className="cards" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))' }}>
+                  <div className="cards" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))' }}>
                     <div>
                       {m ? (
                         <>
                           <div className="meter"><span>CPU</span><Bar value={m.cpu} max={100} /><span className="num">{m.cpu.toFixed(0)}%</span></div>
                           <div className="meter"><span>RAM</span><Bar value={m.memUsed} max={m.memTotal} /><span className="num">{m.memTotal ? Math.round((100 * m.memUsed) / m.memTotal) : 0}%</span></div>
-                          <div className="kv small" style={{ marginTop: 10, gridTemplateColumns: '110px 1fr' }}>
+                          <div className="kv kv-sm small" style={{ marginTop: 10 }}>
                             <div className="k">{t('common.online')}</div><div className="num">{m.online}</div>
                             <div className="k">{t('nodes.network')}</div><div className="num">↓ {bps(m.rxBps)} · ↑ {bps(m.txBps)}</div>
                             <div className="k">{t('nodes.today')}</div><div className="num">{bytes(n.todayBytes)}</div>
@@ -533,9 +533,11 @@ function SelfHostCard({ sh, panelUpd, latest, onUpdate, onLog, onReload }: {
   const act = useAction()
   const confirm = useConfirm()
   const [busyDomain, setBusyDomain] = useState<string | null>(null)
+  const domains = sh.domains || []
+  const certs = sh.certs || []
 
   const renew = async (domain: string) => {
-    const label = domain || sh.domains.join(', ')
+    const label = domain || domains.join(', ')
     if (!(await confirm(t('nodes.cert_reissue_confirm', { v: label }), t('nodes.cert_reissue'), false))) return
     setBusyDomain(domain || '*')
     const r = await act(() => post('self-host/certs/renew', { domain }), t('nodes.cert_reissued'))
@@ -551,7 +553,7 @@ function SelfHostCard({ sh, panelUpd, latest, onUpdate, onLog, onReload }: {
           <div>
             <h3>{t('nodes.panel_this_server')}</h3>
             <div className="card-sub">
-              {sh.domains.length > 0 ? sh.domains.join(' · ') : t('nodes.no_domain')}
+              {domains.length > 0 ? domains.join(' · ') : t('nodes.no_domain')}
             </div>
           </div>
         </div>
@@ -567,10 +569,10 @@ function SelfHostCard({ sh, panelUpd, latest, onUpdate, onLog, onReload }: {
         </div>
       </div>
       <div className="card-pad">
-        {sh.certs.length > 0 ? (
+        {certs.length > 0 ? (
           <div className="selfhost-grid">
             <div>
-              <div className="kv small" style={{ gridTemplateColumns: '110px 1fr' }}>
+              <div className="kv kv-sm small">
                 <div className="k">{t('nodes.panel_version')}</div><div className="mono">{fmtVersion(sh.version)}</div>
                 <div className="k">{t('nodes.uptime')}</div><div className="num">{uptime(sh.uptime)}</div>
               </div>
@@ -579,13 +581,13 @@ function SelfHostCard({ sh, panelUpd, latest, onUpdate, onLog, onReload }: {
             <div>
               <div className="row between" style={{ marginBottom: 8 }}>
                 <span className="label">{t('nodes.certs_title')}</span>
-                {sh.renewSupported && sh.certs.length > 1 && (
+                {sh.renewSupported && certs.length > 1 && (
                   <button type="button" className="btn sm ghost" disabled={busyDomain !== null} onClick={() => renew('')}>
                     {busyDomain === '*' ? <span className="spinner" /> : <Icon name="refresh" />} {t('nodes.cert_reissue_all')}
                   </button>
                 )}
               </div>
-              <CertsList certs={sh.certs} canRenew={!!sh.renewSupported} busyDomain={busyDomain} onRenew={renew} />
+              <CertsList certs={certs} canRenew={!!sh.renewSupported} busyDomain={busyDomain} onRenew={renew} />
             </div>
           </div>
         ) : (

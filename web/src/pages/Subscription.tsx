@@ -36,16 +36,39 @@ function encodeDraft(v: unknown): string {
   return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 }
 
-export function Subscription() {
+export function Subscription({ initialTab }: { initialTab?: string } = {}) {
   const cfg = useLoad(() => get<SubConfig>('subscription'), [], 0, { cacheKey: 'subscription', staleTimeMs: 30000 })
   const userPage = useLoad(() => get<{ users: User[] }>('users?limit=200'), [], 0, { cacheKey: 'users:200', staleTimeMs: 15000 })
   const users = { ...userPage, data: userPage.data?.users }
-  const [tab, setTabState] = useState(() => location.hash.startsWith('#/externals') ? 'externals' : getUIState('sub.tab', 'basics'))
-  const setTab = (next: string) => { setUIState('sub.tab', next); setTabState(next) }
   const eng = useEngineer()
   const tabs = allTabs.filter(([, , min]) => min === 'basic' || eng)
-  // Скрытая режимом вкладка не должна оставаться открытой.
-  useEffect(() => { if (!tabs.some(([id]) => id === tab)) setTab('basics') }, [tab, eng])
+  const validIds = new Set(tabs.map(([id]) => id))
+  const [tab, setTabState] = useState(() => {
+    if (location.hash.startsWith('#/externals')) return 'externals'
+    if (initialTab && validIds.has(initialTab)) return initialTab
+    const saved = getUIState('sub.tab', 'basics')
+    return validIds.has(saved) ? saved : 'basics'
+  })
+  const prevInitial = useRef(initialTab)
+  const setTab = (next: string) => {
+    setUIState('sub.tab', next)
+    history.replaceState(null, '', next === 'basics' ? '#/subscription' : `#/subscription/${next}`)
+    setTabState(next)
+  }
+  useEffect(() => {
+    const changed = prevInitial.current !== initialTab
+    prevInitial.current = initialTab
+    if (initialTab && tabs.some(([id]) => id === initialTab)) {
+      setUIState('sub.tab', initialTab)
+      setTabState(initialTab)
+    } else if (changed && !initialTab) {
+      setUIState('sub.tab', 'basics')
+      setTabState('basics')
+    } else if (!tabs.some(([id]) => id === tab)) {
+      setUIState('sub.tab', 'basics')
+      setTabState('basics')
+    }
+  }, [initialTab, tab, eng])
   const [basics, setBasics] = useState<SubBasics | null>(() => cfg.data?.basics ?? null)
   const [page, setPage] = useState<SubPage | null>(() => cfg.data?.page ?? null)
   const [headers, setHeaders] = useState<SubHeader[] | null>(() => cfg.data?.headers ?? null)
@@ -156,7 +179,7 @@ export function Subscription() {
             {tab === 'apps' && <AppsTab p={page} set={setPage} catalog={c.appCatalog} />}
             {tab === 'headers' && <HeadersTab hs={headers} set={setHeaders} cfg={c} onReset={() => reset('headers')} />}
             {tab === 'rules' && <ClientsTab rules={rules} set={setRules} routing={routing} setRouting={setRouting} onReset={() => reset('rules')} />}
-            {tab === 'routing' && <RoutingTab r={routing} set={setRouting} onReset={() => reset('routing')} onTest={() => setTab('test')} />}
+            {tab === 'routing' && <RoutingTab r={routing} set={setRouting} onReset={() => reset('routing')} onTest={eng ? () => setTab('test') : undefined} />}
             {tab === 'test' && <TestTab routing={routing} page={page} headers={headers} basics={basics} users={users.data || []} rules={rules} dirty={dirty} />}
           </div>
           {showPreview && (
@@ -166,8 +189,8 @@ export function Subscription() {
                   <h3>{t('subscription.preview')}</h3>
                   <Info>{t('subscription.preview_hint')}</Info>
                 </div>
-                <div className="row" style={{ gap: 6, flexWrap: 'nowrap' }}>
-                  <select className="input" style={{ width: 170, height: 32 }} value={userId} onChange={(e) => setUserId(Number(e.target.value))}>
+                <div className="row" style={{ gap: 6, flexWrap: 'nowrap', maxWidth: '100%' }}>
+                  <select className="input sm" style={{ width: 170, maxWidth: 'calc(100vw - 96px)' }} value={userId} onChange={(e) => setUserId(Number(e.target.value))}>
                     <option value={0}>{t('subscription.first_user')}</option>
                     {(users.data || []).map((u) => <option key={u.id} value={u.id}>{u.username}</option>)}
                   </select>
@@ -188,7 +211,7 @@ export function Subscription() {
   )
 }
 
-function RoutingTab({ r, set, onReset, onTest }: { r: ClientRouting; set: (r: ClientRouting) => void; onReset: () => void; onTest: () => void }) {
+function RoutingTab({ r, set, onReset, onTest }: { r: ClientRouting; set: (r: ClientRouting) => void; onReset: () => void; onTest?: () => void }) {
   return (
     <>
       <RoutingChain r={r} onTest={onTest} />
@@ -353,8 +376,8 @@ function AppsTab({ p, set, catalog }: { p: SubPage; set: (p: SubPage) => void; c
                   <div className="small text-2">{a.platforms.map((x) => platformNames[x] || x).join(', ')}{a.note && ` · ${a.note}`}</div>
                 </td>
                 <td className="nowrap" style={{ width: 110 }}>
-                  <button className="btn ghost icon sm" title={t('subscription.up')} onClick={() => move(i, -1)}>↑</button>
-                  <button className="btn ghost icon sm" title={t('subscription.down')} onClick={() => move(i, 1)}>↓</button>
+                  <button className="btn ghost icon sm" title={t('subscription.up')} onClick={() => move(i, -1)}><Icon name="arrow-up" /></button>
+                  <button className="btn ghost icon sm" title={t('subscription.down')} onClick={() => move(i, 1)}><Icon name="arrow-down" /></button>
                   <button className="btn ghost icon sm" title={t('common.edit')} onClick={() => setEdit(i)}><Icon name="edit" /></button>
                 </td>
               </tr>
@@ -451,7 +474,7 @@ function HeadersTab({ hs, set, cfg, onReset }: { hs: SubHeader[]; set: (h: SubHe
 
       <div className="card card-pad">
         <div className="label" style={{ marginBottom: 8 }}>{t('subscription.variables_in_values')}</div>
-        <div className="kv small" style={{ gridTemplateColumns: '130px 1fr' }}>
+        <div className="kv kv-sm small">
           {cfg.variables.map((v) => <Fragment key={v.name}><div className="mono miku-text">{'{' + v.name + '}'}</div><div className="text-2">{v.description} <span className="muted">· {v.example}</span></div></Fragment>)}
         </div>
         <div className="row" style={{ marginTop: 14 }}>
@@ -624,7 +647,7 @@ function TestTab({ headers, basics, users, rules, dirty, routing, page }: { rout
             <li><Trans k="subscription.the_format_at_the_end" /></li>
             <li>{t('subscription.otherwise_by_user_agent_first')}</li>
           </ol>
-          <div className="kv mono" style={{ gridTemplateColumns: '1fr 180px', marginTop: 8 }}>
+          <div className="kv kv-rules mono" style={{ marginTop: 8 }}>
             {rules.filter((r) => r.enabled).map((r, i) => <Fragment key={i}><div>{r.note || r.pattern}</div><div className="miku-text">{formatNames[r.format] || r.format}{r.template ? ' ✦' : ''}</div></Fragment>)}
           </div>
           <div style={{ marginTop: 8 }}>{t('subscription.a_browser_gets_the_page')}</div>
@@ -711,8 +734,8 @@ function ClientsTab({ rules, set, routing, setRouting, onReset }: {
               <h3>{r.note || r.pattern}</h3>
             </div>
             <div className="row" style={{ gap: 2 }}>
-              <button className="btn ghost icon sm" title={t('subscription.up_checked_earlier')} disabled={i === 0} onClick={() => move(-1)}>↑</button>
-              <button className="btn ghost icon sm" title={t('subscription.down')} disabled={i === rules.length - 1} onClick={() => move(1)}>↓</button>
+              <button className="btn ghost icon sm" title={t('subscription.up_checked_earlier')} disabled={i === 0} onClick={() => move(-1)}><Icon name="arrow-up" /></button>
+              <button className="btn ghost icon sm" title={t('subscription.down')} disabled={i === rules.length - 1} onClick={() => move(1)}><Icon name="arrow-down" /></button>
               <button className="btn ghost icon sm" title={t('common.remove')} onClick={() => { set(rules.filter((_, j) => j !== i)); setCur(Math.max(0, i - 1)) }}><Icon name="trash" /></button>
             </div>
           </div>

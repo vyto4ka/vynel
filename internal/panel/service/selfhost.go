@@ -88,6 +88,7 @@ func selfCertFromProto(now time.Time, c *nodev1.CertInfo, roles []string) SelfCe
 // record: a panel installed without a node stays without one.
 func (s *Service) SelfHost(ctx context.Context) (*SelfHost, error) {
 	out := &SelfHost{
+		Domains:        []string{},
 		Version:        buildinfo.Version,
 		Uptime:         int64(time.Since(processStart).Seconds()),
 		RenewSupported: s.SelfCertRenew != nil,

@@ -329,7 +329,16 @@ export function CodeEditor({ value, onChange, lang, height = 360, readOnly, onVa
     if (!v || lang !== 'json') return
     v.dispatch({ effects: linkEffect.of(hlKey ? hlKey.split('\u0000') : []) })
     const first = v.state.field(linkField).first
-    if (first !== null) v.dispatch({ effects: EditorView.scrollIntoView(first, { y: 'nearest', yMargin: 24 }) })
+    if (first !== null) {
+      const b = v.lineBlockAt(first)
+      const sc = v.scrollDOM
+      const margin = 24
+      if (b.top < sc.scrollTop + margin) {
+        sc.scrollTop = Math.max(0, b.top - margin)
+      } else if (b.bottom > sc.scrollTop + sc.clientHeight - margin) {
+        sc.scrollTop = b.bottom - sc.clientHeight + margin
+      }
+    }
   }, [hlKey, value, lang])
 
   useEffect(() => {
