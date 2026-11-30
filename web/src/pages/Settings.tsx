@@ -146,17 +146,19 @@ function NetworkCard({ data, error, reload }: { data: Network | null; error: str
               <div className="net-node-head"><b>{n.name}</b> <span className="muted mono small">{n.code}</span> {n.local && <Badge>{t('settings.panel_server')}</Badge>}</div>
               {n.allRoles.length > 0 && <div className="small text-2" style={{ margin: '4px 0 8px' }}>{t('settings.on_all_addresses')}{' '}<RoleChips roles={n.allRoles} /></div>}
               {n.addresses.length === 0 ? <div className="muted small">{t('settings.the_node_has_not_reported')}</div> : (
-                <table className="table compact">
-                  <tbody>
-                    {n.addresses.map((a) => (
-                      <tr key={a.id}>
-                        <td className="mono nowrap" style={{ width: 170 }}>{a.ip}{a.primary && <span className="muted">{' '}{t('settings.primary')}</span>}</td>
-                        <td className="small muted nowrap" style={{ width: 90 }}>{a.interface || '—'}{!a.onInterface && <div className="pink-text">{t('settings.not_on_the_interface')}</div>}</td>
-                        <td><div className="row" style={{ gap: 4 }}><RoleChips roles={a.roles} /></div></td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+                <div className="table-wrap">
+                  <table className="table compact">
+                    <tbody>
+                      {n.addresses.map((a) => (
+                        <tr key={a.id}>
+                          <td className="mono nowrap" style={{ width: 170 }}>{a.ip}{a.primary && <span className="muted">{' '}{t('settings.primary')}</span>}</td>
+                          <td className="small muted nowrap" style={{ width: 90 }}>{a.interface || '—'}{!a.onInterface && <div className="pink-text">{t('settings.not_on_the_interface')}</div>}</td>
+                          <td><div className="row" style={{ gap: 4 }}><RoleChips roles={a.roles} /></div></td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               )}
             </div>
           ))}
@@ -193,7 +195,7 @@ function SettingRow({ s, hasLocalNode, onSaved }: { s: Setting; hasLocalNode: bo
     return (
       <div className="field">
         <div className="row between" style={{ flexWrap: 'nowrap' }}>
-          <div>
+          <div style={{ minWidth: 0 }}>
             <div>{s.title}{s.help && <Info>{s.help}</Info>}</div>
             {s.hint && <div className="help muted small">{s.hint}</div>}
           </div>
@@ -217,7 +219,7 @@ function SettingRow({ s, hasLocalNode, onSaved }: { s: Setting; hasLocalNode: bo
   ) : s.hint
   return (
     <Field label={label} help={help} info={s.help}>
-      <div className="row" style={{ flexWrap: 'nowrap' }}>
+      <div className="input-row">
         {s.type === 'select' ? (
           <select className="input" value={val} onChange={(e) => setValue(e.target.value)}>
             <option value="">{defaultLabel}</option>

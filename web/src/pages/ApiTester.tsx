@@ -170,10 +170,12 @@ export function Tester({ d, token, setToken, reloadTokens }: { d: Integrations; 
       <div className="card" style={{ marginBottom: 16 }}>
         <div className="card-pad">
           <Field label={t('integrations.t_token')} help={t('integrations.t_token_help')}>
-            <div className="row" style={{ flexWrap: 'nowrap' }}>
+            <div className="input-row">
               <input className="input mono grow" type="password" autoComplete="off" value={token} placeholder="vyn_…" onChange={(e) => setToken(e.target.value.trim())} />
-              <button className="btn" onClick={temp}><Icon name="key" />{' '}{t('integrations.t_temp')}</button>
-              <Info>{t('integrations.t_temp_info')}</Info>
+              <div className="row" style={{ gap: 6, flexWrap: 'nowrap' }}>
+                <button className="btn" onClick={temp}><Icon name="key" />{' '}{t('integrations.t_temp')}</button>
+                <Info>{t('integrations.t_temp_info')}</Info>
+              </div>
             </div>
           </Field>
         </div>

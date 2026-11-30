@@ -234,16 +234,8 @@ export function NodeConfigApplyModal({
                     <button
                       key={tpl.id}
                       type="button"
+                      className={'tpl-pick-btn' + (active ? ' selected' : '')}
                       onClick={() => setSelectedId(tpl.id)}
-                      style={{
-                        textAlign: 'left',
-                        padding: '12px 14px',
-                        borderRadius: 'var(--shape-md)',
-                        background: active ? 'color-mix(in srgb, var(--primary) 10%, var(--container-low))' : 'var(--container-low)',
-                        border: active ? '1px solid var(--primary)' : '1px solid var(--outline-variant)',
-                        cursor: 'pointer',
-                        color: 'inherit',
-                      }}
                     >
                       <div className="row between" style={{ gap: 8, marginBottom: 4 }}>
                         <b style={{ fontSize: 14 }}>{tpl.title}</b>

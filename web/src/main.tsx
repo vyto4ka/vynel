@@ -1,9 +1,9 @@
-import { ReactElement, StrictMode, useCallback, useEffect, useState } from 'react'
+import { ReactElement, StrictMode, useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import './styles.css'
 import { get, post, setUnauthorizedHandler, UpdateInfo } from './api'
 import { getUIState, prefetch, setCacheEntry, setUIState } from './cache'
-import { clearLoadCache, ConfirmProvider, Icon, Logo, Modal, SideTooltip, Tabs, ToastProvider, useAction, useLoad } from './ui'
+import { clearLoadCache, ConfirmProvider, Icon, Logo, Modal, SideTooltip, Tabs, ToastProvider, useAction, useEscape, useLoad } from './ui'
 import { fmtVersion } from './format'
 import { initTelegramMiniApp, openExternal } from './telegram'
 import { Login } from './pages/Login'
@@ -79,7 +79,7 @@ const navPages: PageDef[] = [
   { id: 'users', title: t('common.users'), icon: 'users', el: (sub) => <UsersHub initialTab={sub} /> },
   { id: 'nodes', title: t('common.nodes'), icon: 'nodes', el: (sub) => <NodesHub initialTab={sub} /> },
   { id: 'protocols', title: t('main.protocols'), short: t('main.protocols_short'), icon: 'profiles', el: (sub) => <ProtocolsHub initialTab={sub} /> },
-  { id: 'subscription', title: t('common.subscription'), icon: 'sub', el: () => <Subscription /> },
+  { id: 'subscription', title: t('common.subscription'), icon: 'sub', el: (sub) => <Subscription initialTab={sub} /> },
   { id: 'system', title: t('main.system'), icon: 'settings', el: (sub) => <SystemHub initialTab={sub} /> },
 ]
 
@@ -114,9 +114,20 @@ function OverviewHub({ initialTab }: { initialTab?: string }) {
   const valid = new Set(['summary', 'connections', 'servers', ...(eng ? ['analytics'] : [])])
   const saved = getUIState('hub.overview', 'summary')
   const [tab, setTab] = useState(initialTab && valid.has(initialTab) ? initialTab : valid.has(saved) ? saved : 'summary')
+  const prevInitial = useRef(initialTab)
   useEffect(() => {
-    if (initialTab && valid.has(initialTab)) { setUIState('hub.overview', initialTab); setTab(initialTab) }
-    else if (!eng && tab === 'analytics') { setUIState('hub.overview', 'summary'); setTab('summary') }
+    const changed = prevInitial.current !== initialTab
+    prevInitial.current = initialTab
+    if (initialTab && valid.has(initialTab)) {
+      setUIState('hub.overview', initialTab)
+      setTab(initialTab)
+    } else if (changed && !initialTab) {
+      setUIState('hub.overview', 'summary')
+      setTab('summary')
+    } else if (!eng && tab === 'analytics') {
+      setUIState('hub.overview', 'summary')
+      setTab('summary')
+    }
   }, [initialTab, eng, tab])
   const pick = (next: string) => {
     setUIState('hub.overview', next)
@@ -160,16 +171,30 @@ function OverviewHub({ initialTab }: { initialTab?: string }) {
 
 function UsersHub({ initialTab }: { initialTab?: string }) {
   const saved = getUIState('hub.users', 'list')
-  const [tab, setTabState] = useState(initialTab === 'groups' || initialTab === 'tariffs' ? initialTab : saved)
-  const setTab = (next: string) => { setUIState('hub.users', next); setTabState(next) }
+  const isSubTab = initialTab === 'groups' || initialTab === 'tariffs'
+  const [tab, setTabState] = useState(isSubTab ? initialTab : initialTab ? 'list' : saved)
+  const prevInitial = useRef(initialTab)
+  const pick = (next: string) => {
+    setUIState('hub.users', next)
+    history.replaceState(null, '', next === 'list' ? '#/users' : `#/users/${next}`)
+    setTabState(next)
+  }
   useEffect(() => {
-    if (initialTab === 'groups' || initialTab === 'tariffs') setTab(initialTab)
+    const changed = prevInitial.current !== initialTab
+    prevInitial.current = initialTab
+    if (initialTab === 'groups' || initialTab === 'tariffs') {
+      setUIState('hub.users', initialTab)
+      setTabState(initialTab)
+    } else if (initialTab || (changed && !initialTab)) {
+      setUIState('hub.users', 'list')
+      setTabState('list')
+    }
   }, [initialTab])
   return (
     <>
       <Tabs
         value={tab}
-        onChange={setTab}
+        onChange={pick}
         onHover={(id) => {
           if (id === 'list') prefetchSection('users')
           if (id === 'groups') {
@@ -199,16 +224,32 @@ function UsersHub({ initialTab }: { initialTab?: string }) {
 function NodesHub({ initialTab }: { initialTab?: string }) {
   const saved = getUIState('hub.nodes', 'servers')
   const [tab, setTabState] = useState(initialTab === 'billing' ? 'billing' : initialTab ? 'servers' : saved)
-  const setTab = (next: string) => { setUIState('hub.nodes', next); setTabState(next) }
+  const prevInitial = useRef(initialTab)
+  const pick = (next: string) => {
+    setUIState('hub.nodes', next)
+    if (next === 'servers') {
+      if (location.hash !== '#/nodes') location.hash = '#/nodes'
+    } else {
+      history.replaceState(null, '', `#/nodes/${next}`)
+    }
+    setTabState(next)
+  }
   useEffect(() => {
-    if (initialTab === 'billing') setTab('billing')
-    else if (initialTab) setTab('servers')
+    const changed = prevInitial.current !== initialTab
+    prevInitial.current = initialTab
+    if (initialTab === 'billing') {
+      setUIState('hub.nodes', 'billing')
+      setTabState('billing')
+    } else if (initialTab || (changed && !initialTab)) {
+      setUIState('hub.nodes', 'servers')
+      setTabState('servers')
+    }
   }, [initialTab])
   return (
     <>
       <Tabs
         value={tab}
-        onChange={setTab}
+        onChange={pick}
         onHover={(id) => {
           if (id === 'servers') prefetchSection('nodes')
           if (id === 'billing') prefetch('billing', () => get('billing'), 20000)
@@ -229,16 +270,29 @@ function ProtocolsHub({ initialTab }: { initialTab?: string }) {
   const saved = norm(getUIState('hub.protocols', 'templates')) || 'templates'
   const init = norm(initialTab)
   const [tab, setTabState] = useState(init && valid.has(init) ? init : valid.has(saved) ? saved : 'templates')
-  const setTab = (next: string) => { setUIState('hub.protocols', next); setTabState(next) }
+  const prevInitial = useRef(initialTab)
+  const pick = (next: string) => {
+    setUIState('hub.protocols', next)
+    history.replaceState(null, '', next === 'templates' ? '#/protocols' : `#/protocols/${next}`)
+    setTabState(next)
+  }
   useEffect(() => {
+    const changed = prevInitial.current !== initialTab
+    prevInitial.current = initialTab
     const n = norm(initialTab)
-    if (n && valid.has(n)) setTab(n)
+    if (n && valid.has(n)) {
+      setUIState('hub.protocols', n)
+      setTabState(n)
+    } else if (changed && !initialTab) {
+      setUIState('hub.protocols', 'templates')
+      setTabState('templates')
+    }
   }, [initialTab])
   return (
     <>
       <Tabs
         value={tab}
-        onChange={setTab}
+        onChange={pick}
         onHover={(id) => {
           if (id === 'templates') prefetchSection('protocols')
           if (id === 'cascades') {
@@ -265,11 +319,26 @@ function SystemHub({ initialTab }: { initialTab?: string }) {
   const valid = new Set(['settings', 'resources', 'telegram', 'account', ...(eng ? ['api', 'audit'] : [])])
   const saved = getUIState('hub.system', 'settings')
   const [tab, setTabState] = useState(initialTab && valid.has(initialTab) ? initialTab : valid.has(saved) ? saved : 'settings')
-  const setTab = (next: string) => { setUIState('hub.system', next); setTabState(next) }
+  const prevInitial = useRef(initialTab)
+  const pick = (next: string) => {
+    setUIState('hub.system', next)
+    history.replaceState(null, '', next === 'settings' ? '#/system' : `#/system/${next}`)
+    setTabState(next)
+  }
   useEffect(() => {
-    if (initialTab && valid.has(initialTab)) setTab(initialTab)
-    else if (!valid.has(tab)) setTab('settings')
-  }, [initialTab, eng])
+    const changed = prevInitial.current !== initialTab
+    prevInitial.current = initialTab
+    if (initialTab && valid.has(initialTab)) {
+      setUIState('hub.system', initialTab)
+      setTabState(initialTab)
+    } else if (changed && !initialTab) {
+      setUIState('hub.system', 'settings')
+      setTabState('settings')
+    } else if (!valid.has(tab)) {
+      setUIState('hub.system', 'settings')
+      setTabState('settings')
+    }
+  }, [initialTab, eng, tab])
   const items = [
     { id: 'settings', label: t('common.settings') },
     { id: 'resources', label: t('main.resources') },
@@ -284,7 +353,7 @@ function SystemHub({ initialTab }: { initialTab?: string }) {
     <>
       <Tabs
         value={tab}
-        onChange={setTab}
+        onChange={pick}
         onHover={(id) => {
           if (id === 'settings') prefetch('settings', () => get('settings'), 30000)
           if (id === 'resources') prefetch('geo-files', () => get('geo/files'), 15000)
@@ -315,12 +384,36 @@ function save(key: string, v: string) {
   try { localStorage.setItem(key, v) } catch { /* приватный режим */ }
 }
 
+function useIsMobile(maxWidth = 860): boolean {
+  const [mobile, setMobile] = useState(() => typeof window !== 'undefined' && window.matchMedia(`(max-width: ${maxWidth}px)`).matches)
+  useEffect(() => {
+    const mq = window.matchMedia(`(max-width: ${maxWidth}px)`)
+    const update = () => setMobile(mq.matches)
+    update()
+    mq.addEventListener('change', update)
+    return () => mq.removeEventListener('change', update)
+  }, [maxWidth])
+  return mobile
+}
+
 function Shell({ login, version, onLogout, inTelegram }: { login: string; version: string; onLogout: () => void; inTelegram?: boolean }) {
   const [route, setRoute] = useState(parseRoute)
   const [collapsed, setCollapsed] = useState(() => load('vynel.sidebar', 'open') === 'collapsed')
   const [mobileOpen, setMobileOpen] = useState(false)
+  const isMobile = useIsMobile(860)
+  const [bpReady, setBpReady] = useState<'mobile' | 'desktop' | null>(null)
+  const railTip = collapsed && !isMobile
   const [scrolled, setScrolled] = useState(false)
   const updates = useLoad(() => get<UpdateInfo>('updates'), [], 300000, { cacheKey: 'updates', staleTimeMs: 15000 })
+
+  useEscape(mobileOpen, () => setMobileOpen(false))
+  useEffect(() => {
+    setBpReady(null)
+    if (!isMobile && mobileOpen) setMobileOpen(false)
+    const target = isMobile ? 'mobile' : 'desktop'
+    const id = requestAnimationFrame(() => setBpReady(target))
+    return () => cancelAnimationFrame(id)
+  }, [isMobile]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // Фоновый прогрев частых вкладок в свободное время браузера сразу после входа.
   useEffect(() => {
@@ -402,7 +495,7 @@ function Shell({ login, version, onLogout, inTelegram }: { login: string; versio
   const ver = fmtVersion(version)
 
   return (
-    <div className={'app' + (collapsed ? ' collapsed' : '') + (mobileOpen ? ' mobile-open' : '')}>
+    <div className={'app' + (collapsed ? ' collapsed' : '') + (mobileOpen ? ' mobile-open' : '') + (bpReady === 'mobile' ? ' mobile-ready' : bpReady === 'desktop' ? ' desktop-ready' : '')}>
       <aside className="sidebar">
         <div className="brand">
           <Logo size={32} />
@@ -410,7 +503,7 @@ function Shell({ login, version, onLogout, inTelegram }: { login: string; versio
         </div>
         <nav className="nav">
           {navPages.filter(visible).map((x) => (
-            <SideTooltip key={x.id} label={x.title} active={collapsed}>
+            <SideTooltip key={x.id} label={x.title} active={railTip}>
               <a
                 href={'#/' + x.id}
                 className={'nav-item' + (x.id === route.page ? ' active' : '')}
@@ -418,9 +511,10 @@ function Shell({ login, version, onLogout, inTelegram }: { login: string; versio
                 onMouseEnter={() => prefetchSection(x.id)}
                 onFocus={() => prefetchSection(x.id)}
                 onClick={(e) => {
-                  if (x.id === route.page && !route.sub) {
+                  setMobileOpen(false)
+                  if (x.id === route.page && location.hash === '#/' + x.id) {
                     e.preventDefault()
-                    setMobileOpen(false)
+                    if (route.sub) setRoute({ page: x.id })
                   }
                 }}
               >
@@ -455,32 +549,32 @@ function Shell({ login, version, onLogout, inTelegram }: { login: string; versio
             <div className="side-version mono" title={ver}>{ver}</div>
           </div>
           <div className="side-rail-controls">
-            <SideTooltip label={mode === 'engineer' ? t('main.mode_engineer') : t('main.mode_basic')} active={collapsed}>
+            <SideTooltip label={mode === 'engineer' ? t('main.mode_engineer') : t('main.mode_basic')} active={railTip}>
               <button type="button" className="nav-item" aria-label={mode === 'engineer' ? t('main.mode_engineer') : t('main.mode_basic')}
                 onClick={() => setMode(mode === 'engineer' ? 'basic' : 'engineer')}>
                 <Icon name={mode === 'engineer' ? 'code' : 'dashboard'} />
               </button>
             </SideTooltip>
-            <SideTooltip label={`${t('main.language')}: ${curLang.name}`} active={collapsed}>
+            <SideTooltip label={`${t('main.language')}: ${curLang.name}`} active={railTip}>
               <button type="button" className="nav-item side-rail-btn" aria-label={t('main.language')}
                 onClick={() => setLang(nextLang.code).then(() => location.reload())}>
                 {curLang.short}
               </button>
             </SideTooltip>
-            <SideTooltip label={`${login} · ${ver}`} active={collapsed}>
-              <a href="#/system/account" className="nav-item" aria-label={`${login} · ${ver}`}>
+            <SideTooltip label={`${login} · ${ver}`} active={railTip}>
+              <a href="#/system/account" className="nav-item" aria-label={`${login} · ${ver}`} onClick={() => setMobileOpen(false)}>
                 <Icon name="account" />
               </a>
             </SideTooltip>
           </div>
           <div className="side-actions">
-            <SideTooltip label={t('main.log_out')} active={collapsed}>
+            <SideTooltip label={t('main.log_out')} active={railTip}>
               <button className="nav-item" onClick={() => { if (confirmPageLeave()) { clearLoadCache(); onLogout() } }} aria-label={t('main.log_out')}>
                 <Icon name="logout" />
                 <span className="nav-label">{t('main.log_out')}</span>
               </button>
             </SideTooltip>
-            <SideTooltip slim label={collapsed ? t('main.expand_menu') : t('main.collapse_menu')} active={collapsed}>
+            <SideTooltip slim label={collapsed ? t('main.expand_menu') : t('main.collapse_menu')} active={railTip}>
               <button className="nav-item collapse-btn"
                 onClick={toggle} title={collapsed ? undefined : t('main.collapse_menu')} aria-label={collapsed ? t('main.expand_menu') : t('main.collapse_menu')}>
                 <Icon name={collapsed ? 'expand' : 'collapse'} />

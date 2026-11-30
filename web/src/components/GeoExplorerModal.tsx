@@ -142,15 +142,15 @@ export function GeoExplorerModal({ open, onClose, selected, onToggleRule, initia
       </div>
     }>
       {showAdd && (
-        <form onSubmit={submitAdd} className="card" style={{ marginBottom: 12, padding: 14 }}>
+        <form onSubmit={submitAdd} className="card card-pad" style={{ marginBottom: 12 }}>
           <Field label={t('warp.geo_url')}>
-            <input required value={addUrl} onChange={(e) => setAddUrl(e.target.value)} placeholder={t('warp.geo_url_placeholder')} />
+            <input className="input" required value={addUrl} onChange={(e) => setAddUrl(e.target.value)} placeholder={t('warp.geo_url_placeholder')} />
           </Field>
           <div className="grid2">
             <Field label={t('warp.geo_name')}>
-              <input value={addName} onChange={(e) => setAddName(e.target.value)} placeholder={t('warp.geo_name_placeholder')} />
+              <input className="input" value={addName} onChange={(e) => setAddName(e.target.value)} placeholder={t('warp.geo_name_placeholder')} />
             </Field>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, justifyContent: 'center' }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, justifyContent: 'center', marginBottom: 12 }}>
               <label className="row small" style={{ gap: 8, alignItems: 'center', cursor: 'pointer' }}>
                 <Switch checked={addAuto} onChange={setAddAuto} />
                 <span>{t('warp.geo_auto_update')}</span>
@@ -161,8 +161,8 @@ export function GeoExplorerModal({ open, onClose, selected, onToggleRule, initia
               </label>
             </div>
           </div>
-          <div className="row" style={{ gap: 8, justifyContent: 'flex-end', marginTop: 8 }}>
-            <button type="button" className="btn sm" onClick={() => setShowAdd(false)}>{t('common.cancel')}</button>
+          <div className="row" style={{ gap: 8, justifyContent: 'flex-end', marginTop: 4 }}>
+            <button type="button" className="btn sm ghost" onClick={() => setShowAdd(false)}>{t('common.cancel')}</button>
             <button type="submit" className="btn primary sm" disabled={adding || !addUrl.trim()}>
               <Icon name="download" /> {t('common.save')}
             </button>
@@ -171,8 +171,8 @@ export function GeoExplorerModal({ open, onClose, selected, onToggleRule, initia
       )}
 
       {!anyAvailable && files.length > 0 && (
-        <div className="row" style={{ marginBottom: 12, padding: '10px 12px', borderRadius: 10, border: '1px solid var(--border)', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-          <span className="muted small">{t('warp.geo_missing')}</span>
+        <div className="alert amber row between" style={{ marginBottom: 12, gap: 10 }}>
+          <span className="small">{t('warp.geo_missing')}</span>
           <button type="button" className="btn sm primary" onClick={async () => {
             const ok = await act(() => post('geo/files/defaults'), t('warp.geo_defaults_loaded'))
             if (ok) { await loadFiles(); await runSearch() }
@@ -182,28 +182,29 @@ export function GeoExplorerModal({ open, onClose, selected, onToggleRule, initia
         </div>
       )}
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(260px, 1fr) minmax(300px, 1.25fr)', gap: 12, minHeight: 420 }}>
+      <div className="geo-explorer-grid">
         {/* Left column: search and category list */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, border: '1px solid var(--border)', borderRadius: 10, padding: 10, minWidth: 0 }}>
+        <div className="geo-col">
           <input
+            className="input sm"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder={t('warp.geo_search_placeholder')}
             autoFocus
           />
           <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
-            <select value={fileFilter} onChange={(e) => setFileFilter(e.target.value)} style={{ flex: 1, minWidth: 110 }}>
+            <select className="input sm" value={fileFilter} onChange={(e) => setFileFilter(e.target.value)} style={{ flex: '1 1 120px', minWidth: 0 }}>
               <option value="">{t('warp.geo_all_files')}</option>
               {files.filter((f) => f.available).map((f) => (
                 <option key={f.name} value={f.name}>{f.name}</option>
               ))}
             </select>
-            <div className="row" style={{ gap: 4 }}>
+            <div className="seg sm">
               {(['', 'geosite', 'geoip'] as const).map((k) => (
                 <button
                   key={k || 'all'}
                   type="button"
-                  className={kind === k ? 'btn sm primary' : 'btn sm'}
+                  className={kind === k ? 'on' : ''}
                   onClick={() => setKind(k)}
                 >
                   {k === '' ? t('warp.geo_kind_all') : k === 'geosite' ? t('warp.geo_kind_geosite') : t('warp.geo_kind_geoip')}
@@ -225,16 +226,7 @@ export function GeoExplorerModal({ open, onClose, selected, onToggleRule, initia
               return (
                 <div
                   key={`${h.file}:${h.code}`}
-                  className="row"
-                  style={{
-                    padding: '6px 8px',
-                    borderRadius: 8,
-                    gap: 8,
-                    alignItems: 'center',
-                    cursor: 'pointer',
-                    background: isAct ? 'var(--surface-2, rgba(57,197,187,0.12))' : 'transparent',
-                    border: isAct ? '1px solid var(--miku, #39c5bb)' : '1px solid transparent',
-                  }}
+                  className={'geo-hit' + (isAct ? ' active' : '')}
                   onClick={() => { setActive({ file: h.file, code: h.code, rule: h.rule, kind: h.kind }); setInnerQuery(''); setInnerAttr('') }}
                 >
                   {pickerMode && (
@@ -243,11 +235,10 @@ export function GeoExplorerModal({ open, onClose, selected, onToggleRule, initia
                       checked={checked}
                       onChange={() => onToggleRule?.(h.rule)}
                       onClick={(e) => e.stopPropagation()}
-                      style={{ width: 'auto', margin: 0 }}
                     />
                   )}
-                  <span className="mono small" style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{h.rule}</span>
-                  <span className="muted small" style={{ fontVariantNumeric: 'tabular-nums' }}>{h.count}</span>
+                  <span className="mono small" style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{h.rule}</span>
+                  <span className="muted small num">{h.count}</span>
                 </div>
               )
             })}
@@ -255,16 +246,16 @@ export function GeoExplorerModal({ open, onClose, selected, onToggleRule, initia
         </div>
 
         {/* Right column: category contents */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, border: '1px solid var(--border)', borderRadius: 10, padding: 10, minWidth: 0 }}>
+        <div className="geo-col">
           {!active ? (
             <div className="muted small" style={{ padding: 24, textAlign: 'center', margin: 'auto' }}>{t('warp.geo_select_category')}</div>
           ) : loadingDet ? <Loading /> : !details ? (
             <div className="muted small" style={{ padding: 24, textAlign: 'center' }}>{t('warp.geo_no_results')}</div>
           ) : (
             <>
-              <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                <div>
-                  <div className="mono" style={{ fontWeight: 600 }}>{active.rule}</div>
+              <div className="row between" style={{ alignItems: 'center', gap: 8 }}>
+                <div style={{ minWidth: 0 }}>
+                  <div className="mono" style={{ fontWeight: 600, overflowWrap: 'anywhere' }}>{active.rule}</div>
                   <div className="muted small">{t('warp.geo_source', { file: details.file })} · {t('warp.geo_entries_count', { count: details.total })}</div>
                 </div>
                 {pickerMode && (
@@ -280,12 +271,12 @@ export function GeoExplorerModal({ open, onClose, selected, onToggleRule, initia
               </div>
 
               {details.kind === 'geosite' && details.attributes && Object.keys(details.attributes).length > 0 && (
-                <div className="row" style={{ gap: 4, flexWrap: 'wrap' }}>
-                  <button type="button" className={innerAttr === '' ? 'btn sm primary' : 'btn sm'} onClick={() => setInnerAttr('')}>
+                <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                  <button type="button" className={'chip-btn' + (innerAttr === '' ? ' on' : '')} onClick={() => setInnerAttr('')}>
                     {t('warp.geo_attr_all', { count: details.total })}
                   </button>
                   {Object.entries(details.attributes).sort(([a], [b]) => a.localeCompare(b)).slice(0, 12).map(([a, cnt]) => (
-                    <button key={a} type="button" className={innerAttr === a ? 'btn sm primary' : 'btn sm'} onClick={() => setInnerAttr(a)}>
+                    <button key={a} type="button" className={'chip-btn mono' + (innerAttr === a ? ' on' : '')} onClick={() => setInnerAttr(a)}>
                       @{a} ({cnt})
                     </button>
                   ))}
@@ -293,6 +284,7 @@ export function GeoExplorerModal({ open, onClose, selected, onToggleRule, initia
               )}
 
               <input
+                className="input sm"
                 value={innerQuery}
                 onChange={(e) => setInnerQuery(e.target.value)}
                 placeholder={t('warp.geo_filter_inside')}
@@ -301,19 +293,19 @@ export function GeoExplorerModal({ open, onClose, selected, onToggleRule, initia
               <div style={{ flex: 1, overflowY: 'auto', maxHeight: 300, display: 'flex', flexDirection: 'column', gap: 3 }}>
                 {details.kind === 'geosite' ? (
                   (details.domains || []).map((d, idx) => (
-                    <div key={`${d.rule}-${idx}`} className="row small" style={{ gap: 8, padding: '3px 4px', alignItems: 'center' }}>
+                    <div key={`${d.rule}-${idx}`} className="row small" style={{ gap: 8, padding: '3px 4px', alignItems: 'center', flexWrap: 'nowrap' }}>
                       <Badge>{d.type}</Badge>
-                      <span className="mono" style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{d.value}</span>
+                      <span className="mono" style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{d.value}</span>
                       {d.attrs && d.attrs.length > 0 && (
-                        <span className="muted">{d.attrs.map((a) => `@${a}`).join(' ')}</span>
+                        <span className="muted nowrap">{d.attrs.map((a) => `@${a}`).join(' ')}</span>
                       )}
                     </div>
                   ))
                 ) : (
                   (details.ips || []).map((ip, idx) => (
-                    <div key={`${ip.cidr}-${idx}`} className="row small" style={{ gap: 8, padding: '3px 4px', alignItems: 'center' }}>
+                    <div key={`${ip.cidr}-${idx}`} className="row small" style={{ gap: 8, padding: '3px 4px', alignItems: 'center', flexWrap: 'nowrap' }}>
                       <Badge>IPv{ip.family}</Badge>
-                      <span className="mono" style={{ fontVariantNumeric: 'tabular-nums' }}>{ip.cidr}</span>
+                      <span className="mono num" style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>{ip.cidr}</span>
                     </div>
                   ))
                 )}

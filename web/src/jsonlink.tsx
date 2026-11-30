@@ -8,10 +8,19 @@ export type Link = { inbound?: string[]; host?: string[] }
 type Ctx = { active: Link | null; hover: (l: Link | null) => void; focus: (l: Link | null) => void }
 const LinkCtx = createContext<Ctx | null>(null)
 
+function sameLink(a: Link | null, b: Link | null): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return (a.inbound ?? []).join('\0') === (b.inbound ?? []).join('\0') &&
+    (a.host ?? []).join('\0') === (b.host ?? []).join('\0')
+}
+
 export function LinkProvider({ children }: { children: ReactNode }) {
-  const [hovered, hover] = useState<Link | null>(null)
-  const [focused, focus] = useState<Link | null>(null)
-  const value = useMemo(() => ({ active: hovered ?? focused, hover, focus }), [hovered, focused])
+  const [hovered, setHovered] = useState<Link | null>(null)
+  const [focused, setFocused] = useState<Link | null>(null)
+  const hover = useCallback((l: Link | null) => setHovered((prev) => (sameLink(prev, l) ? prev : l)), [])
+  const focus = useCallback((l: Link | null) => setFocused((prev) => (sameLink(prev, l) ? prev : l)), [])
+  const value = useMemo(() => ({ active: hovered ?? focused, hover, focus }), [hovered, focused, hover, focus])
   return <LinkCtx.Provider value={value}>{children}</LinkCtx.Provider>
 }
 

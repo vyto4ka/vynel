@@ -21,7 +21,11 @@ function useWidth<T extends HTMLElement>(): [React.RefObject<T>, number] {
     measure()
     const ro = new ResizeObserver(measure)
     ro.observe(el)
-    return () => ro.disconnect()
+    window.addEventListener('resize', measure)
+    return () => {
+      ro.disconnect()
+      window.removeEventListener('resize', measure)
+    }
   }, [])
   return [ref as React.RefObject<T>, w]
 }
@@ -85,8 +89,8 @@ export function TimeChart({ times, bucket, series, kind, stacked, height = 220, 
   const [hover, setHover] = useState<number | null>(null)
   const n = times.length
   const any = series.some((s) => s.values.some((v) => v != null && v > 0))
-  const pad = { l: 64, r: 12, t: 16, b: 26 }
-  const W = Math.max(width, 200)
+  const pad = { l: 64, r: 18, t: 16, b: 26 }
+  const W = Math.max(width, 160)
   const H = height
   const iw = W - pad.l - pad.r
   const ih = H - pad.t - pad.b
@@ -208,7 +212,7 @@ export function TimeChart({ times, bucket, series, kind, stacked, height = 220, 
       )}
       {!any && width > 0 && <div className="tchart-empty">{empty ?? t('charts.no_data_for_this_period')}</div>}
       {hover != null && any && (
-        <div className="tip" style={{ left: Math.min(Math.max(x(hover) + 12, 0), W - 190), top: 8 }}>
+        <div className="tip" style={{ left: Math.max(0, Math.min(x(hover) + 12, W - 180)), top: 8 }}>
           <div className="tip-h">{timeLabel(times[hover], bucket, true)}</div>
           {series.slice().reverse().map((s) => (
             <div key={s.key} className="tip-r"><i style={{ background: s.color }} />{s.label}<b>{s.values[hover] == null ? '—' : format(s.values[hover]!)}</b></div>

@@ -57,7 +57,7 @@ export function Telegram() {
               <li>{t('telegram.then_link_your_account_with')}</li>
             </ol>
           )}
-          <form className="row" style={{ flexWrap: 'nowrap' }} onSubmit={async (e: FormEvent) => {
+          <form className="input-row" onSubmit={async (e: FormEvent) => {
             e.preventDefault()
             if (await save({ token }, t('telegram.token_saved_the_bot_will'))) setToken('')
           }}>
@@ -88,28 +88,30 @@ export function Telegram() {
               {code.link ? <>{t('telegram.press_open_bot_in_the')}</> : <>{t('telegram.send_the_bot_a_message')}</>}
               <div className="row" style={{ marginTop: 10 }}>
                 {code.link && <a className="btn primary" href={code.link} target="_blank" rel="noreferrer"><Icon name="telegram" />{' '}{t('telegram.open_bot')}</a>}
-                <div className="grow" style={{ minWidth: 200 }}><CopyField value={`/start ${code.code}`} /></div>
+                <div className="grow" style={{ minWidth: 'min(200px, 100%)' }}><CopyField value={`/start ${code.code}`} /></div>
               </div>
               <div className="small" style={{ marginTop: 8 }}><Trans k="telegram.the_code_is_single_use" v={{ minutes: code.minutes }} /></div>
             </div>
           )}
           {d.admins.length === 0 ? <div className="muted small">{t('telegram.nobody_yet_a_linked_account')}</div> : (
-            <table className="table">
-              <tbody>
-                {d.admins.map((a) => (
-                  <tr key={a.id}>
-                    <td><b>{a.name || a.id}</b> {a.username && <span className="muted">@{a.username}</span>}<div className="small muted mono">id {a.id}</div></td>
-                    <td className="small muted nowrap"><Trans k="telegram.since" v={{ v: dateTime(a.boundAt) }} /></td>
-                    <td style={{ width: 40 }}>
-                      <button className="btn ghost icon sm" title={t('common.unlink')} onClick={async () => {
-                        if (await confirm(<><Trans k="telegram.unlink_the_bot_will_stop" v={{ v: a.name || a.id }} /></>, t('common.unlink')))
-                          act(() => del(`bot/admins/${a.id}`), t('telegram.unlinked')).then(() => info.reload())
-                      }}><Icon name="trash" /></button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            <div className="table-wrap">
+              <table className="table">
+                <tbody>
+                  {d.admins.map((a) => (
+                    <tr key={a.id}>
+                      <td><b>{a.name || a.id}</b> {a.username && <span className="muted">@{a.username}</span>}<div className="small muted mono">id {a.id}</div></td>
+                      <td className="small muted nowrap"><Trans k="telegram.since" v={{ v: dateTime(a.boundAt) }} /></td>
+                      <td style={{ width: 40 }}>
+                        <button className="btn ghost icon sm" title={t('common.unlink')} onClick={async () => {
+                          if (await confirm(<><Trans k="telegram.unlink_the_bot_will_stop" v={{ v: a.name || a.id }} /></>, t('common.unlink')))
+                            act(() => del(`bot/admins/${a.id}`), t('telegram.unlinked')).then(() => info.reload())
+                        }}><Icon name="trash" /></button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           )}
         </div>
       </div>

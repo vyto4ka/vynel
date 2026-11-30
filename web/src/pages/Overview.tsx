@@ -68,7 +68,7 @@ export function Overview() {
         <div className="card">
           <div className="card-head"><h3>{t('overview.top_traffic_30_days')}</h3></div>
           {data.topUsers.length === 0 ? <Empty>{t('common.no_traffic_yet')}</Empty> : (
-            <table className="table">
+            <div className="table-wrap"><table className="table">
               <tbody>
                 {data.topUsers.map((t, i) => (
                   <tr key={t.id} className="click" onClick={() => (location.hash = '#/users/' + t.id)}>
@@ -78,7 +78,7 @@ export function Overview() {
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </table></div>
           )}
         </div>
       </div>

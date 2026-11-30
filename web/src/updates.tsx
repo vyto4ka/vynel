@@ -371,8 +371,8 @@ export function UpdateLog({ id, name, targets, onClose }: { id: number; name: st
               label: (
                 <span className="row" style={{ gap: 6, display: 'inline-flex', alignItems: 'center' }}>
                   {st?.updating ? <span className="spinner" style={{ width: 11, height: 11 }} />
-                    : st?.state === 'done' ? <span style={{ color: 'var(--teal)' }}>✓</span>
-                      : st?.state === 'failed' ? <span style={{ color: 'var(--pink)' }}>!</span> : null}
+                    : st?.state === 'done' ? <span style={{ color: 'var(--primary)' }}>✓</span>
+                      : st?.state === 'failed' ? <span style={{ color: 'var(--error)' }}>!</span> : null}
                   <span>{x.name}</span>
                 </span>
               ),

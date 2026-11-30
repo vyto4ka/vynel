@@ -65,9 +65,9 @@ export function RuleListInput({ value, onChange, placeholder, rows = 6 }: Props)
     <div>
       <div className="row" style={{ gap: 8, alignItems: 'flex-start' }}>
         <textarea
-          className="mono"
+          className="input mono"
           rows={rows}
-          style={{ flex: 1 }}
+          style={{ flex: '1 1 220px', minWidth: 0 }}
           value={value}
           onChange={(e) => onChange(e.target.value)}
           placeholder={placeholder || t('warp.rules_placeholder')}
@@ -75,7 +75,6 @@ export function RuleListInput({ value, onChange, placeholder, rows = 6 }: Props)
         <button
           type="button"
           className="btn"
-          style={{ whiteSpace: 'nowrap' }}
           onClick={() => { setTarget(null); setExplorerOpen(true) }}
         >
           <Icon name="search" /> {t('warp.pick_geo')}
@@ -88,11 +87,11 @@ export function RuleListInput({ value, onChange, placeholder, rows = 6 }: Props)
             <button
               key={c.label}
               type="button"
-              className="btn sm"
+              className="chip-btn"
               title={t('warp.geo_browse')}
               onClick={() => { setTarget({ file: c.file, code: c.code }); setExplorerOpen(true) }}
             >
-              <Icon name="globe" size={13} /> <span className="mono">{c.label}</span>
+              <Icon name="globe" size={14} /> <span className="mono">{c.label}</span>
             </button>
           ))}
         </div>

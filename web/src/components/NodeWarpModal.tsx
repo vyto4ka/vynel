@@ -360,7 +360,7 @@ export function NodeWarpModal({ node, onClose, onSaved }: Props) {
       wide
       footer={
         <>
-          <button type="button" className="btn" onClick={onClose}>{t('common.cancel')}</button>
+          <button type="button" className="btn ghost" onClick={onClose}>{t('common.cancel')}</button>
           <button type="submit" form="node-warp-modal-form" className="btn primary" disabled={busy}>
             <Icon name="check" /> {t('common.save')}
           </button>
