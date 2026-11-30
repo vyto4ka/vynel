@@ -97,5 +97,49 @@ got_mode="$(MODE=node TOKEN="" DOMAIN="" MANUAL=1 bash -c "$manual_block; echo \
 [[ "$got_mode" == node-manual ]] || bad "--mode node --manual: got '$got_mode', want 'node-manual'"
 got_mode="$(MODE="" TOKEN="vyn1.abc" DOMAIN="" MANUAL=1 bash -c "$manual_block; echo \$MODE")"
 [[ "$got_mode" == node-manual ]] || bad "--token --manual: got '$got_mode', want 'node-manual'"
+got_mode="$(MODE="" TOKEN="" DOMAIN="" RESTORE="/tmp/b.tar.gz" WIZARD=0 MANUAL=0 bash -c "$manual_block; echo \$MODE")"
+[[ "$got_mode" == restore ]] || bad "--restore alone: got '$got_mode', want 'restore'"
+
+# ---- inspect_backup fills 1-in-1 settings and respects explicit CLI flags ----
+inspect_fn="$(sed -n '/^inspect_backup()/,/^}/p' scripts/install.sh)"
+[[ -n "$inspect_fn" ]] || bad "inspect_backup not found in install.sh"
+touch "$tmp/fake-backup.tar.gz"
+cat >"$tmp/fake-vynel" <<'EOF'
+#!/usr/bin/env bash
+cat <<'ENV'
+BACKUP_ADMIN_LOGIN='chief'
+BACKUP_COUNTRY='NL'
+BACKUP_DOMAIN='vpn.example.com'
+BACKUP_EMAIL='ops@example.com'
+BACKUP_HAS_BOT='1'
+BACKUP_LOGIN_MODE='link'
+BACKUP_MIGRATION='1'
+BACKUP_MODE='aio'
+BACKUP_NAME='Нидерланды'
+BACKUP_PASSWORD=''
+BACKUP_REMOTE_NODES='0'
+BACKUP_SESSION_PATHS='yes'
+BACKUP_SUB_DOMAIN='sub.example.com'
+BACKUP_USERS='5'
+BACKUP_WEB_DOMAIN='vpn.example.com'
+ENV
+EOF
+chmod +x "$tmp/fake-vynel"
+
+got_restore="$(
+  RESTORE="$tmp/fake-backup.tar.gz" SETUP_BIN="$tmp/fake-vynel" BACKUP_INSPECTED=0 \
+  MODE="restore" DOMAIN="" SUB_DOMAIN="" EMAIL="" NAME="" COUNTRY="" ADMIN_LOGIN="admin" \
+  LOGIN_MODE="" SESSION_PATHS="" DOMAIN_SET=0 SUB_DOMAIN_SET=0 ADMIN_LOGIN_SET=0 \
+  bash -c "$valid_fn; $inspect_fn; inspect_backup; printf '%s|%s|%s|%s|%s|%s|%s|%s' \"\$MODE\" \"\$DOMAIN\" \"\$SUB_DOMAIN\" \"\$EMAIL\" \"\$COUNTRY\" \"\$ADMIN_LOGIN\" \"\$LOGIN_MODE\" \"\$SESSION_PATHS\""
+)"
+expect "inspect_backup 1-in-1 defaults" "aio|vpn.example.com|sub.example.com|ops@example.com|NL|chief|link|yes" "$got_restore"
+
+got_override="$(
+  RESTORE="$tmp/fake-backup.tar.gz" SETUP_BIN="$tmp/fake-vynel" BACKUP_INSPECTED=0 \
+  MODE="restore" DOMAIN="new.example.com" SUB_DOMAIN="newsub.example.com" EMAIL="" NAME="" COUNTRY="" ADMIN_LOGIN="boss" \
+  LOGIN_MODE="" SESSION_PATHS="" DOMAIN_SET=1 SUB_DOMAIN_SET=1 ADMIN_LOGIN_SET=1 \
+  bash -c "$valid_fn; $inspect_fn; inspect_backup; printf '%s|%s|%s|%s' \"\$MODE\" \"\$DOMAIN\" \"\$SUB_DOMAIN\" \"\$ADMIN_LOGIN\""
+)"
+expect "inspect_backup CLI overrides win" "aio|new.example.com|newsub.example.com|boss" "$got_override"
 
 exit $fail

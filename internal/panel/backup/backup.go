@@ -7,6 +7,7 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,6 +29,34 @@ type Meta struct {
 	Domain    string `json:"domain,omitempty"`
 	Users     int    `json:"users"`
 	Nodes     int    `json:"nodes"`
+	Migration bool   `json:"migration,omitempty"`
+}
+
+// CreateOptions configures what goes into a backup archive.
+type CreateOptions struct {
+	// Migration strips external nodes, their telemetry and access rules, server-specific IP
+	// bindings and the internal CA so the panel and its local node can move cleanly to a new IP.
+	Migration bool
+}
+
+// SetupInfo holds the server and panel configuration read from a backup archive so the installer
+// can recreate the installation 1-in-1 without asking the admin to re-enter settings.
+type SetupInfo struct {
+	Meta         Meta
+	Mode         string // "aio" when the backup has a local node, else "panel"
+	Domain       string // primary server domain (local node domain for aio, else panel/sub domain)
+	SubDomain    string // subscription domain
+	WebDomain    string // explicit panel domain (web.domain), if set
+	Email        string // ACME email (caddy.email)
+	NodeName     string // local node display name (aio)
+	Country      string // local node 2-letter country code (aio)
+	AdminLogin   string // web.login
+	LoginMode    string // password | link | miniapp
+	SessionPaths bool   // random path per session in link mode
+	SubPrefix    string // sub.prefix
+	WebPath      string // web.path
+	HasBot       bool   // Telegram bot token is configured
+	RemoteNodes  int    // external (non-local) nodes in the backup
 }
 
 const format = 1
@@ -35,6 +64,11 @@ const format = 1
 // Create writes a .tar.gz with meta.json, panel.db and ca/ to w. The database is copied with
 // VACUUM INTO, which is consistent while the panel keeps running.
 func Create(ctx context.Context, st *store.Store, dataDir, version string, w io.Writer) (*Meta, error) {
+	return CreateWithOptions(ctx, st, dataDir, version, w, CreateOptions{})
+}
+
+// CreateWithOptions writes a backup archive configured by opts.
+func CreateWithOptions(ctx context.Context, st *store.Store, dataDir, version string, w io.Writer, opts CreateOptions) (*Meta, error) {
 	tmp, err := os.MkdirTemp(dataDir, ".backup-")
 	if err != nil {
 		return nil, err
@@ -44,10 +78,15 @@ func Create(ctx context.Context, st *store.Store, dataDir, version string, w io.
 	if _, err := st.DB.ExecContext(ctx, `VACUUM INTO ?`, snap); err != nil {
 		return nil, fmt.Errorf("snapshot: %w", err)
 	}
-	meta := &Meta{Format: format, CreatedAt: time.Now().Unix(), Version: version}
-	_ = st.DB.QueryRowContext(ctx, `SELECT count(*) FROM users`).Scan(&meta.Users)
-	_ = st.DB.QueryRowContext(ctx, `SELECT count(*) FROM nodes`).Scan(&meta.Nodes)
-	_ = st.DB.QueryRowContext(ctx, `SELECT value FROM settings WHERE key='sub.domain'`).Scan(&meta.Domain)
+	if opts.Migration {
+		if err := stripForMigration(ctx, snap); err != nil {
+			return nil, fmt.Errorf("prepare migration snapshot: %w", err)
+		}
+	}
+	meta, err := readSnapshotMeta(ctx, snap, version, opts.Migration)
+	if err != nil {
+		return nil, err
+	}
 
 	gz := gzip.NewWriter(w)
 	tw := tar.NewWriter(gz)
@@ -58,21 +97,107 @@ func Create(ctx context.Context, st *store.Store, dataDir, version string, w io.
 	if err := writeFile(tw, "panel.db", snap); err != nil {
 		return nil, err
 	}
-	caDir := filepath.Join(dataDir, "ca")
-	err = filepath.WalkDir(caDir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
+	if !opts.Migration && dataDir != "" {
+		caDir := filepath.Join(dataDir, "ca")
+		err = filepath.WalkDir(caDir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			rel, _ := filepath.Rel(dataDir, path)
+			return writeFile(tw, filepath.ToSlash(rel), path)
+		})
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("ca: %w", err)
 		}
-		rel, _ := filepath.Rel(dataDir, path)
-		return writeFile(tw, filepath.ToSlash(rel), path)
-	})
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("ca: %w", err)
 	}
 	if err := tw.Close(); err != nil {
 		return nil, err
 	}
 	return meta, gz.Close()
+}
+
+func openSnapshotDB(ctx context.Context, snap string) (*sql.DB, error) {
+	dsn := "file:" + snap + "?_pragma=busy_timeout(10000)&_pragma=foreign_keys(1)&_pragma=journal_mode(DELETE)&_txlock=immediate"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	if err := db.PingContext(ctx); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+func stripForMigration(ctx context.Context, snap string) error {
+	db, err := openSnapshotDB(ctx, snap)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	stmts := []string{
+		`DELETE FROM group_access
+		 WHERE (kind = 'node_inbound' AND ref_id IN (
+		     SELECT id FROM node_inbounds WHERE node_id IN (SELECT id FROM nodes WHERE local = 0)
+		 )) OR (kind = 'node' AND ref_id IN (
+		     SELECT id FROM nodes WHERE local = 0
+		 ))`,
+		`DELETE FROM node_metrics WHERE node_id IN (SELECT id FROM nodes WHERE local = 0)`,
+		`DELETE FROM node_traffic_hourly WHERE node_id IN (SELECT id FROM nodes WHERE local = 0)`,
+		`DELETE FROM node_iface_hourly WHERE node_id IN (SELECT id FROM nodes WHERE local = 0)`,
+		`DELETE FROM user_ips WHERE node_id IN (SELECT id FROM nodes WHERE local = 0)`,
+		`DELETE FROM update_runs`,
+		`DELETE FROM settings
+		 WHERE key LIKE 'node.inventory.%'
+		    OR key IN ('bot.alert_state', 'gateway.addr', 'gateway.sni', 'web.address', 'sub.address')`,
+		`UPDATE node_inbounds
+		 SET listen_address_id = NULL, egress_address_id = NULL
+		 WHERE node_id IN (SELECT id FROM nodes WHERE local = 1)`,
+		`DELETE FROM node_addresses WHERE node_id IN (SELECT id FROM nodes WHERE local = 1)`,
+		`UPDATE nodes
+		 SET agent_version = '', xray_version = '', applied_hash = '', last_error = '', last_seen_at = NULL
+		 WHERE local = 1`,
+		`DELETE FROM nodes WHERE local = 0`,
+	}
+	for _, q := range stmts {
+		if _, err := tx.ExecContext(ctx, q); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if _, err := db.ExecContext(ctx, `VACUUM`); err != nil {
+		return err
+	}
+	return db.Close()
+}
+
+func readSnapshotMeta(ctx context.Context, snap, version string, migration bool) (*Meta, error) {
+	db, err := openSnapshotDB(ctx, snap)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+
+	meta := &Meta{Format: format, CreatedAt: time.Now().Unix(), Version: version, Migration: migration}
+	_ = db.QueryRowContext(ctx, `SELECT count(*) FROM users`).Scan(&meta.Users)
+	_ = db.QueryRowContext(ctx, `SELECT count(*) FROM nodes`).Scan(&meta.Nodes)
+	_ = db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key='sub.domain'`).Scan(&meta.Domain)
+	if meta.Domain == "" {
+		_ = db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key='web.domain'`).Scan(&meta.Domain)
+	}
+	if meta.Domain == "" {
+		_ = db.QueryRowContext(ctx, `SELECT domain FROM nodes WHERE local=1 LIMIT 1`).Scan(&meta.Domain)
+	}
+	return meta, db.Close()
 }
 
 const (
@@ -107,10 +232,16 @@ func copyLimited(dst io.Writer, src io.Reader, limit int64) error {
 // FileName is the archive name for a backup.
 func FileName(m *Meta, loc *time.Location) string {
 	name := "vynel-backup"
-	if dom := safeBackupHost(m.Domain); dom != "" {
-		name += "-" + dom
+	if m != nil && m.Migration {
+		name = "vynel-migration"
 	}
-	return name + "-" + time.Unix(m.CreatedAt, 0).In(loc).Format("2006-01-02-1504") + ".tar.gz"
+	if m != nil {
+		if dom := safeBackupHost(m.Domain); dom != "" {
+			name += "-" + dom
+		}
+		return name + "-" + time.Unix(m.CreatedAt, 0).In(loc).Format("2006-01-02-1504") + ".tar.gz"
+	}
+	return name + ".tar.gz"
 }
 
 func writeBytes(tw *tar.Writer, name string, b []byte) error {
@@ -290,4 +421,139 @@ func Restore(archive, dataDir, password string) (*Meta, string, error) {
 		aside = ""
 	}
 	return meta, aside, nil
+}
+
+// InspectSetup opens a backup archive (plain .tar.gz or encrypted .age) in a temporary directory,
+// migrates its SQLite snapshot if needed, and returns the installation parameters stored inside.
+func InspectSetup(ctx context.Context, archive, password string) (*SetupInfo, error) {
+	tmpDir, err := os.MkdirTemp("", "vynel-inspect-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	enc, err := IsEncrypted(archive)
+	if err != nil {
+		return nil, err
+	}
+	if enc {
+		plain, err := decryptTo(archive, password, tmpDir)
+		if err != nil {
+			return nil, err
+		}
+		archive = plain
+	}
+
+	f, err := os.Open(archive)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	var meta *Meta
+	dbPath := filepath.Join(tmpDir, "panel.db")
+	gotDB := false
+	var remaining int64 = maxRestoreBytes
+	err = walk(f, func(name string, _ *tar.Header, body io.Reader) error {
+		clean := filepath.Clean(filepath.FromSlash(name))
+		switch clean {
+		case "meta.json":
+			meta = &Meta{}
+			return json.NewDecoder(io.LimitReader(body, maxMetaBytes)).Decode(meta)
+		case "panel.db":
+			out, err := os.OpenFile(dbPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+			if err != nil {
+				return err
+			}
+			n, err := io.Copy(out, io.LimitReader(body, remaining+1))
+			if err != nil {
+				out.Close()
+				return err
+			}
+			remaining -= n
+			if remaining < 0 {
+				out.Close()
+				return fmt.Errorf("backup archive exceeds the %d MiB safety limit", maxRestoreBytes>>20)
+			}
+			gotDB = true
+			return out.Close()
+		default:
+			return nil
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	if meta == nil {
+		return nil, errors.New("not a vynel backup: meta.json is missing")
+	}
+	if meta.Format > format {
+		return nil, fmt.Errorf("the backup is from a newer vynel (format %d): update vynel first", meta.Format)
+	}
+	if !gotDB {
+		return nil, errors.New("the backup has no panel.db")
+	}
+
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("open backup database: %w", err)
+	}
+	defer st.Close()
+
+	settings, err := store.ListSettings(ctx, st.DB)
+	if err != nil {
+		return nil, err
+	}
+	nodes, err := store.ListNodes(ctx, st.DB)
+	if err != nil {
+		return nil, err
+	}
+
+	info := &SetupInfo{
+		Meta:       *meta,
+		SubDomain:  strings.TrimSpace(settings["sub.domain"]),
+		WebDomain:  strings.TrimSpace(settings["web.domain"]),
+		Email:      strings.TrimSpace(settings["caddy.email"]),
+		AdminLogin: strings.TrimSpace(settings["web.login"]),
+		SubPrefix:  strings.TrimSpace(settings["sub.prefix"]),
+		WebPath:    strings.TrimSpace(settings["web.path"]),
+		HasBot:     strings.TrimSpace(settings["bot.token"]) != "",
+	}
+	for _, n := range nodes {
+		if n.Local {
+			info.Mode = "aio"
+			info.Domain = strings.TrimSpace(n.Domain)
+			info.NodeName = strings.TrimSpace(n.Name)
+			info.Country = strings.ToUpper(strings.TrimSpace(n.Country))
+		} else {
+			info.RemoteNodes++
+		}
+	}
+	if info.Mode == "" {
+		info.Mode = "panel"
+	}
+	if info.Domain == "" {
+		if info.WebDomain != "" {
+			info.Domain = info.WebDomain
+		} else {
+			info.Domain = info.SubDomain
+		}
+	}
+	if info.SubDomain == "" {
+		info.SubDomain = info.Domain
+	}
+
+	loginMode := strings.TrimSpace(settings["web.login_mode"])
+	switch loginMode {
+	case "password", "link", "miniapp":
+	default:
+		if strings.TrimSpace(settings["web.password_login"]) == "false" {
+			loginMode = "link"
+		} else {
+			loginMode = "password"
+		}
+	}
+	info.LoginMode = loginMode
+	info.SessionPaths = loginMode == "link" && strings.TrimSpace(settings["web.session_paths"]) == "true"
+	return info, nil
 }

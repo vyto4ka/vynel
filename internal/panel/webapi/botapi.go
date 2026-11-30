@@ -1,6 +1,7 @@
 package webapi
 
 import (
+	"bytes"
 	"mime"
 	"net/http"
 	"path/filepath"
@@ -27,6 +28,7 @@ func (s *Server) botRoutes() {
 	s.handle("POST /api/bot/code", s.botCode)
 	s.handle("DELETE /api/bot/admins/{id}", s.botUnbind)
 	s.handle("POST /api/bot/backup", s.botBackup)
+	s.handle("GET /api/backup/info", s.backupInfo)
 	s.handle("GET /api/backup", s.downloadBackup)
 }
 
@@ -202,11 +204,60 @@ func (s *Server) botBackup(r *http.Request) (any, error) {
 	return nil, s.cfg.Bot.SendBackup(r.Context())
 }
 
-func (s *Server) downloadBackup(r *http.Request) (any, error) {
-	if s.cfg.Bot == nil {
-		return nil, badRequest("бэкап недоступен")
+func (s *Server) backupInfo(r *http.Request) (any, error) {
+	ctx := r.Context()
+	nodes, err := s.svc.Nodes(ctx)
+	if err != nil {
+		return nil, err
 	}
-	name, data, _, err := s.cfg.Bot.Backup(r.Context())
+	remoteNodes := 0
+	localDomain := ""
+	for _, n := range nodes {
+		if n.Local {
+			localDomain = strings.TrimSpace(n.Domain)
+		} else {
+			remoteNodes++
+		}
+	}
+	domain, _ := s.svc.Setting(ctx, service.SettingSubDomain, "")
+	if domain == "" {
+		domain, _ = s.svc.Setting(ctx, service.SettingWebDomain, "")
+	}
+	if domain == "" {
+		domain = localDomain
+	}
+	return map[string]any{
+		"installCommand":  s.svc.InstallCommand(ctx),
+		"backupEncrypted": s.svc.BackupPassword(ctx) != "",
+		"remoteNodes":     remoteNodes,
+		"domain":          domain,
+	}, nil
+}
+
+func (s *Server) downloadBackup(r *http.Request) (any, error) {
+	ctx := r.Context()
+	q := r.URL.Query().Get("migration")
+	migration := q == "1" || q == "true"
+	var name string
+	var data []byte
+	var err error
+	if !migration && s.cfg.Bot != nil {
+		name, data, _, err = s.cfg.Bot.Backup(ctx)
+	} else {
+		var buf bytes.Buffer
+		meta, cerr := backup.CreateWithOptions(ctx, s.svc.Store(), s.cfg.DataDir, s.cfg.Version, &buf, backup.CreateOptions{Migration: migration})
+		if cerr != nil {
+			return nil, cerr
+		}
+		name = filepath.Base(backup.FileName(meta, s.svc.BotLocation(ctx)))
+		data = buf.Bytes()
+		if pw := s.svc.BackupPassword(ctx); pw != "" {
+			if data, err = backup.Encrypt(data, pw); err != nil {
+				return nil, err
+			}
+			name += backup.EncryptedExt
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

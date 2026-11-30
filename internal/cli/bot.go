@@ -3,10 +3,13 @@ package cli
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -92,6 +95,7 @@ func adminLoginLinkCmd() *cobra.Command {
 
 func adminBackupCmd() *cobra.Command {
 	var out string
+	var migration bool
 	c := &cobra.Command{
 		Use: "backup", Short: "Write a backup (database + internal CA) to a .tar.gz",
 		RunE: withService(func(ctx context.Context, s *service.Service, cmd *cobra.Command, _ []string) error {
@@ -100,7 +104,7 @@ func adminBackupCmd() *cobra.Command {
 				return err
 			}
 			defer func() { _ = os.Remove(tmp.Name()) }() // no-op after the rename
-			meta, err := backup.Create(ctx, s.Store(), adminDataDir, buildinfo.Version, tmp)
+			meta, err := backup.CreateWithOptions(ctx, s.Store(), adminDataDir, buildinfo.Version, tmp, backup.CreateOptions{Migration: migration})
 			if err != nil {
 				tmp.Close()
 				return err
@@ -137,6 +141,7 @@ func adminBackupCmd() *cobra.Command {
 		}),
 	}
 	c.Flags().StringVarP(&out, "out", "o", "", "file name (default vynel-backup-<domain>-<date>.tar.gz in the current directory)")
+	c.Flags().BoolVar(&migration, "migration", false, "exclude external nodes and server IP bindings for moving to a new server")
 	return c
 }
 
@@ -154,17 +159,53 @@ func absOr(p, def string) string {
 	return a
 }
 
+func promptBackupPassword(errOut io.Writer) (string, error) {
+	if term.IsTerminal(int(os.Stdin.Fd())) {
+		fmt.Fprint(errOut, "backup password: ")
+		b, err := term.ReadPassword(int(os.Stdin.Fd()))
+		fmt.Fprintln(errOut)
+		return string(b), err
+	}
+	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err != nil {
+		return "", nil
+	}
+	defer tty.Close()
+	if !term.IsTerminal(int(tty.Fd())) {
+		return "", nil
+	}
+	fmt.Fprint(tty, "backup password: ")
+	b, rerr := term.ReadPassword(int(tty.Fd()))
+	fmt.Fprintln(tty)
+	return string(b), rerr
+}
+
+func writeShellKV(w io.Writer, vals map[string]string) error {
+	quote := func(s string) string {
+		s = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(s)
+		return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+	}
+	keys := make([]string, 0, len(vals))
+	for k := range vals {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if _, err := fmt.Fprintf(w, "%s=%s\n", k, quote(vals[k])); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func restoreCmd() *cobra.Command {
 	var dataDir, password string
-	var yes bool
+	var yes, inspectShell bool
 	c := &cobra.Command{
 		Use:   "restore BACKUP.tar.gz",
 		Short: "Restore the panel from a backup (stop the panel first: systemctl stop vynel)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if dataDir == DefaultPanelDataDir && exec.CommandContext(cmd.Context(), "systemctl", "is-active", "--quiet", "vynel.service").Run() == nil {
-				return fmt.Errorf("vynel.service is running: stop it before restoring (`systemctl stop vynel`)")
-			}
 			if password == "" {
 				password = os.Getenv("VYNEL_BACKUP_PASSWORD")
 			}
@@ -172,14 +213,48 @@ func restoreCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if enc && password == "" && term.IsTerminal(int(os.Stdin.Fd())) {
-				fmt.Fprint(cmd.ErrOrStderr(), "backup password: ")
-				b, err := term.ReadPassword(int(os.Stdin.Fd()))
-				fmt.Fprintln(cmd.ErrOrStderr())
+			if enc && password == "" {
+				pw, perr := promptBackupPassword(cmd.ErrOrStderr())
+				if perr != nil {
+					return perr
+				}
+				password = pw
+			}
+			if inspectShell {
+				info, err := backup.InspectSetup(cmd.Context(), args[0], password)
 				if err != nil {
 					return err
 				}
-				password = string(b)
+				bool01 := func(v bool) string {
+					if v {
+						return "1"
+					}
+					return "0"
+				}
+				sessPaths := ""
+				if info.SessionPaths {
+					sessPaths = "yes"
+				}
+				return writeShellKV(cmd.OutOrStdout(), map[string]string{
+					"BACKUP_ADMIN_LOGIN":   info.AdminLogin,
+					"BACKUP_COUNTRY":       info.Country,
+					"BACKUP_DOMAIN":        info.Domain,
+					"BACKUP_EMAIL":         info.Email,
+					"BACKUP_HAS_BOT":       bool01(info.HasBot),
+					"BACKUP_LOGIN_MODE":    info.LoginMode,
+					"BACKUP_MIGRATION":     bool01(info.Meta.Migration),
+					"BACKUP_MODE":          info.Mode,
+					"BACKUP_NAME":          info.NodeName,
+					"BACKUP_PASSWORD":      password,
+					"BACKUP_REMOTE_NODES":  strconv.Itoa(info.RemoteNodes),
+					"BACKUP_SESSION_PATHS": sessPaths,
+					"BACKUP_SUB_DOMAIN":    info.SubDomain,
+					"BACKUP_USERS":         strconv.Itoa(info.Meta.Users),
+					"BACKUP_WEB_DOMAIN":    info.WebDomain,
+				})
+			}
+			if dataDir == DefaultPanelDataDir && exec.CommandContext(cmd.Context(), "systemctl", "is-active", "--quiet", "vynel.service").Run() == nil {
+				return fmt.Errorf("vynel.service is running: stop it before restoring (`systemctl stop vynel`)")
 			}
 			meta, err := backup.InspectFile(args[0], password)
 			if err != nil {
@@ -212,5 +287,7 @@ func restoreCmd() *cobra.Command {
 	c.Flags().StringVar(&dataDir, "data-dir", DefaultPanelDataDir, "panel data directory")
 	c.Flags().BoolVar(&yes, "yes", false, "replace existing data (it is moved aside)")
 	c.Flags().StringVar(&password, "password", "", "password of an encrypted backup (.age); or VYNEL_BACKUP_PASSWORD, or asked")
+	c.Flags().BoolVar(&inspectShell, "inspect-shell", false, "output installation settings from the backup as shell assignments")
+	_ = c.Flags().MarkHidden("inspect-shell")
 	return c
 }

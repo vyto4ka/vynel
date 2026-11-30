@@ -60,5 +60,17 @@ export default {
   channel_switched_dev: 'Update channel switched to branch {ref}',
   update_from_branch: 'Update from branch',
   update_from_branch_confirm: 'Install the build of branch <code>{ref}</code> on {what} now? Everything updates <b>at once</b>: connections will not work for about a minute, then everything comes back by itself. If the new version does not start, the previous one is restored.',
+  backup_title: 'Backup and migration',
+  backup_sub: 'Move the main node to a new server or save a full snapshot for this machine',
+  backup_encrypted_badge: '.age encrypted',
+  backup_exclude_nodes: 'Exclude external nodes (migration to a new server)',
+  backup_migration_hint: 'Keeps users, subscription links, the local node with its Reality keys, and all panel and Telegram settings. External nodes and old IP bindings are omitted.',
+  backup_full_hint: 'Full snapshot of the database, all nodes and the internal CA for restoring on this same server and IP (for example, after reinstalling the OS).',
+  download_migration_backup: 'Download migration file',
+  download_full_backup: 'Download full backup',
+  backup_remote_nodes_skipped: 'external nodes omitted: {n}',
+  backup_restore_cmd_label: '1-in-1 restore command on the target server',
+  backup_restore_cmd_migration_help: 'Upload the file to /root on the new server and run the command: domains, users, subscriptions and settings are restored automatically. Stop the old panel first (systemctl stop vynel) so the Telegram bot does not run twice, then point the DNS A record to the new IP.',
+  backup_restore_cmd_full_help: 'Upload the file to /root and run the command: the installer reads the mode, domains and all settings straight from the archive.',
 }
 

@@ -44,6 +44,9 @@ NODE_UNIT=/etc/systemd/system/vynel-node.service
 
 MODE="" DOMAIN="" SUB_DOMAIN="" EMAIL="" NAME="" COUNTRY="" PUBLIC_IP="" GATEWAY_LISTEN=":9443"
 ADMIN_LOGIN="admin" TOKEN="" BOT_TOKEN="" RESTORE="" BACKUP_PASSWORD="" USERS_FILE="" ASSUME_YES=0 PURGE=0 WIZARD=0
+DOMAIN_SET=0 SUB_DOMAIN_SET=0 ADMIN_LOGIN_SET=0
+BACKUP_MODE="" BACKUP_DOMAIN="" BACKUP_SUB_DOMAIN="" BACKUP_WEB_DOMAIN="" BACKUP_EMAIL="" BACKUP_NAME=""
+BACKUP_COUNTRY="" BACKUP_ADMIN_LOGIN="" BACKUP_LOGIN_MODE="" BACKUP_SESSION_PATHS="" BACKUP_REMOTE_NODES="" BACKUP_INSPECTED=0
 GH_PROXY="${VYNEL_GH_PROXY:-}" FROM_SOURCE=0
 VPN_IP="" SUB_IP="" FIREWALL="" SSH_PORT="" SSH_KEYS_ONLY="" SUB_PATH="" PANEL_PATH=""
 LOGIN_MODE="" SESSION_PATHS="" MANUAL=0
@@ -114,8 +117,8 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --mode) MODE="${2:-}"; shift 2 ;;
-    --domain) DOMAIN="${2:-}"; shift 2 ;;
-    --sub-domain) SUB_DOMAIN="${2:-}"; shift 2 ;;
+    --domain) DOMAIN="${2:-}"; DOMAIN_SET=1; shift 2 ;;
+    --sub-domain) SUB_DOMAIN="${2:-}"; SUB_DOMAIN_SET=1; shift 2 ;;
     --email) EMAIL="${2:-}"; shift 2 ;;
     --name) NAME="${2:-}"; shift 2 ;;
     --country) COUNTRY="${2:-}"; shift 2 ;;
@@ -126,7 +129,7 @@ while [[ $# -gt 0 ]]; do
     --ssh-keys-only) SSH_KEYS_ONLY=yes; shift ;;
     --ssh-port) SSH_PORT="${2:-}"; shift 2 ;;
     --gateway-listen) GATEWAY_LISTEN="${2:-}"; shift 2 ;;
-    --admin-login) ADMIN_LOGIN="${2:-}"; shift 2 ;;
+    --admin-login) ADMIN_LOGIN="${2:-}"; ADMIN_LOGIN_SET=1; shift 2 ;;
     --login-mode) LOGIN_MODE="${2:-}"; shift 2 ;;
     --session-paths) SESSION_PATHS=yes; shift ;;
     --sub-path) SUB_PATH="${2:-}"; shift 2 ;;
@@ -269,6 +272,7 @@ installed_text() {
 if [[ -z "$MODE" ]]; then
   if [[ -n "$TOKEN" ]]; then MODE=node
   elif [[ -n "$DOMAIN" ]]; then MODE=aio
+  elif [[ -n "${RESTORE:-}" && ${WIZARD:-0} -eq 0 ]]; then MODE=restore
   fi
 fi
 if [[ "$MANUAL" == 1 && "$MODE" == node ]]; then
@@ -296,12 +300,13 @@ bash_menu() {
   echo "  5) Обновить установленное"
   echo "  6) Защитить сервер: файрвол, SSH только по ключу, другой порт SSH"
   echo "  7) Удалить"
+  echo "  8) Восстановить из бэкапа: переезд или возврат 1 в 1 (.tar.gz / .age)"
   echo
   local def=1 choice=""
   [[ $PANEL_INSTALLED -eq 1 || $NODE_INSTALLED -eq 1 ]] && def=5
   ask choice "Выберите" "$def"
   case "$choice" in
-    1) MODE=aio ;; 2) MODE=panel ;; 3) MODE=node ;; 4) MODE=node-manual; MANUAL=1 ;; 5) MODE=update ;; 6) MODE=harden ;; 7) MODE=uninstall ;;
+    1) MODE=aio ;; 2) MODE=panel ;; 3) MODE=node ;; 4) MODE=node-manual; MANUAL=1 ;; 5) MODE=update ;; 6) MODE=harden ;; 7) MODE=uninstall ;; 8) MODE=restore ;;
     *) die "нет такого пункта: $choice" ;;
   esac
   WIZARD=1
@@ -315,7 +320,7 @@ if [[ -z "$MODE" ]]; then
     MODE=tui # the form opens once the vynel binary is here (below)
   fi
 fi
-case "$MODE" in aio|panel|node|node-manual|update|harden|uninstall|tui) ;; *) usage; die "unknown mode $MODE" ;; esac
+case "$MODE" in aio|panel|restore|node|node-manual|update|harden|uninstall|tui) ;; *) usage; die "unknown mode $MODE" ;; esac
 case "$FIREWALL" in ""|on|off) ;; *) die "--firewall: on or off" ;; esac
 [[ -z "$SSH_PORT" || "$SSH_PORT" == random || ( "$SSH_PORT" =~ ^[0-9]+$ && "$SSH_PORT" -ge 1024 && "$SSH_PORT" -le 65535 ) ]] || die "--ssh-port: random or 1024–65535"
 
@@ -572,9 +577,17 @@ check_dns() {
     [[ "$arg" == *@* ]] && want="$(public_of "${arg#*@}")"
     resolved="$(resolve "$d")"
     if [[ "$resolved" != "$want" && $WIZARD -eq 0 ]]; then
-      red "DNS: $d -> ${resolved:-nothing}, expected $want"
-      red "     create an A record $d -> $want, otherwise the certificate cannot be issued"
-      confirm "continue anyway?" || die "aborted"
+      if [[ -n "$RESTORE" ]]; then
+        pink "  DNS: $d сейчас указывает на ${resolved:-ничего}, а не на этот сервер ($want)."
+        echo "       Панель и VPN запустятся сразу; сертификат Let's Encrypt выпустится сам после перевода A-записи."
+        if [[ $ASSUME_YES -eq 0 && $TUI -eq 0 ]] && have_tty; then
+          ask_yes "Продолжить перенос сейчас?" y || die "отменено"
+        fi
+      else
+        red "DNS: $d -> ${resolved:-nothing}, expected $want"
+        red "     create an A record $d -> $want, otherwise the certificate cannot be issued"
+        confirm "continue anyway?" || die "aborted"
+      fi
     fi
   done
 }
@@ -1488,11 +1501,21 @@ CERT_OK=0
 # While waiting it shows how long it has been and the node's last step from the journal
 # ("certificate: asking Let's Encrypt", "waiting for Let's Encrypt to check http://…", errors).
 wait_cert() {
+  local target_ip="${2:-$PUBLIC_IP}" resolved_now=""
+  if [[ -n "$RESTORE" ]]; then
+    resolved_now="$(resolve "$1")"
+    if [[ "$resolved_now" != "$target_ip" ]]; then
+      CERT_OK=0
+      pink "  DNS $1 -> ${resolved_now:-ничего} (ожидается $target_ip): ожидание сертификата пропущено."
+      echo "  Переведите A-запись $1 -> $target_ip — служба vynel выпустит сертификат сама в течение минуты."
+      return 1
+    fi
+  fi
   info "waiting for the certificate of $1"
   local code start now line msg err last="" beat=0
   start="$(date +%s)"
   while :; do
-    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 --resolve "$1:443:${2:-$PUBLIC_IP}" "https://$1/" || true)"
+    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 --resolve "$1:443:$target_ip" "https://$1/" || true)"
     now="$(date +%s)"
     if [[ "$code" == "200" ]]; then
       green "  certificate ready in $((now - start))s"
@@ -1584,6 +1607,53 @@ ask_bot_and_restore() {
   fi
 }
 
+# inspect_backup: reads 1-in-1 settings (mode, domains, email, node name/country, login mode)
+# from the archive before configuring the server, keeping any explicit CLI flags on top.
+inspect_backup() {
+  [[ -n "$RESTORE" ]] || return 0
+  [[ $BACKUP_INSPECTED -eq 1 ]] && return 0
+  [[ -f "$RESTORE" ]] || die "backup file $RESTORE not found"
+  if [[ -z "$SETUP_BIN" || ! -x "$SETUP_BIN" ]]; then
+    if ! setup_binary; then
+      ensure_packages "${BASE_PKGS[@]}"
+      install_vynel
+      SETUP_BIN=/usr/local/bin/vynel
+    fi
+  fi
+  local env_out
+  env_out="$(mktemp)"
+  if ! "$SETUP_BIN" restore --inspect-shell "$RESTORE" >"$env_out"; then
+    rm -f "$env_out"
+    die "не удалось прочитать бэкап $RESTORE"
+  fi
+  if ! valid_shell_out "$env_out"; then
+    rm -f "$env_out"
+    die "backup inspection returned invalid configuration"
+  fi
+  # shellcheck disable=SC1090
+  source "$env_out"
+  rm -f "$env_out"
+  BACKUP_INSPECTED=1
+  [[ -n "${BACKUP_PASSWORD:-}" ]] && export VYNEL_BACKUP_PASSWORD="$BACKUP_PASSWORD"
+  if [[ -z "$MODE" || "$MODE" == restore ]]; then
+    MODE="${BACKUP_MODE:-aio}"
+  fi
+  [[ $DOMAIN_SET -eq 0 && -z "$DOMAIN" ]] && DOMAIN="$BACKUP_DOMAIN"
+  if [[ $SUB_DOMAIN_SET -eq 0 && -z "$SUB_DOMAIN" ]]; then
+    if [[ $DOMAIN_SET -eq 0 || "$DOMAIN" == "$BACKUP_DOMAIN" || "$BACKUP_SUB_DOMAIN" != "$BACKUP_DOMAIN" ]]; then
+      SUB_DOMAIN="$BACKUP_SUB_DOMAIN"
+    fi
+  fi
+  [[ -z "$EMAIL" ]] && EMAIL="$BACKUP_EMAIL"
+  [[ -z "$NAME" ]] && NAME="$BACKUP_NAME"
+  [[ -z "$COUNTRY" ]] && COUNTRY="$BACKUP_COUNTRY"
+  [[ $ADMIN_LOGIN_SET -eq 0 && -n "$BACKUP_ADMIN_LOGIN" ]] && ADMIN_LOGIN="$BACKUP_ADMIN_LOGIN"
+  if [[ -z "$LOGIN_MODE" && -n "$BACKUP_LOGIN_MODE" ]]; then
+    LOGIN_MODE="$BACKUP_LOGIN_MODE"
+    SESSION_PATHS="$BACKUP_SESSION_PATHS"
+  fi
+}
+
 # restore_backup: before the panel is configured, so setup adapts the restored data to this server.
 RESTORED=""
 restore_backup() {
@@ -1591,12 +1661,17 @@ restore_backup() {
   [[ -f "$RESTORE" ]] || die "backup file $RESTORE not found"
   info "restoring from $RESTORE"
   systemctl stop vynel 2>/dev/null || true
-  local out
+  local out web_addr
   # An encrypted backup (.age): the password comes from --backup-password, or vynel asks for it
   # on the terminal. Whole output: `| head` would SIGPIPE under pipefail.
   out="$(vynel restore --data-dir "$DATA" --yes "$RESTORE")"
   RESTORED="${out%%$'\n'*}"
   green "  $RESTORED"
+  # Drop a stale web.address if a non-migration backup came from a server with another IP.
+  web_addr="$(admin setting web.address 2>/dev/null || true)"
+  if [[ -n "$web_addr" ]] && ! list_ips | awk '{print $1}' | grep -qx "$web_addr"; then
+    admin setting web.address "" >/dev/null || true
+  fi
 }
 
 # import_users: after restore_backup (a full backup already has the users). The file keeps
@@ -1651,7 +1726,9 @@ print_bot_block() {
   if [[ -n "$RESTORED" ]]; then
     pink "  Восстановлено из бэкапа"
     echo "  $RESTORED"
-    echo "  Если у панели новый IP, на каждой ноде: vynel node set-panel ${PUBLIC_IP}:${GATEWAY_LISTEN##*:}"
+    if [[ "${BACKUP_REMOTE_NODES:-0}" =~ ^[1-9][0-9]*$ ]]; then
+      echo "  Если у панели новый IP, на каждой внешней ноде: vynel node set-panel ${PUBLIC_IP}:${GATEWAY_LISTEN##*:}"
+    fi
     echo
   fi
   if [[ -n "$USERS_IMPORT" ]]; then
@@ -1753,6 +1830,7 @@ do_aio() {
     echo
     ask_yes "Устанавливаем?" y || die "отменено"
   fi
+  inspect_backup
   [[ -n "$DOMAIN" ]] || { usage; die "--domain is required"; }
   [[ "$ADMIN_LOGIN" =~ ^[A-Za-z0-9_.@-]{1,64}$ ]] || die "the login may contain latin letters, digits and _ . - @"
   SUB_DOMAIN="${SUB_DOMAIN:-$DOMAIN}"
@@ -1787,6 +1865,9 @@ do_aio() {
   [[ -n "$EMAIL" ]] && setup_args+=(--email "$EMAIL")
   setup_args+=(--vpn-ip "$VPN_IP" --sub-ip "$SUB_IP")
   admin setup "${setup_args[@]}"
+  if [[ -n "$RESTORE" && $DOMAIN_SET -eq 0 && $SUB_DOMAIN_SET -eq 0 && -n "$BACKUP_WEB_DOMAIN" ]]; then
+    admin setting web.domain "$BACKUP_WEB_DOMAIN" >/dev/null
+  fi
   admin setting install.command "$(script_command)" >/dev/null
   set_paths
   web_admin
@@ -1880,6 +1961,7 @@ do_panel() {
     echo
     ask_yes "Устанавливаем?" y || die "отменено"
   fi
+  inspect_backup
   [[ -n "$DOMAIN" ]] || { usage; die "--domain is required"; }
   [[ "$ADMIN_LOGIN" =~ ^[A-Za-z0-9_.@-]{1,64}$ ]] || die "the login may contain latin letters, digits and _ . - @"
   [[ "$GATEWAY_LISTEN" == 127.0.0.1:* ]] && die "a panel without its own node needs the node port open (--gateway-listen :9443)"
@@ -1899,7 +1981,9 @@ do_panel() {
   import_users
   info "configuring the panel"
   admin setting sub.domain "$SUB_DOMAIN" >/dev/null
-  if [[ "$SUB_DOMAIN" != "$DOMAIN" ]]; then
+  if [[ -n "$RESTORE" && $DOMAIN_SET -eq 0 && $SUB_DOMAIN_SET -eq 0 && -n "$BACKUP_WEB_DOMAIN" ]]; then
+    admin setting web.domain "$BACKUP_WEB_DOMAIN" >/dev/null
+  elif [[ "$SUB_DOMAIN" != "$DOMAIN" ]]; then
     admin setting web.domain "$DOMAIN" >/dev/null
   else
     admin setting web.domain "" >/dev/null
@@ -2250,7 +2334,7 @@ run_tui() {
   clear_screen
   "$SETUP_BIN" setup-tui --out "$out" --installed "$installed" --version "$version" \
     --public-ip "$PUBLIC_IP" --country "$COUNTRY" --domain "$DOMAIN" --email "$EMAIL" --token "$TOKEN" \
-    --state "$STATE_FILE" </dev/tty >/dev/tty 2>/dev/tty || rc=$?
+    --restore "$RESTORE" --state "$STATE_FILE" </dev/tty >/dev/tty 2>/dev/tty || rc=$?
   if [[ $rc -eq 2 ]]; then rm -f "$out"; die "отменено"; fi
   if [[ $rc -eq 3 ]]; then rm -f "$out"; return 1; fi
   if [[ $rc -ne 0 ]]; then rm -f "$out"; exit "$rc"; fi
@@ -2275,6 +2359,24 @@ if [[ "$MODE" == tui ]]; then
     bash_menu
     check_mode
   fi
+fi
+
+if [[ "$MODE" == restore ]]; then
+  if [[ $WIZARD -eq 1 && -z "$RESTORE" ]]; then
+    preflight_ports
+    echo
+    green "Восстановление и переезд из бэкапа (1 в 1)"
+    ask RESTORE "Путь к файлу бэкапа (.tar.gz или .age)" ""
+    [[ -n "$RESTORE" ]] || die "путь к файлу бэкапа не указан"
+    ask_security
+    WIZARD=0
+  fi
+  detect_ip
+  inspect_backup
+  check_mode
+  green "  Бэкап прочитан: режим $MODE, домен ${DOMAIN:-—}, подписки ${SUB_DOMAIN:-$DOMAIN}"
+elif [[ -n "$RESTORE" ]]; then
+  inspect_backup
 fi
 
 case "$MODE" in

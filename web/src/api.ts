@@ -1111,3 +1111,11 @@ export interface FleetUpdateResult {
   skipped: string[]
 }
 
+export interface BackupInfo {
+  installCommand: string
+  backupEncrypted: boolean
+  remoteNodes: number
+  domain: string
+}
+
+

@@ -171,3 +171,231 @@ func TestEncryptedBackup(t *testing.T) {
 		t.Fatalf("decrypted copy left behind: %v", left)
 	}
 }
+
+func TestMigrationBackupStripsRemoteNodesAndKeepsLocalState(t *testing.T) {
+	ctx := context.Background()
+	src := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(src, "panel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	svc := service.New(st)
+	if err := svc.EnsureDefaults(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.EnsureWebDefaults(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	setupRes, err := svc.SetupAllInOne(ctx, service.ActorCLI, service.SetupInput{
+		NodeName:  "Нидерланды",
+		Country:   "nl",
+		Domain:    "vpn.example.com",
+		SubDomain: "sub.example.com",
+		Email:     "ops@example.com",
+		VPNIP:     "198.51.100.10",
+		SubIP:     "198.51.100.11",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := svc.SetAdminCredentials(ctx, service.ActorCLI, "chief"); err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range map[string]string{
+		service.SettingSubPrefix:   "/my-sub/",
+		service.SettingWebPath:     "/secretpath99/",
+		service.SettingWebAddress:  "198.51.100.11",
+		service.SettingGatewayAddr: "198.51.100.10:9443",
+		service.SettingGatewaySNI:  "gw-old.internal",
+		service.SettingBotToken:    "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef",
+		service.SettingBotAdmins:   `[{"id":42,"name":"Admin"}]`,
+		"bot.alert_state":          `{"2":{"msg":99}}`,
+	} {
+		if err := svc.SetSetting(ctx, service.ActorCLI, k, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := svc.SetLoginMode(ctx, service.ActorCLI, service.ModeLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SetSessionPaths(ctx, service.ActorCLI, true); err != nil {
+		t.Fatal(err)
+	}
+
+	alice, err := svc.CreateUser(ctx, service.ActorCLI, service.CreateUserInput{Username: "alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceSubBefore, err := svc.SubscriptionURL(ctx, alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	remoteNode, _, err := svc.CreateNode(ctx, service.ActorCLI, service.NodeInput{
+		Name:    "Германия",
+		Country: "de",
+		Domain:  "de.example.com",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ApplyNodeConfig(ctx, service.ActorCLI, remoteNode.ID, service.NodeConfigApplyInput{
+		TemplateID:        "vless-reality-selfsteal",
+		GrantDefaultGroup: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	oldCA, err := ca.LoadOrCreate(filepath.Join(src, "ca"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	meta, err := CreateWithOptions(ctx, st, src, "v1.2.3", &buf, CreateOptions{Migration: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !meta.Migration || meta.Nodes != 1 || meta.Users != 1 {
+		t.Fatalf("unexpected migration meta: %+v", meta)
+	}
+	fname := FileName(meta, nil2utc())
+	if len(fname) < len("vynel-migration-") || fname[:len("vynel-migration-")] != "vynel-migration-" {
+		t.Fatalf("expected vynel-migration-* filename, got %q", fname)
+	}
+
+	// Source panel must remain untouched (remote node still present on the old server).
+	liveNodes, err := svc.Nodes(ctx)
+	if err != nil || len(liveNodes) != 2 {
+		t.Fatalf("live nodes changed: %v len=%d", err, len(liveNodes))
+	}
+
+	archive := filepath.Join(t.TempDir(), fname)
+	if err := os.WriteFile(archive, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	info, err := InspectSetup(ctx, archive, "")
+	if err != nil {
+		t.Fatalf("InspectSetup: %v", err)
+	}
+	if info.Mode != "aio" || info.Domain != "vpn.example.com" || info.SubDomain != "sub.example.com" ||
+		info.Email != "ops@example.com" || info.NodeName != "Нидерланды" || info.Country != "NL" ||
+		info.AdminLogin != "chief" || info.LoginMode != "link" || !info.SessionPaths ||
+		info.SubPrefix != "/my-sub/" || info.WebPath != "/secretpath99/" || !info.HasBot || info.RemoteNodes != 0 {
+		t.Fatalf("InspectSetup mismatch: %+v", info)
+	}
+
+	dst := t.TempDir()
+	if _, _, err := Restore(archive, dst, ""); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	// Migration archive omits old CA so the new server generates a fresh CA.
+	newCA, err := ca.LoadOrCreate(filepath.Join(dst, "ca"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if newCA.Fingerprint() == oldCA.Fingerprint() {
+		t.Fatal("expected fresh CA fingerprint on new server after migration restore")
+	}
+
+	st2, err := store.Open(ctx, filepath.Join(dst, "panel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	svc2 := service.New(st2)
+
+	restoredNodes, err := svc2.Nodes(ctx)
+	if err != nil || len(restoredNodes) != 1 || !restoredNodes[0].Local {
+		t.Fatalf("expected only local node after migration restore: err=%v nodes=%+v", err, restoredNodes)
+	}
+	addrs, err := svc2.Addresses(ctx, restoredNodes[0].ID)
+	if err != nil || len(addrs) != 0 {
+		t.Fatalf("expected old server addresses cleared on local node: err=%v addrs=%+v", err, addrs)
+	}
+	inbounds, err := svc2.NodeInbounds(ctx, restoredNodes[0].ID)
+	if err != nil || len(inbounds) != 1 {
+		t.Fatalf("expected local node inbound preserved: err=%v inbounds=%+v", err, inbounds)
+	}
+	if inbounds[0].ListenAddressID != nil || inbounds[0].EgressAddressID != nil {
+		t.Fatalf("expected old IP bindings cleared on local inbound: %+v", inbounds[0])
+	}
+	if inbounds[0].Values["REALITY_PRIVATE_KEY"] != setupRes.Inbound.Values["REALITY_PRIVATE_KEY"] {
+		t.Fatal("Reality private key of local node was not preserved")
+	}
+
+	aliceAfter, err := svc2.UserByUsername(ctx, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceSubAfter, err := svc2.SubscriptionURL(ctx, aliceAfter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if aliceAfter.UUID != alice.UUID || aliceAfter.SubToken != alice.SubToken || aliceSubAfter != aliceSubBefore {
+		t.Fatalf("user or subscription link changed: before=(%s,%s,%s) after=(%s,%s,%s)",
+			alice.UUID, alice.SubToken, aliceSubBefore, aliceAfter.UUID, aliceAfter.SubToken, aliceSubAfter)
+	}
+	if svc2.BotToken(ctx) == "" {
+		t.Fatal("Telegram bot token was not preserved")
+	}
+	admins, err := svc2.BotAdmins(ctx)
+	if err != nil || len(admins) != 1 || admins[0].ID != 42 {
+		t.Fatalf("Telegram bot admins not preserved: %v %+v", err, admins)
+	}
+	for _, clearedKey := range []string{"bot.alert_state", "web.address", "sub.address", "gateway.addr", "gateway.sni"} {
+		if v, _ := svc2.Setting(ctx, clearedKey, ""); v != "" {
+			t.Fatalf("expected server-specific setting %s cleared, got %q", clearedKey, v)
+		}
+	}
+}
+
+func TestInspectSetupPanelOnlyEncrypted(t *testing.T) {
+	ctx := context.Background()
+	src := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(src, "panel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	svc := service.New(st)
+	if err := svc.EnsureDefaults(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range map[string]string{
+		service.SettingWebDomain:  "panel.example.com",
+		service.SettingSubDomain:  "sub.example.com",
+		service.SettingCaddyEmail: "root@example.com",
+	} {
+		if err := svc.SetSetting(ctx, service.ActorCLI, k, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var buf bytes.Buffer
+	if _, err := Create(ctx, st, src, "test", &buf); err != nil {
+		t.Fatal(err)
+	}
+	enc, err := Encrypt(buf.Bytes(), "secret-pass-123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(t.TempDir(), "panel.tar.gz.age")
+	if err := os.WriteFile(archive, enc, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InspectSetup(ctx, archive, ""); !errors.Is(err, ErrPasswordNeeded) {
+		t.Fatalf("expected ErrPasswordNeeded, got %v", err)
+	}
+	info, err := InspectSetup(ctx, archive, "secret-pass-123")
+	if err != nil {
+		t.Fatalf("InspectSetup encrypted: %v", err)
+	}
+	if info.Mode != "panel" || info.Domain != "panel.example.com" || info.SubDomain != "sub.example.com" || info.Email != "root@example.com" {
+		t.Fatalf("unexpected panel SetupInfo: %+v", info)
+	}
+}

@@ -56,13 +56,14 @@ func (a *Answers) restore(s *Answers, fixed Options) {
 	keep(&a.Domain, s.Domain, fixed.Domain)
 	keep(&a.Email, s.Email, fixed.Email)
 	keep(&a.Token, s.Token, fixed.Token)
+	keep(&a.Restore, s.Restore, fixed.Restore)
 	for _, f := range []struct {
 		dst *string
 		src string
 	}{
 		{&a.SubDomain, s.SubDomain}, {&a.Name, s.Name}, {&a.Country, s.Country}, {&a.PublicIP, s.PublicIP},
 		{&a.VPNIP, s.VPNIP}, {&a.SubIP, s.SubIP}, {&a.AdminLogin, s.AdminLogin}, {&a.BotToken, s.BotToken},
-		{&a.Restore, s.Restore}, {&a.SubPath, s.SubPath}, {&a.PanelPath, s.PanelPath},
+		{&a.SubPath, s.SubPath}, {&a.PanelPath, s.PanelPath},
 		{&a.LoginMode, s.LoginMode}, {&a.SessionPaths, s.SessionPaths},
 	} {
 		keep(f.dst, f.src, "")

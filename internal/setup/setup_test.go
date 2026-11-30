@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/vyto4ka/vynel/internal/panel/backup"
 )
 
 func TestShellAnswersAreSafe(t *testing.T) {
@@ -83,7 +85,7 @@ func TestShellStripsLineBreaksAndSubPathRoot(t *testing.T) {
 		"panel.example.com@203.0.113.10": {OK: true, Message: "✓ 203.0.113.10"},
 		"sub.example.com@203.0.113.10":   {OK: true, Message: "✓ 203.0.113.10"},
 	}}
-	sum := summary(a, "panel.example.com", true, []string{"firewall"}, cache, func(string) string { return "203.0.113.10" })
+	sum := summary(a, "panel.example.com", true, []string{"firewall"}, cache, func(string) string { return "203.0.113.10" }, nil)
 	for _, want := range []string{
 		"Домен        panel.example.com",
 		"Домен ссылок sub.example.com",
@@ -138,5 +140,44 @@ func TestValidSystemHostname(t *testing.T) {
 	}
 	if validDomain(longLabel) == nil || validDomain(longHost) == nil {
 		t.Fatal("validDomain must reject overlong labels and hostnames")
+	}
+}
+
+func TestApplyBackupSetupAndSummary(t *testing.T) {
+	info := &backup.SetupInfo{
+		Meta:        backup.Meta{Users: 7, Nodes: 1, Migration: true},
+		Mode:        "aio",
+		Domain:      "vpn.example.com",
+		SubDomain:   "sub.example.com",
+		Email:       "ops@example.com",
+		NodeName:    "Нидерланды",
+		Country:     "NL",
+		AdminLogin:  "chief",
+		LoginMode:   "password",
+		SubPrefix:   "/custom-sub/",
+		WebPath:     "/secret123/",
+		HasBot:      true,
+		RemoteNodes: 0,
+	}
+	a := &Answers{PublicIP: "203.0.113.50", Restore: "/root/vynel-migration.tar.gz"}
+	applyBackupSetup(a, info)
+	if a.Mode != "aio" || a.Domain != "vpn.example.com" || a.SubDomain != "sub.example.com" ||
+		a.Email != "ops@example.com" || a.Name != "Нидерланды" || a.Country != "NL" || a.AdminLogin != "chief" {
+		t.Fatalf("applyBackupSetup mismatch: %+v", a)
+	}
+	cache := &dnsCache{m: map[string]DNSStatus{
+		"vpn.example.com@203.0.113.50": {OK: true, Message: "✓ 203.0.113.50"},
+		"sub.example.com@203.0.113.50": {OK: true, Message: "✓ 203.0.113.50"},
+	}}
+	sum := summary(a, a.Domain, true, []string{"firewall"}, cache, func(string) string { return "203.0.113.50" }, info)
+	for _, want := range []string{
+		"Подписки     https://sub.example.com/custom-sub/<токен>",
+		"путь /secret123/, логин chief, пароль прежний из бэкапа",
+		"Бот          из бэкапа",
+		"пользователей: 7",
+	} {
+		if !strings.Contains(sum, want) {
+			t.Fatalf("restored summary missing %q:\n%s", want, sum)
+		}
 	}
 }

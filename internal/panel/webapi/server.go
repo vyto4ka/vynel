@@ -31,6 +31,7 @@ import (
 // Config configures the web server.
 type Config struct {
 	Service       *service.Service
+	DataDir       string           // panel data directory for backups; empty in :memory: tests
 	CAFingerprint func() string    // for node join tokens
 	Connected     func(int64) bool // live node sessions; nil = guess from last_seen
 	Version       string
