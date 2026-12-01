@@ -171,3 +171,65 @@ func TestLoginFloodDoesNotDelay(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestLoginGuardEvictsOldestWithoutForgettingBans(t *testing.T) {
+	g := newLoginGuard()
+	g.maxIPs = 3
+	now := time.Date(2026, 10, 16, 12, 0, 0, 0, time.UTC)
+	g.now = func() time.Time { return now }
+
+	fail := func(ip string) error {
+		done, err := g.begin(ip)
+		if err != nil {
+			return err
+		}
+		done(false)
+		return nil
+	}
+
+	// 1. Block one IP first: it must never be evicted while its block is active.
+	for i := 0; i < g.MaxFails; i++ {
+		if err := fail("203.0.113.1"); err != nil {
+			t.Fatalf("setup fail %d: %v", i+1, err)
+		}
+	}
+	var b *loginBlocked
+	if err := fail("203.0.113.1"); !errors.As(err, &b) {
+		t.Fatalf("203.0.113.1 must be blocked, got %v", err)
+	}
+
+	// 2. Five distinct IPs each fail once (exceeding maxIPs = 3).
+	for i := 1; i <= 5; i++ {
+		now = now.Add(time.Second)
+		if err := fail("198.51.100." + itoa(int64(i))); err != nil {
+			t.Fatalf("probe %d: %v", i, err)
+		}
+	}
+
+	// Active block on 203.0.113.1 is still enforced.
+	if err := fail("203.0.113.1"); !errors.As(err, &b) {
+		t.Fatalf("blocked IP was evicted during table churn: %v", err)
+	}
+
+	// 3. Sixth IP fails MaxFails times -> must get blocked (not dropped fail-open).
+	for i := 0; i < g.MaxFails; i++ {
+		now = now.Add(time.Second)
+		if err := fail("192.0.2.77"); err != nil {
+			t.Fatalf("sixth IP attempt %d: %v", i+1, err)
+		}
+	}
+	if err := fail("192.0.2.77"); !errors.As(err, &b) {
+		t.Fatalf("sixth IP was not blocked when table was full: %v", err)
+	}
+
+	// 4. Fill the third and final slot with an active block: unknown IPs fail closed (429).
+	for i := 0; i < g.MaxFails; i++ {
+		now = now.Add(time.Second)
+		if err := fail("192.0.2.88"); err != nil {
+			t.Fatalf("third blocked IP attempt %d: %v", i+1, err)
+		}
+	}
+	if _, err := g.begin("192.0.2.99"); !errors.Is(err, errLoginBusy) {
+		t.Fatalf("expected fail-closed errLoginBusy when all maxIPs slots hold active bans, got %v", err)
+	}
+}

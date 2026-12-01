@@ -1,6 +1,7 @@
 package webapi
 
 import (
+	"container/list"
 	"errors"
 	"fmt"
 	"net/http"
@@ -22,21 +23,25 @@ type loginGuard struct {
 	// OnBlock is told when an address gets blocked (audit, Telegram).
 	OnBlock func(ip string, fails int, until time.Time)
 
-	now func() time.Time
-	sem chan struct{} // bounds heavy password (bcrypt) checks only
+	maxIPs int
+	now    func() time.Time
+	sem    chan struct{} // bounds heavy password (bcrypt) checks only
 
 	mu        sync.Mutex
 	ips       map[string]*loginFails
+	lru       *list.List // *loginFails ordered from oldest last-attempt at Front to newest at Back
 	inFlight  map[string]int
 	lastPrune time.Time
 }
 
 type loginFails struct {
+	ip      string
 	n       int       // failures in the current window
 	first   time.Time // start of the window
 	until   time.Time // refused until
 	strikes int       // blocks so far: each one doubles the next
 	last    time.Time
+	elem    *list.Element
 }
 
 const maxTrackedLoginIPs = 32768
@@ -45,9 +50,79 @@ func newLoginGuard() *loginGuard {
 	return &loginGuard{
 		MaxFails: 5, MaxInFlightPerIP: 2,
 		Window: 15 * time.Minute, Block: time.Minute, MaxBlock: time.Hour,
-		now: time.Now, sem: make(chan struct{}, 8),
-		ips: map[string]*loginFails{}, inFlight: map[string]int{},
+		maxIPs: maxTrackedLoginIPs,
+		now:    time.Now, sem: make(chan struct{}, 8),
+		ips: map[string]*loginFails{}, lru: list.New(), inFlight: map[string]int{},
 	}
+}
+
+func (g *loginGuard) limit() int {
+	if g.maxIPs > 0 {
+		return g.maxIPs
+	}
+	return maxTrackedLoginIPs
+}
+
+func (g *loginGuard) ensureLRU() {
+	if g.lru == nil {
+		g.lru = list.New()
+	}
+}
+
+func (g *loginGuard) deleteIP(ip string) {
+	if f := g.ips[ip]; f != nil {
+		if f.elem != nil && g.lru != nil {
+			g.lru.Remove(f.elem)
+			f.elem = nil
+		}
+		delete(g.ips, ip)
+	}
+}
+
+// hasCapacityLocked reports whether ip is already tracked or at least one unblocked slot can be
+// used/evicted. When every tracked slot holds an active block, unknown addresses fail closed.
+func (g *loginGuard) hasCapacityLocked(ip string, now time.Time) bool {
+	if g.ips[ip] != nil || len(g.ips) < g.limit() {
+		return true
+	}
+	if g.lru != nil {
+		for e := g.lru.Front(); e != nil; e = e.Next() {
+			if cand := e.Value.(*loginFails); !now.Before(cand.until) {
+				return true
+			}
+		}
+	}
+	for _, cand := range g.ips {
+		if !now.Before(cand.until) {
+			return true
+		}
+	}
+	return false
+}
+
+// evictOldestUnblocked removes the least-recently-seen address whose block is not active.
+func (g *loginGuard) evictOldestUnblocked(now time.Time) bool {
+	if g.lru != nil {
+		for e := g.lru.Front(); e != nil; e = e.Next() {
+			cand := e.Value.(*loginFails)
+			if !now.Before(cand.until) {
+				g.deleteIP(cand.ip)
+				return true
+			}
+		}
+	}
+	var oldestKey string
+	var oldestTime time.Time
+	for k, cand := range g.ips {
+		if !now.Before(cand.until) && (oldestKey == "" || cand.last.Before(oldestTime)) {
+			oldestKey, oldestTime = k, cand.last
+		}
+	}
+	if oldestKey != "" {
+		g.deleteIP(oldestKey)
+		return true
+	}
+	return false
 }
 
 // errLoginBusy and loginBlocked are answered with 429.
@@ -84,6 +159,10 @@ func (g *loginGuard) admit(ip string, heavy bool) (done func(ok bool), err error
 		wait := f.until.Sub(now)
 		g.mu.Unlock()
 		return nil, &loginBlocked{wait}
+	}
+	if !g.hasCapacityLocked(ip, now) {
+		g.mu.Unlock()
+		return nil, errLoginBusy
 	}
 	if g.inFlight == nil {
 		g.inFlight = map[string]int{}
@@ -129,28 +208,28 @@ func (g *loginGuard) admit(ip string, heavy bool) (done func(ok bool), err error
 func (g *loginGuard) record(ip string, ok bool) {
 	now := g.now()
 	g.mu.Lock()
+	g.ensureLRU()
 	if ok {
-		delete(g.ips, ip)
+		g.deleteIP(ip)
 		g.mu.Unlock()
 		return
 	}
 	g.prune(now)
 	f := g.ips[ip]
 	if f == nil {
-		if len(g.ips) >= maxTrackedLoginIPs {
-			for k, old := range g.ips {
-				if now.After(old.until) {
-					delete(g.ips, k)
-					break
-				}
-			}
-			if len(g.ips) >= maxTrackedLoginIPs {
+		for len(g.ips) >= g.limit() {
+			if !g.evictOldestUnblocked(now) {
 				g.mu.Unlock()
 				return
 			}
 		}
-		f = &loginFails{}
+		f = &loginFails{ip: ip}
+		f.elem = g.lru.PushBack(f)
 		g.ips[ip] = f
+	} else if f.elem != nil {
+		g.lru.MoveToBack(f.elem)
+	} else {
+		f.elem = g.lru.PushBack(f)
 	}
 	if f.n == 0 || now.Sub(f.first) > g.Window {
 		f.n, f.first = 0, now
@@ -177,16 +256,17 @@ func (g *loginGuard) record(ip string, ok bool) {
 
 // prune forgets addresses quiet for a day, throttled so a flood cannot trigger O(N^2) scans.
 func (g *loginGuard) prune(now time.Time) {
-	if len(g.ips) < 1000 {
+	limit := g.limit()
+	if len(g.ips) < min(1000, limit) {
 		return
 	}
-	if len(g.ips) < maxTrackedLoginIPs && now.Sub(g.lastPrune) < time.Minute {
+	if len(g.ips) < limit && now.Sub(g.lastPrune) < time.Minute {
 		return
 	}
 	g.lastPrune = now
 	for ip, f := range g.ips {
-		if now.Sub(f.last) > 24*time.Hour && now.After(f.until) {
-			delete(g.ips, ip)
+		if now.Sub(f.last) > 24*time.Hour && !now.Before(f.until) {
+			g.deleteIP(ip)
 		}
 	}
 }
