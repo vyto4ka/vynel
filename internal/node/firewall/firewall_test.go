@@ -132,3 +132,22 @@ func TestSync(t *testing.T) {
 		t.Fatalf("off again: %v %q", err, loaded)
 	}
 }
+
+func TestBannedSkipsNonIPAndEmptyEntries(t *testing.T) {
+	orig := Runner
+	defer func() { Runner = orig }()
+	Runner = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		switch args[len(args)-1] {
+		case "scanners4":
+			return []byte("table inet vynel {\n\tset scanners4 {\n\t\telements = { , 198.51.100.7 timeout 24h expires 23h, comment_junk,   }\n\t}\n}\n"), nil
+		case "scanners6":
+			return []byte("table inet vynel {\n\tset scanners6 {\n\t\telements = { 2001:db8::9 timeout 24h, not-an-ip }\n\t}\n}\n"), nil
+		default:
+			return nil, errors.New("unexpected set")
+		}
+	}
+	got := Banned(context.Background())
+	if len(got) != 2 || !strings.HasPrefix(got[0], "198.51.100.7 ") || !strings.HasPrefix(got[1], "2001:db8::9 ") {
+		t.Fatalf("unexpected Banned() entries: %q", got)
+	}
+}

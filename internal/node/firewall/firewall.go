@@ -590,9 +590,11 @@ func Banned(ctx context.Context) []string {
 			body = body[:j]
 		}
 		for _, e := range strings.Split(body, ",") {
-			if e = strings.Join(strings.Fields(e), " "); e != "" {
-				out = append(out, e)
+			f := strings.Fields(e)
+			if len(f) == 0 || net.ParseIP(f[0]) == nil {
+				continue
 			}
+			out = append(out, strings.Join(f, " "))
 		}
 	}
 	return out
