@@ -6,14 +6,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
 // A Remnawave panel answers pages of users; the fetch walks them into the transfer format.
 func TestFetchRemnawave(t *testing.T) {
-	restore := RnSetPrivate(true)
-	defer restore()
-
 	// Two pages of two, as GetUsersCommand answers: {response: {users: [...], total}}.
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/users", func(w http.ResponseWriter, r *http.Request) {
@@ -52,7 +51,7 @@ func TestFetchRemnawave(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
-	f, err := FetchRemnawave(context.Background(), RemnawavePanel{BaseURL: srv.URL, Token: "tok"})
+	f, err := FetchRemnawave(context.Background(), RemnawavePanel{BaseURL: srv.URL, Token: "tok", AllowPrivate: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,24 +88,21 @@ func TestFetchRemnawave(t *testing.T) {
 
 // Wrong token, an unreachable panel and a bad address are errors, not empty imports.
 func TestFetchRemnawaveErrors(t *testing.T) {
-	restore := RnSetPrivate(true)
-	defer restore()
-
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"message":"unauthorized"}`, http.StatusUnauthorized)
 	}))
 	defer srv.Close()
 
-	if _, err := FetchRemnawave(context.Background(), RemnawavePanel{BaseURL: srv.URL, Token: "wrong"}); err == nil {
+	if _, err := FetchRemnawave(context.Background(), RemnawavePanel{BaseURL: srv.URL, Token: "wrong", AllowPrivate: true}); err == nil {
 		t.Error("wrong token accepted")
 	}
-	if _, err := FetchRemnawave(context.Background(), RemnawavePanel{BaseURL: "http://127.0.0.1:1", Token: "tok"}); err == nil {
+	if _, err := FetchRemnawave(context.Background(), RemnawavePanel{BaseURL: "http://127.0.0.1:1", Token: "tok", AllowPrivate: true}); err == nil {
 		t.Error("unreachable panel accepted")
 	}
-	if _, err := FetchRemnawave(context.Background(), RemnawavePanel{BaseURL: "not a url", Token: "tok"}); err == nil {
+	if _, err := FetchRemnawave(context.Background(), RemnawavePanel{BaseURL: "not a url", Token: "tok", AllowPrivate: true}); err == nil {
 		t.Error("bad address accepted")
 	}
-	if _, err := FetchRemnawave(context.Background(), RemnawavePanel{BaseURL: srv.URL, Token: ""}); err == nil {
+	if _, err := FetchRemnawave(context.Background(), RemnawavePanel{BaseURL: srv.URL, Token: "", AllowPrivate: true}); err == nil {
 		t.Error("empty token accepted")
 	}
 }
@@ -194,34 +190,65 @@ func TestRawRemnawaveUnmarshalAndImport(t *testing.T) {
 }
 
 func TestFetchRemnawaveSSRFAndRedirectGuard(t *testing.T) {
-	hits := 0
+	var hits atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits++
+		hits.Add(1)
 		_ = json.NewEncoder(w).Encode(map[string]any{"response": map[string]any{"users": []any{}, "total": 0}})
 	}))
 	defer srv.Close()
 
 	// With private addresses forbidden (web panel default), both 127.0.0.1 and DNS hostname
 	// resolving to loopback ("localhost") must be refused before connecting.
-	restore := RnSetPrivate(false)
-	defer restore()
-	if _, err := FetchRemnawave(context.Background(), RemnawavePanel{BaseURL: srv.URL, Token: "tok"}); err == nil || hits != 0 {
-		t.Fatalf("loopback IP accepted: err=%v hits=%d", err, hits)
+	if _, err := FetchRemnawave(context.Background(), RemnawavePanel{BaseURL: srv.URL, Token: "tok"}); err == nil || hits.Load() != 0 {
+		t.Fatalf("loopback IP accepted: err=%v hits=%d", err, hits.Load())
 	}
 	port := srv.Listener.Addr().String()[len("127.0.0.1:"):]
-	if _, err := FetchRemnawave(context.Background(), RemnawavePanel{BaseURL: "http://localhost:" + port, Token: "tok"}); err == nil || hits != 0 {
-		t.Fatalf("localhost DNS SSRF bypass accepted: err=%v hits=%d", err, hits)
+	if _, err := FetchRemnawave(context.Background(), RemnawavePanel{BaseURL: "http://localhost:" + port, Token: "tok"}); err == nil || hits.Load() != 0 {
+		t.Fatalf("localhost DNS SSRF bypass accepted: err=%v hits=%d", err, hits.Load())
 	}
 	if _, err := FetchRemnawave(context.Background(), RemnawavePanel{BaseURL: "file:///etc/passwd", Token: "tok"}); err == nil {
 		t.Fatal("non-http scheme accepted")
 	}
 
-	// Redirects must not be followed (prevents leaking Authorization: Bearer or probing internal targets).
-	restorePriv := RnSetPrivate(true)
-	defer restorePriv()
+	// Redirects must not be followed even when AllowPrivate is true (prevents leaking Authorization: Bearer).
 	redir := httptest.NewServer(http.RedirectHandler(srv.URL+"/api/users", http.StatusFound))
 	defer redir.Close()
-	if _, err := FetchRemnawave(context.Background(), RemnawavePanel{BaseURL: redir.URL, Token: "tok"}); err == nil || hits != 0 {
-		t.Fatalf("redirect followed: err=%v hits=%d", err, hits)
+	if _, err := FetchRemnawave(context.Background(), RemnawavePanel{BaseURL: redir.URL, Token: "tok", AllowPrivate: true}); err == nil || hits.Load() != 0 {
+		t.Fatalf("redirect followed: err=%v hits=%d", err, hits.Load())
+	}
+}
+
+func TestFetchRemnawaveConcurrentAllowPrivateIsolation(t *testing.T) {
+	var publicHits atomic.Int64
+	publicTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		publicHits.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{"response": map[string]any{"users": []any{}, "total": 0}})
+	}))
+	defer publicTarget.Close()
+
+	privateTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"response": map[string]any{"users": []any{}, "total": 0}})
+	}))
+	defer privateTarget.Close()
+
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if _, err := FetchRemnawave(context.Background(), RemnawavePanel{BaseURL: privateTarget.URL, Token: "tok", AllowPrivate: true}); err != nil {
+				t.Errorf("AllowPrivate=true failed: %v", err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if _, err := FetchRemnawave(context.Background(), RemnawavePanel{BaseURL: publicTarget.URL, Token: "tok", AllowPrivate: false}); err == nil {
+				t.Errorf("AllowPrivate=false reached loopback during concurrent AllowPrivate=true call")
+			}
+		}()
+	}
+	wg.Wait()
+	if publicHits.Load() != 0 {
+		t.Fatalf("public-only client reached loopback %d times", publicHits.Load())
 	}
 }
