@@ -151,7 +151,13 @@ func (r *Reconciler) Run(ctx context.Context) error {
 	}
 }
 
-func (r *Reconciler) recompute(ctx context.Context) error {
+func (r *Reconciler) recompute(ctx context.Context) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			r.log.Error("reconciler recompute panic", "panic", p)
+			err = fmt.Errorf("recompute panic: %v", p)
+		}
+	}()
 	r.recomputeMu.Lock()
 	defer r.recomputeMu.Unlock()
 	states, err := r.svc.DesiredStates(ctx)
@@ -275,7 +281,13 @@ func (s *session) wake() {
 
 // Serve runs a node session until the stream ends. A newer session of the same node closes
 // the older one.
-func (r *Reconciler) Serve(nodeID int64, stream Stream) error {
+func (r *Reconciler) Serve(nodeID int64, stream Stream) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			r.log.Error("reconciler session panic", "node", nodeID, "panic", p)
+			err = fmt.Errorf("session panic: %v", p)
+		}
+	}()
 	<-r.ready
 	ctx, cancel := context.WithCancel(stream.Context())
 	defer cancel()
@@ -307,6 +319,15 @@ func (r *Reconciler) Serve(nodeID int64, stream Stream) error {
 	msgs := make(chan *nodev1.NodeMessage)
 	errs := make(chan error, 1)
 	go func() {
+		defer func() {
+			if p := recover(); p != nil {
+				r.log.Error("reconciler recv panic", "node", nodeID, "panic", p)
+				select {
+				case errs <- fmt.Errorf("recv panic: %v", p):
+				default:
+				}
+			}
+		}()
 		for {
 			msg, err := stream.Recv()
 			if err != nil {
@@ -584,6 +605,12 @@ func (r *Reconciler) desiredFor(nodeID int64) *service.DesiredState {
 }
 
 func (s *session) pushLoop(ctx context.Context) {
+	defer func() {
+		if p := recover(); p != nil {
+			s.r.log.Error("reconciler push panic", "node", s.nodeID, "panic", p)
+			s.cancel()
+		}
+	}()
 	tick := time.NewTicker(10 * time.Second)
 	defer tick.Stop()
 	for {

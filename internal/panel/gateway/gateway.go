@@ -84,6 +84,24 @@ func (g *Server) Serve(ctx context.Context, addr string) error {
 	srv := grpc.NewServer(
 		grpc.Creds(credentials.NewTLS(tlsCfg)),
 		grpc.MaxConcurrentStreams(16),
+		grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (_ any, err error) {
+			defer func() {
+				if p := recover(); p != nil {
+					g.log.Error("gateway unary panic", "method", info.FullMethod, "panic", p)
+					err = status.Error(codes.Internal, "internal error")
+				}
+			}()
+			return handler(ctx, req)
+		}),
+		grpc.StreamInterceptor(func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
+			defer func() {
+				if p := recover(); p != nil {
+					g.log.Error("gateway stream panic", "method", info.FullMethod, "panic", p)
+					err = status.Error(codes.Internal, "internal error")
+				}
+			}()
+			return handler(srv, ss)
+		}),
 		grpc.InTapHandle(func(ctx context.Context, info *tap.Info) (context.Context, error) {
 			if info.FullMethodName == nodev1.NodeGateway_Join_FullMethodName {
 				return ctx, nil

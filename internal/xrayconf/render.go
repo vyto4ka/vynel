@@ -46,7 +46,11 @@ func RenderInbound(spec InboundSpec) (*RenderedInbound, error) {
 	if err != nil {
 		return nil, fmt.Errorf("template %s: %w", t.ID, err)
 	}
-	inbound := in.(map[string]any)
+	m, ok := in.(map[string]any)
+	if !ok || m == nil {
+		return nil, fmt.Errorf("template %s: xray_inbound must be a JSON object", t.ID)
+	}
+	inbound := m
 	if spec.ProfileOverride != nil {
 		inbound = MergePatch(inbound, deepCopy(spec.ProfileOverride))
 	}

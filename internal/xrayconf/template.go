@@ -72,6 +72,9 @@ func (t *Template) parse() error {
 	if err := json.Unmarshal([]byte(t.XrayInbound), &t.inbound); err != nil {
 		return fmt.Errorf("template %s: xray_inbound: %w", t.ID, err)
 	}
+	if t.inbound == nil {
+		return fmt.Errorf("template %s: xray_inbound is empty", t.ID)
+	}
 	if t.XHTTPExtra != "" {
 		if err := json.Unmarshal([]byte(t.XHTTPExtra), &t.extra); err != nil {
 			return fmt.Errorf("template %s: xhttp_extra: %w", t.ID, err)
