@@ -412,6 +412,8 @@
  "отправить конфиг заново": "resend the config",
  "ошибка JSON: %v": "JSON error: %v",
  "панель управляет только конфигом Xray": "the panel manages only the Xray config",
+ "пароль — не длиннее 72 байт": "the password must be at most 72 bytes",
+ "пароль — не короче 8 символов": "the password must be at least 8 characters",
  "пароль бэкапа — не короче 8 символов": "the backup password must be at least 8 characters",
  "перевыпустить сертификаты": "reissue certificates",
  "перезагрузить сервер": "reboot the server",

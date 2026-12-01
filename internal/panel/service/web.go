@@ -164,6 +164,21 @@ func (s *Service) SetAdminCredentials(ctx context.Context, actor Actor, login st
 	return pw, s.SetAdminPassword(ctx, actor, login, pw)
 }
 
+// MaxAdminPasswordBytes is bcrypt's 72-byte input limit.
+const MaxAdminPasswordBytes = 72
+
+// ValidateAdminPassword checks the admin password length so web API, CLI and installer share
+// one localized check and never hit bcrypt's 72-byte limit with an internal error.
+func ValidateAdminPassword(password string) error {
+	if len([]rune(password)) < 8 {
+		return invalid("пароль — не короче 8 символов")
+	}
+	if len(password) > MaxAdminPasswordBytes {
+		return invalid("пароль — не длиннее 72 байт")
+	}
+	return nil
+}
+
 // SetAdminPassword sets the admin login and password.
 func (s *Service) SetAdminPassword(ctx context.Context, actor Actor, login, password string) error {
 	login = strings.TrimSpace(login)
@@ -176,8 +191,8 @@ func (s *Service) SetAdminPassword(ctx context.Context, actor Actor, login, pass
 	if !usernameRe.MatchString(login) {
 		return invalid("login must be 1-64 letters, digits or _ . - @")
 	}
-	if len(password) < 8 {
-		return invalid("password must be at least 8 characters")
+	if err := ValidateAdminPassword(password); err != nil {
+		return err
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
