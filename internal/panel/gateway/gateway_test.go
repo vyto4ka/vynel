@@ -160,3 +160,50 @@ func TestConnectAuthentication(t *testing.T) {
 		t.Fatalf("a revoked certificate: %v, want PermissionDenied", err)
 	}
 }
+
+func TestRevokeNodeDropsCertPeerIPsAndPendingTokens(t *testing.T) {
+	e := newEnv(t)
+	tok, nodeID := e.token(t, e.ca.Fingerprint())
+	dir := filepath.Join(t.TempDir(), "node")
+	if _, err := agent.Join(e.ctx, dir, tok, "DE"); err != nil {
+		t.Fatal(err)
+	}
+	dial, closeConn, err := agent.GRPCDialer(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeConn()
+
+	// Issue a pending replacement token, then perform a pure compromise revoke.
+	if _, err := e.svc.ReissueInstallToken(e.ctx, service.ActorCLI, nodeID); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.RevokeNode(e.ctx, service.ActorCLI, nodeID, true); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx2, cancel2 := context.WithTimeout(e.ctx, 3*time.Second)
+	defer cancel2()
+	conn, err := dial(ctx2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = conn.Recv(); code(err) != codes.PermissionDenied {
+		t.Fatalf("revoked node certificate: %v, want PermissionDenied", err)
+	}
+
+	n, err := e.svc.Node(e.ctx, nodeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n.Enabled || n.CertSerial != "" || len(n.PeerIPs) != 0 {
+		t.Fatalf("node state after revoke: enabled=%v serial=%q peers=%v", n.Enabled, n.CertSerial, n.PeerIPs)
+	}
+	acc, err := e.svc.GatewayAccess(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if acc.Open || len(acc.IPs) != 0 {
+		t.Fatalf("gateway firewall must close after pure revoke, got %+v", acc)
+	}
+}

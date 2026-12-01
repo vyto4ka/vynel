@@ -259,6 +259,25 @@ func (s *Service) ReissueInstallToken(ctx context.Context, actor Actor, nodeID i
 	return token, err
 }
 
+// RevokeNode revokes the node's mTLS certificate, drops unused install tokens and clears
+// remembered gateway peer IPs without issuing a replacement token (compromise response).
+func (s *Service) RevokeNode(ctx context.Context, actor Actor, nodeID int64, disable bool) error {
+	return s.mutate(ctx, change{
+		actor: actor, action: "node.revoke", entity: "node",
+		entityID: func() int64 { return nodeID }, event: EvNodeChanged,
+		diff: map[string]bool{"disable": disable},
+	}, func(q store.DBTX) error {
+		n, err := store.GetNode(ctx, q, nodeID)
+		if err != nil {
+			return err
+		}
+		if n.Local {
+			return invalid("cannot revoke the panel's local node")
+		}
+		return store.RevokeNodeCredentials(ctx, q, nodeID, disable)
+	})
+}
+
 func (s *Service) newInstallToken(ctx context.Context, q store.DBTX, nodeID int64) (string, error) {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
