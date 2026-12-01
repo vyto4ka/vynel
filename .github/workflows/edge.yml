@@ -74,7 +74,7 @@ jobs:
         run: make build-all VERSION="$CODE_VERSION"
       - name: Installer, checksums, signature
         env:
-          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          EDGE_SIGNING_KEY: ${{ secrets.EDGE_SIGNING_KEY }}
         # The installer of this release follows this release (the dev channel of the branch).
         run: scripts/release-assets.sh bin "$CODE_VERSION" "$TAG" "$BRANCH"
       - name: Artifact

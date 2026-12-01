@@ -4,8 +4,11 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"sort"
 	"strconv"
@@ -162,5 +165,46 @@ func TestBrowserLinkOnlyFromMiniApp(t *testing.T) {
 	}
 	if w := c.do("POST", "/api/login/browser-link", "{}", true); w.Code == 200 {
 		t.Fatalf("a password session got a browser link: %s", w.Body.String())
+	}
+}
+
+func TestSessionCookieSecureTrustsOnlyLoopbackOrTLS(t *testing.T) {
+	c, _, pw := newServer(t)
+	loginReq := func(remoteAddr, xfp string, withTLS bool) *http.Cookie {
+		t.Helper()
+		r := httptest.NewRequest("POST", c.base+"/api/login", strings.NewReader(`{"login":"boss","password":"`+pw+`"}`))
+		r.Header.Set(csrfHeader, "1")
+		r.RemoteAddr = remoteAddr
+		if xfp != "" {
+			r.Header.Set("X-Forwarded-Proto", xfp)
+		}
+		if withTLS {
+			r.TLS = &tls.ConnectionState{}
+		}
+		w := httptest.NewRecorder()
+		c.srv.ServeHTTP(w, r)
+		if w.Code != 200 {
+			t.Fatalf("login from %s: %d %s", remoteAddr, w.Code, w.Body.String())
+		}
+		for _, ck := range w.Result().Cookies() {
+			if ck.Name == cookieName {
+				return ck
+			}
+		}
+		t.Fatal("missing session cookie")
+		return nil
+	}
+
+	// 1. Remote client spoofing X-Forwarded-Proto: https over plain HTTP -> Secure must be false.
+	if ck := loginReq("198.51.100.25:44321", "https", false); ck.Secure {
+		t.Fatal("trusted spoofed X-Forwarded-Proto from a remote client")
+	}
+	// 2. Local reverse proxy on loopback forwarding X-Forwarded-Proto: https -> Secure must be true.
+	if ck := loginReq("127.0.0.1:50123", "https", false); !ck.Secure {
+		t.Fatal("loopback proxy with X-Forwarded-Proto=https did not set Secure")
+	}
+	// 3. Direct TLS connection -> Secure is always true.
+	if ck := loginReq("198.51.100.25:44321", "", true); !ck.Secure {
+		t.Fatal("direct TLS connection did not set Secure")
 	}
 }

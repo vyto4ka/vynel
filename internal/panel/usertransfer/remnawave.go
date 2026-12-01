@@ -12,7 +12,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -22,13 +21,10 @@ const SourceRemnawave = "remnawave"
 
 // RemnawavePanel says where a Remnawave panel is and how to talk to it.
 type RemnawavePanel struct {
-	BaseURL string // e.g. https://panel.example.com
-	Token   string // panel API token (Bearer)
+	BaseURL      string // e.g. https://panel.example.com
+	Token        string // panel API token (Bearer)
+	AllowPrivate bool   // reach private/loopback addresses (CLI or tests; web panel leaves false)
 }
-
-// remnawaveFetchPrivate reaches private addresses too (CLI: the panel may sit in the admin's
-// own network, or behind a Caddy on the same host). Tests set it to reach their servers.
-var remnawaveFetchPrivate atomic.Bool
 
 var nonPublicRemnaPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),
@@ -45,9 +41,6 @@ var nonPublicRemnaPrefixes = []netip.Prefix{
 }
 
 func remnawavePublicOnly(_, address string, _ syscall.RawConn) error {
-	if remnawaveFetchPrivate.Load() {
-		return nil
-	}
 	host, _, _ := net.SplitHostPort(address)
 	addr, err := netip.ParseAddr(host)
 	if err != nil {
@@ -66,11 +59,13 @@ func remnawavePublicOnly(_, address string, _ syscall.RawConn) error {
 	return nil
 }
 
-// remnawaveClient fetches panels (tests replace it). Public addresses only unless
-// remnawaveFetchPrivate: the panel address is typed by an admin, and the panel must not probe
-// its own network (127.0.0.1, the cloud metadata service) or follow redirects with Bearer tokens.
-var remnawaveClient = func() *http.Client {
-	d := &net.Dialer{Timeout: 10 * time.Second, Control: remnawaveDialControl}
+// newRemnawaveClient builds an HTTP client that never follows redirects with Bearer tokens
+// and restricts connections to public addresses unless allowPrivate is true.
+func newRemnawaveClient(allowPrivate bool) *http.Client {
+	d := &net.Dialer{Timeout: 10 * time.Second}
+	if !allowPrivate {
+		d.Control = remnawavePublicOnly
+	}
 	return &http.Client{
 		Timeout: 30 * time.Second,
 		Transport: &http.Transport{
@@ -82,11 +77,12 @@ var remnawaveClient = func() *http.Client {
 			return http.ErrUseLastResponse
 		},
 	}
-}()
-
-func remnawaveDialControl(network, address string, c syscall.RawConn) error {
-	return remnawavePublicOnly(network, address, c)
 }
+
+var (
+	remnawavePublicClient  = newRemnawaveClient(false)
+	remnawavePrivateClient = newRemnawaveClient(true)
+)
 
 // rnUser is one user of the Remnawave answer (the fields we read of GetUsersCommand).
 type rnUser struct {
@@ -122,10 +118,14 @@ func FetchRemnawave(ctx context.Context, p RemnawavePanel) (*ExportFile, error) 
 	if p.Token == "" {
 		return nil, errors.New("the Remnawave API token is empty")
 	}
+	client := remnawavePublicClient
+	if p.AllowPrivate {
+		client = remnawavePrivateClient
+	}
 	var users []TransferUser
 	total := -1
 	for start := 0; total < 0 || start < total; start += rnPageSize {
-		page, n, err := rnPage(ctx, base, p.Token, start)
+		page, n, err := rnPage(ctx, client, base, p.Token, start)
 		if err != nil {
 			return nil, err
 		}
@@ -144,14 +144,14 @@ func FetchRemnawave(ctx context.Context, p RemnawavePanel) (*ExportFile, error) 
 
 const rnPageSize = 100
 
-func rnPage(ctx context.Context, base, token string, start int) ([]TransferUser, int, error) {
+func rnPage(ctx context.Context, client *http.Client, base, token string, start int) ([]TransferUser, int, error) {
 	u := base + "/api/users?start=" + strconv.Itoa(start) + "&size=" + strconv.Itoa(rnPageSize)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, 0, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := remnawaveClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, 0, fmt.Errorf("fetch %s: %w", u, err)
 	}
@@ -290,10 +290,4 @@ func rnReset(s string) string {
 		return "month"
 	}
 	return "no"
-}
-
-// RnSetPrivate lets tests reach test servers (and the CLI reach panels in its own network).
-func RnSetPrivate(v bool) func() {
-	prev := remnawaveFetchPrivate.Swap(v)
-	return func() { remnawaveFetchPrivate.Store(prev) }
 }

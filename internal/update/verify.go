@@ -21,30 +21,51 @@ import (
 // built into this binary, so the update trusts what the running version trusts, not what a
 // download says.
 
-var pubKeyRe = regexp.MustCompile(`(?m)^RELEASE_PUBKEY="\$\{VYNEL_RELEASE_PUBKEY:-([^}]*)\}"`)
+var (
+	pubKeyRe     = regexp.MustCompile(`(?m)^RELEASE_PUBKEY="\$\{VYNEL_RELEASE_PUBKEY:-([^}]*)\}"`)
+	edgePubKeyRe = regexp.MustCompile(`(?m)^EDGE_PUBKEY="\$\{VYNEL_EDGE_PUBKEY:-([^}]*)\}"`)
+)
 
 // installerSource is the installer built into this binary (a variable for tests).
 var installerSource = func() []byte { return scripts.Install }
 
-// releaseKey is the release signing key, nil when releases are not signed.
-func releaseKey() (ed25519.PublicKey, error) {
-	m := pubKeyRe.FindSubmatch(installerSource())
+func parseEmbeddedKey(re *regexp.Regexp, label string) (ed25519.PublicKey, error) {
+	m := re.FindSubmatch(installerSource())
 	if m == nil || len(m[1]) == 0 {
 		return nil, nil
 	}
 	der, err := base64.StdEncoding.DecodeString(string(m[1]))
 	if err != nil {
-		return nil, fmt.Errorf("release key: %w", err)
+		return nil, fmt.Errorf("%s: %w", label, err)
 	}
 	k, err := x509.ParsePKIXPublicKey(der)
 	if err != nil {
-		return nil, fmt.Errorf("release key: %w", err)
+		return nil, fmt.Errorf("%s: %w", label, err)
 	}
 	pk, ok := k.(ed25519.PublicKey)
 	if !ok {
-		return nil, errors.New("release key is not Ed25519")
+		return nil, fmt.Errorf("%s is not Ed25519", label)
 	}
 	return pk, nil
+}
+
+// releaseKey is the stable release signing key, nil when releases are not signed.
+func releaseKey() (ed25519.PublicKey, error) {
+	return parseEmbeddedKey(pubKeyRe, "release key")
+}
+
+// edgeKey is the dev channel (edge-*) signing key, nil when dev builds are not signed.
+func edgeKey() (ed25519.PublicKey, error) {
+	return parseEmbeddedKey(edgePubKeyRe, "edge key")
+}
+
+// releaseKeyFor returns the public key expected for s's channel: stable releases require
+// RELEASE_PUBKEY, dev builds (edge-*) require EDGE_PUBKEY.
+func releaseKeyFor(s Source) (ed25519.PublicKey, error) {
+	if s.Channel() == ChannelDev {
+		return edgeKey()
+	}
+	return releaseKey()
 }
 
 // verifySums checks SHA256SUMS.signed (the checksums, then "# ed25519 <base64>" over them as

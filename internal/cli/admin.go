@@ -214,6 +214,33 @@ func adminNodeCmd() *cobra.Command {
 		}),
 	}
 
+	var revokeDisable bool
+	revoke := &cobra.Command{
+		Use: "revoke CODE", Short: "Revoke the node certificate and close gateway access without issuing a new token", Args: cobra.ExactArgs(1),
+		RunE: withService(func(ctx context.Context, s *service.Service, cmd *cobra.Command, args []string) error {
+			n, err := s.NodeByCode(ctx, args[0])
+			if err != nil {
+				if id, perr := strconv.ParseInt(args[0], 10, 64); perr == nil {
+					n, err = s.Node(ctx, id)
+				}
+			}
+			if err != nil {
+				return err
+			}
+			if err := s.RevokeNode(ctx, service.ActorCLI, n.ID, revokeDisable); err != nil {
+				return err
+			}
+			w := cmd.OutOrStdout()
+			fmt.Fprintf(w, "revoked certificate and cleared gateway peer IPs for node %s (id=%d)\n", n.Code, n.ID)
+			if revokeDisable {
+				fmt.Fprintf(w, "node %s is now disabled (omitted from subscriptions)\n", n.Code)
+			}
+			fmt.Fprintf(w, "to reinstall on a clean server later, issue a new token: vynel admin node token %s\n", n.Code)
+			return nil
+		}),
+	}
+	revoke.Flags().BoolVar(&revokeDisable, "disable", true, "also disable the node so it is removed from subscriptions")
+
 	rm := &cobra.Command{
 		Use: "rm CODE", Short: "Delete a node", Args: cobra.ExactArgs(1),
 		RunE: withService(func(ctx context.Context, s *service.Service, _ *cobra.Command, args []string) error {
@@ -291,7 +318,7 @@ func adminNodeCmd() *cobra.Command {
 	apply.Flags().StringVar(&applyDomain, "domain", "", "set node domain before applying")
 	apply.Flags().BoolVar(&importClients, "import-clients", false, "import settings.clients into panel users with preserved UUIDs")
 
-	c.AddCommand(add, list, token, rm, addrs, apply)
+	c.AddCommand(add, list, token, revoke, rm, addrs, apply)
 	return c
 }
 

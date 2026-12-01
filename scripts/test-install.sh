@@ -52,6 +52,14 @@ expect "a pinned tag" "v1.2.3 $base/download/v1.2.3" "$(resolve "" 0 main "" v1.
 expect "a mirror URL" "latest https://mirror.example/r" "$(resolve "" 0 main "" "" https://mirror.example/r)"
 expect "an unknown channel" "die: unknown channel 'nightly' (stable or dev)" "$(resolve nightly 0 main "" "" "" || true)"
 
+# ---- --gh-proxy and VYNEL_RELEASE_URL reject plain HTTP ----
+rc=0; bash scripts/install.sh --gh-proxy http://insecure.example/ >/dev/null 2>&1 || rc=$?
+[[ "$rc" == 2 ]] || bad "--gh-proxy http:// exited with $rc, want 2"
+rc=0; VYNEL_GH_PROXY=http://insecure.example/ bash scripts/install.sh >/dev/null 2>&1 || rc=$?
+[[ "$rc" == 2 ]] || bad "VYNEL_GH_PROXY=http:// exited with $rc, want 2"
+rc=0; VYNEL_RELEASE_URL=http://insecure.example/r bash scripts/install.sh >/dev/null 2>&1 || rc=$?
+[[ "$rc" == 2 ]] || bad "VYNEL_RELEASE_URL=http:// exited with $rc, want 2"
+
 # ---- release-assets.sh ----
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
@@ -65,6 +73,14 @@ grep -q ' install.sh$' "$tmp/SHA256SUMS" || bad "install.sh is not in SHA256SUMS
 n="$(diff scripts/install.sh "$tmp/install.sh" | grep -c '^[<>]' || true)"
 [[ "$n" == 4 ]] || bad "baked installer differs in $n lines, want 4"
 scripts/release-assets.sh "$tmp" 'x;y' latest >/dev/null 2>&1 && bad "a bad version was accepted"
+# Signing with an empty public key placeholder must fail loudly instead of publishing an unverifiable signature.
+# shellcheck disable=SC2016 # literal ${VYNEL_*_PUBKEY:-} placeholders
+sed -e 's|^RELEASE_PUBKEY=.*|RELEASE_PUBKEY="${VYNEL_RELEASE_PUBKEY:-}"|' \
+    -e 's|^EDGE_PUBKEY=.*|EDGE_PUBKEY="${VYNEL_EDGE_PUBKEY:-}"|' scripts/install.sh >"$tmp/empty-key-install.sh"
+err_out="$(VYNEL_INSTALL_SRC="$tmp/empty-key-install.sh" RELEASE_SIGNING_KEY="dummy" scripts/release-assets.sh "$tmp" v9.9.9 latest main 2>&1 || true)"
+[[ "$err_out" == *"::error::"* ]] || bad "release-assets.sh did not fail with ::error:: when public key is empty: $err_out"
+err_edge="$(VYNEL_INSTALL_SRC="$tmp/empty-key-install.sh" EDGE_SIGNING_KEY="dummy" scripts/release-assets.sh "$tmp" v9.9.9-dev edge-main main 2>&1 || true)"
+[[ "$err_edge" == *"::error::"* ]] || bad "release-assets.sh did not fail with ::error:: when edge public key is empty: $err_edge"
 
 # ---- the baked installer says where it follows ----
 # shellcheck disable=SC2016 # the pattern names ${VYNEL_REF literally

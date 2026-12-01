@@ -154,35 +154,99 @@ func (s *Service) NewBindCode(ctx context.Context, actor Actor) (string, error) 
 	return code, s.setSecret(ctx, actor, settingBotBindCode, code+"|"+strconv.FormatInt(exp, 10))
 }
 
-// MaxBindFailures is how many wrong codes a bind code survives: then it is burnt, and only a
-// new one (which starts the count again) binds.
-const MaxBindFailures = 10
+// Bind code anti-guessing limits: per-Telegram-ID lockout + 1/s throttle so one stranger cannot
+// burn the admin's fresh code, plus a global distinct-ID cap against distributed guessing.
+const (
+	MaxBindFailuresPerID = 3
+	MaxBindDistinctIDs   = 100
+	BindThrottle         = time.Second
+	maxTrackedBindIDs    = 4096
+)
 
-// ErrBindCodeBurned comes with a wrong code that used up the current code's tries.
+type bindClient struct {
+	n     int
+	first time.Time
+	last  time.Time
+	until time.Time
+}
+
+// ErrBindCodeBurned comes when many distinct accounts guess at once: the code is burnt.
 var ErrBindCodeBurned = errors.New("too many wrong bind codes: the code was burnt, create a new one")
 
-// BindBotAdmin consumes a bind code and binds the account. It returns false for a wrong or
-// expired code; the wrong tries are counted for the current code only.
+func (s *Service) pruneBindClientsLocked(now time.Time) {
+	if len(s.bindByID) < maxTrackedBindIDs {
+		return
+	}
+	var oldestID int64
+	var oldestAt time.Time
+	hasOldest := false
+	for id, c := range s.bindByID {
+		if !now.Before(c.until) && now.Sub(c.last) > BindCodeTTL {
+			delete(s.bindByID, id)
+			continue
+		}
+		if !hasOldest || c.last.Before(oldestAt) {
+			oldestID, oldestAt, hasOldest = id, c.last, true
+		}
+	}
+	if len(s.bindByID) >= maxTrackedBindIDs && hasOldest {
+		delete(s.bindByID, oldestID)
+	}
+}
+
+// BindBotAdmin consumes a bind code and binds the account. It returns false for a wrong,
+// throttled or expired code; one account's wrong tries lock only that account out.
 func (s *Service) BindBotAdmin(ctx context.Context, code string, a BotAdmin) (bool, error) {
 	raw, _ := s.Setting(ctx, settingBotBindCode, "")
 	want, expStr, _ := strings.Cut(raw, "|")
 	exp, _ := strconv.ParseInt(expStr, 10, 64)
 	code = strings.TrimSpace(code)
-	s.bindMu.Lock()
-	if s.bindFor != raw {
-		s.bindFor, s.bindFails = raw, 0
+	now := s.now()
+	if want == "" || now.Unix() > exp {
+		return false, nil
 	}
-	s.bindMu.Unlock()
-	if want == "" || len(code) != len(want) || subtle.ConstantTimeCompare([]byte(code), []byte(want)) != 1 || s.now().Unix() > exp {
-		if want == "" {
+
+	s.bindMu.Lock()
+	if s.bindByID == nil {
+		s.bindByID = map[int64]*bindClient{}
+	}
+	if s.bindFor != raw {
+		s.bindFor = raw
+		s.bindDistinct = map[int64]bool{}
+	}
+	st := s.bindByID[a.ID]
+	if st != nil {
+		if now.Before(st.until) || (!st.last.IsZero() && now.Sub(st.last) < BindThrottle) {
+			s.bindMu.Unlock()
 			return false, nil
 		}
+	} else {
+		s.pruneBindClientsLocked(now)
+		st = &bindClient{}
+		s.bindByID[a.ID] = st
+	}
+	st.last = now
+	s.bindMu.Unlock()
+
+	if len(code) != len(want) || subtle.ConstantTimeCompare([]byte(code), []byte(want)) != 1 {
 		s.bindMu.Lock()
-		s.bindFails++
-		burn := s.bindFails >= MaxBindFailures
+		if st.n == 0 || now.Sub(st.first) > BindCodeTTL {
+			st.n, st.first = 0, now
+		}
+		st.n++
+		if st.n >= MaxBindFailuresPerID {
+			st.until = now.Add(BindCodeTTL)
+		}
+		if s.bindDistinct == nil {
+			s.bindDistinct = map[int64]bool{}
+		}
+		burn := false
+		if len(s.bindDistinct) < MaxBindDistinctIDs || s.bindDistinct[a.ID] {
+			s.bindDistinct[a.ID] = true
+			burn = len(s.bindDistinct) >= MaxBindDistinctIDs
+		}
 		s.bindMu.Unlock()
 		if burn {
-			// Someone is guessing: the code goes; the admin creates a new one.
 			if err := s.setSecret(ctx, Actor{Kind: "bot"}, settingBotBindCode, ""); err != nil {
 				return false, err
 			}
@@ -190,6 +254,11 @@ func (s *Service) BindBotAdmin(ctx context.Context, code string, a BotAdmin) (bo
 		}
 		return false, nil
 	}
+
+	s.bindMu.Lock()
+	delete(s.bindByID, a.ID)
+	s.bindMu.Unlock()
+
 	actor := Actor{Kind: "bot", ID: strconv.FormatInt(a.ID, 10)}
 	if err := s.setSecret(ctx, actor, settingBotBindCode, ""); err != nil {
 		return false, err
@@ -198,7 +267,7 @@ func (s *Service) BindBotAdmin(ctx context.Context, code string, a BotAdmin) (bo
 	if err != nil {
 		return false, err
 	}
-	a.BoundAt = s.now().Unix()
+	a.BoundAt = now.Unix()
 	out := []BotAdmin{a}
 	for _, x := range as {
 		if x.ID != a.ID {

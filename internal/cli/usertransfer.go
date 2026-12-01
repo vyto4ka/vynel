@@ -95,9 +95,8 @@ func userTransferCmd() *cobra.Command {
 	importRn := &cobra.Command{
 		Use: "import-remnawave", Short: "Pull users from a Remnawave panel over its API", Args: cobra.NoArgs,
 		RunE: withService(func(ctx context.Context, s *service.Service, cmd *cobra.Command, _ []string) error {
-			restore := usertransfer.RnSetPrivate(true) // the panel may live in the admin's own network
-			defer restore()
-			f, err := usertransfer.FetchRemnawave(ctx, usertransfer.RemnawavePanel{BaseURL: rnURL, Token: rnToken})
+			// CLI runs locally under admin control: the source panel may sit in a private LAN or loopback.
+			f, err := usertransfer.FetchRemnawave(ctx, usertransfer.RemnawavePanel{BaseURL: rnURL, Token: rnToken, AllowPrivate: true})
 			if err != nil {
 				return err
 			}

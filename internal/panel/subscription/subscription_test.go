@@ -500,3 +500,43 @@ func TestMissBanSurvivesMinuteWindow(t *testing.T) {
 		t.Fatalf("ban was cleared after minute window: got %d, want 404", rec.Code)
 	}
 }
+
+func TestLongTokenMissesSoftRateLimitAndPreValidation(t *testing.T) {
+	e := newEnv(t)
+	e.h.MaxMisses = 2
+	e.h.MaxMissRate = 5
+
+	short, err := e.svc.SetSubToken(context.Background(), actor, e.user.ID, "vasya-phone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Long unknown tokens (>MaxMisses) must NOT set bannedUntil or ban short links.
+	for i := 0; i < 4; i++ {
+		longMiss := strings.Repeat("Z9a", 14) + strconv.Itoa(i)
+		if rec := e.get(service.DefaultSubPrefix+longMiss, "curl/8", ""); rec.Code != 404 {
+			t.Fatalf("long miss %d: got %d", i, rec.Code)
+		}
+	}
+	if rec := e.get(service.DefaultSubPrefix+short.SubToken, "Happ/3", "hw-1"); rec.Code != 200 {
+		t.Fatalf("long-token misses banned short own link: got %d", rec.Code)
+	}
+
+	// Exceeding MaxMissRate triggers soft 1-minute flood cut-off before DB lookup.
+	e.get(service.DefaultSubPrefix+strings.Repeat("Q8b", 15), "curl/8", "")
+	if !e.h.missRateLimited("192.0.2.1") {
+		t.Fatal("expected IP to be soft rate-limited after MaxMissRate misses")
+	}
+	if rec := e.get(service.DefaultSubPrefix+short.SubToken, "Happ/3", "hw-1"); rec.Code != 404 {
+		t.Fatalf("expected 404 while soft rate-limited, got %d", rec.Code)
+	}
+
+	// Once the 1-minute soft window rolls over, there is NO hour-long bannedUntil from long tokens.
+	e.h.mu.Lock()
+	for _, c := range e.h.misses {
+		c.anyStart = time.Now().Add(-2 * time.Minute)
+	}
+	e.h.mu.Unlock()
+	if rec := e.get(service.DefaultSubPrefix+short.SubToken, "Happ/3", "hw-1"); rec.Code != 200 {
+		t.Fatalf("expected recovery after soft window without bannedUntil, got %d", rec.Code)
+	}
+}

@@ -75,12 +75,49 @@ func notFoundErr(what string) *apiError {
 	return apiErr(http.StatusNotFound, what+"_not_found", what+" not found")
 }
 
+// idemLocks serializes concurrent requests that share the exact same (tokenID, Idempotency-Key)
+// without blocking unrelated keys or holding a global lock across handler execution.
+type idemLocks struct {
+	mu sync.Mutex
+	m  map[string]chan struct{}
+}
+
+func (l *idemLocks) acquire(ctx context.Context, k string) (func(), bool) {
+	for {
+		l.mu.Lock()
+		if l.m == nil {
+			l.m = map[string]chan struct{}{}
+		}
+		wait, busy := l.m[k]
+		if !busy {
+			done := make(chan struct{})
+			l.m[k] = done
+			l.mu.Unlock()
+			var once sync.Once
+			return func() {
+				once.Do(func() {
+					l.mu.Lock()
+					delete(l.m, k)
+					l.mu.Unlock()
+					close(done)
+				})
+			}, true
+		}
+		l.mu.Unlock()
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return nil, false
+		}
+	}
+}
+
 // v1State is the public API's memory: it is lost on restart, which only resets counters.
 type v1State struct {
 	routes []v1Route
 	bans   failedAuth
 	rates  rateWindows
-	idem   [64]sync.Mutex // one request at a time per idempotency key
+	idem   idemLocks // one in-flight request at a time per (tokenID, Idempotency-Key)
 	now    func() time.Time
 }
 
@@ -322,10 +359,16 @@ func (s *Server) v1Serve(w http.ResponseWriter, r *http.Request, scope string, f
 		}
 		h := sha256.Sum256(body)
 		fp := r.Method + " " + r.URL.RequestURI() + " " + hex.EncodeToString(h[:])
-		kh := sha256.Sum256([]byte(strconv.FormatInt(tok.ID, 10) + ":" + key))
-		mu := &s.v1State.idem[int(kh[0])%len(s.v1State.idem)]
-		mu.Lock()
-		defer mu.Unlock()
+		lockKey := strconv.FormatInt(tok.ID, 10) + ":" + key
+		waitCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		unlock, acquired := s.v1State.idem.acquire(waitCtx, lockKey)
+		cancel()
+		if !acquired {
+			s.v1Fail(w, r, c, apiErr(http.StatusConflict, "idempotency_key_in_progress", "another request with this Idempotency-Key is still running"))
+			return
+		}
+		defer unlock()
+
 		prev, err := s.svc.IdempotentReply(r.Context(), tok.ID, key)
 		if err != nil {
 			s.v1Fail(w, r, c, err)
@@ -342,7 +385,9 @@ func (s *Server) v1Serve(w http.ResponseWriter, r *http.Request, scope string, f
 		}
 		status, out := s.v1Run(r, c, fn)
 		if status < 500 && status != http.StatusTooManyRequests {
-			_ = s.svc.SaveIdempotentReply(context.WithoutCancel(r.Context()), tok.ID, key, store.Idempotent{Fingerprint: fp, Status: status, Response: string(out)})
+			if existing, _ := s.svc.IdempotentReply(context.WithoutCancel(r.Context()), tok.ID, key); existing == nil {
+				_ = s.svc.SaveIdempotentReply(context.WithoutCancel(r.Context()), tok.ID, key, store.Idempotent{Fingerprint: fp, Status: status, Response: string(out)})
+			}
 		}
 		s.v1Write(w, status, out)
 		return

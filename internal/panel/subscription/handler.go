@@ -92,22 +92,29 @@ func templateFor(f Format, rule *service.SubRule) string {
 	return rule.Template
 }
 
+// validSubTokenRe matches every valid subscription token: random (43 chars), custom own links
+// (8..64 chars, service.CheckSubToken) and imported Remnawave/3x-ui shortUuid (6..64 chars).
+var validSubTokenRe = regexp.MustCompile(`^[A-Za-z0-9_-]{6,64}$`)
+
 // Handler serves subscriptions. Everything that is not a valid token gets the decoy site's
 // 404 page, so the endpoint cannot be told apart from a plain website (docs/STEALTH.md §2.4).
 type Handler struct {
 	svc *service.Service
 	log *slog.Logger
 
-	MaxMisses int           // unknown tokens per IP per minute before a ban
-	BanFor    time.Duration // ban duration
+	MaxMisses   int           // unknown short tokens per IP per minute before a ban
+	MaxMissRate int           // soft per-minute cap on any unknown tokens (including long ones) per IP
+	BanFor      time.Duration // ban duration for short-token guessing
 
 	mu     sync.Mutex
 	misses map[string]*missCounter
 }
 
 type missCounter struct {
-	n           int
-	windowStart time.Time
+	n           int       // short-token misses in windowStart
+	windowStart time.Time // window for short-token misses
+	anyN        int       // all misses (short + long) in anyStart
+	anyStart    time.Time // 1-minute window for soft flood rate limit
 	bannedUntil time.Time
 }
 
@@ -116,7 +123,7 @@ func NewHandler(svc *service.Service, log *slog.Logger) *Handler {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Handler{svc: svc, log: log, MaxMisses: 20, BanFor: time.Hour, misses: map[string]*missCounter{}}
+	return &Handler{svc: svc, log: log, MaxMisses: 20, MaxMissRate: 600, BanFor: time.Hour, misses: map[string]*missCounter{}}
 }
 
 // Serve listens on addr until ctx ends.
@@ -146,18 +153,29 @@ func (h *Handler) Serve(ctx context.Context, addr string) error {
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	ip := clientIP(r)
+	if h.missRateLimited(ip) {
+		h.notFound(ctx, w)
+		return
+	}
 	prefix := h.svc.SubPrefix(ctx)
 	isGet := r.Method == http.MethodGet || r.Method == http.MethodHead
 	if (!isGet && r.Method != http.MethodPost) || !strings.HasPrefix(r.URL.Path, prefix) {
-		h.countMiss(ip, strings.TrimPrefix(r.URL.Path, "/"))
+		trimmed := strings.TrimPrefix(r.URL.Path, "/")
+		h.countMiss(ip, trimmed, len(trimmed) < unguessable)
 		h.notFound(ctx, w)
 		return
 	}
 	rest := strings.TrimPrefix(r.URL.Path, prefix)
 	token, explicit, _ := strings.Cut(rest, "/")
+	shortToken := len(token) < unguessable
 	// The ban stops guessing short own links. A long token cannot be guessed, so it works from a
 	// banned address too: one address may be many people (a mobile operator's NAT).
-	if len(token) < unguessable && h.banned(ip) {
+	if shortToken && h.banned(ip) {
+		h.notFound(ctx, w)
+		return
+	}
+	if !validSubTokenRe.MatchString(token) {
+		h.countMiss(ip, rest, shortToken)
 		h.notFound(ctx, w)
 		return
 	}
@@ -166,7 +184,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !errors.Is(err, store.ErrNotFound) {
 			h.log.Error("subscription lookup", "err", err)
 		}
-		h.countMiss(ip, rest)
+		h.countMiss(ip, rest, shortToken)
 		h.notFound(ctx, w)
 		return
 	}
@@ -356,6 +374,20 @@ func (h *Handler) banned(ip string) bool {
 	return c != nil && time.Now().Before(c.bannedUntil)
 }
 
+func (h *Handler) missRateLimited(ip string) bool {
+	limit := h.MaxMissRate
+	if limit <= 0 {
+		limit = 600
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	c := h.misses[ip]
+	if c == nil {
+		return false
+	}
+	return time.Since(c.anyStart) <= time.Minute && c.anyN >= limit
+}
+
 // unguessable is the token length from which guessing is hopeless (random links have 43).
 const unguessable = 32
 
@@ -364,14 +396,16 @@ const unguessable = 32
 // /assets/app.js, /.well-known/…) must not burn the miss budget: one busy crawler would
 // otherwise ban a carrier NAT shared with real users. With links at the domain root every hit
 // reaches the handler, so the discrimination matters even more.
-func (h *Handler) countMiss(ip, path string) {
+func (h *Handler) countMiss(ip, path string, short bool) {
 	if path == "" || strings.ContainsAny(path, "/.") {
 		return
 	}
-	h.miss(ip)
+	h.missKind(ip, short)
 }
 
-func (h *Handler) miss(ip string) {
+func (h *Handler) miss(ip string) { h.missKind(ip, true) }
+
+func (h *Handler) missKind(ip string, short bool) {
 	// Without the client's address (an old Reality front without PROXY, a local proxy) every
 	// visitor looks like 127.0.0.1: banning it would take subscriptions down for everyone. The
 	// same goes for our nodes' addresses: every app updating through the tunnel comes from there,
@@ -386,7 +420,7 @@ func (h *Handler) miss(ip string) {
 	if c == nil {
 		if len(h.misses) >= 100000 {
 			for k, m := range h.misses {
-				if now.After(m.bannedUntil) && now.Sub(m.windowStart) > time.Minute {
+				if now.After(m.bannedUntil) && now.Sub(m.windowStart) > time.Minute && now.Sub(m.anyStart) > time.Minute {
 					delete(h.misses, k)
 				}
 			}
@@ -394,9 +428,17 @@ func (h *Handler) miss(ip string) {
 				return
 			}
 		}
-		c = &missCounter{windowStart: now}
+		c = &missCounter{windowStart: now, anyStart: now}
 		h.misses[ip] = c
-	} else if now.Sub(c.windowStart) > time.Minute {
+	}
+	if now.Sub(c.anyStart) > time.Minute {
+		c.anyN, c.anyStart = 0, now
+	}
+	c.anyN++
+	if !short {
+		return
+	}
+	if c.windowStart.IsZero() || now.Sub(c.windowStart) > time.Minute {
 		c.n, c.windowStart = 0, now
 	}
 	c.n++

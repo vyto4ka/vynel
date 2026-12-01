@@ -344,12 +344,18 @@ func (b *Bot) showFirewall(ctx context.Context, api *client, chat, msg int64, no
 	if loaded {
 		banned := firewall.Banned(ctx)
 		fmt.Fprintf(&sb, "\nЗаблокировано сканеров: <b>%d</b> (на сутки)\n", len(banned))
-		for i, e := range banned {
-			if i == 10 {
-				fmt.Fprintf(&sb, "… и ещё %d\n", len(banned)-10)
+		shown := 0
+		for _, e := range banned {
+			f := strings.Fields(e)
+			if len(f) == 0 {
+				continue
+			}
+			if shown == 10 {
+				fmt.Fprintf(&sb, "… и ещё %d\n", len(banned)-shown)
 				break
 			}
-			sb.WriteString("<code>" + esc(strings.Fields(e)[0]) + "</code>\n")
+			sb.WriteString("<code>" + esc(f[0]) + "</code>\n")
+			shown++
 		}
 		sb.WriteString("\n<i>Свои не блокируются: вошедшие по SSH, в веб-панель и подключённые к VPN. Если заблокировало вас до входа — «Разблокировать всех».</i>")
 		if len(banned) > 0 {

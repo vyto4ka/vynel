@@ -303,7 +303,7 @@ func (s *Server) check(r *http.Request, v string, active bool) (*session, string
 }
 
 func secure(r *http.Request) bool {
-	return r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https"
+	return r.TLS != nil || (clientip.IsLocal(r) && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"))
 }
 
 // startSession signs a browser in: it records the session (the bot hears about it) and sets the

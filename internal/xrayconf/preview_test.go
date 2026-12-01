@@ -97,3 +97,21 @@ func TestPreviewRenderBadYAML(t *testing.T) {
 		t.Fatal("no error for broken YAML")
 	}
 }
+
+func TestNullXrayInboundRejected(t *testing.T) {
+	for _, raw := range []string{
+		"id: x\nxray_inbound: 'null'\n",
+		"id: x\nxray_inbound: ''\n",
+		"id: x\n",
+	} {
+		if _, err := ParseTemplate([]byte(raw)); err == nil {
+			t.Fatalf("ParseTemplate accepted %q", raw)
+		}
+		if _, _, _, _, err := PreviewRender([]byte(raw)); err == nil {
+			t.Fatalf("PreviewRender accepted %q", raw)
+		}
+	}
+	if _, err := RenderInbound(InboundSpec{Template: &Template{ID: "empty"}}); err == nil {
+		t.Fatal("RenderInbound accepted nil inbound map")
+	}
+}

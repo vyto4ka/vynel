@@ -1,11 +1,14 @@
 package webapi
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -249,6 +252,28 @@ func TestAPIIdempotency(t *testing.T) {
 	_ = json.Unmarshal(apiCall(t, c, tok, "GET", "/users", "").Body.Bytes(), &n)
 	if n.Total != 2 {
 		t.Fatalf("carol once and erin: %d users", n.Total)
+	}
+
+	// Holding one idempotency key never blocks other keys, while a duplicate in-flight key waits
+	// (or times out when its context expires).
+	var locks idemLocks
+	unlockA, ok := locks.acquire(context.Background(), "1:busy")
+	if !ok {
+		t.Fatal("failed to acquire idle key")
+	}
+	defer unlockA()
+	// Unrelated key proceeds immediately even if it would have hashed to the same stripe before.
+	for i := 0; i < 128; i++ {
+		u, ok := locks.acquire(context.Background(), "1:other-"+strconv.Itoa(i))
+		if !ok {
+			t.Fatalf("unrelated key %d blocked", i)
+		}
+		u()
+	}
+	shortCtx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+	defer cancel()
+	if _, ok := locks.acquire(shortCtx, "1:busy"); ok {
+		t.Fatal("duplicate in-flight key did not block")
 	}
 }
 

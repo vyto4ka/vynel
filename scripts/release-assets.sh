@@ -32,8 +32,9 @@ for f in vynel-linux-amd64 vynel-linux-arm64; do
   [[ -s "$dir/$f" ]] || { echo "release-assets: $dir/$f is missing (make build-all)" >&2; exit 1; }
 done
 
+install_src="${VYNEL_INSTALL_SRC:-$root/scripts/install.sh}"
 sed -e "s|^BUILT_RELEASE=\"\"\$|BUILT_RELEASE=\"$built_release\"|" \
-    -e "s|^BUILT_REF=\"\"\$|BUILT_REF=\"$built_ref\"|" "$root/scripts/install.sh" >"$dir/install.sh"
+    -e "s|^BUILT_REF=\"\"\$|BUILT_REF=\"$built_ref\"|" "$install_src" >"$dir/install.sh"
 grep -q "^BUILT_RELEASE=\"$built_release\"\$" "$dir/install.sh" || { echo "release-assets: BUILT_RELEASE not found in install.sh" >&2; exit 1; }
 grep -q "^BUILT_REF=\"$built_ref\"\$" "$dir/install.sh" || { echo "release-assets: BUILT_REF not found in install.sh" >&2; exit 1; }
 bash -n "$dir/install.sh"
@@ -48,10 +49,23 @@ done
 (cd "$dir" && sha256sum vynel-linux-amd64 vynel-linux-arm64 vynel-linux-amd64.xz vynel-linux-arm64.xz install.sh >SHA256SUMS)
 cat "$dir/SHA256SUMS"
 
-key="${RELEASE_SIGNING_KEY:-}"
+if [[ "$built_release" == edge-* ]]; then
+  key="${EDGE_SIGNING_KEY:-}"
+  key_name="EDGE_SIGNING_KEY"
+  pub_var="VYNEL_EDGE_PUBKEY"
+else
+  key="${RELEASE_SIGNING_KEY:-}"
+  key_name="RELEASE_SIGNING_KEY"
+  pub_var="VYNEL_RELEASE_PUBKEY"
+fi
 if [[ -z "$key" ]]; then
-  echo "no RELEASE_SIGNING_KEY: the release is not signed (scripts/release-key.sh)"
+  echo "no $key_name: the release is not signed (scripts/release-key.sh)"
   exit 0
+fi
+pub="$(grep -o "${pub_var}:-[^}]*" "$install_src" | cut -d- -f2- || true)"
+if [[ -z "$pub" ]]; then
+  echo "::error::$key_name is set, but $pub_var in scripts/install.sh is empty (nobody can verify the signature)" >&2
+  exit 1
 fi
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
@@ -62,9 +76,6 @@ openssl pkeyutl -sign -rawin -inkey "$tmp/release.pem" -in "$dir/SHA256SUMS" -ou
 # so a downloader never sees checksums and a signature from different builds.
 { cat "$dir/SHA256SUMS"; printf '# ed25519 %s\n' "$(base64 -w0 "$tmp/sums.sig")"; } >"$dir/SHA256SUMS.signed"
 # The key in scripts/install.sh must match, or every install would fail.
-pub="$(grep -o 'VYNEL_RELEASE_PUBKEY:-[^}]*' "$root/scripts/install.sh" | cut -d- -f2- || true)"
-if [[ -n "$pub" ]]; then
-  printf -- '-----BEGIN PUBLIC KEY-----\n%s\n-----END PUBLIC KEY-----\n' "$pub" >"$tmp/release.pub"
-  openssl pkeyutl -verify -pubin -inkey "$tmp/release.pub" -rawin -in "$dir/SHA256SUMS" -sigfile "$tmp/sums.sig"
-fi
-echo "signed: SHA256SUMS.signed"
+printf -- '-----BEGIN PUBLIC KEY-----\n%s\n-----END PUBLIC KEY-----\n' "$pub" >"$tmp/release.pub"
+openssl pkeyutl -verify -pubin -inkey "$tmp/release.pub" -rawin -in "$dir/SHA256SUMS" -sigfile "$tmp/sums.sig"
+echo "signed: SHA256SUMS.signed ($key_name)"

@@ -150,6 +150,17 @@ func SetNodeCert(ctx context.Context, q DBTX, id int64, serial string) error {
 	return execOne(ctx, q, `UPDATE nodes SET cert_serial=?, updated_at=? WHERE id=?`, serial, unix(), id)
 }
 
+// RevokeNodeCredentials clears the node's certificate serial, remembered gateway peer IPs and
+// unused install tokens, optionally disabling the node as well.
+func RevokeNodeCredentials(ctx context.Context, q DBTX, id int64, disable bool) error {
+	if err := execOne(ctx, q, `UPDATE nodes SET cert_serial='', peer_ips='[]', enabled=CASE WHEN ? THEN 0 ELSE enabled END, updated_at=? WHERE id=?`,
+		disable, unix(), id); err != nil {
+		return err
+	}
+	_, err := q.ExecContext(ctx, `DELETE FROM node_install_tokens WHERE node_id=? AND used_at IS NULL`, id)
+	return mapErr(err)
+}
+
 // SetNodeDesired records the latest desired state hash and revision.
 func SetNodeDesired(ctx context.Context, q DBTX, id, revision int64, hash string) error {
 	return execOne(ctx, q, `UPDATE nodes SET desired_revision=?, desired_hash=? WHERE id=?`, revision, hash, id)
