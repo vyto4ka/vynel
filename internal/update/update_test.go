@@ -2,6 +2,7 @@ package update
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -134,12 +135,12 @@ func TestUnsignedRefusedByDefault(t *testing.T) {
 	ResultFile, LogFile = filepath.Join(dir, "r", "last.json"), filepath.Join(dir, "update.log")
 	_ = SaveSource(Source{Ref: "main", Release: ReleaseLatest})
 
-	if err := Start(context.Background()); err != ErrUnsigned {
+	if err := Start(context.Background()); !errors.Is(err, ErrUnsigned) {
 		t.Fatalf("Start without key: got %v, want ErrUnsigned", err)
 	}
 	var out strings.Builder
 	err := run(context.Background(), &out, Source{Ref: "main", Release: ReleaseLatest, ReleaseURL: srv.URL + "/rel"}, false)
-	if err != ErrUnsigned {
+	if !errors.Is(err, ErrUnsigned) {
 		t.Fatalf("run without key: got %v, want ErrUnsigned", err)
 	}
 	if hits != 0 || strings.Contains(out.String(), "PWNED") {
