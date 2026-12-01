@@ -11,7 +11,7 @@ import (
 )
 
 func updateCmd() *cobra.Command {
-	var foreground, check bool
+	var foreground, check, allowUnsigned bool
 	var channel, ref string
 	c := &cobra.Command{
 		Use:   "update",
@@ -55,9 +55,9 @@ func updateCmd() *cobra.Command {
 				return nil
 			}
 			if foreground {
-				return update.Run(cmd.Context(), w)
+				return update.RunWithUnsigned(cmd.Context(), w, allowUnsigned)
 			}
-			if err := update.Start(cmd.Context()); err != nil {
+			if err := update.StartWithUnsigned(cmd.Context(), allowUnsigned); err != nil {
 				return err
 			}
 			fmt.Fprintln(w, "the update is running in the background: journalctl -u vynel-update -f")
@@ -66,6 +66,7 @@ func updateCmd() *cobra.Command {
 	}
 	c.Flags().BoolVar(&foreground, "foreground", false, "run here and wait (the services restart; over SSH that is fine)")
 	c.Flags().BoolVar(&check, "check", false, "only show the running and the latest version")
+	c.Flags().BoolVar(&allowUnsigned, "allow-unsigned-updates", false, "allow updating when no release public key is configured")
 	c.Flags().StringVar(&channel, "channel", "", "switch to a channel first: stable (releases) or dev (builds of a branch)")
 	c.Flags().StringVar(&ref, "ref", "", "branch of the dev channel (with --channel dev; alone: another branch)")
 	return c

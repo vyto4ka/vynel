@@ -99,13 +99,85 @@ func TestSignedInstaller(t *testing.T) {
 	}
 }
 
-// The installer built into this binary: its RELEASE_PUBKEY line is found (empty until
-// scripts/release-key.sh runs), and a key there must parse.
+// The installer built into this binary carries non-empty, distinct public keys for stable
+// releases and dev builds.
 func TestReleaseKeyBuiltIn(t *testing.T) {
-	if !pubKeyRe.Match(installerSource()) {
-		t.Fatal("RELEASE_PUBKEY line not found in scripts/install.sh: scripts/release-key.sh and the update would miss it")
+	if !pubKeyRe.Match(installerSource()) || !edgePubKeyRe.Match(installerSource()) {
+		t.Fatal("RELEASE_PUBKEY or EDGE_PUBKEY line not found in scripts/install.sh")
 	}
-	if _, err := releaseKey(); err != nil {
-		t.Fatal(err)
+	rk, err := releaseKey()
+	if err != nil || len(rk) == 0 {
+		t.Fatalf("stable release key missing or invalid: %v", err)
+	}
+	ek, err := edgeKey()
+	if err != nil || len(ek) == 0 {
+		t.Fatalf("edge release key missing or invalid: %v", err)
+	}
+	if string(rk) == string(ek) {
+		t.Fatal("stable and edge keys must be distinct so dev builds cannot sign stable releases")
+	}
+}
+
+func TestChannelSwitchingKeyIsolation(t *testing.T) {
+	relPub, relPriv, _ := ed25519.GenerateKey(rand.Reader)
+	edgePub, edgePriv, _ := ed25519.GenerateKey(rand.Reader)
+	relDER, _ := x509.MarshalPKIXPublicKey(relPub)
+	edgeDER, _ := x509.MarshalPKIXPublicKey(edgePub)
+	builtIn := "#!/usr/bin/env bash\n" +
+		"RELEASE_PUBKEY=\"${VYNEL_RELEASE_PUBKEY:-" + base64.StdEncoding.EncodeToString(relDER) + "}\"\n" +
+		"EDGE_PUBKEY=\"${VYNEL_EDGE_PUBKEY:-" + base64.StdEncoding.EncodeToString(edgeDER) + "}\"\n"
+	orig := installerSource
+	installerSource = func() []byte { return []byte(builtIn) }
+	defer func() { installerSource = orig }()
+
+	script := "#!/usr/bin/env bash\necho ok\n"
+	sum := sha256.Sum256([]byte(script))
+	sums := hex.EncodeToString(sum[:]) + "  install.sh\n"
+	files := map[string]string{
+		"stable/install.sh":        script,
+		"stable/SHA256SUMS.signed": signLikeCI(t, relPriv, sums),
+		"dev-a/install.sh":         script,
+		"dev-a/SHA256SUMS.signed":  signLikeCI(t, edgePriv, sums),
+		"dev-b/install.sh":         script,
+		"dev-b/SHA256SUMS.signed":  signLikeCI(t, edgePriv, sums),
+		"forged/install.sh":        script,
+		"forged/SHA256SUMS.signed": signLikeCI(t, edgePriv, sums),
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, ok := files[strings.TrimPrefix(r.URL.Path, "/")]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(b))
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	// 1. Stable -> Dev branch A
+	sDevA := Source{Ref: "feat/a", Release: "edge-feat-a", ReleaseURL: srv.URL + "/dev-a"}
+	kDevA, err := releaseKeyFor(sDevA)
+	if err != nil || kDevA == nil {
+		t.Fatalf("dev-a key: %v", err)
+	}
+	if _, _, err := signedInstaller(ctx, sDevA, kDevA); err != nil {
+		t.Fatalf("switch to dev-a failed: %v", err)
+	}
+	// 2. Dev branch A -> Dev branch B
+	sDevB := Source{Ref: "feat/b", Release: "edge-feat-b", ReleaseURL: srv.URL + "/dev-b"}
+	kDevB, _ := releaseKeyFor(sDevB)
+	if _, _, err := signedInstaller(ctx, sDevB, kDevB); err != nil {
+		t.Fatalf("switch dev-a -> dev-b failed: %v", err)
+	}
+	// 3. Dev -> Stable (valid stable signature)
+	sStable := Source{Ref: "main", Release: ReleaseLatest, ReleaseURL: srv.URL + "/stable"}
+	kStable, _ := releaseKeyFor(sStable)
+	if _, _, err := signedInstaller(ctx, sStable, kStable); err != nil {
+		t.Fatalf("switch back to stable failed: %v", err)
+	}
+	// 4. Forged stable release signed with the edge key MUST be rejected.
+	sForged := Source{Ref: "main", Release: ReleaseLatest, ReleaseURL: srv.URL + "/forged"}
+	if _, _, err := signedInstaller(ctx, sForged, kStable); err == nil {
+		t.Fatal("stable channel accepted an installer signed with EDGE_SIGNING_KEY")
 	}
 }

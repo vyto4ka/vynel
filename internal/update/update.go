@@ -350,8 +350,24 @@ func (fw fanoutWriter) Write(p []byte) (int, error) {
 // ErrRunning means an update is going on already.
 var ErrRunning = errors.New("an update is already running")
 
+// ErrUnsigned is returned when no release public key is configured and --allow-unsigned-updates was not given.
+var ErrUnsigned = errors.New("релизы не подписаны; обновитесь вручную, задайте RELEASE_PUBKEY или укажите --allow-unsigned-updates")
+
 // Start runs the update in the background as the transient unit Unit and returns at once.
 func Start(ctx context.Context) error {
+	return StartWithUnsigned(ctx, os.Getenv("VYNEL_ALLOW_UNSIGNED_UPDATES") == "1")
+}
+
+// StartWithUnsigned is Start with an explicit opt-in for unsigned updates.
+func StartWithUnsigned(ctx context.Context, allowUnsigned bool) error {
+	src := LoadSource()
+	key, err := releaseKeyFor(src)
+	if err != nil {
+		return err
+	}
+	if key == nil && !allowUnsigned {
+		return ErrUnsigned
+	}
 	if exec.Command("systemctl", "is-active", "--quiet", Unit).Run() == nil {
 		return ErrRunning
 	}
@@ -360,7 +376,6 @@ func Start(ctx context.Context) error {
 		return err
 	}
 	started := time.Now().Unix()
-	src := LoadSource()
 	if mkErr := os.MkdirAll(filepath.Dir(LogFile), 0o755); mkErr != nil {
 		fmt.Fprintf(os.Stderr, "update: mkdir %s: %v\n", filepath.Dir(LogFile), mkErr)
 	}
@@ -371,8 +386,11 @@ func Start(ctx context.Context) error {
 	saveResult(Result{Running: true, StartedAt: started})
 	// A failed run of an earlier update keeps the unit name taken until it is reset.
 	_ = exec.Command("systemctl", "reset-failed", Unit).Run()
-	out, err := exec.CommandContext(ctx, "systemd-run", "--unit="+Unit, "--collect", "--quiet",
-		"--description=vynel update", self, "update", "--foreground").CombinedOutput()
+	args := []string{"--unit=" + Unit, "--collect", "--quiet", "--description=vynel update", self, "update", "--foreground"}
+	if allowUnsigned {
+		args = append(args, "--allow-unsigned-updates")
+	}
+	out, err := exec.CommandContext(ctx, "systemd-run", args...).CombinedOutput()
 	if err != nil {
 		msg := fmt.Sprintf("systemd-run: %v: %s", err, strings.TrimSpace(string(out)))
 		if f, ferr := os.OpenFile(LogFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); ferr == nil {
@@ -386,9 +404,16 @@ func Start(ctx context.Context) error {
 }
 
 // Run updates this server here and now, writing the installer's output to w and LogFile.
-func Run(ctx context.Context, w io.Writer) error { return run(ctx, w, LoadSource()) }
+func Run(ctx context.Context, w io.Writer) error {
+	return RunWithUnsigned(ctx, w, os.Getenv("VYNEL_ALLOW_UNSIGNED_UPDATES") == "1")
+}
 
-func run(ctx context.Context, w io.Writer, s Source) error {
+// RunWithUnsigned is Run with an explicit opt-in for unsigned updates.
+func RunWithUnsigned(ctx context.Context, w io.Writer, allowUnsigned bool) error {
+	return run(ctx, w, LoadSource(), allowUnsigned)
+}
+
+func run(ctx context.Context, w io.Writer, s Source, allowUnsigned bool) error {
 	_ = os.MkdirAll(filepath.Dir(LogFile), 0o755)
 	started := time.Now().Unix()
 	flags := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
@@ -405,17 +430,20 @@ func run(ctx context.Context, w io.Writer, s Source) error {
 	saveResult(Result{Running: true, StartedAt: started})
 	logf(out, "vynel update: канал %s, ветка %s, релиз %s", s.Channel(), s.Ref, s.Release)
 
-	// The installer runs as root, so where it comes from matters. With a release key (signed
-	// releases) it is the release's own installer, run only when the signature and its checksum
-	// match; a bad signature stops the update. Without a key it is still the release's installer
-	// (so fixes to the update itself arrive with the release, and only releases are ever
-	// installed from), or the one built into this binary when the release has none or GitHub does
-	// not answer.
-	key, err := releaseKey()
+	// The installer runs as root, so where it comes from matters. Each channel has its own embedded
+	// Ed25519 public key (RELEASE_PUBKEY for stable, EDGE_PUBKEY for dev). Without a key, automatic
+	// updates are refused before downloading or running bash unless --allow-unsigned-updates was
+	// explicitly passed.
+	key, err := releaseKeyFor(s)
 	if err != nil {
 		logf(out, "ошибка ключа релиза: %v", err)
 		saveResult(Result{StartedAt: started, At: time.Now().Unix(), Error: err.Error()})
 		return err
+	}
+	if key == nil && !allowUnsigned {
+		logf(out, "обновление отклонено: %v", ErrUnsigned)
+		saveResult(Result{StartedAt: started, At: time.Now().Unix(), Error: ErrUnsigned.Error()})
+		return ErrUnsigned
 	}
 	var script []byte
 	if key != nil {
@@ -429,7 +457,7 @@ func run(ctx context.Context, w io.Writer, s Source) error {
 		}
 		logf(out, "%s", note)
 	} else {
-		logf(out, "релизы без подписи (нет ключа): скачиваем install.sh из %s...", s.releaseURL())
+		logf(out, "режим без проверки подписи (--allow-unsigned-updates): скачиваем install.sh из %s...", s.releaseURL())
 		script, err = get(ctx, s.releaseURL()+"/install.sh", 4<<20)
 		if err != nil || !strings.HasPrefix(string(script), "#!") {
 			if err == nil {
@@ -455,8 +483,15 @@ func run(ctx context.Context, w io.Writer, s Source) error {
 	tmp.Close()
 
 	logf(out, "запускаем установщик (--mode update --yes)...")
-	cmd := exec.CommandContext(ctx, "bash", tmp.Name(), "--mode", "update", "--yes")
+	instArgs := []string{tmp.Name(), "--mode", "update", "--yes"}
+	if allowUnsigned {
+		instArgs = append(instArgs, "--allow-unsigned-updates")
+	}
+	cmd := exec.CommandContext(ctx, "bash", instArgs...)
 	cmd.Env = append(append(os.Environ(), "TERM=dumb", "VYNEL_NO_TUI=1", "VYNEL_UPDATE_LOG=1"), s.env()...)
+	if allowUnsigned {
+		cmd.Env = append(cmd.Env, "VYNEL_ALLOW_UNSIGNED_UPDATES=1")
+	}
 	cmd.Stdout, cmd.Stderr = out, out
 	runErr := cmd.Run()
 

@@ -30,6 +30,13 @@ func TestLoadSource(t *testing.T) {
 	if s.Channel() != ChannelDev {
 		t.Fatalf("an edge release is the dev channel: %+v", s)
 	}
+	httpEnv := "VYNEL_GH_PROXY=http://insecure.example/\nVYNEL_RELEASE_URL=http://insecure.example/r\n"
+	if err := os.WriteFile(EnvFile, []byte(httpEnv), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if bad := LoadSource(); bad.GHProxy != "" || bad.ReleaseURL != "" {
+		t.Fatalf("plain HTTP URLs must be rejected: %+v", bad)
+	}
 }
 
 func TestStableChannel(t *testing.T) {
@@ -104,9 +111,48 @@ func TestFollowThePanel(t *testing.T) {
 	}
 }
 
-// Without a release key the update still runs the installer of its release, not one from a
-// branch, and the result is recorded.
+func withUnsignedBuiltIn(t *testing.T) {
+	t.Helper()
+	orig := installerSource
+	installerSource = func() []byte {
+		return []byte("#!/usr/bin/env bash\nRELEASE_PUBKEY=\"${VYNEL_RELEASE_PUBKEY:-}\"\nEDGE_PUBKEY=\"${VYNEL_EDGE_PUBKEY:-}\"\n")
+	}
+	t.Cleanup(func() { installerSource = orig })
+}
+
+func TestUnsignedRefusedByDefault(t *testing.T) {
+	withUnsignedBuiltIn(t)
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits++
+		_, _ = w.Write([]byte("#!/bin/sh\necho PWNED\n"))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	EnvFile = filepath.Join(dir, "install.env")
+	ResultFile, LogFile = filepath.Join(dir, "r", "last.json"), filepath.Join(dir, "update.log")
+	_ = SaveSource(Source{Ref: "main", Release: ReleaseLatest})
+
+	if err := Start(context.Background()); err != ErrUnsigned {
+		t.Fatalf("Start without key: got %v, want ErrUnsigned", err)
+	}
+	var out strings.Builder
+	err := run(context.Background(), &out, Source{Ref: "main", Release: ReleaseLatest, ReleaseURL: srv.URL + "/rel"}, false)
+	if err != ErrUnsigned {
+		t.Fatalf("run without key: got %v, want ErrUnsigned", err)
+	}
+	if hits != 0 || strings.Contains(out.String(), "PWNED") {
+		t.Fatalf("unsigned update contacted server (%d hits) or executed script:\n%s", hits, out.String())
+	}
+	if r := LastResult(); r == nil || r.OK {
+		t.Fatalf("expected failed result, got %+v", r)
+	}
+}
+
+// With --allow-unsigned-updates (explicit opt-in) and no key, the update runs the release's installer.
 func TestRunTakesTheInstallerFromTheRelease(t *testing.T) {
+	withUnsignedBuiltIn(t)
 	var asked []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		asked = append(asked, r.URL.Path)
@@ -120,10 +166,10 @@ func TestRunTakesTheInstallerFromTheRelease(t *testing.T) {
 	dir := t.TempDir()
 	ResultFile, LogFile = filepath.Join(dir, "r", "last.json"), filepath.Join(dir, "update.log")
 	var out strings.Builder
-	if err := run(context.Background(), &out, Source{Ref: "main", Release: ReleaseLatest, ReleaseURL: srv.URL + "/rel"}); err != nil {
+	if err := run(context.Background(), &out, Source{Ref: "main", Release: ReleaseLatest, ReleaseURL: srv.URL + "/rel"}, true); err != nil {
 		t.Fatalf("%v\n%s", err, out.String())
 	}
-	if !strings.Contains(out.String(), "installer of the release: --mode update --yes") {
+	if !strings.Contains(out.String(), "installer of the release: --mode update --yes --allow-unsigned-updates") {
 		t.Fatalf("the release's installer did not run:\n%s", out.String())
 	}
 	if len(asked) != 1 || asked[0] != "/rel/install.sh" {
@@ -174,6 +220,7 @@ func TestResultAndTail(t *testing.T) {
 }
 
 func TestRunPreservesInitialStartLog(t *testing.T) {
+	withUnsignedBuiltIn(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/rel/install.sh" {
 			_, _ = w.Write([]byte("#!/bin/sh\necho \"step two\"\n"))
@@ -196,7 +243,7 @@ func TestRunPreservesInitialStartLog(t *testing.T) {
 	_ = os.WriteFile(LogFile, []byte("[12:00:00] Запуск службы обновления\n"), 0o644)
 	saveResult(Result{Running: true, StartedAt: initStarted})
 	var out strings.Builder
-	if err := run(context.Background(), &out, Source{Ref: "main", Release: ReleaseLatest, ReleaseURL: srv.URL + "/rel"}); err != nil {
+	if err := run(context.Background(), &out, Source{Ref: "main", Release: ReleaseLatest, ReleaseURL: srv.URL + "/rel"}, true); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	st := LocalStatus()
@@ -213,6 +260,7 @@ type brokenWriter struct{}
 func (brokenWriter) Write([]byte) (int, error) { return 0, os.ErrClosed }
 
 func TestRunKeepsWritingLogWhenStdoutFails(t *testing.T) {
+	withUnsignedBuiltIn(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/rel/install.sh" {
 			_, _ = w.Write([]byte("#!/bin/sh\necho \"line after broken stdout\"\n"))
@@ -223,7 +271,7 @@ func TestRunKeepsWritingLogWhenStdoutFails(t *testing.T) {
 	defer srv.Close()
 	dir := t.TempDir()
 	ResultFile, LogFile = filepath.Join(dir, "r", "last.json"), filepath.Join(dir, "update.log")
-	if err := run(context.Background(), brokenWriter{}, Source{Ref: "main", Release: ReleaseLatest, ReleaseURL: srv.URL + "/rel"}); err != nil {
+	if err := run(context.Background(), brokenWriter{}, Source{Ref: "main", Release: ReleaseLatest, ReleaseURL: srv.URL + "/rel"}, true); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	st := LocalStatus()

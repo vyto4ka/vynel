@@ -22,7 +22,7 @@ bash <(curl -fsSL https://github.com/vyto4ka/vynel/releases/latest/download/inst
 
 | Слой | Что делает | Почему так |
 |------|-----------|------------|
-| `install.sh` (bash, ~100 строк) | Проверяет root, ОС (Debian 11+/Ubuntu 22.04+) и архитектуру (amd64/arm64). Скачивает бинарь `vynel` из GitHub Releases, сверяет sha256 и подпись (minisign), запускает `vynel install` | Bash держим минимальным: в нём трудно делать валидацию, проверки DNS и красивый ввод |
+| `install.sh` (bash) | Проверяет root, ОС (Debian 11+/Ubuntu 22.04+) и архитектуру (amd64/arm64). Скачивает бинарь `vynel` из GitHub Releases (зеркало `--gh-proxy` допускается только по `https://`), сверяет подпись Ed25519 (`SHA256SUMS.signed`) и sha256, запускает `vynel` | Без совпавшей подписи бинарь и `install.sh` не запускаются; в форках без ключа сообщение «релизы не подписаны» обходится только явным флагом `--allow-unsigned-updates` |
 | `vynel install` (Go, TUI) | Все вопросы, проверки, установка | Нормальные формы, валидация на лету, проверки DNS и портов, один код с панелью |
 
 Детали:

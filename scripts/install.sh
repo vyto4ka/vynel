@@ -47,7 +47,7 @@ ADMIN_LOGIN="admin" TOKEN="" BOT_TOKEN="" RESTORE="" BACKUP_PASSWORD="" USERS_FI
 DOMAIN_SET=0 SUB_DOMAIN_SET=0 ADMIN_LOGIN_SET=0
 BACKUP_MODE="" BACKUP_DOMAIN="" BACKUP_SUB_DOMAIN="" BACKUP_WEB_DOMAIN="" BACKUP_EMAIL="" BACKUP_NAME=""
 BACKUP_COUNTRY="" BACKUP_ADMIN_LOGIN="" BACKUP_LOGIN_MODE="" BACKUP_SESSION_PATHS="" BACKUP_REMOTE_NODES="" BACKUP_INSPECTED=0
-GH_PROXY="${VYNEL_GH_PROXY:-}" FROM_SOURCE=0
+GH_PROXY="${VYNEL_GH_PROXY:-}" FROM_SOURCE=0 ALLOW_UNSIGNED="${VYNEL_ALLOW_UNSIGNED_UPDATES:-0}"
 VPN_IP="" SUB_IP="" FIREWALL="" SSH_PORT="" SSH_KEYS_ONLY="" SUB_PATH="" PANEL_PATH=""
 LOGIN_MODE="" SESSION_PATHS="" MANUAL=0
 NO_TUI="${VYNEL_NO_TUI:-0}" TUI=0 SETUP_BIN=""
@@ -105,8 +105,9 @@ Options:
                          branch from every push, to try a commit before it is released (see --ref)
   --ref BRANCH           the branch of the dev channel (implies --channel dev); "/" in the name is "-" in release names
   --binary FILE          install this vynel binary (e.g. from a CI run's artifacts) instead of downloading one
-  --gh-proxy URL         prefix for github.com downloads when GitHub is slow or blocked,
+  --gh-proxy URL         HTTPS prefix for github.com downloads when GitHub is slow or blocked,
                          e.g. https://ghfast.top/ (also VYNEL_GH_PROXY)
+  --allow-unsigned-updates  allow installing or updating when no release public key is configured
   --build-from-source    allow compiling vynel when no prebuilt release can be downloaded
   --no-tui               plain questions instead of the terminal form (also VYNEL_NO_TUI=1)
   --purge                uninstall: also delete data and binaries
@@ -144,6 +145,7 @@ while [[ $# -gt 0 ]]; do
     --channel) CHANNEL="${2:-}"; shift 2 ;;
     --binary) LOCAL_BIN="${2:-}"; shift 2 ;;
     --gh-proxy) GH_PROXY="${2:-}"; shift 2 ;;
+    --allow-unsigned-updates) ALLOW_UNSIGNED=1; shift ;;
     --build-from-source) FROM_SOURCE=1; shift ;;
     --yes|-y) ASSUME_YES=1; shift ;;
     --interactive|-i) WIZARD=1; shift ;;
@@ -155,6 +157,19 @@ while [[ $# -gt 0 ]]; do
     *) usage; die "unknown option $1" ;;
   esac
 done
+
+PROXY_URL_RE='^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~/-]*)?$'
+if [[ -n "$GH_PROXY" ]]; then
+  if ! [[ "$GH_PROXY" =~ $PROXY_URL_RE ]]; then
+    red "error: --gh-proxy must start with https:// (got '$GH_PROXY')" >&2
+    exit 2
+  fi
+  [[ "$GH_PROXY" == */ ]] || GH_PROXY+="/"
+fi
+if [[ -n "${VYNEL_RELEASE_URL:-}" ]] && ! [[ "$VYNEL_RELEASE_URL" =~ $PROXY_URL_RE ]]; then
+  red "error: VYNEL_RELEASE_URL must start with https:// (got '$VYNEL_RELEASE_URL')" >&2
+  exit 2
+fi
 
 [[ $EUID -eq 0 ]] || die "run as root"
 
@@ -853,10 +868,18 @@ release_dir() {
 }
 RELEASE_URL="${VYNEL_RELEASE_URL:-$(release_dir "$RELEASE")}"
 TEMP_SWAP=0
-# Releases are signed (Ed25519, SHA256SUMS.signed): with a key here a binary whose checksums are
-# not signed by it is never installed, even when it comes through --gh-proxy. Set up with
-# scripts/release-key.sh (docs/DEVELOPMENT.md). Empty = checksums only.
-RELEASE_PUBKEY="${VYNEL_RELEASE_PUBKEY:-}"
+# Releases are signed (Ed25519, SHA256SUMS.signed): stable releases with RELEASE_PUBKEY and dev
+# builds (edge-*) with EDGE_PUBKEY, so switching between stable and dev or across branches works
+# seamlessly while keeping the stable signing key isolated to release.yml.
+RELEASE_PUBKEY="${VYNEL_RELEASE_PUBKEY:-MCowBQYDK2VwAyEAsAWzgGeydtQfKeLRU9hIjt8FoDz8GzJlfycb4gvj8vo=}"
+EDGE_PUBKEY="${VYNEL_EDGE_PUBKEY:-MCowBQYDK2VwAyEA+WlQ1hzk7fl1nISTaGOx2zWcBaaSu4AGpuOIPpKv6Qs=}"
+active_pubkey() {
+  if [[ "$RELEASE" == edge-* ]]; then
+    printf '%s' "$EDGE_PUBKEY"
+  else
+    printf '%s' "$RELEASE_PUBKEY"
+  fi
+}
 
 ensure_go() {
   export PATH="/usr/local/go/bin:$PATH"
@@ -961,18 +984,21 @@ gh_latest() {
 
 # install_release_binary: 0 = installed, 2 = already this version, 1 = not available (yet),
 # 3 = network trouble (timeout, reset: GitHub is slow or blocked from here).
-# release_sums DIR: the release's SHA256SUMS into DIR (signature checked when there is a key).
+# release_sums DIR: the release's SHA256SUMS into DIR (signature checked with the channel's key).
 # 0 = ok, 1 = no release (yet), 3 = network trouble.
 release_sums() {
-  local rc=0
-  if [[ -n "$RELEASE_PUBKEY" ]]; then
+  local rc=0 pubkey
+  pubkey="$(active_pubkey)"
+  if [[ -n "$pubkey" ]]; then
     fetch "$(gh "$RELEASE_URL/SHA256SUMS.signed")" "$1/SHA256SUMS.signed" "SHA256SUMS.signed" || rc=$?
     if [[ $rc -eq 0 ]]; then
-      verify_signed "$1/SHA256SUMS.signed" "$1/SHA256SUMS" || die "the release signature does not match: the download was changed on the way (proxy?). Nothing installed"
+      verify_signed "$1/SHA256SUMS.signed" "$1/SHA256SUMS" "$pubkey" || die "the release signature does not match: the download was changed on the way (proxy?). Nothing installed"
       [[ ! -t 1 ]] && echo "  ✓ подпись SHA256SUMS проверена"
     fi
-  else
+  elif [[ "$ALLOW_UNSIGNED" == "1" ]]; then
     fetch "$(gh "$RELEASE_URL/SHA256SUMS")" "$1/SHA256SUMS" "SHA256SUMS" || rc=$?
+  else
+    die "releases are not signed (no public key configured); pass --allow-unsigned-updates or configure a release public key"
   fi
   [[ $rc -eq 0 ]] && return 0
   [[ $rc -eq 22 ]] && return 1
@@ -1044,17 +1070,17 @@ install_release_binary() {
   return 0
 }
 
-# verify_signed SIGNED OUT: checks "# ed25519 SIG" (the last line) over the lines above it and
+# verify_signed SIGNED OUT [PUBKEY]: checks "# ed25519 SIG" (the last line) over the lines above it and
 # writes them to OUT.
 verify_signed() {
-  local dir sig
+  local dir sig pubkey="${3:-$RELEASE_PUBKEY}"
   command -v openssl >/dev/null || ensure_packages openssl
   dir="$(dirname "$2")"
   sig="$(tail -n 1 "$1")"
   [[ "$sig" == "# ed25519 "* ]] || return 1
   head -n -1 "$1" >"$2"
   printf '%s' "${sig#\# ed25519 }" | base64 -d >"$dir/sums.sig" 2>/dev/null || return 1
-  printf -- '-----BEGIN PUBLIC KEY-----\n%s\n-----END PUBLIC KEY-----\n' "$RELEASE_PUBKEY" >"$dir/release.pub"
+  printf -- '-----BEGIN PUBLIC KEY-----\n%s\n-----END PUBLIC KEY-----\n' "$pubkey" >"$dir/release.pub"
   openssl pkeyutl -verify -pubin -inkey "$dir/release.pub" -rawin -in "$2" -sigfile "$dir/sums.sig" >/dev/null 2>&1
 }
 
