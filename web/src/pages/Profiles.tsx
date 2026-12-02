@@ -409,9 +409,12 @@ function XrayTemplateEditorModal({
   useEffect(() => {
     if (syntaxErr || !configText.trim()) {
       setCheck(null)
+      setChecking(false)
       return
     }
     setChecking(true)
+    // live drops answers of checks superseded by a newer edit, so a slow old reply can't win.
+    let live = true
     const timer = setTimeout(() => {
       post<XrayTemplateCheckResult>('xray/templates/check', {
         id: id || 'draft',
@@ -422,15 +425,17 @@ function XrayTemplateEditorModal({
         client,
       })
         .then((res) => {
+          if (!live) return
           setCheck(res)
           setChecking(false)
         })
         .catch((e: any) => {
+          if (!live) return
           setCheck({ ok: false, error: e?.message || String(e) })
           setChecking(false)
         })
     }, 260)
-    return () => clearTimeout(timer)
+    return () => { live = false; clearTimeout(timer) }
   }, [id, title, summary, configText, JSON.stringify(ports), JSON.stringify(client), syntaxErr])
 
   const detectRules = async () => {

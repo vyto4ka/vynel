@@ -1,7 +1,7 @@
 import { FormEvent, useEffect, useMemo, useRef, useState } from 'react'
 import { del, get, Group, patch, post, Template, User, UserDetails } from '../api'
 import { UserExtras } from '../extras'
-import { ago, bytes, clientTypes, date, dateTime, fromDateInput, GiB, isOnline, left, resetLabels, statusInfo, toDateInput } from '../format'
+import { addMonths, ago, bytes, clientTypes, date, dateTime, fromDateInput, GiB, isOnline, left, resetLabels, statusInfo, toDateInput } from '../format'
 import { Badge, Bar, ChartLegend, CopyField, copyText, Drawer, Empty, Field, Icon, Info, isEditable, Loading, Menu, Modal, SplitButton, Switch, Tabs, TrafficChart, useAction, useConfirm, useEscape, useLoad, useRangeSelection, useToast } from '../ui'
 import { t as tr, Trans } from '../i18n'
 import { useEngineer } from '../mode'
@@ -461,15 +461,16 @@ function CreateUser({ groups, onClose, onCreated }: { groups: Group[]; onClose: 
   const [ip, setIp] = useState('')
   const session = useLoad(() => get<{ subBase: string; ipDefault: number; hwidDefault: number }>('session'))
   const act = useAction()
+  const [busy, setBusy] = useState(false)
   const tpl = templates.data?.find((t) => (templateId ? t.id === templateId : t.isDefault))
 
   const submit = async (e: FormEvent) => {
     e.preventDefault()
+    if (busy) return
     const body: Record<string, unknown> = { username, templateId, note, groupIds: ownGroups ?? undefined, subToken: subToken.trim() }
     if (never) body.neverExpires = true
     else if (num(months) != null || num(days) != null) {
-      const d = new Date()
-      d.setMonth(d.getMonth() + (num(months) ?? 0))
+      const d = addMonths(new Date(), num(months) ?? 0)
       d.setDate(d.getDate() + (num(days) ?? 0))
       body.expireAt = Math.floor(d.getTime() / 1000)
     }
@@ -477,8 +478,13 @@ function CreateUser({ groups, onClose, onCreated }: { groups: Group[]; onClose: 
     if (reset) body.resetStrategy = reset
     if (num(hwid) != null) body.hwidLimit = num(hwid)
     if (num(ip) != null) body.ipLimit = num(ip)
-    const u = await act(() => post<User>('users', body), tr('users.user_created', { username }))
-    if (u) onCreated(u)
+    setBusy(true)
+    try {
+      const u = await act(() => post<User>('users', body), tr('users.user_created', { username }))
+      if (u) onCreated(u)
+    } finally {
+      setBusy(false)
+    }
   }
   const tplExpiry = tpl && (tpl.expireMonths || tpl.expireDays)
   const fromTpl = <span className="from-tpl">{tr('users.from_the_template')}</span>
@@ -487,7 +493,7 @@ function CreateUser({ groups, onClose, onCreated }: { groups: Group[]; onClose: 
   if (!standard) {
     return (
       <Modal title={tr('users.new_user')} onClose={onClose}
-        footer={<><button className="btn ghost" onClick={onClose}>{tr('common.cancel')}</button><button className="btn primary" form="create-user" disabled={!username.trim()}>{tr('common.create')}</button></>}>
+        footer={<><button className="btn ghost" onClick={onClose}>{tr('common.cancel')}</button><button className="btn primary" form="create-user" disabled={busy || !username.trim()}>{tr('common.create')}</button></>}>
         <form id="create-user" onSubmit={submit}>
           <Field label={tr('users.name')} help={tr('users.latin_letters_digits_and_e')}>
             <input className="input" autoFocus value={username} onChange={(e) => setUsername(e.target.value)} placeholder="vasya" />
@@ -500,7 +506,7 @@ function CreateUser({ groups, onClose, onCreated }: { groups: Group[]; onClose: 
 
   return (
     <Modal title={tr('users.new_user')} onClose={onClose}
-      footer={<><button className="btn ghost" onClick={onClose}>{tr('common.cancel')}</button><button className="btn primary" form="create-user" disabled={!username.trim()}>{tr('common.create')}</button></>}>
+      footer={<><button className="btn ghost" onClick={onClose}>{tr('common.cancel')}</button><button className="btn primary" form="create-user" disabled={busy || !username.trim()}>{tr('common.create')}</button></>}>
       <form id="create-user" onSubmit={submit}>
         <Field label={tr('users.name')} help={tr('users.latin_letters_digits_and_e')}>
           <input className="input" autoFocus value={username} onChange={(e) => setUsername(e.target.value)} placeholder="vasya" />

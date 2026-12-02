@@ -145,7 +145,6 @@
   --s1: #20a197; --s2: #9074f0; --s3: #d9558f; --s4: #bb8b1e; --s5: #528ae8; --s6: #58a872;
   --syntax-keyword: #9a7df0;
 }
-:root[data-theme='latte'] { --syntax-keyword: #7a5fd6; }
 :root[data-theme='latte'] {
   --crust: #dce0e8; --mantle: #e6e9ef; --base: #eff1f5; --container-low: #e6e9ef; --container: #ffffff;
   --container-high: #f2f4f8; --container-highest: #e9edf4; --surface-1: #bcc0cc; --overlay: #8c8fa1;
@@ -159,6 +158,7 @@
   --muted: #6c6f85; --miku-soft: rgba(23, 146, 153, 0.12); --pink-soft: rgba(234, 118, 203, 0.12);
   --amber-soft: rgba(223, 142, 29, 0.12); --red-soft: rgba(210, 15, 57, 0.12);
   --s1: #0f8a8f; --s2: #6f53d6; --s3: #c34178; --s4: #a06b11; --s5: #3470c9; --s6: #3d8748;
+  --syntax-keyword: #7a5fd6;
   --elev-1: 0 1px 2px rgba(76, 79, 105, 0.08), 0 1px 3px rgba(76, 79, 105, 0.06);
   --elev-2: 0 4px 12px rgba(76, 79, 105, 0.10), 0 1px 3px rgba(76, 79, 105, 0.06);
   --elev-3: 0 10px 28px rgba(76, 79, 105, 0.14), 0 2px 6px rgba(76, 79, 105, 0.08);
