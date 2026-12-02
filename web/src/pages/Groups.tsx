@@ -67,72 +67,126 @@ export function Groups() {
         <button className="btn primary" onClick={() => setEdit('new')}><Icon name="plus" />{' '}{t('groups.group')}</button>
       }>{t('groups.no_groups')}</Empty></div> : (
         <div className="cards cols">
-          {groups.data.map((g) => (
-            <div key={g.id} className="card">
-              <div className="card-head">
-                <div>
-                  <h3>{g.name}</h3>
-                  <div className="card-sub"><Trans k="groups.users" v={{ users: g.users, v: g.description && ` · ${g.description}` }} /></div>
+          {groups.data.map((g) => {
+            const groupGrants = (grants.data || []).filter((gr) => gr.groupId === g.id)
+            const cascadeGrants = groupGrants.filter((gr) => gr.kind === 'cascade')
+            const externalGrants = groupGrants.filter((gr) => gr.kind === 'external')
+            const hasAll = g.rules.some((r) => r.kind === 'all')
+            const availableRules = options.filter(
+              (o) => !g.rules.some((r) => r.kind === o.kind && r.refId === o.refId && (r.refKey || '') === (o.refKey || '')),
+            )
+            const availableCascades = hasAll
+              ? []
+              : extras.cascades.filter((c) => !cascadeGrants.some((gr) => gr.refId === c.id))
+            const availableExternals = extras.externals.filter((ext) => !externalGrants.some((gr) => gr.refId === ext.id))
+            return (
+              <div key={g.id} className="card">
+                <div className="card-head">
+                  <div>
+                    <h3>{g.name}</h3>
+                    <div className="card-sub"><Trans k="groups.users" v={{ users: g.users, v: g.description && ` · ${g.description}` }} /></div>
+                  </div>
+                  <div className="row" style={{ gap: 4 }}>
+                    <button className="btn ghost icon sm" title={t('groups.rename')} onClick={() => setEdit(g)}><Icon name="edit" /></button>
+                    <button className="btn ghost icon sm" title={t('common.delete')} onClick={async () => {
+                      if (await confirm(<><Trans k="groups.delete_the_group" v={{ name: g.name }} />{' '}{g.users > 0 && t('groups.users_will_lose_the_access', { users: g.users })}</>, t('common.delete')))
+                        act(() => del(`groups/${g.id}`), t('groups.group_deleted')).then((r) => { if (r !== undefined) groups.reload() })
+                    }}><Icon name="trash" /></button>
+                  </div>
                 </div>
-                <div className="row" style={{ gap: 4 }}>
-                  <button className="btn ghost icon sm" title={t('groups.rename')} onClick={() => setEdit(g)}><Icon name="edit" /></button>
-                  <button className="btn ghost icon sm" title={t('common.delete')} onClick={async () => {
-                    if (await confirm(<><Trans k="groups.delete_the_group" v={{ name: g.name }} />{' '}{g.users > 0 && t('groups.users_will_lose_the_access', { users: g.users })}</>, t('common.delete')))
-                      act(() => del(`groups/${g.id}`), t('groups.group_deleted')).then((r) => { if (r !== undefined) groups.reload() })
-                  }}><Icon name="trash" /></button>
-                </div>
-              </div>
-              <div className="card-pad">
-                <div className="label" style={{ marginBottom: 8 }}>{t('groups.access')}</div>
-                <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
-                  {g.rules.length === 0 && <span className="pink-text small">{t('groups.nothing_members_get_no_servers')}</span>}
-                  {g.rules.some((r) => r.kind === 'all') && g.rules.length > 1 && <span className="muted small">{t('groups.all_already_includes_the_rest')}</span>}
-                  {g.rules.map((r) => (
-                    <span key={`${r.kind}:${r.refId}:${r.refKey || ''}`} className="chip">
-                      <span className="muted">{kindLabel[r.kind] || r.kind}</span> {r.label}
-                      <button
-                        title={t('common.remove')}
-                        onClick={() =>
-                          act(
-                            () =>
-                              del(
-                                `groups/${g.id}/access?kind=${encodeURIComponent(r.kind)}&refId=${r.refId}&refKey=${encodeURIComponent(r.refKey || '')}`,
-                              ),
-                            t('groups.access_removed'),
-                          ).then(() => groups.reload())
+                <div className="card-pad">
+                  <div className="label" style={{ marginBottom: 8 }}>{t('groups.access')}</div>
+                  <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                    {g.rules.length === 0 && groupGrants.length === 0 && (
+                      <span className="pink-text small">{t('groups.nothing_members_get_no_servers')}</span>
+                    )}
+                    {g.rules.length === 0 && cascadeGrants.length === 0 && externalGrants.length > 0 && (
+                      <span className="muted small">{t('groups.only_external_subs')}</span>
+                    )}
+                    {hasAll && g.rules.length > 1 && <span className="muted small">{t('groups.all_already_includes_the_rest')}</span>}
+                    {g.rules.map((r) => (
+                      <span key={`${r.kind}:${r.refId}:${r.refKey || ''}`} className="chip">
+                        <span className="muted">{kindLabel[r.kind] || r.kind}</span> {r.label}
+                        <button
+                          title={t('common.remove')}
+                          onClick={() =>
+                            act(
+                              () =>
+                                del(
+                                  `groups/${g.id}/access?kind=${encodeURIComponent(r.kind)}&refId=${r.refId}&refKey=${encodeURIComponent(r.refKey || '')}`,
+                                ),
+                              t('groups.access_removed'),
+                            ).then(() => groups.reload())
+                          }
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))}
+                    {cascadeGrants.map((gr) => (
+                      <span key={`cascade:${gr.id}`} className="chip">
+                        <span className="muted">{t('common.cascade')}</span> {extras.name('cascade', gr.refId)}
+                        <button
+                          title={t('common.remove')}
+                          onClick={() => act(() => del(`grants/${gr.id}`), t('groups.access_removed')).then(() => grants.reload())}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                  {(availableRules.length > 0 || availableCascades.length > 0 || availableExternals.length > 0) && (
+                    <select
+                      className="input"
+                      style={{ marginTop: 12 }}
+                      value=""
+                      onChange={(e) => {
+                        const val = e.target.value
+                        if (!val) return
+                        if (val.startsWith('rule:')) {
+                          const o = availableRules[Number(val.slice(5))]
+                          if (o) {
+                            act(
+                              () => post(`groups/${g.id}/access`, { kind: o.kind, refId: o.refId, refKey: o.refKey || '' }),
+                              t('groups.access_added'),
+                            ).then(() => groups.reload())
+                          }
+                        } else if (val.startsWith('cascade:')) {
+                          const cid = Number(val.slice(8))
+                          act(() => post('grants', { groupId: g.id, kind: 'cascade', refId: cid }), t('groups.access_added')).then(() => grants.reload())
+                        } else if (val.startsWith('external:')) {
+                          const eid = Number(val.slice(9))
+                          act(() => post('grants', { groupId: g.id, kind: 'external', refId: eid }), t('groups.access_added')).then(() => grants.reload())
                         }
-                      >
-                        ×
-                      </button>
-                    </span>
-                  ))}
-                </div>
-                <select
-                  className="input"
-                  style={{ marginTop: 12 }}
-                  value=""
-                  onChange={(e) => {
-                    const o = options[Number(e.target.value)]
-                    if (o)
-                      act(
-                        () => post(`groups/${g.id}/access`, { kind: o.kind, refId: o.refId, refKey: o.refKey || '' }),
-                        t('groups.access_added'),
-                      ).then(() => groups.reload())
-                  }}
-                >
-                  <option value="">{t('groups.grant_access')}</option>
-                  {options.map((o, i) =>
-                    g.rules.some((r) => r.kind === o.kind && r.refId === o.refId && (r.refKey || '') === (o.refKey || '')) ? null : (
-                      <option key={i} value={i}>
-                        {o.label}
-                      </option>
-                    ),
+                      }}
+                    >
+                      <option value="">{t('groups.grant_access')}</option>
+                      {availableRules.map((o, i) => (
+                        <option key={`r-${i}`} value={`rule:${i}`}>
+                          {o.label}
+                        </option>
+                      ))}
+                      {availableCascades.map((c) => (
+                        <option key={`c-${c.id}`} value={`cascade:${c.id}`}>
+                          {t('extras.cascade_3', { title: c.title })}
+                        </option>
+                      ))}
+                      {availableExternals.length > 0 && (
+                        <optgroup label={t('extras.external_subscriptions')}>
+                          {availableExternals.map((ext) => (
+                            <option key={`e-${ext.id}`} value={`external:${ext.id}`}>
+                              {t('extras.subscription_2', { name: ext.name })}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                    </select>
                   )}
-                </select>
-                <GroupExtras group={g} grants={grants.data || []} extras={extras} onChanged={grants.reload} />
+                  <GroupExtras group={g} grants={grants.data || []} extras={extras} onChanged={grants.reload} />
+                </div>
               </div>
-            </div>
-          ))}
+            )
+          })}
         </div>
       )}
       {edit && <GroupForm g={edit === 'new' ? null : edit} onClose={() => setEdit(null)} onSaved={() => { setEdit(null); groups.reload() }} />}

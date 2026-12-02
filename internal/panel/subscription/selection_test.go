@@ -109,3 +109,39 @@ func TestInspectionExplainsFilteredServers(t *testing.T) {
 		t.Fatalf("explicit links: %v %+v", err, s.Servers)
 	}
 }
+
+func TestEmptySubscriptionVsAppFilterReason(t *testing.T) {
+	e := newEnv(t)
+	if err := e.svc.SetSetting(e.ctx, actor, service.SettingHWIDLimit, "0"); err != nil {
+		t.Fatal(err)
+	}
+	emptyUser, err := e.svc.CreateUser(e.ctx, actor, service.CreateUserInput{Username: "nogroups", GroupIDs: []int64{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("GET", "/s/"+emptyUser.SubToken, nil)
+	req.Header.Set("User-Agent", "keqdroid/0.40.2")
+	s, err := Inspect(e.ctx, e.svc, emptyUser, req, "", FormatBase64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Allowed || s.Reason != "В подписке нет доступных серверов" {
+		t.Fatalf("expected empty subscription reason, got %+v", s)
+	}
+
+	// User with only a raw vmess external link requesting SingBox format gets app-specific reason.
+	ext, err := e.svc.CreateExternalSub(e.ctx, actor, service.ExternalSubInput{Name: "vmess-only", URL: "vmess://eyJhZGQiOiJ4In0=#OnlyRaw", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.PutGrant(e.ctx, actor, service.GrantInput{UserID: emptyUser.ID, Kind: store.GrantExternal, RefID: ext.ID}); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Inspect(e.ctx, e.svc, emptyUser, req, "singbox", FormatSingBox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Allowed || s.Reason != "Нет серверов для этого приложения" {
+		t.Fatalf("expected app filter reason, got %+v", s)
+	}
+}

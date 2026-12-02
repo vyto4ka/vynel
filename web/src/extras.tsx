@@ -111,9 +111,12 @@ function CascadeForm({ c, nodes, onClose, onSaved }: { c: Cascade | null; nodes:
 
 export function ExternalList() {
   const subs = useLoad(() => get<ExternalSub[]>('externals'), [], 0, { cacheKey: 'externals', staleTimeMs: 30000 })
+  const groups = useLoad(() => get<Group[]>('groups'), [], 0, { cacheKey: 'groups', staleTimeMs: 20000 })
+  const grants = useLoad(() => get<GrantRow[]>('grants'), [], 0, { cacheKey: 'grants', staleTimeMs: 20000 })
   const [edit, setEdit] = useState<ExternalSub | 'new' | null>(null)
   const act = useAction()
   const confirm = useConfirm()
+  const reloadAll = () => { subs.reload(); grants.reload() }
   return (
     <>
       <div className="card">
@@ -130,55 +133,121 @@ export function ExternalList() {
           <div className="table-wrap">
             <table className="table">
               <tbody>
-                {subs.data.map((x) => (
-                  <tr key={x.id}>
-                    <td style={{ width: 50 }}>
-                      <Switch checked={x.enabled} onChange={(v) => act(() => patch(`externals/${x.id}`, { ...x, enabled: v }), v ? t('extras.on') : t('extras.off')).then(() => subs.reload())} />
-                    </td>
-                    <td>
-                      <div>{x.name} <Badge color={x.error ? 'pink' : 'green'}><Trans k="extras.servers" v={{ length: x.servers.length }} /></Badge></div>
-                      <div className="muted small ellipsis mono" style={{ maxWidth: 420 }}>{[x.url, x.userAgent, x.deviceModel, x.osVersion, x.deviceOs, x.hwid].filter(Boolean).join(' · ')}</div>
-                      {x.error && <div className="small pink-text">{x.error}</div>}
-                      {x.servers.length > 0 && <div className="small text-2 ellipsis" style={{ maxWidth: 520 }}>{x.servers.join(' · ')}</div>}
-                    </td>
-                    <td className="small muted nowrap">{x.fetchedAt ? t('extras.updated', { v: ago(x.fetchedAt) }) : t('extras.not_downloaded_yet')}</td>
-                    <td className="nowrap" style={{ width: 120 }}>
-                      <button className="btn ghost icon sm" title={t('extras.download_now')} onClick={() => act(() => post(`externals/${x.id}/refresh`), t('common.updated')).then(() => subs.reload())}><Icon name="refresh" /></button>
-                      <button className="btn ghost icon sm" title={t('common.edit')} onClick={() => setEdit(x)}><Icon name="edit" /></button>
-                      <button className="btn ghost icon sm" title={t('common.delete')} onClick={async () => {
-                        if (await confirm(<><Trans k="extras.delete_the_subscription_its" v={{ name: x.name }} /></>, t('common.delete')))
-                          act(() => del(`externals/${x.id}`), t('extras.deleted')).then(() => subs.reload())
-                      }}><Icon name="trash" /></button>
-                    </td>
-                  </tr>
-                ))}
+                {subs.data.map((x) => {
+                  const assignedGroups = (grants.data || [])
+                    .filter((g) => g.kind === 'external' && g.refId === x.id && g.groupId != null)
+                    .map((g) => (groups.data || []).find((grp) => grp.id === g.groupId))
+                    .filter((grp): grp is Group => !!grp)
+                  return (
+                    <tr key={x.id}>
+                      <td style={{ width: 50 }}>
+                        <Switch checked={x.enabled} onChange={(v) => act(() => patch(`externals/${x.id}`, { ...x, enabled: v }), v ? t('extras.on') : t('extras.off')).then(() => subs.reload())} />
+                      </td>
+                      <td>
+                        <div>{x.name} <Badge color={x.error ? 'pink' : 'green'}><Trans k="extras.servers" v={{ length: x.servers.length }} /></Badge></div>
+                        <div className="muted small ellipsis mono" style={{ maxWidth: 420 }}>{[x.url, x.userAgent, x.deviceModel, x.osVersion, x.deviceOs, x.hwid].filter(Boolean).join(' · ')}</div>
+                        {x.error && <div className="small pink-text">{x.error}</div>}
+                        {x.servers.length > 0 && <div className="small text-2 ellipsis" style={{ maxWidth: 520 }}>{x.servers.join(' · ')}</div>}
+                        <div className="row" style={{ gap: 6, flexWrap: 'wrap', marginTop: 4 }}>
+                          {assignedGroups.length > 0 ? assignedGroups.map((grp) => (
+                            <span key={grp.id} className="chip"><span className="muted">{t('groups.group').toLowerCase()}</span> {grp.name}</span>
+                          )) : <span className="small muted">{t('extras.no_groups_assigned')}</span>}
+                        </div>
+                      </td>
+                      <td className="small muted nowrap">{x.fetchedAt ? t('extras.updated', { v: ago(x.fetchedAt) }) : t('extras.not_downloaded_yet')}</td>
+                      <td className="nowrap" style={{ width: 120 }}>
+                        <button className="btn ghost icon sm" title={t('extras.download_now')} onClick={() => act(() => post(`externals/${x.id}/refresh`), t('common.updated')).then(() => subs.reload())}><Icon name="refresh" /></button>
+                        <button className="btn ghost icon sm" title={t('common.edit')} onClick={() => setEdit(x)}><Icon name="edit" /></button>
+                        <button className="btn ghost icon sm" title={t('common.delete')} onClick={async () => {
+                          if (await confirm(<><Trans k="extras.delete_the_subscription_its" v={{ name: x.name }} /></>, t('common.delete')))
+                            act(() => del(`externals/${x.id}`), t('extras.deleted')).then(reloadAll)
+                        }}><Icon name="trash" /></button>
+                      </td>
+                    </tr>
+                  )
+                })}
               </tbody>
             </table>
           </div>
         )}
       </div>
-      {edit && <ExternalForm x={edit === 'new' ? null : edit} onClose={() => setEdit(null)} onSaved={() => { setEdit(null); subs.reload() }} />}
+      {edit && (
+        <ExternalForm
+          x={edit === 'new' ? null : edit}
+          groups={groups.data || []}
+          grants={grants.data || []}
+          onClose={() => setEdit(null)}
+          onPartialCreate={(created) => { setEdit(created); reloadAll() }}
+          onSaved={() => { setEdit(null); reloadAll() }}
+        />
+      )}
     </>
   )
 }
 
-function ExternalForm({ x, onClose, onSaved }: { x: ExternalSub | null; onClose: () => void; onSaved: () => void }) {
+function ExternalForm({
+  x,
+  groups,
+  grants,
+  onClose,
+  onPartialCreate,
+  onSaved,
+}: {
+  x: ExternalSub | null
+  groups: Group[]
+  grants: GrantRow[]
+  onClose: () => void
+  onPartialCreate: (created: ExternalSub) => void
+  onSaved: () => void
+}) {
   const [name, setName] = useState(x?.name || '')
   const [url, setURL] = useState(x?.url || '')
   const [who, setWho] = useState<FetchIdentity>({
     userAgent: x?.userAgent || '', hwid: x?.hwid || '', deviceOs: x?.deviceOs || '', osVersion: x?.osVersion || '', deviceModel: x?.deviceModel || '',
   })
+  const [groupIds, setGroupIds] = useState<number[]>(() =>
+    x ? grants.filter((g) => g.kind === 'external' && g.refId === x.id && g.groupId != null).map((g) => g.groupId!) : [],
+  )
+  const [saving, setSaving] = useState(false)
   const set = (k: keyof FetchIdentity) => (v: string) => setWho((w) => ({ ...w, [k]: v }))
   const act = useAction()
   const submit = async (e: FormEvent) => {
     e.preventDefault()
-    const body = { name, url, ...who, enabled: x ? x.enabled : true }
-    const r = await act(() => (x ? patch(`externals/${x.id}`, body) : post('externals', body)), t('common.saved'))
-    if (r !== undefined) onSaved()
+    if (saving) return
+    setSaving(true)
+    let createdSub: ExternalSub | null = null
+    try {
+      const body = { name, url, ...who, enabled: x ? x.enabled : true }
+      const r = await act(async () => {
+        const saved = x ? await patch<ExternalSub>(`externals/${x.id}`, body) : await post<ExternalSub>('externals', body)
+        if (!x) createdSub = saved
+        const prevGrants = x ? grants.filter((g) => g.kind === 'external' && g.refId === x.id && g.groupId != null) : []
+        const prevSet = new Set(prevGrants.map((g) => g.groupId!))
+        const nextSet = new Set(groupIds)
+        for (const gid of groupIds) {
+          if (!prevSet.has(gid)) {
+            await post('grants', { groupId: gid, kind: 'external', refId: saved.id })
+          }
+        }
+        for (const gr of prevGrants) {
+          if (gr.groupId != null && !nextSet.has(gr.groupId)) {
+            await del(`grants/${gr.id}`)
+          }
+        }
+        return saved
+      }, t('common.saved'))
+      if (r !== undefined) {
+        onSaved()
+      } else if (createdSub) {
+        onPartialCreate(createdSub)
+      }
+    } finally {
+      setSaving(false)
+    }
   }
   return (
     <Modal title={x ? t('extras.external_subscription') : t('extras.new_external_subscription')} onClose={onClose}
-      footer={<><button className="btn ghost" onClick={onClose}>{t('common.cancel')}</button><button className="btn primary" form="external-form" disabled={!url.trim()}>{t('common.save')}</button></>}>
+      footer={<><button className="btn ghost" onClick={onClose}>{t('common.cancel')}</button><button className="btn primary" form="external-form" disabled={saving || !url.trim()}>{t('common.save')}</button></>}>
       <form id="external-form" onSubmit={submit}>
         <Field label={t('extras.link')} help={sourceHelp}>
           <textarea className="input mono" rows={3} autoFocus value={url} onChange={(e) => setURL(e.target.value)} placeholder={sourcePlaceholder} />
@@ -208,6 +277,22 @@ function ExternalForm({ x, onClose, onSaved }: { x: ExternalSub | null; onClose:
           </details>
         </>}
         <Field label={t('common.name')} help={t('extras.empty_by_address_or_by')}><input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder={t('extras.pete_s_subscription')} /></Field>
+        {groups.length > 0 && (
+          <Field label={t('common.groups')} help={t('extras.groups_access_help')}>
+            <div className="check-list">
+              {groups.map((grp) => (
+                <label key={grp.id} className="check">
+                  <input
+                    type="checkbox"
+                    checked={groupIds.includes(grp.id)}
+                    onChange={(e) => setGroupIds(e.target.checked ? [...groupIds, grp.id] : groupIds.filter((id) => id !== grp.id))}
+                  />
+                  {' '}{grp.name}
+                </label>
+              ))}
+            </div>
+          </Field>
+        )}
       </form>
     </Modal>
   )
@@ -236,8 +321,8 @@ const sourceHelp = t('extras.a_subscription_link_https_the')
 const sourcePlaceholder = t('extras.https_sub_example_com_s')
 
 // PasteExternal — вставить чужую подписку или ссылки серверов прямо на месте: она создаётся
-// в общем списке «Внешних» и сразу отдаётся тому, кто вызвал (пользователю или шаблону).
-function PasteExternal({ withDate, onAdded }: { withDate?: boolean; onAdded: (id: number, until: number | null) => Promise<unknown> }) {
+// в общем списке «Внешних» и сразу отдаётся тому, кто вызвал (группе, пользователю или шаблону).
+export function PasteExternal({ withDate, onAdded }: { withDate?: boolean; onAdded: (id: number, until: number | null) => Promise<unknown> }) {
   const [url, setURL] = useState('')
   const [until, setUntil] = useState('')
   const [open, setOpen] = useState(false)
@@ -268,7 +353,7 @@ export function TemplateExtras({ value, onChange }: { value: TemplateGrant[]; on
   const has = (k: string, id: number) => value.some((g) => g.kind === k && g.refId === id)
   return (
     <div>
-      <div className="row" style={{ gap: 6, marginBottom: value.length ? 8 : 0 }}>
+      <div className="row" style={{ gap: 6, flexWrap: 'wrap', marginBottom: value.length ? 8 : 0 }}>
         {value.map((g) => (
           <span key={g.kind + g.refId} className="chip">
             <span className="muted">{kindText[g.kind]}</span> {name(g.kind, g.refId)}
@@ -286,7 +371,7 @@ export function TemplateExtras({ value, onChange }: { value: TemplateGrant[]; on
         </select>
       )}
       <div style={{ marginTop: 8 }}>
-        <PasteExternal onAdded={async (id) => { reload(); onChange([...value, { kind: 'external', refId: id }]) }} />
+        <PasteExternal onAdded={async (id) => { await reload(); onChange([...value, { kind: 'external', refId: id }]) }} />
       </div>
     </div>
   )
@@ -295,6 +380,8 @@ export function TemplateExtras({ value, onChange }: { value: TemplateGrant[]; on
 // ================================================================ кому выдано
 
 export type ExtrasInfo = {
+  cascades: Cascade[]
+  externals: ExternalSub[]
   name: (kind: string, id: number) => string
   options: { kind: 'cascade' | 'external'; refId: number; label: string }[]
   reload: () => Promise<void>
@@ -309,35 +396,76 @@ export function useExtras(): ExtrasInfo {
     ...(cascades.data || []).map((c) => ({ kind: 'cascade' as const, refId: c.id, label: t('extras.cascade_3', { title: c.title }) })),
     ...(externals.data || []).map((x) => ({ kind: 'external' as const, refId: x.id, label: t('extras.subscription_2', { name: x.name }) })),
   ]
-  return { name, options, reload: externals.reload }
+  const reload = async () => { await Promise.all([cascades.reload(), externals.reload()]) }
+  return { cascades: cascades.data || [], externals: externals.data || [], name, options, reload }
 }
 
 const kindText = { cascade: t('common.cascade'), external: t('extras.subscription_3') }
 
-// GroupExtras — каскады и внешние подписки группы (без срока: срок ставится пользователю).
-export function GroupExtras({ group, grants, extras, onChanged }: { group: Group; grants: GrantRow[]; extras: ExtrasInfo; onChanged: () => void }) {
-  const { name, options } = extras
+// GroupExtras — внешние подписки в карточке группы: все внешние подписки панели видны списком,
+// тумблер в один клик выдаёт или забирает доступ для группы.
+export function GroupExtras({ group, grants, extras, onChanged }: { group: Group; grants: GrantRow[]; extras: ExtrasInfo; onChanged: () => unknown }) {
+  const { externals, reload } = extras
   const act = useAction()
-  const mine = grants.filter((g) => g.groupId === group.id)
-  if (options.length === 0 && mine.length === 0) return null
+  const [busyId, setBusyId] = useState<number | null>(null)
+  const externalGrants = grants.filter((g) => g.groupId === group.id && g.kind === 'external')
   return (
     <>
-      <div className="label" style={{ margin: '14px 0 8px' }}>{t('common.cascades_and_subscriptions')}</div>
-      <div className="row" style={{ gap: 6 }}>
-        {mine.map((g) => (
-          <span key={g.id} className="chip">
-            <span className="muted">{kindText[g.kind]}</span> {name(g.kind, g.refId)}
-            <button title={t('common.remove')} onClick={() => act(() => del(`grants/${g.id}`), t('extras.removed')).then(onChanged)}>×</button>
+      <div className="row between" style={{ marginTop: 16, marginBottom: 8 }}>
+        <div className="label" style={{ margin: 0 }}>{t('extras.external_subscriptions')}</div>
+        {externals.length > 0 && (
+          <span className="muted small" style={{ fontVariantNumeric: 'tabular-nums' }}>
+            {externalGrants.length} / {externals.length}
           </span>
-        ))}
+        )}
       </div>
-      <select className="input" style={{ marginTop: 10 }} value="" onChange={(e) => {
-        const o = options[Number(e.target.value)]
-        if (o) act(() => post('grants', { groupId: group.id, kind: o.kind, refId: o.refId }), t('extras.added')).then(onChanged)
-      }}>
-        <option value="">{t('extras.cascade_or_subscription')}</option>
-        {options.map((o, i) => mine.some((g) => g.kind === o.kind && g.refId === o.refId) ? null : <option key={i} value={i}>{o.label}</option>)}
-      </select>
+      {externals.length > 0 && (
+        <div className="group-ext-list">
+          {externals.map((ext) => {
+            const gr = externalGrants.find((g) => g.refId === ext.id)
+            return (
+              <div key={ext.id} className={'group-ext-row' + (gr ? ' on' : '')}>
+                <div className="group-ext-main">
+                  <Switch
+                    checked={!!gr}
+                    disabled={busyId === ext.id}
+                    onChange={async (on) => {
+                      setBusyId(ext.id)
+                      try {
+                        if (on) {
+                          const r = await act(() => post('grants', { groupId: group.id, kind: 'external', refId: ext.id }), t('groups.access_added'))
+                          if (r !== undefined) await onChanged()
+                        } else if (gr) {
+                          const r = await act(() => del(`grants/${gr.id}`), t('groups.access_removed'))
+                          if (r !== undefined) await onChanged()
+                        }
+                      } finally {
+                        setBusyId(null)
+                      }
+                    }}
+                  />
+                  <span className={'group-ext-title' + (!ext.enabled ? ' muted' : '')} title={ext.name}>{ext.name}</span>
+                </div>
+                <div className="group-ext-meta">
+                  {!ext.enabled && <Badge>{t('extras.off')}</Badge>}
+                  <Badge color={ext.error ? 'pink' : gr ? 'green' : undefined}>
+                    <Trans k="extras.servers" v={{ length: ext.servers.length }} />
+                  </Badge>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
+      <div style={{ marginTop: externals.length > 0 ? 8 : 0 }}>
+        <PasteExternal
+          onAdded={async (id) => {
+            await act(() => post('grants', { groupId: group.id, kind: 'external', refId: id }), t('extras.subscription_added'))
+            await reload()
+            onChanged()
+          }}
+        />
+      </div>
     </>
   )
 }

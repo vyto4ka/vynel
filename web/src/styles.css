@@ -1021,6 +1021,21 @@ select.input.placeholder { color: var(--muted); }
 @media (max-width: 600px) { .show-sm { display: inline; } }
 .paste-external { padding: 14px; border-radius: var(--shape-md); background: var(--container-high); border: 1px solid color-mix(in srgb, var(--outline-variant) 75%, transparent); }
 .paste-external .help { font-size: 12px; color: var(--muted); margin-top: 6px; }
+.group-ext-list { display: flex; flex-direction: column; gap: 8px; }
+.group-ext-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 8px 12px; border-radius: var(--shape-sm);
+  background: var(--container-low); border: 1px solid color-mix(in srgb, var(--outline-variant) 75%, transparent);
+  transition: border-color .15s var(--ease), background-color .15s var(--ease);
+}
+.group-ext-row:hover { border-color: color-mix(in srgb, var(--primary) 36%, var(--outline-variant)); background: var(--container); }
+.group-ext-row.on {
+  border-color: color-mix(in srgb, var(--primary) 48%, transparent);
+  background: color-mix(in srgb, var(--primary) 8%, var(--container-low));
+}
+.group-ext-main { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
+.group-ext-title { font-size: 13.5px; font-weight: 500; color: var(--on-surface); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.group-ext-meta { display: flex; align-items: center; gap: 6px; flex: none; font-variant-numeric: tabular-nums; }
 
 /* ---------- клиенты подписки ---------- */
 .chips-scroll { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 4px; scrollbar-width: thin; max-width: 100%; }

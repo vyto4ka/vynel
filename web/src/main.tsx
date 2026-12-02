@@ -202,6 +202,8 @@ function UsersHub({ initialTab }: { initialTab?: string }) {
             prefetch('nodes', () => get('nodes'), 10000)
             prefetch('xray/templates', () => get('xray/templates'), 30000)
             prefetch('grants', () => get('grants'), 20000)
+            prefetch('externals', () => get('externals'), 30000)
+            prefetch('cascades', () => get('cascades'), 30000)
           }
           if (id === 'tariffs') {
             prefetch('templates', () => get('templates'), 30000)

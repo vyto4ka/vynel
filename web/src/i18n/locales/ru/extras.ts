@@ -1,6 +1,5 @@
 export default {
   a_subscription_link_https_the: 'Ссылка на подписку (https://…, как её добавляют в приложение) или сами ссылки серверов — vless://, hysteria2:// и другие, по одной в строке',
-  added: 'Добавлено',
   by_default: 'По умолчанию ({v})',
   cascade: 'Каскад',
   cascade_2: 'каскад #{id}',
@@ -31,6 +30,7 @@ export default {
   grant: 'Выдать',
   grant_a_cascade_or_subscription: '+ выдать каскад или подписку…',
   granted: 'Выдано',
+  groups_access_help: 'Участники выбранных групп сразу получат серверы этой подписки',
   https_sub_example_com_s: 'https://sub.example.com/s/…\nили vless://…',
   hwid_help: 'Пусто — постоянный, из адреса подписки',
   id_android_build: 'Сборки Android',
@@ -47,6 +47,7 @@ export default {
   new_cascade: 'Новый каскад',
   new_external_subscription: 'Новая внешняя подписка',
   no_cascades: 'Каскадов нет',
+  no_groups_assigned: 'не выдана группам',
   none: 'Нет',
   none_yet: 'Пока нет',
   not_downloaded_yet: 'ещё не скачана',
