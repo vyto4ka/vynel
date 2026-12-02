@@ -24,4 +24,5 @@ export default {
   template_inbound_kind: 'template inbound',
   template_on_all_nodes: 'Template “{name}” — on all nodes',
   template_inbound_on_all_nodes: 'Inbound {tag} (“{name}”) — on all nodes',
+  only_external_subs: 'no own servers, external subscriptions below apply',
 }

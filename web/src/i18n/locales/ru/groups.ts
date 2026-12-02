@@ -24,4 +24,5 @@ export default {
   template_inbound_kind: 'вход шаблона',
   template_on_all_nodes: 'Шаблон «{name}» — на всех нодах',
   template_inbound_on_all_nodes: 'Вход {tag} («{name}») — на всех нодах',
+  only_external_subs: 'своих серверов нет, работают внешние подписки ниже',
 }

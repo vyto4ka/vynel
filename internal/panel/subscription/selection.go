@@ -144,9 +144,20 @@ func selectHosts(ctx context.Context, svc *service.Service, u *store.User, r *ht
 		}
 		out.Servers = append(out.Servers, s)
 	}
+	hasVisible := false
+	for _, s := range out.Servers {
+		if s.Excluded != "hidden" {
+			hasVisible = true
+			break
+		}
+	}
 	out.Allowed = len(out.Hosts) > 0
 	if !out.Allowed {
-		out.Reason = "Нет серверов для этого приложения"
+		if !hasVisible {
+			out.Reason = "В подписке нет доступных серверов"
+		} else {
+			out.Reason = "Нет серверов для этого приложения"
+		}
 	}
 	return out, nil
 }

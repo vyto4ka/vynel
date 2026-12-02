@@ -1,6 +1,5 @@
 export default {
   a_subscription_link_https_the: 'A subscription link (https://…, the way it is added to an app) or the server links themselves — vless://, hysteria2:// and others, one per line',
-  added: 'Added',
   by_default: 'Default ({v})',
   cascade: 'Cascade',
   cascade_2: 'cascade #{id}',
@@ -31,6 +30,7 @@ export default {
   grant: 'Grant',
   grant_a_cascade_or_subscription: '+ grant a cascade or subscription…',
   granted: 'Granted',
+  groups_access_help: 'Members of the selected groups immediately receive this subscription’s servers',
   https_sub_example_com_s: 'https://sub.example.com/s/…\nor vless://…',
   hwid_help: 'Empty — a steady one made from the subscription address',
   id_android_build: 'Android builds',
@@ -47,6 +47,7 @@ export default {
   new_cascade: 'New cascade',
   new_external_subscription: 'New external subscription',
   no_cascades: 'No cascades',
+  no_groups_assigned: 'not assigned to groups',
   none: 'None',
   none_yet: 'None yet',
   not_downloaded_yet: 'not downloaded yet',
