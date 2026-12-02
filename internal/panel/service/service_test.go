@@ -382,3 +382,58 @@ func TestLearnNodeCountry(t *testing.T) {
 		t.Fatalf("admin values overwritten: %q %q %q", got.Country, got.Name, got.Code)
 	}
 }
+
+func TestAddMonthsDaysClamping(t *testing.T) {
+	cases := []struct {
+		name   string
+		start  time.Time
+		months int
+		days   int
+		want   time.Time
+	}{
+		{
+			name:   "31_jan_plus_1m_common_year",
+			start:  time.Date(2026, 1, 31, 12, 0, 0, 0, time.UTC),
+			months: 1,
+			want:   time.Date(2026, 2, 28, 12, 0, 0, 0, time.UTC),
+		},
+		{
+			name:   "31_jan_plus_1m_leap_year",
+			start:  time.Date(2028, 1, 31, 12, 0, 0, 0, time.UTC),
+			months: 1,
+			want:   time.Date(2028, 2, 29, 12, 0, 0, 0, time.UTC),
+		},
+		{
+			name:   "30_nov_plus_3m",
+			start:  time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC),
+			months: 3,
+			want:   time.Date(2027, 2, 28, 12, 0, 0, 0, time.UTC),
+		},
+		{
+			name:   "31_jan_plus_1m_and_5d",
+			start:  time.Date(2026, 1, 31, 12, 0, 0, 0, time.UTC),
+			months: 1,
+			days:   5,
+			want:   time.Date(2026, 3, 5, 12, 0, 0, 0, time.UTC),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.now = tc.start
+			tpl := must(f.s.CreateUserTemplate(f.ctx, ActorCLI, UserTemplateInput{
+				Name: "T", ExpireMonths: tc.months, ExpireDays: tc.days, ResetStrategy: "no", ClientType: "auto",
+			}))
+			u := must(f.s.CreateUser(f.ctx, ActorCLI, CreateUserInput{Username: "u1", TemplateID: tpl.ID}))
+			if u.ExpireAt == nil || *u.ExpireAt != tc.want.Unix() {
+				t.Fatalf("CreateUser: got %v, want %v", u.ExpireAt, tc.want)
+			}
+			// ExtendUser from tc.start must match as well.
+			u2 := must(f.s.CreateUser(f.ctx, ActorCLI, CreateUserInput{Username: "u2", ExpireAt: &tc.start}))
+			u2 = must(f.s.ExtendUser(f.ctx, ActorCLI, u2.ID, tc.months, tc.days))
+			if u2.ExpireAt == nil || *u2.ExpireAt != tc.want.Unix() {
+				t.Fatalf("ExtendUser: got %v, want %v", u2.ExpireAt, tc.want)
+			}
+		})
+	}
+}

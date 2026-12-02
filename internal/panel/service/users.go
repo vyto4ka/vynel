@@ -325,7 +325,7 @@ func (s *Service) CreateUser(ctx context.Context, actor Actor, in CreateUserInpu
 			}
 			now := s.now()
 			if tpl.ExpireMonths > 0 || tpl.ExpireDays > 0 {
-				exp := now.AddDate(0, tpl.ExpireMonths, tpl.ExpireDays).Unix()
+				exp := addMonthsDays(now, tpl.ExpireMonths, tpl.ExpireDays).Unix()
 				u.ExpireAt = &exp
 			}
 			if in.ExpireAt != nil {
@@ -440,10 +440,27 @@ func (s *Service) ExtendUser(ctx context.Context, actor Actor, id int64, months,
 		if u.ExpireAt != nil && *u.ExpireAt > from.Unix() {
 			from = time.Unix(*u.ExpireAt, 0)
 		}
-		exp := from.AddDate(0, months, days).Unix()
+		exp := addMonthsDays(from, months, days).Unix()
 		u.ExpireAt = &exp
 		return nil
 	})
+}
+
+// addMonthsDays moves t by whole months (clamping to the end of a shorter month so
+// 31 Jan + 1 month becomes 28/29 Feb instead of rolling over to March) and then adds days.
+func addMonthsDays(t time.Time, months, days int) time.Time {
+	if months != 0 {
+		y, m, d := t.Date()
+		hr, mn, sc := t.Clock()
+		ns, loc := t.Nanosecond(), t.Location()
+		first := time.Date(y, m+time.Month(months), 1, hr, mn, sc, ns, loc)
+		last := time.Date(first.Year(), first.Month()+1, 0, 0, 0, 0, 0, loc).Day()
+		t = time.Date(first.Year(), first.Month(), min(d, last), hr, mn, sc, ns, loc)
+	}
+	if days != 0 {
+		t = t.AddDate(0, 0, days)
+	}
+	return t
 }
 
 // SetUserExpiry sets an absolute expiry (nil = never).

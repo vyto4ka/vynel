@@ -192,7 +192,15 @@ export function Telegram() {
           </div>
           <Field label={t('telegram.after_how_many_seconds_without')} info={t('telegram.short_node_restarts_will_not')}>
             <input className="input" style={{ maxWidth: 160 }} inputMode="numeric" defaultValue={d.alertDelay}
-              onBlur={(e) => { if (e.target.value !== d.alertDelay) save({ alertDelay: Number(e.target.value) || 0 }) }} />
+              onBlur={async (e) => {
+                const el = e.currentTarget
+                const v = el.value.trim()
+                if (v === d.alertDelay) { el.value = d.alertDelay; return }
+                // Not a whole number of seconds: put the saved value back instead of storing 0.
+                if (!/^\d+$/.test(v)) { el.value = d.alertDelay; return }
+                const r = await save({ alertDelay: Number(v) })
+                el.value = r ? r.alertDelay : d.alertDelay
+              }} />
           </Field>
         </div>
       </div>
