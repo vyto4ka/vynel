@@ -431,4 +431,3 @@ func TestFailedAuthFailClosedAtCapacity(t *testing.T) {
 		t.Fatalf("expected fail() to return banned=true when all slots are actively banned")
 	}
 }
-

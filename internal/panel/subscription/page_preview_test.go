@@ -334,4 +334,3 @@ func TestSafeURLAndPublicPageSecurityHeaders(t *testing.T) {
 		}
 	}
 }
-

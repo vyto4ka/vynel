@@ -67,4 +67,3 @@ func TestTxRollbackOnPanic(t *testing.T) {
 		t.Fatalf("expected rollback after panic, got %q (ok=%v)", v, ok)
 	}
 }
-
