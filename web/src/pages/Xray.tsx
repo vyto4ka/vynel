@@ -4,6 +4,7 @@ import { CodeEditor, pretty } from '../code'
 import { Badge, copyText, Icon, Info, Loading, Modal, useAction, useConfirm, useLoad, useToast } from '../ui'
 import { splitConfig } from '../xrayImport'
 import { Linked, LinkProvider, useActiveLink } from '../jsonlink'
+import { useUnsavedChanges } from '../unsaved'
 import { Key, t, Trans } from '../i18n'
 
 // «Xray»: конфиг, общий для всех нод, одним JSON. Здесь можно сделать всё, что умеет Xray, без
@@ -87,13 +88,8 @@ function XrayEditor({ info, reload }: { info: BaseInfo; reload: () => Promise<vo
   }, [info.json, text])
   const obj = useMemo(() => parseObj(text), [text])
 
-  // Закрытие вкладки с несохранённой правкой.
-  useEffect(() => {
-    if (!dirty) return
-    const h = (e: BeforeUnloadEvent) => { e.preventDefault() }
-    window.addEventListener('beforeunload', h)
-    return () => window.removeEventListener('beforeunload', h)
-  }, [dirty])
+  // Закрытие вкладки или переход по навигации с несохранённой правкой.
+  useUnsavedChanges(dirty)
 
   // Результат проверки относится к тексту, который проверяли.
   const edit = (v: string) => { setText(v); setCheck(null) }

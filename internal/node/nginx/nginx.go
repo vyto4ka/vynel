@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -49,6 +50,7 @@ type Manager struct {
 	Certs *certs.Manager
 
 	mu       sync.Mutex
+	running  atomic.Bool
 	cmd      *exec.Cmd
 	done     chan struct{}
 	binStamp string // size:mtime:ino of m.bin() when m.cmd started
@@ -142,9 +144,7 @@ func (m *Manager) DecoyDir() string {
 
 // Running reports whether nginx runs a config.
 func (m *Manager) Running() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.cmd != nil
+	return m.running.Load()
 }
 
 // Apply makes nginx run conf (as built by nginxconf.Build). An empty conf stops nginx. A
@@ -508,6 +508,7 @@ func (m *Manager) startLocked() error {
 	}
 	done := make(chan struct{})
 	m.cmd, m.done, m.binStamp, m.stopping = cmd, done, stamp, false
+	m.running.Store(true)
 	go m.wait(cmd, done)
 	// nginx writes its pid file once every listener is bound; a busy port makes it retry for a
 	// few seconds and exit.
@@ -593,6 +594,7 @@ func (m *Manager) wait(cmd *exec.Cmd, done chan struct{}) {
 		return
 	}
 	m.cmd = nil
+	m.running.Store(false)
 	m.binStamp = ""
 	if m.stopping || m.closed {
 		return
@@ -627,6 +629,7 @@ func (m *Manager) stopLocked() {
 	m.mu.Lock()
 	if m.cmd == cmd {
 		m.cmd = nil
+		m.running.Store(false)
 		m.binStamp = ""
 	}
 }

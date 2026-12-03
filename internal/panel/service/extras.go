@@ -125,6 +125,11 @@ func (s *Service) Cascades(ctx context.Context) ([]*store.Cascade, error) {
 	return store.ListCascades(ctx, s.st.DB)
 }
 
+// CascadeTitle is a cascade's display name in apps (wrapper for transports).
+func (s *Service) CascadeTitle(ctx context.Context, c *store.Cascade) string {
+	return s.CascadeRemark(ctx, s.st.DB, c)
+}
+
 // CascadeRemark is a cascade's name in apps.
 func (s *Service) CascadeRemark(ctx context.Context, q store.DBTX, c *store.Cascade) string {
 	if c.Remark != "" {

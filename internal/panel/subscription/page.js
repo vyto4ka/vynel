@@ -203,19 +203,32 @@
     var base = dCard.dataset.base;
     var list = document.getElementById('dev-list');
     var counter = document.getElementById('dev-counter');
+    var armTimers = typeof WeakMap === 'function' ? new WeakMap() : null;
     dCard.addEventListener('click', function (e) {
       var btn = e.target && e.target.closest ? e.target.closest('.dev-del') : null;
       if (!btn || btn.disabled) return;
       if (!btn.classList.contains('arm')) {
         btn.classList.add('arm');
         btn.textContent = L.sure || 'Sure?';
-        setTimeout(function () {
-          if (btn.isConnected && btn.classList.contains('arm')) {
+        var prevTimer = armTimers ? armTimers.get(btn) : btn._armTimer;
+        if (prevTimer) clearTimeout(prevTimer);
+        var timer = setTimeout(function () {
+          if (armTimers) armTimers.delete(btn);
+          else btn._armTimer = null;
+          if (btn.isConnected && btn.classList.contains('arm') && !btn.disabled) {
             btn.classList.remove('arm');
             btn.textContent = L.del || 'Delete';
           }
         }, 3500);
+        if (armTimers) armTimers.set(btn, timer);
+        else btn._armTimer = timer;
         return;
+      }
+      var activeTimer = armTimers ? armTimers.get(btn) : btn._armTimer;
+      if (activeTimer) {
+        clearTimeout(activeTimer);
+        if (armTimers) armTimers.delete(btn);
+        else btn._armTimer = null;
       }
       var id = btn.dataset.id;
       btn.disabled = true;

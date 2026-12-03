@@ -116,9 +116,13 @@ type Service struct {
 	tgUsedMu     sync.Mutex
 	tgUsed       map[string]int64 // sha256(initData) -> unix expiry (prevents Mini App replay)
 	grantCheck   int64            // when Maintenance last looked for ended grants
-	cache        confCache
-	snapMu       sync.Mutex // one snapshot builder at a time
-	api          apiState   // public API: token touches, webhook dispatcher
+	cache          confCache
+	snapMu         sync.Mutex // one snapshot builder at a time
+	freshenMu      sync.Mutex
+	freshenOn      map[int64]chan struct{} // external id -> done, while a fetch runs
+	externalBusy   sync.Mutex
+	geoRefreshBusy sync.Mutex
+	api            apiState // public API: token touches, webhook dispatcher
 	// NodeConnected says whether a node has a live session; the API tells when that changes.
 	NodeConnected func(int64) bool
 	// SelfCertStatus reads the certificate of a panel domain (app.go wires the panel's nginx

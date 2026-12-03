@@ -22,7 +22,17 @@ function postEvent(type: string, data: Record<string, unknown> = {}): boolean {
 
 // openExternal открывает ссылку во внешнем браузере (из Mini App) или в новой вкладке.
 export function openExternal(url: string) {
-  if (!postEvent('web_app_open_link', { url, try_instant_view: false })) window.open(url, '_blank', 'noopener')
+  let safe: string
+  try {
+    const parsed = new URL(url)
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return
+    safe = parsed.href
+  } catch {
+    return
+  }
+  if (!postEvent('web_app_open_link', { url: safe, try_instant_view: false })) {
+    window.open(safe, '_blank', 'noopener,noreferrer')
+  }
 }
 
 let tgInited = false

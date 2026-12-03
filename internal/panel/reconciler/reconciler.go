@@ -259,6 +259,7 @@ type session struct {
 	stream Stream
 	wakeCh chan struct{}
 	out    chan *nodev1.PanelMessage // replies (stats acks) sent by the push loop
+	done   chan struct{}             // closed when Serve exits
 	cancel context.CancelFunc
 
 	mu        sync.Mutex
@@ -288,10 +289,15 @@ func (r *Reconciler) Serve(nodeID int64, stream Stream) (err error) {
 			err = fmt.Errorf("session panic: %v", p)
 		}
 	}()
-	<-r.ready
+	select {
+	case <-r.ready:
+	case <-stream.Context().Done():
+		return stream.Context().Err()
+	}
 	ctx, cancel := context.WithCancel(stream.Context())
 	defer cancel()
-	s := &session{r: r, nodeID: nodeID, stream: stream, wakeCh: make(chan struct{}, 1), out: make(chan *nodev1.PanelMessage, 64), cancel: cancel, blocksVer: -1}
+	s := &session{r: r, nodeID: nodeID, stream: stream, wakeCh: make(chan struct{}, 1), out: make(chan *nodev1.PanelMessage, 64), done: make(chan struct{}), cancel: cancel, blocksVer: -1}
+	defer close(s.done)
 
 	r.mu.Lock()
 	if old, ok := r.sessions[nodeID]; ok {
@@ -538,12 +544,16 @@ func (r *Reconciler) Command(ctx context.Context, nodeID int64, cmd *nodev1.Comm
 	msg := &nodev1.PanelMessage{Msg: &nodev1.PanelMessage_Command{Command: cmd}}
 	select {
 	case s.out <- msg:
+	case <-s.done:
+		return nil, ErrNotConnected
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
 	select {
 	case res := <-ch:
 		return res, nil
+	case <-s.done:
+		return nil, ErrNotConnected
 	case <-ctx.Done():
 		return nil, fmt.Errorf("no answer from the node: %w", ctx.Err())
 	}

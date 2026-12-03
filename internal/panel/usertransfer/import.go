@@ -97,14 +97,16 @@ func (im *Importer) Import(ctx context.Context, f *ExportFile) (*Report, error) 
 	}
 	if !im.opt.DryRun && (rep.Created > 0 || rep.Updated > 0) {
 		diff, _ := json.Marshal(map[string]int{"created": rep.Created, "updated": rep.Updated, "skipped": rep.Skipped, "failed": rep.Failed})
-		_ = im.st.Tx(ctx, func(q store.DBTX) error {
+		if err := im.st.Tx(ctx, func(q store.DBTX) error {
 			if err := store.AddAudit(ctx, q, store.AuditEntry{
 				Actor: im.opt.Actor, Action: "users.import", Entity: "user", Diff: string(diff),
 			}); err != nil {
 				return err
 			}
 			return store.AddEvent(ctx, q, "user.changed", 0, map[string]int{"created": rep.Created, "updated": rep.Updated})
-		})
+		}); err != nil {
+			rep.Problems = append(rep.Problems, fmt.Sprintf("audit/outbox: %v", err))
+		}
 	}
 	return rep, nil
 }

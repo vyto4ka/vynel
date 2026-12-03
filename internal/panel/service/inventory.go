@@ -44,7 +44,11 @@ func (s *Service) SaveNodeInventory(ctx context.Context, nodeID int64, raw []byt
 	if err != nil {
 		return err
 	}
-	return store.SetSetting(ctx, s.st.DB, nodeInventoryKey(nodeID), string(normalized))
+	if err := store.SetSetting(ctx, s.st.DB, nodeInventoryKey(nodeID), string(normalized)); err != nil {
+		return err
+	}
+	s.Invalidate()
+	return nil
 }
 
 // NodeInventory returns the node's inventory, fetching a fresh snapshot when the node is online
@@ -69,7 +73,9 @@ func (s *Service) NodeInventory(ctx context.Context, nodeID int64, forceLive boo
 	if connected && canInv && s.NodeInventoryFetch != nil && (forceLive || stale) {
 		if fresh, ferr := s.NodeInventoryFetch(ctx, nodeID); ferr == nil && fresh != nil {
 			if b, merr := json.Marshal(fresh); merr == nil {
-				_ = store.SetSetting(context.WithoutCancel(ctx), s.st.DB, nodeInventoryKey(nodeID), string(b))
+				if store.SetSetting(context.WithoutCancel(ctx), s.st.DB, nodeInventoryKey(nodeID), string(b)) == nil {
+					s.Invalidate()
+				}
 			}
 			return &NodeInventoryView{
 				NodeID:    nodeID,
@@ -84,7 +90,9 @@ func (s *Service) NodeInventory(ctx context.Context, nodeID int64, forceLive boo
 	if n.Local && (forceLive || cached == nil) {
 		fresh := inventory.Collect(ctx, "")
 		if b, merr := json.Marshal(fresh); merr == nil {
-			_ = store.SetSetting(context.WithoutCancel(ctx), s.st.DB, nodeInventoryKey(nodeID), string(b))
+			if store.SetSetting(context.WithoutCancel(ctx), s.st.DB, nodeInventoryKey(nodeID), string(b)) == nil {
+				s.Invalidate()
+			}
 		}
 		return &NodeInventoryView{
 			NodeID:    nodeID,

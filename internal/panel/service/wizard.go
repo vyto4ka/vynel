@@ -213,7 +213,11 @@ func (s *Service) NodeWizard(ctx context.Context, id int64) (step int, steps []W
 			return txErr
 		}
 		if !n.Manual {
-			for _, a := range mustListAddresses(ctx, q, n.ID) {
+			addrs, txErr := store.ListAddresses(ctx, q, n.ID)
+			if txErr != nil {
+				return txErr
+			}
+			for _, a := range addrs {
 				want = append(want, a.IP)
 			}
 		}
@@ -229,8 +233,9 @@ func (s *Service) NodeWizard(ctx context.Context, id int64) (step int, steps []W
 		return step, steps, nil
 	}
 	for _, p := range ports {
+		portNum, _, _ := strings.Cut(p, "/")
 		steps = append(steps, WizardStep{Key: "port " + p, Title: "Port " + p + " is free on the server and open in the firewall",
-			State: StepSkip, Detail: "check on the server: ss -ltnup | grep :" + p[:strings.IndexByte(p, '/')]})
+			State: StepSkip, Detail: "check on the server: ss -ltnup | grep :" + portNum})
 	}
 	for _, name := range dns {
 		name = strings.ReplaceAll(name, "${NODE_DOMAIN}", n.Domain)
@@ -268,15 +273,6 @@ func containsAny(ips, want []string) bool {
 		}
 	}
 	return false
-}
-
-// mustListAddresses is ListAddresses with the error propagated by the caller's transaction.
-func mustListAddresses(ctx context.Context, q store.DBTX, nodeID int64) []*store.Address {
-	list, err := store.ListAddresses(ctx, q, nodeID)
-	if err != nil {
-		panic(err) // unwinds to the transaction's error return
-	}
-	return list
 }
 
 // ConfirmNodeRequirements records that the admin confirmed the node's requirements

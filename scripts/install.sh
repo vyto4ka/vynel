@@ -404,7 +404,13 @@ export DEBIAN_FRONTEND=noninteractive
 # instead of hanging the installer for half an hour.
 APT_LOG=/var/log/vynel-install.log
 # The form's answers survive a cancelled or failed run; removed once an install succeeds.
-STATE_FILE=/tmp/vynel-install.state
+if install -d -m 700 /run/vynel-install 2>/dev/null; then
+  STATE_FILE=/run/vynel-install/state.json
+else
+  STATE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/vynel-install.XXXXXX")"
+  chmod 700 "$STATE_DIR"
+  STATE_FILE="$STATE_DIR/state.json"
+fi
 APT_OPTS=(-o DPkg::Lock::Timeout=600 -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20
   -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o Dpkg::Use-Pty=0 -o quiet=0)
 # A server without an IPv6 route: apt would try the mirrors' IPv6 addresses first and wait on each.
@@ -738,11 +744,15 @@ write_sshd() {
   local old=""
   [[ -f "$SSHD_DROPIN" ]] && old="$(cat "$SSHD_DROPIN")"
   mv -f "$SSHD_DROPIN.new" "$SSHD_DROPIN"
-  if ! sshd -t 2>/tmp/vynel-sshd.err; then
-    red "  sshd rejected the settings, nothing changed: $(cat /tmp/vynel-sshd.err)"
+  local err_file
+  err_file="$(mktemp)"
+  if ! sshd -t 2>"$err_file"; then
+    red "  sshd rejected the settings, nothing changed: $(cat "$err_file")"
+    rm -f "$err_file"
     if [[ -n "$old" ]]; then printf '%s\n' "$old" >"$SSHD_DROPIN"; else rm -f "$SSHD_DROPIN"; fi
     return 1
   fi
+  rm -f "$err_file"
   reload_ssh
 }
 
@@ -889,13 +899,32 @@ ensure_go() {
     v="$(go env GOVERSION 2>/dev/null | sed 's/go//')"
     [[ "$(printf '%s\n1.21\n' "$v" | sort -V | head -1)" == "1.21" ]] && return 0
   fi
-  local gov
-  gov="$(curl -fsSL --connect-timeout 15 --max-time 30 'https://go.dev/VERSION?m=text' | head -1)"
+  local gov tarball tgz want got
+  gov="$(curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 30 'https://go.dev/VERSION?m=text' | head -1)"
   [[ -n "$gov" ]] || die "cannot reach go.dev to install Go"
+  [[ "$gov" =~ ^go[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || die "unexpected Go version from go.dev: $gov"
+  tarball="${gov}.linux-${GOARCH}.tar.gz"
   info "installing $gov"
-  local tgz
   tgz="$(mktemp)"
-  fetch "https://go.dev/dl/${gov}.linux-${GOARCH}.tar.gz" "$tgz" "Go" || die "cannot download Go"
+  if ! fetch "https://go.dev/dl/${tarball}" "$tgz" "Go"; then
+    rm -f "$tgz"
+    die "cannot download Go"
+  fi
+  want="$(curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 30 "https://go.dev/dl/${tarball}.sha256" 2>/dev/null | tr -d '[:space:]' || true)"
+  if [[ ! "$want" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    if [[ "$ALLOW_UNSIGNED" == "1" ]]; then
+      red "  Go: cannot fetch valid SHA-256 checksum for $tarball — proceeding because --allow-unsigned-updates is set"
+    else
+      rm -f "$tgz"
+      die "Go: cannot fetch valid SHA-256 checksum for $tarball (pass --allow-unsigned-updates to bypass)"
+    fi
+  else
+    got="$(sha256sum "$tgz" | awk '{print $1}')"
+    if [[ "$got" != "${want,,}" ]]; then
+      rm -f "$tgz"
+      die "Go: archive checksum mismatch (changed on the way?)"
+    fi
+  fi
   rm -rf /usr/local/go
   tar -C /usr/local -xzf "$tgz"
   rm -f "$tgz"
@@ -919,12 +948,15 @@ ensure_memory() {
 # with_progress "message" command...: prints a dot every 10 seconds so a long step does not look hung.
 with_progress() {
   local msg="$1"; shift
+  local build_log
+  build_log="$(mktemp)"
   printf '\033[36m==>\033[0m %s ' "$msg"
   ( while true; do sleep 10; printf '.'; done ) &
   local dots=$! rc=0
-  "$@" >/tmp/vynel-build.log 2>&1 || rc=$?
+  "$@" >"$build_log" 2>&1 || rc=$?
   kill "$dots" 2>/dev/null; wait "$dots" 2>/dev/null || true
-  if [[ $rc -eq 0 ]]; then echo " ok"; else echo " failed"; tail -20 /tmp/vynel-build.log; fi
+  if [[ $rc -eq 0 ]]; then echo " ok"; else echo " failed"; tail -20 "$build_log"; fi
+  rm -f "$build_log"
   return $rc
 }
 
@@ -951,7 +983,7 @@ fetch() {
       watch=$!
     fi
   fi
-  curl -fL "${progress[@]}" --connect-timeout 20 --speed-limit 2048 --speed-time "$STALL_SECS" \
+  curl -fL --proto '=https' --proto-redir '=https' "${progress[@]}" --connect-timeout 20 --speed-limit 2048 --speed-time "$STALL_SECS" \
     --retry 2 --retry-delay 3 --retry-connrefused -o "$out" "$url" || rc=$?
   if [[ -n "$watch" ]]; then
     kill "$watch" 2>/dev/null || true
@@ -969,15 +1001,15 @@ fetch() {
 gh_latest() {
   local loc tag=""
   if [[ -n "${2:-}" ]]; then
-    loc="$(curl -sS --connect-timeout 15 --max-time 30 -o /dev/null -w '%{redirect_url}' "$(gh "https://github.com/$1/releases/latest/download/$2")" 2>/dev/null || true)"
+    loc="$(curl -sS --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 30 -o /dev/null -w '%{redirect_url}' "$(gh "https://github.com/$1/releases/latest/download/$2")" 2>/dev/null || true)"
     [[ "$loc" == */releases/download/*/* ]] && tag="${loc#*/releases/download/}" && tag="${tag%%/*}"
   fi
   if [[ -z "$tag" ]]; then
-    loc="$(curl -sS --connect-timeout 15 --max-time 30 -o /dev/null -w '%{redirect_url}' "$(gh "https://github.com/$1/releases/latest")" 2>/dev/null || true)"
+    loc="$(curl -sS --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 30 -o /dev/null -w '%{redirect_url}' "$(gh "https://github.com/$1/releases/latest")" 2>/dev/null || true)"
     [[ "$loc" == */tag/* ]] && tag="${loc##*/tag/}"
   fi
   if [[ -z "$tag" ]]; then
-    tag="$(curl -fsS --connect-timeout 15 --max-time 30 "https://api.github.com/repos/$1/releases/latest" 2>/dev/null | grep -o '"tag_name": *"[^"]*"' | cut -d'"' -f4 || true)"
+    tag="$(curl -fsS --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 30 "https://api.github.com/repos/$1/releases/latest" 2>/dev/null | grep -o '"tag_name": *"[^"]*"' | cut -d'"' -f4 || true)"
   fi
   printf '%s' "$tag"
 }
@@ -1175,23 +1207,32 @@ install_vynel() {
 # the old one if the download fails.
 # xray_digest_ok URL FILE: FILE against Xray's own URL.dgst (SHA2-256). The digest is taken
 # straight from GitHub when it answers, so a mirror (--gh-proxy) cannot swap both the archive and
-# its checksum; through the mirror otherwise. No digest at all: said, not fatal.
+# its checksum; through the mirror otherwise. Fail-closed unless --allow-unsigned-updates is set.
 xray_digest_ok() {
   local d want got
   d="$(mktemp)"
-  if ! curl -fsSL --max-time 20 "$1.dgst" -o "$d" 2>/dev/null && ! curl -fsSL --max-time 20 "$(gh "$1.dgst")" -o "$d" 2>/dev/null; then
+  if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-time 20 "$1.dgst" -o "$d" 2>/dev/null &&
+     ! curl -fsSL --proto '=https' --proto-redir '=https' --max-time 20 "$(gh "$1.dgst")" -o "$d" 2>/dev/null; then
     rm -f "$d"
-    red "  Xray: no checksum file (.dgst) — not verified"
-    return 0
+    if [[ "$ALLOW_UNSIGNED" == "1" ]]; then
+      red "  Xray: no checksum file (.dgst) — proceeding because --allow-unsigned-updates is set"
+      return 0
+    fi
+    red "  Xray: no checksum file (.dgst) — refusing unverified download (pass --allow-unsigned-updates to bypass)"
+    return 1
   fi
-  want="$(awk '$1 == "SHA2-256=" {print $2}' "$d")"
+  want="$(awk '$1 == "SHA2-256=" {print $2; exit}' "$d")"
   rm -f "$d"
-  if [[ -z "$want" ]]; then
-    red "  Xray: the checksum file has no SHA2-256 — not verified"
-    return 0
+  if [[ ! "$want" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    if [[ "$ALLOW_UNSIGNED" == "1" ]]; then
+      red "  Xray: the checksum file has no valid SHA2-256 — proceeding because --allow-unsigned-updates is set"
+      return 0
+    fi
+    red "  Xray: the checksum file has no valid SHA2-256 — refusing unverified download (pass --allow-unsigned-updates to bypass)"
+    return 1
   fi
   got="$(sha256sum "$2" | awk '{print $1}')"
-  if [[ "$got" != "$want" ]]; then
+  if [[ "$got" != "${want,,}" ]]; then
     red "  Xray: the download does not match its checksum (changed on the way?)"
     return 1
   fi
@@ -1287,7 +1328,7 @@ install_nginx_upstream() {
   [[ "$codename" =~ ^[a-z0-9-]+$ ]] || return 1
   STEP_SOFT=1 try_packages ca-certificates gpg || return 1
   key_tmp="$(mktemp -d)"
-  if ! curl -fsSL --max-time 20 https://nginx.org/keys/nginx_signing.key -o "$key_tmp/nginx.asc" 2>/dev/null ||
+  if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-time 20 https://nginx.org/keys/nginx_signing.key -o "$key_tmp/nginx.asc" 2>/dev/null ||
      ! gpg --batch --dearmor -o "$key_tmp/nginx.gpg" "$key_tmp/nginx.asc" 2>/dev/null; then
     rm -rf "$key_tmp"
     return 1
@@ -1385,6 +1426,40 @@ nginx_stream_missing() {
   [[ -f "${dir:-/usr/lib/nginx/modules}/ngx_stream_module.so" ]] || echo "${dir:-/usr/lib/nginx/modules}/ngx_stream_module.so"
 }
 
+# caddy_digest_ok VERSION ASSET FILE: FILE against Caddy's caddy_<ver>_checksums.txt (SHA-256).
+# Taken straight from GitHub when it answers, through --gh-proxy otherwise. Fail-closed unless
+# --allow-unsigned-updates is set.
+caddy_digest_ok() {
+  local cv="$1" asset="$2" file="$3" sums_url d want got
+  sums_url="https://github.com/caddyserver/caddy/releases/download/${cv}/caddy_${cv#v}_checksums.txt"
+  d="$(mktemp)"
+  if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-time 20 "$sums_url" -o "$d" 2>/dev/null &&
+     ! curl -fsSL --proto '=https' --proto-redir '=https' --max-time 20 "$(gh "$sums_url")" -o "$d" 2>/dev/null; then
+    rm -f "$d"
+    if [[ "$ALLOW_UNSIGNED" == "1" ]]; then
+      red "  Caddy: no checksums file — proceeding because --allow-unsigned-updates is set"
+      return 0
+    fi
+    red "  Caddy: no checksums file — refusing unverified download (pass --allow-unsigned-updates to bypass)"
+    return 1
+  fi
+  want="$(awk -v f="$asset" '$2 == f {print $1; exit}' "$d")"
+  rm -f "$d"
+  if [[ ! "$want" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    if [[ "$ALLOW_UNSIGNED" == "1" ]]; then
+      red "  Caddy: checksums file has no valid SHA-256 for $asset — proceeding because --allow-unsigned-updates is set"
+      return 0
+    fi
+    red "  Caddy: checksums file has no valid SHA-256 for $asset — refusing unverified download (pass --allow-unsigned-updates to bypass)"
+    return 1
+  fi
+  got="$(sha256sum "$file" | awk '{print $1}')"
+  if [[ "$got" != "${want,,}" ]]; then
+    red "  Caddy: the download does not match its checksum (changed on the way?)"
+    return 1
+  fi
+}
+
 # install_caddy [force]: only for servers that still run an older vynel (rollback); new installs
 # use nginx.
 install_caddy() {
@@ -1392,7 +1467,7 @@ install_caddy() {
     return 0
   fi
   info "Caddy: checking the latest release"
-  local cv tmp have
+  local cv asset tmp have
   tmp="$(mktemp -d)"
   cv="$(gh_latest caddyserver/caddy)"
   have="$(/usr/local/bin/caddy version 2>/dev/null | awk '{print $1}' || true)"
@@ -1402,7 +1477,9 @@ install_caddy() {
     return 0
   fi
   [[ -n "$cv" ]] || echo "  cannot find out the latest Caddy version (GitHub unreachable?)"
-  if [[ -n "$cv" ]] && fetch "$(gh "https://github.com/caddyserver/caddy/releases/download/${cv}/caddy_${cv#v}_linux_${GOARCH}.tar.gz")" "$tmp/caddy.tgz" "Caddy $cv" \
+  asset="caddy_${cv#v}_linux_${GOARCH}.tar.gz"
+  if [[ -n "$cv" ]] && fetch "$(gh "https://github.com/caddyserver/caddy/releases/download/${cv}/${asset}")" "$tmp/caddy.tgz" "Caddy $cv" \
+    && caddy_digest_ok "$cv" "$asset" "$tmp/caddy.tgz" \
     && tar -xzf "$tmp/caddy.tgz" -C "$tmp" caddy; then
     install -m 755 "$tmp/caddy" /usr/local/bin/caddy
   elif [[ -x /usr/local/bin/caddy ]]; then

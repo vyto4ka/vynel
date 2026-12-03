@@ -102,7 +102,7 @@ type Spec struct {
 
 var (
 	nameRe   = regexp.MustCompile(`^[a-z0-9*]([a-z0-9.*-]*[a-z0-9])?$`)
-	prefixRe = regexp.MustCompile(`^/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*$`)
+	prefixRe = regexp.MustCompile(`^/[A-Za-z0-9._~!$&()*+,=:@%/-]*$`)
 )
 
 // Build renders nginx.conf. Sites with the same domain and listener are merged (their routes

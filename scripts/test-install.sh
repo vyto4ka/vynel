@@ -158,4 +158,44 @@ got_override="$(
 )"
 expect "inspect_backup CLI overrides win" "aio|new.example.com|newsub.example.com|boss" "$got_override"
 
+# ---- install-aio.sh validates VYNEL_RELEASE ----
+mkdir -p "$tmp/aio"
+cp scripts/install-aio.sh "$tmp/aio/install-aio.sh"
+for bad_rel in "../evil" "v1.0.0;id" "v1/2" "bad release" ""; do
+  [[ -z "$bad_rel" ]] && continue
+  rc=0; VYNEL_RELEASE="$bad_rel" bash "$tmp/aio/install-aio.sh" >/dev/null 2>&1 || rc=$?
+  [[ "$rc" == 2 ]] || bad "install-aio.sh accepted VYNEL_RELEASE='$bad_rel' (rc=$rc, want 2)"
+done
+
+# ---- xray_digest_ok and caddy_digest_ok are fail-closed ----
+xray_fn="$(sed -n '/^xray_digest_ok()/,/^}/p' scripts/install.sh)"
+caddy_fn="$(sed -n '/^caddy_digest_ok()/,/^}/p' scripts/install.sh)"
+[[ -n "$xray_fn" ]] || bad "xray_digest_ok not found in install.sh"
+[[ -n "$caddy_fn" ]] || bad "caddy_digest_ok not found in install.sh"
+printf 'payload' >"$tmp/payload.bin"
+good_sha="$(sha256sum "$tmp/payload.bin" | awk '{print $1}')"
+bad_sha="$(printf '0%.0s' {1..64})"
+
+run_digest_test() { # fn_body allow_unsigned mock_body call_args...
+  local fn_body="$1" allow="$2" mock_body="$3"; shift 3
+  ALLOW_UNSIGNED="$allow" bash -c "
+    red() { :; }
+    gh() { printf '%s' \"\$1\"; }
+    curl() { $mock_body; }
+    $fn_body
+    \"\$@\"
+  " _ "$@"
+}
+
+run_digest_test "$xray_fn" 0 'return 22' xray_digest_ok https://example.com/xray.zip "$tmp/payload.bin" && bad "xray_digest_ok accepted missing .dgst"
+run_digest_test "$xray_fn" 1 'return 22' xray_digest_ok https://example.com/xray.zip "$tmp/payload.bin" || bad "xray_digest_ok did not allow missing .dgst with ALLOW_UNSIGNED=1"
+run_digest_test "$xray_fn" 0 'out=""; while [[ $# -gt 0 ]]; do [[ "$1" == -o ]] && out="$2"; shift; done; printf "MD5= 1234\n" >"$out"' xray_digest_ok https://example.com/xray.zip "$tmp/payload.bin" && bad "xray_digest_ok accepted .dgst without SHA2-256="
+run_digest_test "$xray_fn" 1 "out=''; while [[ \$# -gt 0 ]]; do [[ \"\$1\" == -o ]] && out=\"\$2\"; shift; done; printf 'SHA2-256= %s\n' '$bad_sha' >\"\$out\"" xray_digest_ok https://example.com/xray.zip "$tmp/payload.bin" && bad "xray_digest_ok accepted mismatched SHA2-256"
+run_digest_test "$xray_fn" 0 "out=''; while [[ \$# -gt 0 ]]; do [[ \"\$1\" == -o ]] && out=\"\$2\"; shift; done; printf 'SHA2-256= %s\n' '$good_sha' >\"\$out\"" xray_digest_ok https://example.com/xray.zip "$tmp/payload.bin" || bad "xray_digest_ok rejected valid SHA2-256"
+
+run_digest_test "$caddy_fn" 0 'return 22' caddy_digest_ok v2.9.0 caddy_2.9.0_linux_amd64.tar.gz "$tmp/payload.bin" && bad "caddy_digest_ok accepted missing checksums"
+run_digest_test "$caddy_fn" 1 'return 22' caddy_digest_ok v2.9.0 caddy_2.9.0_linux_amd64.tar.gz "$tmp/payload.bin" || bad "caddy_digest_ok did not allow missing checksums with ALLOW_UNSIGNED=1"
+run_digest_test "$caddy_fn" 1 "out=''; while [[ \$# -gt 0 ]]; do [[ \"\$1\" == -o ]] && out=\"\$2\"; shift; done; printf '%s  caddy_2.9.0_linux_amd64.tar.gz\n' '$bad_sha' >\"\$out\"" caddy_digest_ok v2.9.0 caddy_2.9.0_linux_amd64.tar.gz "$tmp/payload.bin" && bad "caddy_digest_ok accepted mismatched SHA-256"
+run_digest_test "$caddy_fn" 0 "out=''; while [[ \$# -gt 0 ]]; do [[ \"\$1\" == -o ]] && out=\"\$2\"; shift; done; printf '%s  caddy_2.9.0_linux_amd64.tar.gz\n' '$good_sha' >\"\$out\"" caddy_digest_ok v2.9.0 caddy_2.9.0_linux_amd64.tar.gz "$tmp/payload.bin" || bad "caddy_digest_ok rejected valid SHA-256"
+
 exit $fail

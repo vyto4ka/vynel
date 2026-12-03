@@ -236,6 +236,9 @@ func xuiWithTraffic(ctx context.Context, db *sql.DB, clients []xuiClient) []xuiC
 			c.Up, c.Down = up, down
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return clients
+	}
 	return clients
 }
 

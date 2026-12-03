@@ -11,9 +11,13 @@ if [[ -n "$here" && -f "$here/install.sh" ]]; then
 fi
 # The installer comes from a release (the latest one; VYNEL_RELEASE=edge-BRANCH for a dev build).
 RELEASE="${VYNEL_RELEASE:-latest}"
+if [[ ! "$RELEASE" =~ ^(latest|v?[0-9A-Za-z._-]+)$ || "$RELEASE" == *..* ]]; then
+  printf 'error: invalid VYNEL_RELEASE %q\n' "$RELEASE" >&2
+  exit 2
+fi
 if [[ "$RELEASE" == latest ]]; then
   url="https://github.com/vyto4ka/vynel/releases/latest/download/install.sh"
 else
   url="https://github.com/vyto4ka/vynel/releases/download/$RELEASE/install.sh"
 fi
-exec bash <(curl -fsSL "$url") "$@"
+exec bash <(curl -fsSL --proto '=https' --proto-redir '=https' "$url") "$@"

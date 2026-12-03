@@ -292,10 +292,16 @@ func (s *Server) account(r *http.Request) (any, error) {
 		return nil, err
 	}
 	ctx := r.Context()
+	done, err := s.guard.begin(clientIP(r))
+	if err != nil {
+		return nil, err
+	}
 	cur, _ := s.svc.Setting(ctx, service.SettingWebLogin, "")
 	if err := s.svc.CheckAdmin(ctx, cur, in.Current); err != nil {
+		done(false)
 		return nil, badRequest("текущий пароль неверный")
 	}
+	done(true)
 	pw := in.Password
 	if in.Generate || pw == "" {
 		var err error
@@ -1657,8 +1663,8 @@ func (s *Server) setSetting(r *http.Request) (any, error) {
 	}
 	if in.Key == service.SettingSubPrefix {
 		p := strings.Trim(in.Value, "/ ")
-		if strings.ContainsAny(p, "?#% ") {
-			return nil, badRequest("путь подписок: например s или api/v1/client, без ? # % и пробелов; пусто — корень домена")
+		if strings.ContainsAny(p, "?#% ;'") {
+			return nil, badRequest("путь подписок: например s или api/v1/client, без ? # % ; ' и пробелов; пусто — корень домена")
 		}
 		if p == "" {
 			in.Value = "/"
@@ -1668,8 +1674,8 @@ func (s *Server) setSetting(r *http.Request) (any, error) {
 	}
 	if in.Key == service.SettingWebPath {
 		p := strings.Trim(in.Value, "/ ")
-		if len(p) < 6 || strings.ContainsAny(p, "/?#% ") {
-			return nil, badRequest("секретный путь: минимум 6 символов, без / ? # % и пробелов")
+		if len(p) < 6 || strings.ContainsAny(p, "/?#% ;'") {
+			return nil, badRequest("секретный путь: минимум 6 символов, без / ? # % ; ' и пробелов")
 		}
 		in.Value = "/" + p + "/"
 	}

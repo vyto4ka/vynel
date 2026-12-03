@@ -149,11 +149,23 @@ const (
 )
 
 // blocked says for how long an address is blocked (0 = it is not).
+// When every tracked slot holds an active ban, unknown addresses fail closed.
 func (f *failedAuth) blocked(ip string, now time.Time) time.Duration {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if a := f.m[ip]; a != nil && now.Before(a.until) {
-		return a.until.Sub(now)
+	if a := f.m[ip]; a != nil {
+		if now.Before(a.until) {
+			return a.until.Sub(now)
+		}
+		return 0
+	}
+	if len(f.m) >= maxTrackedAuthIPs {
+		for _, old := range f.m {
+			if !now.Before(old.until) {
+				return 0
+			}
+		}
+		return time.Minute
 	}
 	return 0
 }
@@ -176,13 +188,13 @@ func (f *failedAuth) fail(ip string, now time.Time) (banned bool) {
 	if a == nil {
 		if len(f.m) >= maxTrackedAuthIPs {
 			for k, old := range f.m {
-				if now.After(old.until) {
+				if !now.Before(old.until) {
 					delete(f.m, k)
 					break
 				}
 			}
 			if len(f.m) >= maxTrackedAuthIPs {
-				return false
+				return true
 			}
 		}
 		a = &authFails{since: now}

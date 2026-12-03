@@ -39,3 +39,32 @@ func TestLastEventIDSkipsDeviceEvents(t *testing.T) {
 		t.Fatalf("a later state event is not seen: %d", id)
 	}
 }
+
+func TestTxRollbackOnPanic(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	func() {
+		defer func() { _ = recover() }()
+		_ = st.Tx(ctx, func(q DBTX) error {
+			if err := SetSetting(ctx, q, "panic.test", "1"); err != nil {
+				return err
+			}
+			panic("boom")
+		})
+	}()
+
+	// Connection must be released and the write rolled back.
+	v, ok, err := GetSetting(ctx, st.DB, "panic.test")
+	if err != nil {
+		t.Fatalf("query after panic failed: %v", err)
+	}
+	if ok || v != "" {
+		t.Fatalf("expected rollback after panic, got %q (ok=%v)", v, ok)
+	}
+}
+

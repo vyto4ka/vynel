@@ -68,19 +68,25 @@ export function NodeConfigApplyModal({
       setPastePorts([])
       return
     }
+    const ac = new AbortController()
     const timer = setTimeout(() => {
-      post<AnalyzedConfig>('xray/analyze', { raw: rawPaste, forTemplate: false })
+      post<AnalyzedConfig>('xray/analyze', { raw: rawPaste, forTemplate: false }, ac.signal)
         .then((res) => {
+          if (ac.signal.aborted) return
           setAnalyzed(res)
           setPastePorts(res.ports || [])
           setAnalyzeErr(null)
         })
         .catch((e: any) => {
+          if (ac.signal.aborted) return
           setAnalyzed(null)
           setAnalyzeErr(e?.message || String(e))
         })
     }, 300)
-    return () => clearTimeout(timer)
+    return () => {
+      clearTimeout(timer)
+      ac.abort()
+    }
   }, [rawPaste, mode])
 
   const selectedTpl = useMemo(
@@ -116,23 +122,30 @@ export function NodeConfigApplyModal({
     if (!applyPayload) {
       setPreview(null)
       setPreviewErr(null)
+      setPreviewLoading(false)
       return
     }
+    const ac = new AbortController()
     setPreviewLoading(true)
     const timer = setTimeout(() => {
-      post<NodeConfigPreviewResult>(`nodes/${node.id}/xray-config/preview`, applyPayload)
+      post<NodeConfigPreviewResult>(`nodes/${node.id}/xray-config/preview`, applyPayload, ac.signal)
         .then((res) => {
+          if (ac.signal.aborted) return
           setPreview(res)
           setPreviewErr(null)
           setPreviewLoading(false)
         })
         .catch((e: any) => {
+          if (ac.signal.aborted) return
           setPreview(null)
           setPreviewErr(e?.message || String(e))
           setPreviewLoading(false)
         })
     }, 220)
-    return () => clearTimeout(timer)
+    return () => {
+      clearTimeout(timer)
+      ac.abort()
+    }
   }, [node.id, JSON.stringify(applyPayload)])
 
   const onPickFile = (e: ChangeEvent<HTMLInputElement>) => {

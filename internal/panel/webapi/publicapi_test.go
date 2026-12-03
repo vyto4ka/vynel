@@ -417,3 +417,18 @@ func TestAPIUsersExport(t *testing.T) {
 		t.Fatalf("imported carl: %v", err)
 	}
 }
+
+func TestFailedAuthFailClosedAtCapacity(t *testing.T) {
+	now := time.Now()
+	fa := &failedAuth{m: make(map[string]*authFails, maxTrackedAuthIPs)}
+	for i := 0; i < maxTrackedAuthIPs; i++ {
+		fa.m["ip-"+strconv.Itoa(i)] = &authFails{since: now, until: now.Add(authBanFor)}
+	}
+	if wait := fa.blocked("203.0.113.99", now); wait <= 0 {
+		t.Fatalf("expected unknown IP to fail closed when all slots are actively banned, got wait=%v", wait)
+	}
+	if banned := fa.fail("203.0.113.99", now); !banned {
+		t.Fatalf("expected fail() to return banned=true when all slots are actively banned")
+	}
+}
+

@@ -64,6 +64,7 @@ var SiteCheck = func(ctx context.Context, domain string) error {
 			ResponseHeaderTimeout: 6 * time.Second,
 			TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
 			Proxy:                 nil,
+			DisableKeepAlives:     true,
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}

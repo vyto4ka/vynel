@@ -467,6 +467,28 @@ func (s *Service) Node(ctx context.Context, id int64) (*store.Node, error) {
 	return store.GetNode(ctx, s.st.DB, id)
 }
 
+// NodeByCertSerial loads a node by its client certificate serial number.
+func (s *Service) NodeByCertSerial(ctx context.Context, serial string) (*store.Node, error) {
+	return store.GetNodeByCertSerial(ctx, s.st.DB, serial)
+}
+
+// RecordNodePeerIP atomically records an address a node connected from.
+func (s *Service) RecordNodePeerIP(ctx context.Context, nodeID int64, ip string) error {
+	return s.st.Tx(ctx, func(q store.DBTX) error {
+		return store.AddNodePeerIP(ctx, q, nodeID, ip)
+	})
+}
+
+// LastAPIEventID returns the highest recorded public API event id.
+func (s *Service) LastAPIEventID(ctx context.Context) (int64, error) {
+	return store.LastAPIEventID(ctx, s.st.DB)
+}
+
+// ListAPIEvents returns public API events after the given cursor.
+func (s *Service) ListAPIEvents(ctx context.Context, after int64, types []string, limit int) ([]*store.APIEvent, error) {
+	return store.ListAPIEvents(ctx, s.st.DB, after, types, limit)
+}
+
 // NodeActions are the admin actions on a node (the panel's «Действия» menu).
 var NodeActions = map[string]string{
 	"xray": "перезапустить Xray", "caddy": "перезапустить веб-сервер", "resync": "отправить конфиг заново",

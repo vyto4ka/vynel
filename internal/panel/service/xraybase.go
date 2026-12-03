@@ -451,7 +451,10 @@ func configOrigins(cfg, base map[string]any) []ConfigOrigin {
 	}
 	if ins, ok := cfg["inbounds"].([]any); ok {
 		for i, in := range ins {
-			tag, _ := in.(map[string]any)["tag"].(string)
+			var tag string
+			if m, ok := in.(map[string]any); ok {
+				tag, _ = m["tag"].(string)
+			}
 			out = append(out, ConfigOrigin{Path: fmt.Sprintf("inbounds.%d", i), Kind: "inbound", Note: tag})
 		}
 	}
@@ -463,7 +466,10 @@ func configOrigins(cfg, base map[string]any) []ConfigOrigin {
 	baseOut, _ := base["outbounds"].([]any)
 	if obs, ok := cfg["outbounds"].([]any); ok {
 		for i := len(baseOut); i < len(obs); i++ {
-			tag, _ := obs[i].(map[string]any)["tag"].(string)
+			var tag string
+			if m, ok := obs[i].(map[string]any); ok {
+				tag, _ = m["tag"].(string)
+			}
 			kind := "outbound_cascade"
 			switch {
 			case tag == xrayconf.IPBlockTag:
