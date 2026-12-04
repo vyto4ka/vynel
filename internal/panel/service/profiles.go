@@ -324,6 +324,41 @@ func (s *Service) AttachProfile(ctx context.Context, actor Actor, in AttachInput
 			if ni.Tag, err = s.pickTag(ctx, q, in.Tag, p, node); err != nil {
 				return err
 			}
+			if nc, ncErr := store.GetNodeConfig(ctx, q, node.ID); ncErr == nil {
+				r, rErr := s.renderLegacyNodeInbound(ctx, q, node, ni, p)
+				if rErr != nil {
+					return rErr
+				}
+				if legacyHost, hErr := buildLegacyHostPatch(node, ni, p, r); hErr == nil && len(legacyHost) > 0 {
+					ni.Host = legacyHost
+				}
+				ni.TemplateID = p.TemplateID
+				ni.TemplateTag = ni.Tag
+				if err := store.CreateNodeInbound(ctx, q, ni); err != nil {
+					return err
+				}
+				doc, pErr := xrayconf.ParseConfigJSON(nc.ConfigJSON)
+				if pErr != nil {
+					return pErr
+				}
+				doc["inbounds"] = append(anyList(doc["inbounds"]), r.Inbound)
+				prettyCfg, mErr := xrayconf.MarshalIndent(doc)
+				if mErr != nil {
+					return mErr
+				}
+				extraRules, _ := legacyRulesFromInbounds([]*xrayconf.RenderedInbound{r})
+				nc.ConfigJSON = string(prettyCfg)
+				nc.Ports = append(nonNilPortSlice(nc.Ports), extraRules...)
+				if nc.TemplateID != p.TemplateID {
+					nc.TemplateID = ""
+					nc.AppliedHash = ""
+				}
+				if err := store.SaveNodeConfig(ctx, q, nc); err != nil {
+					return err
+				}
+				_, err = s.renderNodeInbound(ctx, q, ni)
+				return err
+			}
 			if err := store.CreateNodeInbound(ctx, q, ni); err != nil {
 				return err
 			}
@@ -449,10 +484,64 @@ func (s *Service) applyNodeInbound(ctx context.Context, q store.DBTX, id int64, 
 	return ni, r, nil
 }
 
-// DetachInbound removes a node inbound.
+// DetachInbound removes a node inbound (and strips it with its port rules from node_configs if present).
 func (s *Service) DetachInbound(ctx context.Context, actor Actor, id int64) error {
 	return s.mutate(ctx, change{actor: actor, action: "inbound.detach", entity: "node_inbound", entityID: func() int64 { return id }, event: EvInboundChanged},
-		func(q store.DBTX) error { return store.DeleteNodeInbound(ctx, q, id) })
+		func(q store.DBTX) error {
+			ni, err := store.GetNodeInbound(ctx, q, id)
+			if err != nil {
+				return err
+			}
+			if nc, ncErr := store.GetNodeConfig(ctx, q, ni.NodeID); ncErr == nil {
+				if doc, pErr := xrayconf.ParseConfigJSON(nc.ConfigJSON); pErr == nil {
+					var keptInbounds []any
+					clientCount := 0
+					for _, raw := range anyList(doc["inbounds"]) {
+						inMap, ok := raw.(map[string]any)
+						if !ok {
+							keptInbounds = append(keptInbounds, raw)
+							continue
+						}
+						tag := strings.TrimSpace(str(inMap["tag"]))
+						if tag == ni.Tag {
+							continue
+						}
+						keptInbounds = append(keptInbounds, inMap)
+						proto := str(inMap["protocol"])
+						if xrayconf.AcceptsClients(proto) {
+							clientCount++
+						}
+					}
+					if clientCount == 0 {
+						if err := store.DeleteNodeConfig(ctx, q, ni.NodeID); err != nil {
+							return err
+						}
+					} else {
+						doc["inbounds"] = keptInbounds
+						prettyCfg, mErr := xrayconf.MarshalIndent(doc)
+						if mErr != nil {
+							return mErr
+						}
+						keptPorts := make([]xrayconf.PortRule, 0, len(nc.Ports))
+						for _, r := range nc.Ports {
+							if strings.TrimSpace(r.InboundTag) == ni.Tag {
+								continue
+							}
+							keptPorts = append(keptPorts, r)
+						}
+						nc.ConfigJSON = string(prettyCfg)
+						nc.Ports = keptPorts
+						if nc.TemplateID == "" {
+							nc.AppliedHash = ""
+						}
+						if err := store.SaveNodeConfig(ctx, q, nc); err != nil {
+							return err
+						}
+					}
+				}
+			}
+			return store.DeleteNodeInbound(ctx, q, id)
+		})
 }
 
 // NodeInbounds lists inbounds of a node (0 = all).
@@ -655,7 +744,7 @@ func (s *Service) renderNodeInboundWith(ctx context.Context, q store.DBTX, ni *s
 			if err != nil {
 				return nil, err
 			}
-			compiled, err := s.compileNodeConfigDoc(ctx, q, node, nc, addrs, allNIs, false)
+			compiled, err := s.compileNodeConfigDoc(ctx, q, node, nc, addrs, allNIs, true)
 			if err != nil {
 				return nil, err
 			}

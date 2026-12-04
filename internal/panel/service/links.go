@@ -225,14 +225,19 @@ func (s *Service) hostFromNodeConfig(ctx context.Context, q store.DBTX, ni *stor
 	if err != nil {
 		return Host{}, err
 	}
-	compiled, err := s.compileNodeConfigDoc(ctx, q, node, nc, addrs, allNIs, false)
+	enabledByTag := make(map[string]bool, len(allNIs))
+	for _, item := range allNIs {
+		enabledByTag[item.Tag] = item.Enabled
+	}
+	compiled, err := s.compileNodeConfigDoc(ctx, q, node, nc, addrs, allNIs, true)
 	if err != nil {
 		return Host{}, err
 	}
 	var target *xrayconf.RenderedInbound
 	subCount := 0
 	for _, r := range compiled.Inbounds {
-		if !xrayconf.IsInternalInbound(r.Inbound, compiled.Ports) {
+		isEnabled, hasBind := enabledByTag[r.Tag]
+		if (!hasBind || isEnabled) && !xrayconf.IsInternalInbound(r.Inbound, compiled.Ports) {
 			subCount++
 		}
 		if r.Tag == ni.Tag {

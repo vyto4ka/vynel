@@ -1,11 +1,11 @@
-import { createContext, ReactNode, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { Children, createContext, CSSProperties, Fragment, InputHTMLAttributes, isValidElement, ReactNode, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Day } from './api'
 import { fmtBytes, TimeChart } from './charts'
 import { clearAllCache, fetchCached, getCacheEntry, isCacheFresh, setCacheEntry, subscribeCache } from './cache'
 import { bytes } from './format'
 import { Link, useLinkHandlers } from './jsonlink'
-import { t } from './i18n'
+import { fmtDate, locale, t } from './i18n'
 
 // ---------- иконки ----------
 
@@ -56,6 +56,7 @@ const paths: Record<string, ReactNode> = {
   cloud: <path d="M17.5 19H7a4.5 4.5 0 0 1-.5-8.97A5.5 5.5 0 0 1 17.2 8.6 4 4 0 0 1 17.5 19z" />,
   'arrow-up': <path d="M12 19V5M6 11l6-6 6 6" />,
   'arrow-down': <path d="M12 5v14M6 13l6 6 6-6" />,
+  calendar: <><rect x="3.5" y="4.5" width="17" height="16" rx="2.5" /><path d="M8 3v3M16 3v3M3.5 9.5h17" /></>,
 }
 
 export function Icon({ name, size }: { name: string; size?: number }) {
@@ -697,3 +698,585 @@ export function ChartLegend() {
     </div>
   )
 }
+
+// ---------- выпадающие списки и календарь в стиле панели ----------
+
+export type SelectChangeEvent = { target: { value: string }; currentTarget: { value: string } }
+
+type SelectItem =
+  | { kind: 'group'; label: string }
+  | { kind: 'option'; value: string; label: ReactNode; disabled?: boolean }
+
+function nodeToText(n: ReactNode): string {
+  if (n == null || typeof n === 'boolean') return ''
+  if (typeof n === 'string' || typeof n === 'number') return String(n)
+  if (Array.isArray(n)) return n.map(nodeToText).join('')
+  if (isValidElement<{ children?: ReactNode }>(n)) return nodeToText(n.props.children)
+  return ''
+}
+
+function collectSelectItems(nodes: ReactNode, out: SelectItem[] = []): SelectItem[] {
+  type OptProps = { children?: ReactNode; label?: string; value?: string | number; disabled?: boolean }
+  Children.forEach(nodes, (child) => {
+    if (!isValidElement<OptProps>(child)) return
+    const p = child.props
+    if (child.type === Fragment) {
+      collectSelectItems(p.children, out)
+    } else if (child.type === 'optgroup') {
+      if (p.label) out.push({ kind: 'group', label: String(p.label) })
+      collectSelectItems(p.children, out)
+    } else if (child.type === 'option') {
+      const val = p.value !== undefined ? String(p.value) : nodeToText(p.children)
+      out.push({ kind: 'option', value: val, label: p.children, disabled: !!p.disabled })
+    }
+  })
+  return out
+}
+
+function useDropdownPos(open: boolean, anchor: React.RefObject<HTMLElement | null>, pop: React.RefObject<HTMLElement | null>, fixedWidth?: number) {
+  const [pos, setPos] = useState<{ left: number; top: number; minWidth: number; maxHeight: number; up: boolean } | null>(null)
+  useLayoutEffect(() => {
+    if (!open || !anchor.current) return setPos(null)
+    const place = () => {
+      if (!anchor.current) return
+      const r = anchor.current.getBoundingClientRect()
+      const vw = window.innerWidth
+      const vh = window.innerHeight
+      const minWidth = fixedWidth || Math.min(Math.max(r.width, 136), vw - 16)
+      const w = pop.current?.offsetWidth || minWidth
+      const naturalH = pop.current?.scrollHeight || 240
+      const spaceBelow = vh - r.bottom - 14
+      const spaceAbove = r.top - 14
+      const up = spaceBelow < Math.min(naturalH, 220) && spaceAbove > spaceBelow
+      const maxHeight = Math.max(120, Math.min(320, up ? spaceAbove : spaceBelow))
+      const renderedH = Math.min(naturalH, maxHeight)
+      const top = up ? Math.max(8, r.top - 6 - renderedH) : Math.min(vh - renderedH - 8, r.bottom + 6)
+      const left = Math.max(8, Math.min(r.left, vw - w - 8))
+      setPos({ left, top, minWidth, maxHeight, up })
+    }
+    place()
+    window.addEventListener('resize', place)
+    window.addEventListener('scroll', place, true)
+    return () => {
+      window.removeEventListener('resize', place)
+      window.removeEventListener('scroll', place, true)
+    }
+  }, [open, anchor, pop, fixedWidth])
+  return pos
+}
+
+export function Select({
+  value,
+  onChange,
+  children,
+  className = 'input',
+  style,
+  disabled,
+  title,
+  id,
+}: {
+  value: string | number
+  onChange?: (e: SelectChangeEvent) => void
+  children?: ReactNode
+  className?: string
+  style?: CSSProperties
+  disabled?: boolean
+  title?: string
+  id?: string
+}) {
+  const [open, setOpen] = useState(false)
+  const btn = useRef<HTMLButtonElement>(null)
+  const pop = useRef<HTMLDivElement>(null)
+  const items = collectSelectItems(children)
+  const options = items.filter((it): it is Extract<SelectItem, { kind: 'option' }> => it.kind === 'option')
+  const strVal = String(value ?? '')
+  const selectedIdx = options.findIndex((o) => o.value === strVal)
+  const selected = selectedIdx >= 0 ? options[selectedIdx] : options[0]
+  const [focusIdx, setFocusIdx] = useState(0)
+  const pos = useDropdownPos(open, btn, pop)
+
+  useEscape(open, () => setOpen(false))
+
+  useEffect(() => {
+    if (!open) return
+    setFocusIdx(selectedIdx >= 0 ? selectedIdx : 0)
+    const down = (e: MouseEvent) => {
+      if (!btn.current?.contains(e.target as Node) && !pop.current?.contains(e.target as Node)) setOpen(false)
+    }
+    document.addEventListener('mousedown', down)
+    return () => document.removeEventListener('mousedown', down)
+  }, [open, selectedIdx])
+
+  useLayoutEffect(() => {
+    if (!open || !pop.current) return
+    const active = pop.current.querySelector('.select-opt.on') as HTMLElement | null
+    active?.scrollIntoView({ block: 'nearest' })
+  }, [open])
+
+  const emit = (val: string) => {
+    setOpen(false)
+    onChange?.({ target: { value: val }, currentTarget: { value: val } })
+  }
+
+  const moveFocus = (delta: number) => {
+    if (options.length === 0) return
+    let next = focusIdx
+    for (let step = 0; step < options.length; step++) {
+      next = (next + delta + options.length) % options.length
+      if (!options[next].disabled) {
+        setFocusIdx(next)
+        const el = pop.current?.querySelectorAll('.select-opt')[next] as HTMLElement | undefined
+        el?.scrollIntoView({ block: 'nearest' })
+        break
+      }
+    }
+  }
+
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    if (disabled) return
+    if (!open) {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault()
+        setOpen(true)
+      }
+      return
+    }
+    if (e.key === 'ArrowDown') {
+      e.preventDefault()
+      moveFocus(1)
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault()
+      moveFocus(-1)
+    } else if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault()
+      const opt = options[focusIdx]
+      if (opt && !opt.disabled) emit(opt.value)
+    }
+  }
+
+  const isEmptyLabel = (n: ReactNode) => n == null || n === false || n === ''
+  const displayLabel = selected
+    ? (isEmptyLabel(selected.label) ? <span className="muted">—</span> : selected.label)
+    : <span className="muted">—</span>
+
+  let optCursor = -1
+  return (
+    <>
+      <button
+        id={id}
+        ref={btn}
+        type="button"
+        disabled={disabled}
+        title={title}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        className={'select-btn ' + className + (open ? ' open' : '')}
+        style={style}
+        onClick={(e) => {
+          e.stopPropagation()
+          if (!disabled) setOpen((o) => !o)
+        }}
+        onKeyDown={onKeyDown}
+      >
+        <span className="select-label">{displayLabel}</span>
+        <span className={'select-chevron' + (open ? ' up' : '')} aria-hidden>
+          <Icon name="chevron" size={16} />
+        </span>
+      </button>
+      {open && createPortal(
+        <div
+          ref={pop}
+          role="listbox"
+          className={'select-pop' + (pos?.up ? ' up' : '')}
+          style={
+            pos
+              ? { left: pos.left, top: pos.top, minWidth: pos.minWidth, maxHeight: pos.maxHeight }
+              : { left: -9999, top: -9999, visibility: 'hidden' }
+          }
+          onClick={(e) => e.stopPropagation()}
+        >
+          {items.map((it, idx) => {
+            if (it.kind === 'group') {
+              return <div key={`g-${idx}`} className="select-group">{it.label}</div>
+            }
+            optCursor++
+            const myIdx = optCursor
+            const isSelected = it.value === strVal
+            const isFocused = myIdx === focusIdx
+            const emptyLabel = isEmptyLabel(it.label)
+            return (
+              <button
+                key={`o-${idx}-${it.value}`}
+                type="button"
+                role="option"
+                aria-selected={isSelected}
+                disabled={it.disabled}
+                className={'select-opt' + (isSelected ? ' on' : '') + (isFocused ? ' focus' : '')}
+                onMouseEnter={() => setFocusIdx(myIdx)}
+                onClick={() => emit(it.value)}
+              >
+                <span className="select-opt-text">{emptyLabel ? <span className="muted">—</span> : it.label}</span>
+                {isSelected && <Icon name="check" size={15} />}
+              </button>
+            )
+          })}
+        </div>,
+        document.body,
+      )}
+    </>
+  )
+}
+
+export function ComboInput({
+  value,
+  onChange,
+  options,
+  className = 'input',
+  style,
+  ...rest
+}: Omit<InputHTMLAttributes<HTMLInputElement>, 'value' | 'onChange'> & {
+  value: string
+  onChange: (e: SelectChangeEvent) => void
+  options: string[]
+}) {
+  const [open, setOpen] = useState(false)
+  const wrap = useRef<HTMLDivElement>(null)
+  const pop = useRef<HTMLDivElement>(null)
+  const pos = useDropdownPos(open, wrap, pop)
+
+  useEscape(open, () => setOpen(false))
+
+  useEffect(() => {
+    if (!open) return
+    const down = (e: MouseEvent) => {
+      if (!wrap.current?.contains(e.target as Node) && !pop.current?.contains(e.target as Node)) setOpen(false)
+    }
+    document.addEventListener('mousedown', down)
+    return () => document.removeEventListener('mousedown', down)
+  }, [open])
+
+  const emit = (val: string) => {
+    onChange({ target: { value: val }, currentTarget: { value: val } })
+  }
+
+  return (
+    <div ref={wrap} className={'combo-wrap' + (open ? ' open' : '')} style={style}>
+      <input
+        {...rest}
+        className={className + ' combo-input'}
+        value={value}
+        onChange={(e) => emit(e.target.value)}
+      />
+      {options.length > 0 && (
+        <button
+          type="button"
+          tabIndex={-1}
+          className={'combo-toggle' + (open ? ' up' : '')}
+          onClick={() => setOpen((o) => !o)}
+          aria-label="options"
+        >
+          <Icon name="chevron" size={15} />
+        </button>
+      )}
+      {open && options.length > 0 && createPortal(
+        <div
+          ref={pop}
+          role="listbox"
+          className={'select-pop' + (pos?.up ? ' up' : '')}
+          style={
+            pos
+              ? { left: pos.left, top: pos.top, minWidth: pos.minWidth, maxHeight: pos.maxHeight }
+              : { left: -9999, top: -9999, visibility: 'hidden' }
+          }
+          onClick={(e) => e.stopPropagation()}
+        >
+          {options.map((opt) => {
+            const isSelected = opt === value
+            return (
+              <button
+                key={opt}
+                type="button"
+                role="option"
+                aria-selected={isSelected}
+                className={'select-opt mono' + (isSelected ? ' on' : '')}
+                onClick={() => {
+                  emit(opt)
+                  setOpen(false)
+                }}
+              >
+                <span className="select-opt-text">{opt}</span>
+                {isSelected && <Icon name="check" size={15} />}
+              </button>
+            )
+          })}
+        </div>,
+        document.body,
+      )}
+    </div>
+  )
+}
+
+function parseISODate(s: string): { y: number; m: number; d: number } | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s)
+  if (!m) return null
+  const y = Number(m[1])
+  const mo = Number(m[2]) - 1
+  const d = Number(m[3])
+  const dt = new Date(y, mo, d, 12, 0, 0)
+  if (dt.getFullYear() !== y || dt.getMonth() !== mo || dt.getDate() !== d) return null
+  return { y, m: mo, d }
+}
+
+function toISODate(y: number, m: number, d: number): string {
+  const dt = new Date(y, m, d, 12, 0, 0)
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${dt.getFullYear()}-${p(dt.getMonth() + 1)}-${p(dt.getDate())}`
+}
+
+function capFirst(s: string): string {
+  return s ? s.slice(0, 1).toUpperCase() + s.slice(1) : s
+}
+
+export function DatePicker({
+  value,
+  onChange,
+  className = 'input',
+  style,
+  placeholder,
+  disabled,
+  title,
+}: {
+  value: string
+  onChange: (e: SelectChangeEvent) => void
+  className?: string
+  style?: CSSProperties
+  placeholder?: string
+  disabled?: boolean
+  title?: string
+}) {
+  const [open, setOpen] = useState(false)
+  const parsed = parseISODate(value)
+  const now = new Date()
+  const todayISO = toISODate(now.getFullYear(), now.getMonth(), now.getDate())
+  const [viewYear, setViewYear] = useState(() => parsed?.y ?? now.getFullYear())
+  const [viewMonth, setViewMonth] = useState(() => parsed?.m ?? now.getMonth())
+  const [pickingMonth, setPickingMonth] = useState(false)
+  const wrap = useRef<HTMLDivElement>(null)
+  const pop = useRef<HTMLDivElement>(null)
+  const pos = useDropdownPos(open, wrap, pop, 280)
+
+  useEscape(open, () => setOpen(false))
+
+  useEffect(() => {
+    if (!open) return
+    const p = parseISODate(value)
+    const base = p ?? { y: new Date().getFullYear(), m: new Date().getMonth(), d: 1 }
+    setViewYear(base.y)
+    setViewMonth(base.m)
+    setPickingMonth(false)
+    const down = (e: MouseEvent) => {
+      if (!wrap.current?.contains(e.target as Node) && !pop.current?.contains(e.target as Node)) setOpen(false)
+    }
+    document.addEventListener('mousedown', down)
+    return () => document.removeEventListener('mousedown', down)
+  }, [open, value])
+
+  const emit = (iso: string) => {
+    onChange({ target: { value: iso }, currentTarget: { value: iso } })
+  }
+
+  const shiftMonth = (delta: number) => {
+    const dt = new Date(viewYear, viewMonth + delta, 1, 12, 0, 0)
+    setViewYear(dt.getFullYear())
+    setViewMonth(dt.getMonth())
+  }
+
+  const loc = locale()
+  const monthName = capFirst(new Intl.DateTimeFormat(loc, { month: 'long' }).format(new Date(viewYear, viewMonth, 1)))
+  const weekdays = Array.from({ length: 7 }, (_, i) => {
+    // 2024-01-01 was a Monday
+    const raw = new Intl.DateTimeFormat(loc, { weekday: 'short' }).format(new Date(2024, 0, 1 + i)).replace(/\.$/, '')
+    return capFirst(raw.slice(0, 2))
+  })
+  const shortMonths = Array.from({ length: 12 }, (_, m) =>
+    capFirst(new Intl.DateTimeFormat(loc, { month: 'short' }).format(new Date(viewYear, m, 1)).replace(/\.$/, '')),
+  )
+
+  // Build 42-day Monday-first grid
+  const firstDow = (new Date(viewYear, viewMonth, 1).getDay() + 6) % 7
+  const cells = Array.from({ length: 42 }, (_, idx) => {
+    const dayOffset = idx - firstDow + 1
+    const dt = new Date(viewYear, viewMonth, dayOffset, 12, 0, 0)
+    const iso = toISODate(dt.getFullYear(), dt.getMonth(), dt.getDate())
+    return {
+      iso,
+      day: dt.getDate(),
+      outside: dt.getMonth() !== viewMonth,
+      isToday: iso === todayISO,
+      isSelected: iso === value,
+    }
+  })
+
+  const displayText = parsed
+    ? fmtDate(new Date(parsed.y, parsed.m, parsed.d, 12, 0, 0), { day: '2-digit', month: '2-digit', year: 'numeric' })
+    : ''
+
+  return (
+    <>
+      <div
+        ref={wrap}
+        title={title}
+        className={'date-field ' + className + (open ? ' open' : '') + (disabled ? ' disabled' : '')}
+        style={style}
+      >
+        <button
+          type="button"
+          disabled={disabled}
+          className="date-trigger"
+          onClick={() => !disabled && setOpen((o) => !o)}
+        >
+          {displayText ? (
+            <span className="num">{displayText}</span>
+          ) : (
+            <span className="muted">{placeholder || t('ui.date_placeholder')}</span>
+          )}
+        </button>
+        {value && !disabled && (
+          <button
+            type="button"
+            className="date-clear-btn"
+            aria-label={t('ui.date_clear')}
+            title={t('ui.date_clear')}
+            onClick={(e) => {
+              e.stopPropagation()
+              emit('')
+            }}
+          >
+            ×
+          </button>
+        )}
+        <button
+          type="button"
+          tabIndex={-1}
+          disabled={disabled}
+          className="date-cal-icon"
+          onClick={() => !disabled && setOpen((o) => !o)}
+          aria-hidden
+        >
+          <Icon name="calendar" size={16} />
+        </button>
+      </div>
+      {open && createPortal(
+        <div
+          ref={pop}
+          className={'cal-pop' + (pos?.up ? ' up' : '')}
+          style={pos ? { left: pos.left, top: pos.top } : { left: -9999, top: -9999, visibility: 'hidden' }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="cal-head">
+            {pickingMonth ? (
+              <>
+                <button type="button" className="cal-nav-btn" onClick={() => setViewYear((y) => y - 1)}>
+                  <Icon name="collapse" size={15} />
+                </button>
+                <button type="button" className="cal-title-btn num" onClick={() => setPickingMonth(false)}>
+                  {viewYear}
+                </button>
+                <button type="button" className="cal-nav-btn" onClick={() => setViewYear((y) => y + 1)}>
+                  <Icon name="expand" size={15} />
+                </button>
+              </>
+            ) : (
+              <>
+                <button type="button" className="cal-title-btn" onClick={() => setPickingMonth(true)}>
+                  <span>{monthName} <span className="num">{viewYear}</span></span>
+                  <Icon name="chevron" size={14} />
+                </button>
+                <div className="row" style={{ gap: 2 }}>
+                  <button type="button" className="cal-nav-btn" onClick={() => shiftMonth(-1)}>
+                    <Icon name="collapse" size={15} />
+                  </button>
+                  <button type="button" className="cal-nav-btn" onClick={() => shiftMonth(1)}>
+                    <Icon name="expand" size={15} />
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+
+          {pickingMonth ? (
+            <div className="cal-months">
+              {shortMonths.map((mLabel, mIdx) => (
+                <button
+                  key={mIdx}
+                  type="button"
+                  className={'cal-month-btn' + (mIdx === viewMonth ? ' on' : '')}
+                  onClick={() => {
+                    setViewMonth(mIdx)
+                    setPickingMonth(false)
+                  }}
+                >
+                  {mLabel}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <>
+              <div className="cal-weekdays">
+                {weekdays.map((w, i) => (
+                  <div key={i}>{w}</div>
+                ))}
+              </div>
+              <div className="cal-days">
+                {cells.map((c) => (
+                  <button
+                    key={c.iso}
+                    type="button"
+                    className={
+                      'cal-day num' +
+                      (c.outside ? ' outside' : '') +
+                      (c.isToday ? ' today' : '') +
+                      (c.isSelected ? ' selected' : '')
+                    }
+                    onClick={() => {
+                      emit(c.iso)
+                      setOpen(false)
+                    }}
+                  >
+                    {c.day}
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+
+          <div className="cal-foot">
+            <button
+              type="button"
+              className="btn sm ghost"
+              disabled={!value}
+              onClick={() => {
+                emit('')
+                setOpen(false)
+              }}
+            >
+              {t('ui.date_clear')}
+            </button>
+            <button
+              type="button"
+              className="btn sm ghost miku-text"
+              onClick={() => {
+                emit(todayISO)
+                setOpen(false)
+              }}
+            >
+              {t('ui.date_today')}
+            </button>
+          </div>
+        </div>,
+        document.body,
+      )}
+    </>
+  )
+}
+

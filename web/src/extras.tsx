@@ -1,7 +1,7 @@
 import { FormEvent, useState } from 'react'
 import { Cascade, del, ExternalSub, FetchIdentity, get, GrantRow, Group, Node, patch, post, TemplateGrant, UserGrant } from './api'
 import { ago, date, fromDateInput } from './format'
-import { Badge, Empty, Field, Icon, Info, Loading, Modal, Switch, useAction, useConfirm, useLoad } from './ui'
+import { Badge, DatePicker, Empty, Field, Icon, Info, Loading, Modal, Select, Switch, useAction, useConfirm, useLoad } from './ui'
 import { t, Trans } from './i18n'
 import { modelPresets, osPresets, osVersionPresets, PresetGroup, uaPresets } from './identityPresets'
 
@@ -85,16 +85,16 @@ function CascadeForm({ c, nodes, onClose, onSaved }: { c: Cascade | null; nodes:
           <span className={'chain-node' + (exitNode ? '' : ' dim')}>{exitNode ? `${nodeFlag(exitNode)} ${nodeName(exitNode)}` : t('extras.exit')}</span>
         </div>
         <Field label={t('extras.entry_node_1')} info={t('extras.where_the_app_connects_the')}>
-          <select className="input" value={entry} onChange={(e) => setEntry(Number(e.target.value))}>
+          <Select className="input" value={entry} onChange={(e) => setEntry(Number(e.target.value))}>
             <option value={0}>{t('extras.choose_an_inbound')}</option>
             {inbounds.map((i) => <option key={i.id} value={i.id}>{i.label}</option>)}
-          </select>
+          </Select>
         </Field>
         <Field label={t('extras.exit_node_2')} info={t('extras.which_inbound_of_another_node')}>
-          <select className="input" value={exit} onChange={(e) => setExit(Number(e.target.value))}>
+          <Select className="input" value={exit} onChange={(e) => setExit(Number(e.target.value))}>
             <option value={0}>{t('extras.choose_an_inbound')}</option>
             {inbounds.filter((i) => i.nodeId !== entryNode).map((i) => <option key={i.id} value={i.id}>{i.label}</option>)}
-          </select>
+          </Select>
         </Field>
         <Field label={t('extras.name_in_the_panel')} help={t('extras.empty_from_the_entry_and')}>
           <input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder={auto || t('extras.netherlands_germany')} />
@@ -303,7 +303,7 @@ function PresetSelect({ value, onChange, groups, empty, placeholder }: { value: 
   const [own, setOwn] = useState(!!value && !groups.some((g) => g.items.includes(value)))
   return (
     <>
-      <select className="input" value={own ? 'own' : value} onChange={(e) => {
+      <Select className="input" value={own ? 'own' : value} onChange={(e) => {
         const v = e.target.value
         setOwn(v === 'own')
         if (v !== 'own') onChange(v)
@@ -311,7 +311,7 @@ function PresetSelect({ value, onChange, groups, empty, placeholder }: { value: 
         <option value="">{empty}</option>
         {groups.map((g) => <optgroup key={g.title} label={g.title}>{g.items.map((v) => <option key={v} value={v}>{v}</option>)}</optgroup>)}
         <option value="own">{t('extras.own_value')}</option>
-      </select>
+      </Select>
       {own && <input className="input mono" style={{ marginTop: 8 }} value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder} />}
     </>
   )
@@ -339,7 +339,7 @@ export function PasteExternal({ withDate, onAdded }: { withDate?: boolean; onAdd
       <textarea className="input mono" rows={3} autoFocus value={url} onChange={(e) => setURL(e.target.value)} placeholder={sourcePlaceholder} />
       <div className="help"><Trans k="extras.the_servers_go_into_the" v={{ sourceHelp: sourceHelp }} /></div>
       <div className="row" style={{ marginTop: 8 }}>
-        {withDate && <input className="input" type="date" style={{ flex: 1, minWidth: 140 }} value={until} onChange={(e) => setUntil(e.target.value)} title={t('extras.until_empty_as_long_as')} />}
+        {withDate && <DatePicker className="input sm" style={{ flex: 1, minWidth: 150 }} value={until} onChange={(e) => setUntil(e.target.value)} title={t('extras.until_empty_as_long_as')} />}
         <button className="btn sm ghost" type="button" onClick={() => setOpen(false)}>{t('common.cancel')}</button>
         <button className="btn sm primary" type="button" disabled={!url.trim()} onClick={add}>{t('common.add')}</button>
       </div>
@@ -362,13 +362,13 @@ export function TemplateExtras({ value, onChange }: { value: TemplateGrant[]; on
         ))}
       </div>
       {options.some((o) => !has(o.kind, o.refId)) && (
-        <select className="input" value="" onChange={(e) => {
+        <Select className="input" value="" onChange={(e) => {
           const o = options[Number(e.target.value)]
           if (o) onChange([...value, { kind: o.kind, refId: o.refId }])
         }}>
           <option value="">{t('extras.cascade_or_subscription')}</option>
           {options.map((o, i) => has(o.kind, o.refId) ? null : <option key={i} value={i}>{o.label}</option>)}
-        </select>
+        </Select>
       )}
       <div style={{ marginTop: 8 }}>
         <PasteExternal onAdded={async (id) => { await reload(); onChange([...value, { kind: 'external', refId: id }]) }} />
@@ -503,11 +503,11 @@ export function UserExtras({ userId, grants, groups, onChanged }: { userId: numb
         ))}
         {options.length > 0 && (
           <div className="row" style={{ marginTop: 10 }}>
-            <select className="input" style={{ flex: 2, minWidth: 180 }} value={adding} onChange={(e) => setAdding(e.target.value === '' ? '' : Number(e.target.value))}>
+            <Select className="input" style={{ flex: 2, minWidth: 180 }} value={adding} onChange={(e) => setAdding(e.target.value === '' ? '' : Number(e.target.value))}>
               <option value="">{t('extras.grant_a_cascade_or_subscription')}</option>
               {options.map((o, i) => <option key={i} value={i}>{o.label}</option>)}
-            </select>
-            <input className="input" type="date" style={{ flex: 1, minWidth: 140 }} value={until} onChange={(e) => setUntil(e.target.value)} title={t('extras.until_empty_as_long_as')} />
+            </Select>
+            <DatePicker className="input" style={{ flex: 1, minWidth: 150 }} value={until} onChange={(e) => setUntil(e.target.value)} title={t('extras.until_empty_as_long_as')} />
             <button className="btn sm primary" disabled={adding === ''} onClick={add}>{t('extras.grant')}</button>
           </div>
         )}

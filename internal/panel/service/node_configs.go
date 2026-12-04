@@ -412,7 +412,8 @@ func (s *Service) buildNodeInboundEndpoints(
 	}
 	subCount := 0
 	for _, r := range compiled.Inbounds {
-		if !xrayconf.IsInternalInbound(r.Inbound, compiled.Ports) {
+		ni := niByTag[r.Tag]
+		if (ni == nil || ni.Enabled) && !xrayconf.IsInternalInbound(r.Inbound, compiled.Ports) {
 			subCount++
 		}
 	}

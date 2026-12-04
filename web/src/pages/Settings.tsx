@@ -3,7 +3,7 @@ import { BackupInfo, get, Network, NetRole, post, put, Setting, UpdateInfo } fro
 import { getCacheEntry, setCacheEntry } from '../cache'
 import { fmtVersion } from '../format'
 import { LogTarget, UpdateChip, UpdateLog, useCheckUpdates, useRunUpdate, useUpdates } from '../updates'
-import { Badge, CopyField, Field, Icon, Info, Loading, Modal, Switch, useAction, useConfirm, useLoad, useToast } from '../ui'
+import { Badge, CopyField, Field, Icon, Info, Loading, Modal, Select, Switch, useAction, useConfirm, useLoad, useToast } from '../ui'
 import { t, Trans } from '../i18n'
 import { applyTheme, loadTheme, themes } from '../theme'
 
@@ -282,10 +282,10 @@ function SettingRow({ s, hasLocalNode, onSaved }: { s: Setting; hasLocalNode: bo
     <Field label={label} help={help} info={s.help}>
       <div className="input-row">
         {s.type === 'select' ? (
-          <select className="input" value={val} onChange={(e) => setValue(e.target.value)}>
+          <Select className="input" value={val} onChange={(e) => setValue(e.target.value)}>
             <option value="">{defaultLabel}</option>
             {s.options?.map((o) => <option key={o} value={o}>{o}</option>)}
-          </select>
+          </Select>
         ) : (
           <input className="input" value={val} inputMode={s.type === 'int' ? 'numeric' : undefined}
             onChange={(e) => setValue(e.target.value)} placeholder={s.default ? t('common.default_3', { default: s.default }) : ''}

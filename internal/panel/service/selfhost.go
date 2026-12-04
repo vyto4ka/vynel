@@ -3,8 +3,10 @@ package service
 import (
 	"context"
 	"math"
+	"os"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,8 +17,29 @@ import (
 	"github.com/vyto4ka/vynel/internal/xrayconf"
 )
 
-// processStart is when this process began: the panel host's uptime.
+// processStart is fallback when /proc/uptime is unavailable (non-Linux dev hosts).
 var processStart = time.Now()
+
+func parseProcUptime(data []byte) (int64, bool) {
+	f := strings.Fields(string(data))
+	if len(f) == 0 {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(f[0], 64)
+	if err != nil || v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, false
+	}
+	return int64(v), true
+}
+
+func hostOSUptime() int64 {
+	if b, err := os.ReadFile("/proc/uptime"); err == nil {
+		if sec, ok := parseProcUptime(b); ok {
+			return sec
+		}
+	}
+	return int64(time.Since(processStart).Seconds())
+}
 
 // SelfCert is the state of one TLS certificate (used both for the panel host and for nodes).
 type SelfCert struct {
@@ -35,7 +58,7 @@ type SelfCert struct {
 type SelfHost struct {
 	Domains        []string   `json:"domains"`  // subscription and panel domains from the settings
 	Version        string     `json:"version"`  // panel build
-	Uptime         int64      `json:"uptime"`   // seconds since the process started
+	Uptime         int64      `json:"uptime"`   // OS uptime in seconds (from /proc/uptime)
 	WithNode       bool       `json:"withNode"` // the local node runs inside this process
 	RenewSupported bool       `json:"renewSupported"`
 	Certs          []SelfCert `json:"certs"`
@@ -90,7 +113,7 @@ func (s *Service) SelfHost(ctx context.Context) (*SelfHost, error) {
 	out := &SelfHost{
 		Domains:        []string{},
 		Version:        buildinfo.Version,
-		Uptime:         int64(time.Since(processStart).Seconds()),
+		Uptime:         hostOSUptime(),
 		RenewSupported: s.SelfCertRenew != nil,
 	}
 	rolesByDomain := map[string][]string{}

@@ -235,3 +235,88 @@ func TestApplyTemplateFleetUpdateAndPasteConfig(t *testing.T) {
 		t.Fatalf("expected imported_bob with preserved UUID, got %+v err=%v", bob, err)
 	}
 }
+
+func TestMigrateLegacyTwoInboundsWithDisabledAndDetach(t *testing.T) {
+	f := newFixture(t)
+
+	ee, _, err := f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "Эстония", Country: "ee", Domain: "duck.example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.nginxNode(t, ee)
+
+	pReality := must(f.s.CreateProfile(f.ctx, ActorCLI, ProfileInput{Name: "Reality", TemplateID: "vless-reality-selfsteal"}))
+	pXHTTP := must(f.s.CreateProfile(f.ctx, ActorCLI, ProfileInput{Name: "VLESS XHTTP + REALITY", TemplateID: "vless-xhttp-reality-std"}))
+
+	niVLESS := must(f.s.AttachProfile(f.ctx, ActorCLI, AttachInput{NodeID: ee.ID, ProfileID: pReality.ID}))
+	niXH := must(f.s.AttachProfile(f.ctx, ActorCLI, AttachInput{NodeID: ee.ID, ProfileID: pXHTTP.ID}))
+
+	// Disable the old Reality inbound while keeping XHTTP Reality active (exact legacy 2-inbound setup).
+	off := false
+	must(f.s.UpdateNodeInbound(f.ctx, ActorCLI, niVLESS.ID, NodeInboundInput{Enabled: &off}))
+
+	alice := must(f.s.CreateUser(f.ctx, ActorCLI, CreateUserInput{Username: "alice"}))
+
+	if err := f.s.MigrateLegacyToNodeConfigs(f.ctx); err != nil {
+		t.Fatalf("MigrateLegacyToNodeConfigs: %v", err)
+	}
+
+	// Both inbounds must render and produce valid Host info for the admin card without "not found in node config".
+	rDisabled, err := f.s.RenderNodeInbound(f.ctx, niVLESS.ID)
+	if err != nil {
+		t.Fatalf("RenderNodeInbound on disabled legacy inbound failed: %v", err)
+	}
+	if rDisabled.Inbound["port"] != 443 {
+		t.Fatalf("expected port 443 on disabled inbound, got %v", rDisabled.Inbound["port"])
+	}
+	hDisabled, err := f.s.HostFor(f.ctx, niVLESS)
+	if err != nil {
+		t.Fatalf("HostFor on disabled legacy inbound failed: %v", err)
+	}
+	if hDisabled.Address == "" || hDisabled.Port != 443 {
+		t.Fatalf("unexpected HostFor on disabled inbound: %+v", hDisabled)
+	}
+
+	// User subscriptions must still contain ONLY the enabled inbound (XH_EE).
+	hosts := must(f.s.UserHosts(f.ctx, alice.ID))
+	if len(hosts) != 1 || hosts[0].Tag != niXH.Tag {
+		t.Fatalf("expected only enabled inbound %s in subscription, got %+v", niXH.Tag, hosts)
+	}
+
+	// Simulate an orphaned node_inbounds row left behind on an already-migrated node:
+	// re-running MigrateLegacyToNodeConfigs (called by EnsureDefaults on startup) must clean it up.
+	orphan := &store.NodeInbound{
+		NodeID:   ee.ID,
+		Tag:      "ORPHAN_EE",
+		Enabled:  false,
+		Values:   map[string]any{},
+		Override: map[string]any{},
+		Host:     map[string]any{},
+	}
+	if err := store.CreateNodeInbound(f.ctx, f.s.st.DB, orphan); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.MigrateLegacyToNodeConfigs(f.ctx); err != nil {
+		t.Fatalf("second MigrateLegacyToNodeConfigs: %v", err)
+	}
+	nisAfterClean := must(f.s.NodeInbounds(f.ctx, ee.ID))
+	if len(nisAfterClean) != 2 {
+		t.Fatalf("expected orphan inbound to be cleaned up, got %d inbounds: %+v", len(nisAfterClean), nisAfterClean)
+	}
+
+	// Detaching the old disabled inbound must also remove it from node_configs without breaking XH_EE.
+	if err := f.s.DetachInbound(f.ctx, ActorCLI, niVLESS.ID); err != nil {
+		t.Fatalf("DetachInbound on migrated node_configs inbound: %v", err)
+	}
+	nisRemaining := must(f.s.NodeInbounds(f.ctx, ee.ID))
+	if len(nisRemaining) != 1 || nisRemaining[0].Tag != niXH.Tag {
+		t.Fatalf("expected only %s remaining, got %+v", niXH.Tag, nisRemaining)
+	}
+	ds := must(f.s.DesiredState(f.ctx, ee.ID))
+	if len(ds.Problems) > 0 {
+		t.Fatalf("DesiredState problems after detaching old inbound: %v", ds.Problems)
+	}
+	if strings.Contains(string(ds.Config), niVLESS.Tag) {
+		t.Fatalf("detached inbound %s still present in compiled Xray config:\n%s", niVLESS.Tag, ds.Config)
+	}
+}

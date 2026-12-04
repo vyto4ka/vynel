@@ -240,4 +240,6 @@ export default {
   initial_template_label: 'Шаблон Xray (применить сразу)',
   initial_template_help: 'Конфиг Xray, порты и ключи Reality создадутся сразу — нода заработает сразу после установки.',
   choose_template_later: 'Выбрать после установки',
+  delete_inbound_confirm: 'Удалить инбаунд <b>{tag}</b> с этой ноды? Он пропадёт из конфига ноды и подписок.',
+  inbound_deleted: 'Инбаунд удалён',
 }

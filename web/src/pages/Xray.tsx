@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { get, post, put } from '../api'
 import { CodeEditor, pretty } from '../code'
-import { Badge, copyText, Icon, Info, Loading, Modal, useAction, useConfirm, useLoad, useToast } from '../ui'
+import { Badge, copyText, Icon, Info, Loading, Modal, Select, useAction, useConfirm, useLoad, useToast } from '../ui'
 import { splitConfig } from '../xrayImport'
 import { Linked, LinkProvider, useActiveLink } from '../jsonlink'
 import { useUnsavedChanges } from '../unsaved'
@@ -304,9 +304,9 @@ function Result({ info, text, blocked }: { info: BaseInfo; text: string; blocked
     <LinkProvider>
       <Pane title={t('xray.result_per_node')} hint={<Trans k="xray.the_config_a_node_will" />}>
         <div className="row" style={{ marginBottom: 10 }}>
-          <select className="input" style={{ maxWidth: 280 }} value={node ?? ''} onChange={(e) => setNode(+e.target.value)}>
+          <Select className="input" style={{ maxWidth: 280 }} value={node ?? ''} onChange={(e) => setNode(+e.target.value)}>
             {info.nodes.map((n) => <option key={n.id} value={n.id}>{n.flag} {n.name} ({n.code})</option>)}
-          </select>
+          </Select>
         </div>
         {blocked && <div className="alert pink">{t('xray.the_common_config_has_an')}</div>}
         {err && <div className="alert pink">{err}</div>}

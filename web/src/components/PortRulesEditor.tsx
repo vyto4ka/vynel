@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { NodeNeeds, PortRule, PortRuleKind, RuleProblem, WizardCheck } from '../api'
 import { t } from '../i18n'
-import { Badge, copyText, Field, Icon, Info, useToast } from '../ui'
+import { Badge, copyText, Field, Icon, Info, Select, useToast } from '../ui'
 
 export function extractInboundTagsFromJson(raw: string): string[] {
   try {
@@ -110,7 +110,7 @@ export function PortRulesEditor({
                   }}
                 >
                   <div className="row between" style={{ gap: 8, marginBottom: 8 }}>
-                    <select
+                    <Select
                       className="input sm"
                       style={{ maxWidth: 'min(260px, 100%)', fontWeight: 500 }}
                       value={r.kind}
@@ -121,7 +121,7 @@ export function PortRulesEditor({
                       <option value="reality_fallback">{t('profiles.rule_reality_fallback')}</option>
                       <option value="cert">{t('profiles.rule_cert')}</option>
                       <option value="open_port">{t('profiles.rule_open_port')}</option>
-                    </select>
+                    </Select>
                     <div className="row" style={{ gap: 4 }}>
                       {r.kind === 'nginx_tls' && (
                         <button
@@ -272,7 +272,7 @@ export function PortRulesEditor({
                         />
                       </Field>
                       <Field label={t('profiles.rule_proto')}>
-                        <select
+                        <Select
                           className="input sm"
                           value={r.proto || 'tcp'}
                           onChange={(e) => updateAt(idx, { proto: e.target.value as 'tcp' | 'udp' | 'both' })}
@@ -280,7 +280,7 @@ export function PortRulesEditor({
                           <option value="tcp">TCP</option>
                           <option value="udp">UDP</option>
                           <option value="both">TCP + UDP</option>
-                        </select>
+                        </Select>
                       </Field>
                       <Field label={t('profiles.rule_note')}>
                         <input
@@ -334,7 +334,7 @@ function InboundTagField({
   return (
     <Field label={t('profiles.inbound_tag')}>
       {tags.length > 0 && hasCurrent ? (
-        <select className="input sm mono" value={value} onChange={(e) => onChange(e.target.value)}>
+        <Select className="input sm mono" value={value} onChange={(e) => onChange(e.target.value)}>
           {optional && <option value="">{t('common.not_set')}</option>}
           {!optional && !value && <option value="">—</option>}
           {tags.map((tg) => (
@@ -342,7 +342,7 @@ function InboundTagField({
               {tg}
             </option>
           ))}
-        </select>
+        </Select>
       ) : (
         <input
           className="input sm mono"

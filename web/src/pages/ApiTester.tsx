@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { ApiToken, get, Integrations, post } from '../api'
 import { CodeEditor } from '../code'
-import { Badge, copyText, Field, Icon, Info, Loading, useAction, useLoad, useToast } from '../ui'
+import { Badge, copyText, Field, Icon, Info, Loading, Select, useAction, useLoad, useToast } from '../ui'
 import { t } from '../i18n'
 import { snippet, snippetLangs, SnippetLang } from '../apiSnippets'
 
@@ -220,10 +220,10 @@ export function Tester({ d, token, setToken, reloadTokens }: { d: Integrations; 
                   {op.params.filter((p) => p.in === 'query').map((p) => (
                     <Field key={p.name} label={<span className="mono">{p.name}</span>} help={p.description}>
                       {p.enum ? (
-                        <select className="input" value={queryVals[p.name] ?? ''} onChange={(e) => setQueryVals({ ...queryVals, [p.name]: e.target.value })}>
+                        <Select className="input" value={queryVals[p.name] ?? ''} onChange={(e) => setQueryVals({ ...queryVals, [p.name]: e.target.value })}>
                           <option value="" />
                           {p.enum.map((v) => <option key={v} value={v}>{v}</option>)}
-                        </select>
+                        </Select>
                       ) : <input className="input mono" value={queryVals[p.name] ?? ''} onChange={(e) => setQueryVals({ ...queryVals, [p.name]: e.target.value })} />}
                     </Field>
                   ))}

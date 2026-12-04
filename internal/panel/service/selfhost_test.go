@@ -1,6 +1,7 @@
 package service
 
 import (
+	"os"
 	"testing"
 	"time"
 
@@ -96,5 +97,38 @@ func TestNodeCertsMultiDomain(t *testing.T) {
 	}
 	if cs[1].Domain != "sub.example.com" || len(cs[1].Roles) != 1 || cs[1].Roles[0] != "sub" {
 		t.Fatalf("cert 1: %+v", cs[1])
+	}
+}
+
+func TestParseProcUptimeAndSelfHostOSUptime(t *testing.T) {
+	cases := []struct {
+		in   string
+		want int64
+		ok   bool
+	}{
+		{"123456.78 987654.32\n", 123456, true},
+		{"0.50 1.00", 0, true},
+		{"", 0, false},
+		{"   \n", 0, false},
+		{"-5.0 0.0\n", 0, false},
+		{"not-a-number 0.0\n", 0, false},
+	}
+	for _, tc := range cases {
+		got, ok := parseProcUptime([]byte(tc.in))
+		if ok != tc.ok || got != tc.want {
+			t.Fatalf("parseProcUptime(%q) = (%d, %v), want (%d, %v)", tc.in, got, ok, tc.want, tc.ok)
+		}
+	}
+
+	if b, err := os.ReadFile("/proc/uptime"); err == nil {
+		want, ok := parseProcUptime(b)
+		if !ok {
+			t.Fatalf("failed to parse real /proc/uptime: %q", string(b))
+		}
+		f := newFixture(t)
+		sh := must(f.s.SelfHost(f.ctx))
+		if sh.Uptime < want || sh.Uptime > want+5 {
+			t.Fatalf("SelfHost.Uptime = %d, want OS uptime ~%d", sh.Uptime, want)
+		}
 	}
 }

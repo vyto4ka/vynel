@@ -7,7 +7,7 @@ import { NodeNeedsSummary } from '../components/PortRulesEditor'
 import { ago, bps, bytes, fmtVersion, nodeStateInfo, uptime } from '../format'
 import { t, Trans } from '../i18n'
 import { useAdvanced } from '../mode'
-import { Badge, Bar, CopyField, Empty, Field, Icon, Loading, Menu, MenuItem, Modal, Switch, useAction, useConfirm, useLoad } from '../ui'
+import { Badge, Bar, CopyField, Empty, Field, Icon, Loading, Menu, MenuItem, Modal, Select, Switch, useAction, useConfirm, useLoad } from '../ui'
 import { LogTarget, UpdateChip, UpdateLog, useCheckUpdates, useRunUpdate, useUpdates } from '../updates'
 import { ProviderIcon } from './Billing'
 import { CertsList, NodeDetailTab, NodeInspector, summarizeCerts } from './NodeInspector'
@@ -486,7 +486,7 @@ export function Nodes() {
                               }
                             />
                           </div>
-                          <div className="row" style={{ marginTop: 8, gap: 6 }}>
+                          <div className="row" style={{ marginTop: 8, gap: 6, flexWrap: 'wrap' }}>
                             <button type="button" className="btn sm" onClick={() => setHostOf(i)}>
                               <Icon name="edit" />{' '}{t('nodes.connection_point')}
                             </button>
@@ -503,6 +503,18 @@ export function Nodes() {
                                 }}
                               >
                                 <Icon name="key" />{' '}{t('nodes.new_keys')}
+                              </button>
+                            )}
+                            {(n.inbounds.length > 1 || !!i.error) && (
+                              <button
+                                type="button"
+                                className="btn sm ghost"
+                                onClick={async () => {
+                                  if (await confirm(<><Trans k="nodes.delete_inbound_confirm" v={{ tag: i.tag }} /></>, t('common.delete')))
+                                    act(() => del(`inbounds/${i.id}`), t('nodes.inbound_deleted')).then(reload)
+                                }}
+                              >
+                                <Icon name="trash" />{' '}{t('common.delete')}
                               </button>
                             )}
                           </div>
@@ -655,14 +667,14 @@ function AddNode({
       <WizardSteps at={0} />
       <form id="add-node" onSubmit={submit}>
         <Field label={t('nodes.initial_template_label')} help={chosenTpl?.summary || t('nodes.initial_template_help')}>
-          <select className="input" value={templateId} onChange={(e) => setTemplateId(e.target.value)}>
+          <Select className="input" value={templateId} onChange={(e) => setTemplateId(e.target.value)}>
             <option value="">{t('nodes.choose_template_later')}</option>
             {templates.map((tpl) => (
               <option key={tpl.id} value={tpl.id}>
                 {tpl.title}
               </option>
             ))}
-          </select>
+          </Select>
         </Field>
         {chosenTpl && (
           <div style={{ marginBottom: 12 }}>
@@ -787,11 +799,11 @@ function NodeWizardModal({
       {step === 2 ? (
         <div>
           <Field label={t('common.template')} help={chosen?.summary}>
-            <select className="input" value={selectedTpl} onChange={(e) => setSelectedTpl(e.target.value)}>
+            <Select className="input" value={selectedTpl} onChange={(e) => setSelectedTpl(e.target.value)}>
               {templates.map((tpl) => (
                 <option key={tpl.id} value={tpl.id}>{tpl.title}</option>
               ))}
-            </select>
+            </Select>
           </Field>
           {chosen?.needs.needsDomain && !cur.domain && (
             <Field label={t('nodes.node_domain')} help={t('nodes.an_a_record_to_the')}>

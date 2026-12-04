@@ -174,3 +174,46 @@ func TestXrayTemplateCheckWithRealXrayPlaceholders(t *testing.T) {
 		t.Fatalf("template check with real xray: %d %s", w.Code, w.Body.String())
 	}
 }
+
+func TestWebAPIDisabledInboundAndDeleteInbound(t *testing.T) {
+	c, svc, pw := newServer(t)
+	if w := c.do("POST", "/api/login", `{"login":"boss","password":"`+pw+`"}`, true); w.Code != 200 {
+		t.Fatal("login")
+	}
+
+	ee, _, err := svc.CreateNode(t.Context(), service.ActorCLI, service.NodeInput{Name: "Эстония", Country: "ee", Domain: "ee.example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := c.do("POST", "/api/nodes/"+itoa(ee.ID)+"/xray-config/apply", `{"templateId":"reality-and-hysteria2"}`, true); w.Code != 200 {
+		t.Fatalf("apply combo template: %d %s", w.Code, w.Body.String())
+	}
+
+	var nodes []Node
+	if err := json.Unmarshal(c.do("GET", "/api/nodes", "", false).Body.Bytes(), &nodes); err != nil || len(nodes) != 1 || len(nodes[0].Inbounds) != 2 {
+		t.Fatalf("nodes before disable: err=%v nodes=%+v", err, nodes)
+	}
+	firstID := nodes[0].Inbounds[0].ID
+
+	// Disable the first inbound: GET /api/nodes must still show its port & host with no error.
+	if w := c.do("PATCH", "/api/inbounds/"+itoa(firstID)+"/binding", `{"enabled":false}`, true); w.Code != 200 {
+		t.Fatalf("disable inbound: %d %s", w.Code, w.Body.String())
+	}
+	nodes = nil
+	if err := json.Unmarshal(c.do("GET", "/api/nodes", "", false).Body.Bytes(), &nodes); err != nil {
+		t.Fatal(err)
+	}
+	inb0 := nodes[0].Inbounds[0]
+	if inb0.Enabled || inb0.Error != "" || inb0.Port == 0 || inb0.Host == nil {
+		t.Fatalf("disabled inbound returned error or zero port: %+v", inb0)
+	}
+
+	// Delete the disabled inbound: only the second inbound remains on the node.
+	if w := c.do("DELETE", "/api/inbounds/"+itoa(firstID), "", true); w.Code != 200 {
+		t.Fatalf("delete inbound: %d %s", w.Code, w.Body.String())
+	}
+	nodes = nil
+	if err := json.Unmarshal(c.do("GET", "/api/nodes", "", false).Body.Bytes(), &nodes); err != nil || len(nodes[0].Inbounds) != 1 {
+		t.Fatalf("expected 1 inbound after delete, got %+v err=%v", nodes, err)
+	}
+}

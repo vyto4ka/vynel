@@ -1,5 +1,5 @@
 import { ClientRouting, get, XrayTemplateInfo } from './api'
-import { Field, Icon, Info, Switch, useLoad } from './ui'
+import { Field, Icon, Info, Select, Switch, useLoad } from './ui'
 import { t, Trans } from './i18n'
 
 const lines = (v: string[]) => v.join('\n')
@@ -64,11 +64,11 @@ export function RoutingForm({ r, set }: { r: ClientRouting; set: (r: ClientRouti
               </label>
             </Field>
             <Field label={t('routing.torrents')} info={t('routing.bittorrent_mihomo_cannot_detect')}>
-              <select className="input" value={r.torrent} onChange={(e) => set({ ...r, torrent: e.target.value as ClientRouting['torrent'] })}>
+              <Select className="input" value={r.torrent} onChange={(e) => set({ ...r, torrent: e.target.value as ClientRouting['torrent'] })}>
                 <option value="direct">{t('routing.direct')}</option>
                 <option value="block">{t('routing.block')}</option>
                 <option value="proxy">{t('routing.through_the_tunnel')}</option>
-              </select>
+              </Select>
             </Field>
           </div>
           <Field label={t('routing.block_2')} help={t('routing.one_per_line')}>

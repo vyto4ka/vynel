@@ -2,7 +2,7 @@ import { FormEvent, useEffect, useMemo, useRef, useState } from 'react'
 import { del, get, Group, patch, post, Template, User, UserDetails } from '../api'
 import { UserExtras } from '../extras'
 import { addMonths, ago, bytes, clientTypes, date, dateTime, fromDateInput, GiB, isOnline, left, resetLabels, statusInfo, toDateInput } from '../format'
-import { Badge, Bar, ChartLegend, CopyField, copyText, Drawer, Empty, Field, Icon, Info, isEditable, Loading, Menu, Modal, SplitButton, Switch, Tabs, TrafficChart, useAction, useConfirm, useEscape, useLoad, useRangeSelection, useToast } from '../ui'
+import { Badge, Bar, ChartLegend, CopyField, copyText, DatePicker, Drawer, Empty, Field, Icon, Info, isEditable, Loading, Menu, Modal, Select, SplitButton, Switch, Tabs, TrafficChart, useAction, useConfirm, useEscape, useLoad, useRangeSelection, useToast } from '../ui'
 import { t as tr, Trans } from '../i18n'
 import { useEngineer } from '../mode'
 
@@ -151,15 +151,15 @@ export function Users() {
         </div>
         {standard && (
           <>
-            <select className="input" style={{ width: 'auto' }} value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+            <Select className="input" style={{ width: 'auto' }} value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
               <option value="">{tr('users.filter_all_statuses')}</option>
               {Object.entries(statusInfo).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
-            </select>
+            </Select>
             {(groups.data?.length ?? 0) > 0 && (
-              <select className="input" style={{ width: 'auto', maxWidth: '100%' }} value={groupFilter} onChange={(e) => setGroupFilter(Number(e.target.value))}>
+              <Select className="input" style={{ width: 'auto', maxWidth: '100%' }} value={groupFilter} onChange={(e) => setGroupFilter(Number(e.target.value))}>
                 <option value={0}>{tr('users.filter_all_groups')}</option>
                 {groups.data!.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
-              </select>
+              </Select>
             )}
           </>
         )}
@@ -185,13 +185,13 @@ export function Users() {
             <button className="btn sm" onClick={() => runBulk({ action: 'enable' })}>{tr('users.bulk_enable')}</button>
             <button className="btn sm" onClick={() => runBulk({ action: 'disable' })}>{tr('users.bulk_disable')}</button>
             {(groups.data?.length ?? 0) > 0 && (
-              <select className="input sm" style={{ width: 'auto', maxWidth: '100%' }} value="" onChange={(e) => {
+              <Select className="input sm" style={{ width: 'auto', maxWidth: '100%' }} value="" onChange={(e) => {
                 const gid = Number(e.target.value)
                 if (gid > 0) runBulk({ action: 'addGroup', groupId: gid })
               }}>
                 <option value="">{tr('users.bulk_add_group')}</option>
                 {groups.data!.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
-              </select>
+              </Select>
             )}
             <button className="btn sm danger" onClick={() => runBulk({ action: 'delete' }, tr('users.bulk_delete_confirm', { n: selected.length }))}>{tr('users.bulk_delete')}</button>
           </div>
@@ -418,11 +418,11 @@ function TransferUsers({ onClose, onImported }: { onClose: () => void; onImporte
           </>
         )}
         <Field label={tr('users.mode')}>
-          <select className="input" value={mode} onChange={(e) => setMode(e.target.value as 'skip' | 'upsert' | 'rename')}>
+          <Select className="input" value={mode} onChange={(e) => setMode(e.target.value as 'skip' | 'upsert' | 'rename')}>
             <option value="skip">{tr('users.mode_skip')}</option>
             <option value="upsert">{tr('users.mode_upsert')}</option>
             <option value="rename">{tr('users.mode_rename')}</option>
-          </select>
+          </Select>
         </Field>
         <div className="check-list">
           <label className="check">
@@ -517,10 +517,10 @@ function CreateUser({ groups, onClose, onCreated }: { groups: Group[]; onClose: 
           <input className="input" autoFocus value={username} onChange={(e) => setUsername(e.target.value)} placeholder="vasya" />
         </Field>
         <Field label={tr('common.template')} help={tr('users.grey_template_values')} info={tr('users.leave_a_field_alone_and')}>
-          <select className="input" value={templateId} onChange={(e) => setTemplateId(Number(e.target.value))}>
+          <Select className="input" value={templateId} onChange={(e) => setTemplateId(Number(e.target.value))}>
             <option value={0}><Trans k="common.default_2" v={{ v: templates.data?.find((t) => t.isDefault) ? ` (${templates.data.find((t) => t.isDefault)!.name})` : '' }} /></option>
             {templates.data?.filter((t) => !t.isDefault).map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
-          </select>
+          </Select>
         </Field>
         <div className="grid2 keep2">
           <Field label={<><Trans k="users.term_months" v={{ v: months === '' && !never && fromTpl }} /></>}>
@@ -544,10 +544,10 @@ function CreateUser({ groups, onClose, onCreated }: { groups: Group[]; onClose: 
                   placeholder={tpl?.trafficLimit ? String(+(tpl.trafficLimit / GiB).toFixed(2)) : tr('users.no_limit')} />
               </Field>
               <Field label={<><Trans k="users.traffic_reset" v={{ v: reset === '' && fromTpl }} /></>}>
-                <select className={'input' + (reset === '' ? ' placeholder' : '')} value={reset} onChange={(e) => setReset(e.target.value)}>
+                <Select className={'input' + (reset === '' ? ' placeholder' : '')} value={reset} onChange={(e) => setReset(e.target.value)}>
                   <option value="">{resetLabels[tpl?.resetStrategy || 'no']}</option>
                   {Object.entries(resetLabels).map(([k, l]) => <option key={k} value={k}>{l}</option>)}
-                </select>
+                </Select>
               </Field>
               <Field label={<><Trans k="users.devices" v={{ v: hwid === '' && fromTpl }} /></>} help={tr('users.n0_no_limit')}>
                 <input className="input" inputMode="numeric" value={hwid} onChange={(e) => setHwid(e.target.value.replace(/\D/g, ''))}
@@ -873,15 +873,15 @@ function EditUser({ u, hwidDefault, ipDefault, groups, onClose, onSaved }: { u: 
       <form id="edit-user" onSubmit={save}>
         <div className="grid2 keep2">
           <Field label={tr('users.valid_until')} help={tr('users.empty_no_expiry')}>
-            <input className="input" type="date" value={expire} onChange={(e) => setExpire(e.target.value)} />
+            <DatePicker className="input" value={expire} onChange={(e) => setExpire(e.target.value)} />
           </Field>
           <Field label={tr('common.traffic_limit_gb')} help={tr('common.empty_no_limit')}>
             <input className="input" inputMode="decimal" value={limitGB} onChange={(e) => setLimitGB(e.target.value.replace(',', '.'))} placeholder="∞" />
           </Field>
           <Field label={tr('common.traffic_reset')}>
-            <select className="input" value={reset} onChange={(e) => setReset(e.target.value)}>
+            <Select className="input" value={reset} onChange={(e) => setReset(e.target.value)}>
               {Object.entries(resetLabels).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
-            </select>
+            </Select>
           </Field>
           <Field label={tr('common.device_limit')} help={tr('users.empty_default_0_no_limit', { v: hwidDefault || '∞' })}>
             <input className="input" inputMode="numeric" value={hwid} onChange={(e) => setHwid(e.target.value.replace(/\D/g, ''))} placeholder={String(hwidDefault)} />
@@ -891,9 +891,9 @@ function EditUser({ u, hwidDefault, ipDefault, groups, onClose, onSaved }: { u: 
           </Field>
         </div>
         <Field label={tr('common.subscription_format')} help={tr('users.usually_no_need_to_change')} info={tr('users.auto_picks_the_format_by')}>
-          <select className="input" value={clientType} onChange={(e) => setClientType(e.target.value)}>
+          <Select className="input" value={clientType} onChange={(e) => setClientType(e.target.value)}>
             {Object.entries(clientTypes).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
-          </select>
+          </Select>
         </Field>
         <Field label={tr('common.groups')}>
           <div className="row">
