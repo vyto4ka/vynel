@@ -1,4 +1,4 @@
-import { FormEvent, useCallback, useEffect, useState } from 'react'
+import { FormEvent, useCallback, useEffect, useRef, useState } from 'react'
 import { GeoCategoryDetails, GeoFileView, GeoSearchHit, get, post } from '../api'
 import { Badge, Field, Icon, Loading, Modal, Switch, useAction } from '../ui'
 import { t } from '../i18n'
@@ -37,6 +37,7 @@ export function GeoExplorerModal({ open, onClose, selected, onToggleRule, initia
   const [addAuto, setAddAuto] = useState(true)
   const [addReplace, setAddReplace] = useState(false)
   const [adding, setAdding] = useState(false)
+  const searchAcRef = useRef<AbortController | null>(null)
 
   const loadFiles = useCallback(async () => {
     try {
@@ -62,6 +63,9 @@ export function GeoExplorerModal({ open, onClose, selected, onToggleRule, initia
 
   const runSearch = useCallback(async () => {
     if (!open) return
+    searchAcRef.current?.abort()
+    const ac = new AbortController()
+    searchAcRef.current = ac
     setSearching(true)
     try {
       const params = new URLSearchParams()
@@ -70,34 +74,42 @@ export function GeoExplorerModal({ open, onClose, selected, onToggleRule, initia
       if (fileFilter) params.set('file', fileFilter)
       if (contentMode && query.trim()) params.set('mode', 'content')
       params.set('limit', '120')
-      const res = await get<GeoSearchHit[]>(`geo/search?${params.toString()}`)
+      const res = await get<GeoSearchHit[]>(`geo/search?${params.toString()}`, ac.signal)
+      if (ac.signal.aborted) return
       setHits(res || [])
     } catch {
+      if (ac.signal.aborted) return
       setHits([])
     } finally {
-      setSearching(false)
+      if (!ac.signal.aborted) setSearching(false)
     }
   }, [open, query, kind, fileFilter, contentMode])
 
   useEffect(() => {
     if (!open) return
-    const tm = setTimeout(runSearch, contentMode ? 260 : 120)
-    return () => clearTimeout(tm)
+    const tm = setTimeout(() => { void runSearch() }, contentMode ? 260 : 120)
+    return () => {
+      clearTimeout(tm)
+      searchAcRef.current?.abort()
+    }
   }, [open, runSearch, contentMode])
 
   useEffect(() => {
     if (!open || !active) { setDetails(null); return }
-    let cancelled = false
+    const ac = new AbortController()
     setLoadingDet(true)
     const params = new URLSearchParams()
     if (innerQuery.trim()) params.set('q', innerQuery.trim())
     if (innerAttr) params.set('attr', innerAttr)
     params.set('limit', '300')
-    get<GeoCategoryDetails>(`geo/files/${encodeURIComponent(active.file)}/categories/${encodeURIComponent(active.code)}?${params.toString()}`)
-      .then((d) => { if (!cancelled) setDetails(d) })
-      .catch(() => { if (!cancelled) setDetails(null) })
-      .finally(() => { if (!cancelled) setLoadingDet(false) })
-    return () => { cancelled = true }
+    get<GeoCategoryDetails>(
+      `geo/files/${encodeURIComponent(active.file)}/categories/${encodeURIComponent(active.code)}?${params.toString()}`,
+      ac.signal,
+    )
+      .then((d) => { if (!ac.signal.aborted) setDetails(d) })
+      .catch(() => { if (!ac.signal.aborted) setDetails(null) })
+      .finally(() => { if (!ac.signal.aborted) setLoadingDet(false) })
+    return () => ac.abort()
   }, [open, active, innerQuery, innerAttr])
 
   if (!open) return null

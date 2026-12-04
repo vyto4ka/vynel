@@ -1114,7 +1114,7 @@ func adminAuditCmd() *cobra.Command {
 	c := &cobra.Command{
 		Use: "audit", Short: "Show recent changes",
 		RunE: withService(func(ctx context.Context, s *service.Service, cmd *cobra.Command, _ []string) error {
-			es, err := store.ListAudit(ctx, s.Store().DB, n)
+			es, err := s.Audit(ctx, n)
 			if err != nil {
 				return err
 			}

@@ -244,6 +244,19 @@ export function CodeEditor({ value, onChange, lang, height = 360, readOnly, onVa
   const ro = useRef(new Compartment())
   const [st, setSt] = useState<Status>({ line: 1, col: 1, problem: null, size: value.length })
   const [copied, setCopied] = useState(false)
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const mounted = useRef(true)
+
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      if (copyTimer.current) {
+        clearTimeout(copyTimer.current)
+        copyTimer.current = null
+      }
+    }
+  }, [])
 
   const refresh = (v: EditorView) => {
     const text = v.state.doc.toString()
@@ -365,8 +378,13 @@ export function CodeEditor({ value, onChange, lang, height = 360, readOnly, onVa
 
   const copy = () => {
     navigator.clipboard?.writeText(view.current?.state.doc.toString() ?? '').then(() => {
+      if (!mounted.current) return
       setCopied(true)
-      setTimeout(() => setCopied(false), 1500)
+      if (copyTimer.current) clearTimeout(copyTimer.current)
+      copyTimer.current = setTimeout(() => {
+        copyTimer.current = null
+        if (mounted.current) setCopied(false)
+      }, 1500)
     }, () => {})
   }
   const jump = () => {

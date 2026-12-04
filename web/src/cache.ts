@@ -11,6 +11,7 @@ const entries = new Map<string, CacheEntry>()
 const inFlight = new Map<string, Promise<unknown>>()
 const listeners = new Map<string, Set<() => void>>()
 const uiStates = new Map<string, unknown>()
+let epoch = 0
 
 function notify(key: string) {
   const subs = listeners.get(key)
@@ -61,9 +62,12 @@ export function fetchCached<T>(key: string, fn: () => Promise<T>, force = false)
     const existing = inFlight.get(key) as Promise<T> | undefined
     if (existing) return existing
   }
+  const reqEpoch = epoch
   const p = fn()
     .then((res) => {
-      setCacheEntry(key, res)
+      if (reqEpoch === epoch && inFlight.get(key) === p) {
+        setCacheEntry(key, res)
+      }
       return res
     })
     .finally(() => {
@@ -102,6 +106,7 @@ export function setUIState<T>(key: string, value: T) {
 }
 
 export function clearAllCache() {
+  epoch++
   entries.clear()
   inFlight.clear()
   uiStates.clear()

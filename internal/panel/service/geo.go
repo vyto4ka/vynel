@@ -603,29 +603,45 @@ func (s *Service) EnsureGeoFiles(ctx context.Context) {
 	}
 }
 
-// refreshDueGeoFiles updates auto_update geo_files older than 24 hours (called from Maintenance).
+// refreshDueGeoFiles updates auto_update geo_files older than 24 hours in the background
+// so slow downloads never stall reconciler maintenance.
 func (s *Service) refreshDueGeoFiles(ctx context.Context) {
-	if s.Geo == nil {
+	if s.Geo == nil || !s.geoRefreshBusy.TryLock() {
 		return
 	}
 	rows, err := store.ListGeoFiles(ctx, s.st.DB)
 	if err != nil {
+		s.geoRefreshBusy.Unlock()
 		return
 	}
 	now := s.now().Unix()
+	var due []int64
 	for _, g := range rows {
 		if !g.Enabled || g.SourceURL == "" {
 			continue
 		}
 		missing := !s.Geo.HasCustomFile(g.Name)
-		due := g.AutoUpdate && (g.FetchedAt == 0 || now-g.FetchedAt >= 86400)
-		if !missing && !due {
+		dueRefresh := g.AutoUpdate && (g.FetchedAt == 0 || now-g.FetchedAt >= 86400)
+		if !missing && !dueRefresh {
 			continue
 		}
-		rctx, cancel := context.WithTimeout(ctx, 90*time.Second)
-		_, _ = s.RefreshGeoFile(rctx, ActorSystem, g.ID)
-		cancel()
+		due = append(due, g.ID)
 	}
+	if len(due) == 0 {
+		s.geoRefreshBusy.Unlock()
+		return
+	}
+	go func() {
+		defer s.geoRefreshBusy.Unlock()
+		for _, id := range due {
+			if ctx.Err() != nil {
+				return
+			}
+			rctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+			_, _ = s.RefreshGeoFile(rctx, ActorSystem, id)
+			cancel()
+		}
+	}()
 }
 
 func (s *Service) activeGeoFileNames(ctx context.Context, fileFilter string) []string {

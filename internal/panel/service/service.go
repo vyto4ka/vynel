@@ -104,21 +104,25 @@ type Service struct {
 	// OnChange is called after every committed change (the reconciler hooks in here for instant pushes).
 	OnChange func()
 
-	noticeOnce   sync.Once
-	notices      chan Notice
-	ipOnce       sync.Once
-	ips          *IPTracker
-	ipLog        ipLog // addresses written for the «Аналитика» page
-	bindMu       sync.Mutex
-	bindFor      string                // the bind code global distinct-ID tries are counted for
-	bindDistinct map[int64]bool        // distinct Telegram IDs that failed on bindFor
-	bindByID     map[int64]*bindClient // per-Telegram-ID failures and 1/s throttle
-	tgUsedMu     sync.Mutex
-	tgUsed       map[string]int64 // sha256(initData) -> unix expiry (prevents Mini App replay)
-	grantCheck   int64            // when Maintenance last looked for ended grants
-	cache        confCache
-	snapMu       sync.Mutex // one snapshot builder at a time
-	api          apiState   // public API: token touches, webhook dispatcher
+	noticeOnce     sync.Once
+	notices        chan Notice
+	ipOnce         sync.Once
+	ips            *IPTracker
+	ipLog          ipLog // addresses written for the «Аналитика» page
+	bindMu         sync.Mutex
+	bindFor        string                // the bind code global distinct-ID tries are counted for
+	bindDistinct   map[int64]bool        // distinct Telegram IDs that failed on bindFor
+	bindByID       map[int64]*bindClient // per-Telegram-ID failures and 1/s throttle
+	tgUsedMu       sync.Mutex
+	tgUsed         map[string]int64 // sha256(initData) -> unix expiry (prevents Mini App replay)
+	grantCheck     int64            // when Maintenance last looked for ended grants
+	cache          confCache
+	snapMu         sync.Mutex // one snapshot builder at a time
+	freshenMu      sync.Mutex
+	freshenOn      map[int64]chan struct{} // external id -> done, while a fetch runs
+	externalBusy   sync.Mutex
+	geoRefreshBusy sync.Mutex
+	api            apiState // public API: token touches, webhook dispatcher
 	// NodeConnected says whether a node has a live session; the API tells when that changes.
 	NodeConnected func(int64) bool
 	// SelfCertStatus reads the certificate of a panel domain (app.go wires the panel's nginx

@@ -15,7 +15,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/vyto4ka/vynel/internal/panel/store"
@@ -93,11 +92,6 @@ func (s *Service) refreshExternal(ctx context.Context, id int64, depth int) erro
 	return ferr
 }
 
-var (
-	freshenMu sync.Mutex
-	freshenOn = map[int64]chan struct{}{} // external id → done, while a fetch runs
-)
-
 // freshenExternals fetches the user's merged subscriptions whose copy is older than a minute,
 // all at once and for a few seconds at most; a fetch already running for another request is
 // waited for, not repeated. It reports whether any copy changed.
@@ -109,22 +103,27 @@ func (s *Service) freshenExternals(ctx context.Context, snap *configSnapshot, u 
 		if g.Kind != store.GrantExternal || !g.Active || !ok || now.Sub(time.Unix(at, 0)) < externalOnRequest {
 			continue
 		}
-		freshenMu.Lock()
-		done, running := freshenOn[g.RefID]
+		s.freshenMu.Lock()
+		if s.freshenOn == nil {
+			s.freshenOn = map[int64]chan struct{}{}
+		}
+		done, running := s.freshenOn[g.RefID]
 		if !running {
 			done = make(chan struct{})
-			freshenOn[g.RefID] = done
-			go func(id int64) {
+			s.freshenOn[g.RefID] = done
+			go func(id int64, done chan struct{}) {
+				defer func() {
+					s.freshenMu.Lock()
+					delete(s.freshenOn, id)
+					s.freshenMu.Unlock()
+					close(done)
+				}()
 				fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), externalOnRequestWait)
+				defer cancel()
 				_ = s.refreshExternal(fctx, id, depth+1)
-				cancel()
-				freshenMu.Lock()
-				delete(freshenOn, id)
-				freshenMu.Unlock()
-				close(done)
-			}(g.RefID)
+			}(g.RefID, done)
 		}
-		freshenMu.Unlock()
+		s.freshenMu.Unlock()
 		waits = append(waits, done)
 	}
 	timeout := time.After(externalOnRequestWait)
@@ -140,17 +139,15 @@ func (s *Service) freshenExternals(ctx context.Context, snap *configSnapshot, u 
 	return len(waits) > 0
 }
 
-var externalBusy sync.Mutex
-
 // refreshDueExternals fetches the external subscriptions whose copy is old (in the background:
 // a slow site must not hold up maintenance).
 func (s *Service) refreshDueExternals(ctx context.Context) {
-	if !externalBusy.TryLock() {
+	if !s.externalBusy.TryLock() {
 		return
 	}
 	subs, err := store.ListExternalSubs(ctx, s.st.DB)
 	if err != nil {
-		externalBusy.Unlock()
+		s.externalBusy.Unlock()
 		return
 	}
 	now := s.now()
@@ -169,13 +166,16 @@ func (s *Service) refreshDueExternals(ctx context.Context) {
 		}
 	}
 	if len(due) == 0 {
-		externalBusy.Unlock()
+		s.externalBusy.Unlock()
 		return
 	}
 	go func() {
-		defer externalBusy.Unlock()
+		defer s.externalBusy.Unlock()
 		for _, id := range due {
-			fctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			if ctx.Err() != nil {
+				return
+			}
+			fctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			_ = s.RefreshExternalSub(fctx, id)
 			cancel()
 		}

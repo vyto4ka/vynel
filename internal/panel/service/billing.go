@@ -238,7 +238,7 @@ func publicOnly(_, address string, _ syscall.RawConn) error {
 func siteClient() *http.Client {
 	d := &net.Dialer{Timeout: 6 * time.Second, Control: publicOnly}
 	tr := &http.Transport{DialContext: d.DialContext, TLSHandshakeTimeout: 6 * time.Second,
-		ResponseHeaderTimeout: 8 * time.Second}
+		ResponseHeaderTimeout: 8 * time.Second, DisableKeepAlives: true}
 	return &http.Client{Transport: tr, Timeout: 10 * time.Second, CheckRedirect: func(_ *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {
 			return errors.New("too many redirects")

@@ -85,8 +85,8 @@ func (s *Store) Tx(ctx context.Context, fn func(q DBTX) error) error {
 	if err != nil {
 		return err
 	}
+	defer func() { _ = tx.Rollback() }()
 	if err := fn(tx); err != nil {
-		_ = tx.Rollback()
 		return err
 	}
 	return tx.Commit()

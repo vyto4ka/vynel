@@ -49,10 +49,21 @@ func TestCloudflareAndDomains(t *testing.T) {
 }
 
 func TestStateKeepsAnswersButFlagsWin(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "state")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state")
+	sentinel := path + ".tmp"
+	if err := os.WriteFile(sentinel, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	saveState(path, &state{Answers: Answers{Mode: "aio", Domain: "old.example.com", BotToken: "1:AAx", SubPath: "/sub/"}, Security: []string{"port"}})
 	if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0o600 {
 		t.Fatalf("state file must be root-only: %v %v", fi, err)
+	}
+	if got, err := os.ReadFile(sentinel); err != nil || string(got) != "keep" {
+		t.Fatalf("saveState must not touch predictable path.tmp: %q %v", got, err)
+	}
+	if matches, _ := filepath.Glob(filepath.Join(dir, ".vynel-state-*.tmp")); len(matches) != 0 {
+		t.Fatalf("leftover temp files: %v", matches)
 	}
 	s := loadState(path)
 	if s == nil || s.BotToken != "1:AAx" || len(s.Security) != 1 {

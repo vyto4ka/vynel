@@ -812,7 +812,7 @@ func (s *Server) v1Events(r *http.Request, c *v1Ctx) (any, error) {
 	switch v := strings.TrimPrefix(q.Get("after"), "evt_"); v {
 	case "":
 	case "now": // start from here: nothing old, the cursor of the newest event
-		last, err := store.LastAPIEventID(ctx, s.svc.Store().DB)
+		last, err := s.svc.LastAPIEventID(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -822,7 +822,7 @@ func (s *Server) v1Events(r *http.Request, c *v1Ctx) (any, error) {
 			return nil, apiErr(http.StatusBadRequest, "bad_parameter", "after is a cursor from a previous answer, or 'now'").on("after")
 		}
 	}
-	evs, err := store.ListAPIEvents(ctx, s.svc.Store().DB, after, types, limit+1)
+	evs, err := s.svc.ListAPIEvents(ctx, after, types, limit+1)
 	if err != nil {
 		return nil, err
 	}

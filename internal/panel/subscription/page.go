@@ -6,10 +6,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"html"
 	"html/template"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -507,18 +509,92 @@ type PageData struct {
 	Devices          []pageDevice
 }
 
-func safeURL(s string) template.URL {
-	s = strings.TrimSpace(s)
+func hasControlRune(s string) bool {
 	for _, r := range s {
 		if r < 0x20 || r == 0x7f {
-			return ""
+			return true
 		}
 	}
-	l := strings.ToLower(s)
-	if l == "" || strings.HasPrefix(l, "javascript:") || strings.HasPrefix(l, "data:") || strings.HasPrefix(l, "vbscript:") {
+	return false
+}
+
+func validScheme(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isRest := isAlpha || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'
+		if i == 0 && !isAlpha {
+			return false
+		}
+		if i > 0 && !isRest {
+			return false
+		}
+	}
+	return true
+}
+
+func safeWebURL(s string, allowSupportSchemes bool) template.URL {
+	s = strings.TrimSpace(s)
+	if s == "" || hasControlRune(s) {
 		return ""
 	}
-	return template.URL(s) // #nosec G203 -- deep links of app schemes; dangerous schemes and control bytes are cut above
+	u, err := url.Parse(s)
+	if err != nil {
+		return ""
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https", "http":
+		if u.Host == "" {
+			return ""
+		}
+	case "tg", "mailto":
+		if !allowSupportSchemes {
+			return ""
+		}
+	default:
+		return ""
+	}
+	return template.URL(s) // #nosec G203 -- scheme validated against allowlist above
+}
+
+func safeURL(s string) template.URL {
+	s = strings.TrimSpace(s)
+	if s == "" || hasControlRune(s) {
+		return ""
+	}
+	// Reject HTML entities before the scheme separator so html/template's urlNormalizer
+	// cannot pass through entity-encoded schemes such as &#106;avascript:.
+	unescaped := strings.TrimSpace(html.UnescapeString(s))
+	if unescaped == "" || hasControlRune(unescaped) {
+		return ""
+	}
+	colon := strings.IndexByte(s, ':')
+	if colon <= 0 {
+		return ""
+	}
+	if strings.ContainsRune(s[:colon], '&') {
+		return ""
+	}
+	scheme := strings.ToLower(s[:colon])
+	if !validScheme(scheme) {
+		return ""
+	}
+	switch scheme {
+	case "javascript", "data", "vbscript", "blob", "file":
+		return ""
+	}
+	uColon := strings.IndexByte(unescaped, ':')
+	if uColon <= 0 {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(unescaped[:uColon])) {
+	case "javascript", "data", "vbscript", "blob", "file":
+		return ""
+	}
+	return template.URL(s) // #nosec G203 -- deep links of app schemes; scheme syntax and dangerous/entity-encoded schemes are validated above
 }
 
 // BuildPage prepares the page for a user with a page config.
@@ -526,10 +602,10 @@ func BuildPage(u *store.User, subURL string, b service.SubBasics, p service.SubP
 	v := UserVars(u, subURL, b, now)
 	d := PageData{
 		Heading: p.Heading, Username: u.Username, Description: v.Expand(p.Description), Theme: p.Theme,
-		Accent: template.CSS(p.Accent), Announce: b.Announce, AnnounceURL: safeURL(b.AnnounceURL),
+		Accent: template.CSS(p.Accent), Announce: b.Announce, AnnounceURL: safeWebURL(b.AnnounceURL, false),
 		ShowTraffic: p.ShowTraffic, Status: v["status"], Active: u.Status == store.StatusActive,
 		Used: v["used"], Limit: v["limit"], Expire: v["expire_date"], URL: subURL,
-		Instructions: v.Expand(p.Instructions), Footer: v.Expand(p.Footer), SupportURL: safeURL(b.SupportURL),
+		Instructions: v.Expand(p.Instructions), Footer: v.Expand(p.Footer), SupportURL: safeWebURL(b.SupportURL, true),
 	}
 	if d.Heading == "" {
 		d.Heading = b.Title
@@ -567,7 +643,7 @@ func BuildPage(u *store.User, subURL string, b service.SubBasics, p service.SubP
 			link = strings.TrimSuffix(v.Expand(a.Link), "&outbound-dns=")
 		}
 		d.Apps = append(d.Apps, pageApp{ID: a.ID, Name: a.Name, Note: a.Note, Platforms: strings.Join(a.Platforms, " "),
-			Link: safeURL(link), Download: safeURL(a.Download), Recommended: first})
+			Link: safeURL(link), Download: safeWebURL(a.Download, false), Recommended: first})
 		first = false
 	}
 	return d, nil
@@ -919,6 +995,12 @@ func (h *Handler) page(ctx context.Context, w http.ResponseWriter, r *http.Reque
 	}
 	if hdr.Get("Referrer-Policy") == "" {
 		hdr.Set("Referrer-Policy", "no-referrer")
+	}
+	if hdr.Get("X-Frame-Options") == "" {
+		hdr.Set("X-Frame-Options", "DENY")
+	}
+	if hdr.Get("Content-Security-Policy") == "" {
+		hdr.Set("Content-Security-Policy", "default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'")
 	}
 	hdr.Set("Accept-CH", "Sec-CH-UA-Platform")
 	hdr.Set("Vary", "User-Agent, Sec-CH-UA-Platform, Accept")

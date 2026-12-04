@@ -313,12 +313,11 @@ func (s *Server) recentEvents(r *http.Request) (any, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	db := s.svc.Store().DB
-	last, err := store.LastAPIEventID(r.Context(), db)
+	last, err := s.svc.LastAPIEventID(r.Context())
 	if err != nil {
 		return nil, err
 	}
-	evs, err := store.ListAPIEvents(r.Context(), db, max(0, last-int64(limit)), nil, limit)
+	evs, err := s.svc.ListAPIEvents(r.Context(), max(0, last-int64(limit)), nil, limit)
 	if err != nil {
 		return nil, err
 	}

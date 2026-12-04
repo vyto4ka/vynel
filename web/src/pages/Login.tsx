@@ -15,7 +15,12 @@ export function Login({ onLogin, error: initialError }: { onLogin: () => void; e
   }, [initialError])
 
   useEffect(() => {
-    get<{ password: boolean; bot: string; mode?: string }>('login/options').then(setOpts, () => setOpts({ password: true, bot: '' }))
+    const ac = new AbortController()
+    get<{ password: boolean; bot: string; mode?: string }>('login/options', ac.signal).then(
+      (res) => { if (!ac.signal.aborted) setOpts(res) },
+      () => { if (!ac.signal.aborted) setOpts({ password: true, bot: '' }) },
+    )
+    return () => ac.abort()
   }, [])
 
   const submit = async (e: FormEvent) => {

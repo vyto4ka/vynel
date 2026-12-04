@@ -271,3 +271,66 @@ func TestPageExternalScriptOSDetectionAndDesktopLayout(t *testing.T) {
 		t.Fatalf("unknown token page.js got %d, want 404", badJSW.Code)
 	}
 }
+
+func TestSafeURLAndPublicPageSecurityHeaders(t *testing.T) {
+	for _, bad := range []string{
+		"javascript:alert(1)",
+		"JAVASCRIPT:alert(1)",
+		"&#106;avascript:alert(1)",
+		"java&#x09;script:alert(1)",
+		"data:text/html,<script>alert(1)</script>",
+		"vbscript:msgbox(1)",
+		"file:///etc/passwd",
+		"blob:https://example.com/1",
+		"//evil.example/path",
+		"happ://add\nhttps://example.com",
+	} {
+		if got := safeURL(bad); got != "" {
+			t.Errorf("safeURL(%q) = %q, want empty", bad, got)
+		}
+	}
+	for _, good := range []string{
+		"happ://add/https://sub.example.com/s/abc",
+		"v2raytun://import/https://sub.example.com/s/abc",
+		"https://example.com/app",
+	} {
+		if got := safeURL(good); string(got) != good {
+			t.Errorf("safeURL(%q) = %q, want %q", good, got, good)
+		}
+	}
+
+	if got := safeWebURL("https://example.com/news", false); got == "" {
+		t.Errorf("safeWebURL rejected valid https URL")
+	}
+	if got := safeWebURL("tg://resolve?domain=support", true); got == "" {
+		t.Errorf("safeWebURL rejected tg:// for support")
+	}
+	if got := safeWebURL("tg://resolve?domain=support", false); got != "" {
+		t.Errorf("safeWebURL accepted tg:// when support schemes disallowed: %q", got)
+	}
+	for _, bad := range []string{"javascript:alert(1)", "file:///etc/passwd", "intent://foo", "//evil.example", "https://"} {
+		if got := safeWebURL(bad, true); got != "" {
+			t.Errorf("safeWebURL(%q) = %q, want empty", bad, got)
+		}
+	}
+
+	e := newEnv(t)
+	prefix := e.svc.SubPrefix(context.Background())
+	req := httptest.NewRequest(http.MethodGet, prefix+e.user.SubToken, nil)
+	req.Header.Set("Accept", "text/html")
+	req.Header.Set("User-Agent", "Mozilla/5.0")
+	w := httptest.NewRecorder()
+	e.h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("public page status=%d", w.Code)
+	}
+	if got := w.Header().Get("X-Frame-Options"); got != "DENY" {
+		t.Fatalf("X-Frame-Options=%q, want DENY", got)
+	}
+	csp := w.Header().Get("Content-Security-Policy")
+	for _, dir := range []string{"default-src 'none'", "script-src 'self'", "connect-src 'self'", "frame-ancestors 'none'"} {
+		if !strings.Contains(csp, dir) {
+			t.Fatalf("CSP %q missing %q", csp, dir)
+		}
+	}
+}

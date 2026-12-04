@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -42,8 +43,32 @@ func saveState(path string, s *state) {
 	if err != nil {
 		return
 	}
-	_ = os.WriteFile(path+".tmp", b, 0o600)
-	_ = os.Rename(path+".tmp", path)
+	f, err := os.CreateTemp(filepath.Dir(path), ".vynel-state-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpPath := f.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return
+	}
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		return
+	}
+	if err := f.Close(); err != nil {
+		return
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return
+	}
+	ok = true
 }
 
 // restore copies saved answers into a, keeping what the command line set (fixed).

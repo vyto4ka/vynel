@@ -15,6 +15,16 @@ const money = (v: number) => (Number.isInteger(v) ? String(v) : v.toFixed(2)).re
 // Сколько дней до даты (отрицательное — уже прошла).
 const daysTo = (ts: number) => Math.ceil((ts * 1000 - Date.now()) / 86400000)
 
+function safeHttpUrl(raw?: string | null): URL | null {
+  if (!raw) return null
+  try {
+    const u = new URL(raw)
+    return u.protocol === 'http:' || u.protocol === 'https:' ? u : null
+  } catch {
+    return null
+  }
+}
+
 export function ProviderIcon({ p, size = 18 }: { p: Provider | null | undefined; size?: number }) {
   if (!p) return null
   return p.icon
@@ -71,13 +81,15 @@ export function Billing() {
           <div className="provider-grid card-pad">
             {data.providers.map((p) => {
               const nodes = data.nodes.filter((n) => n.providerId === p.id)
+              const siteUrl = safeHttpUrl(p.url)
+              const loginUrl = safeHttpUrl(p.loginUrl)
               return (
                 <div key={p.id} className="provider-tile">
                   <div className="row" style={{ gap: 10, flexWrap: 'nowrap' }}>
                     <ProviderIcon p={p} size={28} />
                     <div className="grow" style={{ minWidth: 0 }}>
                       <div className="ellipsis"><b>{p.name}</b></div>
-                      <div className="muted small ellipsis">{p.url ? new URL(p.url).hostname.replace(/^www\./, '') : t('billing.no_site')} · {t('common.nodes_count', { n: nodes.length })}</div>
+                      <div className="muted small ellipsis">{siteUrl ? siteUrl.hostname.replace(/^www\./, '') : t('billing.no_site')} · {t('common.nodes_count', { n: nodes.length })}</div>
                     </div>
                     <Menu title={t('common.actions')} items={[
                       { label: t('common.edit'), icon: 'edit', onClick: () => setEditProvider(p) },
@@ -91,8 +103,8 @@ export function Billing() {
                     ]} />
                   </div>
                   <div className="row" style={{ gap: 6, marginTop: 10 }}>
-                    {p.url && <a className="btn sm" href={p.url} target="_blank" rel="noreferrer"><Icon name="external" size={16} />{' '}{t('billing.site')}</a>}
-                    {p.loginUrl && <a className="btn sm primary" href={p.loginUrl} target="_blank" rel="noreferrer"><Icon name="key" size={16} />{' '}{t('common.sign_in')}</a>}
+                    {siteUrl && <a className="btn sm" href={siteUrl.href} target="_blank" rel="noreferrer"><Icon name="external" size={16} />{' '}{t('billing.site')}</a>}
+                    {loginUrl && <a className="btn sm primary" href={loginUrl.href} target="_blank" rel="noreferrer"><Icon name="key" size={16} />{' '}{t('common.sign_in')}</a>}
                   </div>
                 </div>
               )

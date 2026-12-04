@@ -148,6 +148,8 @@ export function useLoad<T>(
   const warmEntry = getCacheEntry<T>(cacheKey)
   const [loading, setLoading] = useState(() => enabled && !warmEntry)
   const [data, setDataState] = useState<T | null>(() => warmEntry ? warmEntry.data : null)
+  const dataRef = useRef<T | null>(data)
+  dataRef.current = data
   const [error, setError] = useState<string | null>(null)
   const requestId = useRef(0)
   const controller = useRef<AbortController | null>(null)
@@ -188,13 +190,14 @@ export function useLoad<T>(
   }, [cacheKey])
 
   const setData = useCallback((next: T | null | ((prev: T | null) => T | null)) => {
-    setDataState((prev) => {
-      const val = typeof next === 'function' ? (next as (p: T | null) => T | null)(prev) : next
-      if (cacheKeyRef.current) {
-        setCacheEntry(cacheKeyRef.current, val)
-      }
-      return val
-    })
+    const key = cacheKeyRef.current
+    const prev = key ? (getCacheEntry<T>(key)?.data ?? dataRef.current) : dataRef.current
+    const val = typeof next === 'function' ? (next as (p: T | null) => T | null)(prev) : next
+    dataRef.current = val
+    setDataState(val)
+    if (key) {
+      setCacheEntry(key, val)
+    }
   }, [])
 
   // Новый явный запрос прерывает предыдущий; фоновый опрос пропускается, если запрос уже летит.

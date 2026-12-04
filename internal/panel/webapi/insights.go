@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"strconv"
 
-	"github.com/vyto4ka/vynel/internal/panel/store"
 	"github.com/vyto4ka/vynel/internal/xrayconf"
 )
 
@@ -82,7 +81,7 @@ func (s *Server) insightIPs(r *http.Request) (any, error) {
 // nodeNames names nodes by id: the flag and the name.
 func (s *Server) nodeNames(ctx context.Context) map[int64]string {
 	out := map[int64]string{}
-	nodes, err := store.ListNodes(ctx, s.svc.Store().DB)
+	nodes, err := s.svc.Nodes(ctx)
 	if err != nil {
 		return out
 	}

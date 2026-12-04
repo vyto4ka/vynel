@@ -38,6 +38,7 @@ function hashAction(): 'new' | 'transfer' | null {
 export function Users() {
   const [sort, setSort] = useState(savedSort)
   const [search, setSearch] = useState('')
+  const [debouncedSearch, setDebouncedSearch] = useState('')
   const [statusFilter, setStatusFilter] = useState('')
   const [groupFilter, setGroupFilter] = useState(0)
   const [selected, setSelected] = useState<number[]>([])
@@ -50,13 +51,17 @@ export function Users() {
   const act = useAction()
   const confirm = useConfirm()
   const standard = true
-  useEffect(() => { setPage(0); setSelected([]) }, [sort, search, statusFilter, groupFilter])
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedSearch(search), 220)
+    return () => clearTimeout(timer)
+  }, [search])
+  useEffect(() => { setPage(0); setSelected([]) }, [sort, debouncedSearch, statusFilter, groupFilter])
   useEffect(() => {
     try { localStorage.setItem('vynel.users.sort', JSON.stringify(sort)) } catch { /* приватное окно */ }
   }, [sort])
   // Страницами: с десятками тысяч пользователей весь список разом тормозил и панель, и браузер.
-  const usersPath = `users?search=${encodeURIComponent(search)}&status=${encodeURIComponent(statusFilter)}${groupFilter ? `&group=${groupFilter}` : ''}&sort=${sort.key}&dir=${sort.desc ? 'desc' : 'asc'}&limit=${pageSize}&offset=${page * pageSize}`
-  const list = useLoad(() => get<{ users: User[]; total: number }>(usersPath), [sort, search, statusFilter, groupFilter, page], 20000, { cacheKey: usersPath, staleTimeMs: 8000 })
+  const usersPath = `users?search=${encodeURIComponent(debouncedSearch)}&status=${encodeURIComponent(statusFilter)}${groupFilter ? `&group=${groupFilter}` : ''}&sort=${sort.key}&dir=${sort.desc ? 'desc' : 'asc'}&limit=${pageSize}&offset=${page * pageSize}`
+  const list = useLoad(() => get<{ users: User[]; total: number }>(usersPath), [sort, debouncedSearch, statusFilter, groupFilter, page], 20000, { cacheKey: usersPath, staleTimeMs: 8000 })
   const users = { ...list, data: list.data?.users }
   const total = list.data?.total ?? 0
   const groups = useLoad(() => get<Group[]>('groups'), [], 0, { cacheKey: 'groups', staleTimeMs: 20000 })
@@ -87,7 +92,7 @@ export function Users() {
   }, [somePageSelected, allPageSelected])
 
   const { toggleItem, resetAnchor } = useRangeSelection(pageIds, selected, setSelected)
-  useEffect(() => { resetAnchor() }, [page, sort, search, statusFilter, groupFilter, resetAnchor])
+  useEffect(() => { resetAnchor() }, [page, sort, debouncedSearch, statusFilter, groupFilter, resetAnchor])
 
   // В лёгком режиме — короткая таблица без массовых операций.
   const visibleColumns = standard ? columns : columns.filter(([k]) => ['username', 'status', 'expire', 'online'].includes(k))

@@ -150,7 +150,7 @@ func (g *Server) Join(ctx context.Context, req *nodev1.JoinRequest) (*nodev1.Joi
 	}
 	if err := g.svc.LearnNodeCountry(ctx, node.ID, req.Country); err != nil {
 		g.log.Warn("node country", "node", node.Code, "err", err)
-	} else if n, err := store.GetNode(ctx, g.svc.Store().DB, node.ID); err == nil {
+	} else if n, err := g.svc.Node(ctx, node.ID); err == nil {
 		node = n
 	}
 	g.notePeer(ctx, node.ID)
@@ -212,8 +212,8 @@ func (g *Server) authenticate(ctx context.Context) (*store.Node, error) {
 		return nil, status.Error(codes.Unauthenticated, "client certificate required")
 	}
 	serial := ca.SerialHex(info.State.VerifiedChains[0][0].SerialNumber)
-	node, err := store.GetNodeByCertSerial(ctx, g.svc.Store().DB, serial)
-	if errors.Is(err, store.ErrNotFound) {
+	node, err := g.svc.NodeByCertSerial(ctx, serial)
+	if errors.Is(err, service.ErrNotFound) {
 		g.log.Warn("connection with a revoked or unknown certificate", "peer", p.Addr.String(), "serial", serial)
 		return nil, status.Error(codes.PermissionDenied, "certificate revoked")
 	} else if err != nil {
@@ -233,7 +233,7 @@ func (g *Server) notePeer(ctx context.Context, nodeID int64) {
 	if err != nil {
 		return
 	}
-	if err := store.AddNodePeerIP(ctx, g.svc.Store().DB, nodeID, host); err != nil {
+	if err := g.svc.RecordNodePeerIP(ctx, nodeID, host); err != nil {
 		g.log.Warn("cannot store the node's address", "node", nodeID, "err", err)
 	}
 }
