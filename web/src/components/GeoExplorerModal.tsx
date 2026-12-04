@@ -1,6 +1,6 @@
 import { FormEvent, useCallback, useEffect, useRef, useState } from 'react'
 import { GeoCategoryDetails, GeoFileView, GeoSearchHit, get, post } from '../api'
-import { Badge, Field, Icon, Loading, Modal, Switch, useAction } from '../ui'
+import { Badge, Field, Icon, Loading, Modal, Select, Switch, useAction } from '../ui'
 import { t } from '../i18n'
 
 interface Props {
@@ -205,12 +205,12 @@ export function GeoExplorerModal({ open, onClose, selected, onToggleRule, initia
             autoFocus
           />
           <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
-            <select className="input sm" value={fileFilter} onChange={(e) => setFileFilter(e.target.value)} style={{ flex: '1 1 120px', minWidth: 0 }}>
+            <Select className="input sm" value={fileFilter} onChange={(e) => setFileFilter(e.target.value)} style={{ flex: '1 1 120px', minWidth: 0 }}>
               <option value="">{t('warp.geo_all_files')}</option>
               {files.filter((f) => f.available).map((f) => (
                 <option key={f.name} value={f.name}>{f.name}</option>
               ))}
-            </select>
+            </Select>
             <div className="seg sm">
               {(['', 'geosite', 'geoip'] as const).map((k) => (
                 <button

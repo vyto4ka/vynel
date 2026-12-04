@@ -1,7 +1,7 @@
 import { FormEvent, useState } from 'react'
 import { del, get, post, put } from '../api'
 import { dateTime } from '../format'
-import { Badge, CopyField, Field, Icon, Info, Loading, Switch, useAction, useConfirm, useLoad } from '../ui'
+import { Badge, CopyField, Field, Icon, Info, Loading, Select, Switch, useAction, useConfirm, useLoad } from '../ui'
 import { setTelegramFullscreen } from '../telegram'
 import { t, Trans } from '../i18n'
 
@@ -127,9 +127,9 @@ export function Telegram() {
                 onBlur={(e) => { if ((e.target.value || 'off') !== d.backupTime) save({ backupTime: e.target.value }) }} />
             </Field>
             <Field label={t('telegram.time_zone')} info={t('telegram.for_the_schedule_and_the')}>
-              <select className="input" value={d.timezone} onChange={(e) => save({ timezone: e.target.value })}>
+              <Select className="input" value={d.timezone} onChange={(e) => save({ timezone: e.target.value })}>
                 {(zones.includes(d.timezone) ? zones : [d.timezone, ...zones]).map((z) => <option key={z} value={z}>{z}</option>)}
-              </select>
+              </Select>
             </Field>
           </div>
           <Field label={t('telegram.encrypt_backups_with_a_password')} help={d.backupEncrypted ? t('telegram.on_a_backup_cannot_be') : t('common.optional')}

@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useMemo, useState } from 'react'
-import { AnalyzedConfig, CertInfo, get, Inbound, Node, NodeInventoryView, NodeNetInterface, NodeXrayConfigDetail, patch, PortRule, post, Provider } from '../api'
+import { AnalyzedConfig, CertInfo, del, get, Inbound, Node, NodeInventoryView, NodeNetInterface, NodeXrayConfigDetail, patch, PortRule, post, Provider } from '../api'
 import { CodeEditor, parseObject, pretty } from '../code'
 import { InboundPickerModal, mergeInboundIntoConfig, NodeConfigApplyModal } from '../components/NodeConfigApplyModal'
 import { NodeWarpPanel } from '../components/NodeWarpModal'
@@ -7,7 +7,7 @@ import { extractInboundTagsFromJson, NodeNeedsSummary, PortRulesEditor, TokenBar
 import { ago, bps, bytes, date, dateTime, fmtVersion, nodeStateInfo, uptime } from '../format'
 import { t, Trans } from '../i18n'
 import { ProviderIcon } from './Billing'
-import { Badge, Bar, CopyField, copyText, Field, Icon, Loading, Menu, MenuItem, Switch, Tabs, useAction, useConfirm, useEscape, useLoad, useToast } from '../ui'
+import { Badge, Bar, CopyField, copyText, Field, Icon, Loading, Menu, MenuItem, Select, Switch, Tabs, useAction, useConfirm, useEscape, useLoad, useToast } from '../ui'
 
 export type NodeDetailTab = 'system' | 'interfaces' | 'warp' | 'settings' | 'certs' | 'xray' | 'inbounds' | 'base' | 'compiled'
 
@@ -229,7 +229,7 @@ export function NodeInspector({
 
   const memTotal = hw?.memTotal || m?.memTotal || 0
   const memUsed = m?.memUsed ?? hw?.memUsed ?? 0
-  const uptimeSec = m?.uptime ?? os?.uptime ?? 0
+  const uptimeSec = inv.data?.live && os?.uptime ? os.uptime : m?.uptime || os?.uptime || 0
   const ifaceCount = allIfaces.length || node.addresses.length || undefined
 
   return (
@@ -727,10 +727,10 @@ export function NodeInspector({
               label={t('common.provider')}
               help={<><Trans k="nodes.price_payment_and_traffic_limit" v={{ v: <a href="#/billing">{t('nodes.billing')}</a> }} /></>}
             >
-              <select className="input" value={providerId} onChange={(e) => setProviderId(Number(e.target.value))}>
+              <Select className="input" value={providerId} onChange={(e) => setProviderId(Number(e.target.value))}>
                 <option value={0}>{t('common.not_set')}</option>
                 {(providers.data?.providers || []).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-              </select>
+              </Select>
             </Field>
 
             <div className="row" style={{ justifyContent: 'flex-end', paddingTop: 4 }}>
@@ -1056,7 +1056,7 @@ function NodeXrayConfigTab({
                       {node.addresses.length > 1 && ep.nodeInboundId && (
                         <div className="grid2" style={{ gap: 8, marginTop: 8 }}>
                           <Field label={t('nodes.listen_ip')}>
-                            <select
+                            <Select
                               className="input sm"
                               value={ep.listenAddressId || 0}
                               onChange={(e) => {
@@ -1082,10 +1082,10 @@ function NodeXrayConfigTab({
                                   {a.primary ? t('nodes.primary') : ''}
                                 </option>
                               ))}
-                            </select>
+                            </Select>
                           </Field>
                           <Field label={t('nodes.exit_ip')}>
-                            <select
+                            <Select
                               className="input sm"
                               value={ep.egressAddressId || 0}
                               onChange={(e) => {
@@ -1110,7 +1110,7 @@ function NodeXrayConfigTab({
                                   {a.ip}
                                 </option>
                               ))}
-                            </select>
+                            </Select>
                           </Field>
                         </div>
                       )}
@@ -1121,7 +1121,7 @@ function NodeXrayConfigTab({
                         </div>
                       )}
 
-                      <div className="row" style={{ marginTop: 8, gap: 6 }}>
+                      <div className="row" style={{ marginTop: 8, gap: 6, flexWrap: 'wrap' }}>
                         {fullInb && (
                           <button type="button" className="btn sm" onClick={() => onEditHost(fullInb)}>
                             <Icon name="edit" /> {t('nodes.connection_point')}
@@ -1143,6 +1143,23 @@ function NodeXrayConfigTab({
                             <Icon name="key" /> {t('nodes.new_keys')}
                           </button>
                         )}
+                        {d.inbounds.length > 1 && ep.nodeInboundId ? (
+                          <button
+                            type="button"
+                            className="btn sm ghost"
+                            onClick={async () => {
+                              if (await confirm(<><Trans k="nodes.delete_inbound_confirm" v={{ tag: ep.tag }} /></>, t('common.delete'))) {
+                                act(() => del(`inbounds/${ep.nodeInboundId}`), t('nodes.inbound_deleted')).then(() => {
+                                  setDirty(false)
+                                  detail.reload()
+                                  onReload()
+                                })
+                              }
+                            }}
+                          >
+                            <Icon name="trash" /> {t('common.delete')}
+                          </button>
+                        ) : null}
                       </div>
                     </div>
                   )

@@ -1,8 +1,7 @@
 import { useState } from 'react'
 import { ApiToken, del, get, Integrations, patch, post } from '../api'
 import { ago, date, dateTime } from '../format'
-import { Badge, CopyField, Empty, Field, Info, Loading, Modal, useAction, useConfirm, useLoad } from '../ui'
-import { Icon } from '../ui'
+import { Badge, CopyField, Empty, Field, Icon, Info, Loading, Modal, Select, useAction, useConfirm, useLoad } from '../ui'
 import { Key, t, Trans } from '../i18n'
 import { snippet } from '../apiSnippets'
 import { Webhooks } from './ApiWebhooks'
@@ -235,10 +234,10 @@ function TokenForm({ d, token, onClose, onSaved }: { d: Integrations; token: Api
         <input className="input" value={name} maxLength={64} autoFocus onChange={(e) => setName(e.target.value)} />
       </Field>
       <Field label={t('integrations.f_preset')} info={t('integrations.preset_info')}>
-        <select className="input" value={preset} onChange={(e) => { const p = presets.find((x) => x.id === e.target.value); if (p) setScopes(p.scopes) }}>
+        <Select className="input" value={preset} onChange={(e) => { const p = presets.find((x) => x.id === e.target.value); if (p) setScopes(p.scopes) }}>
           {presets.map((p) => <option key={p.id} value={p.id}>{t(p.label)}</option>)}
           {preset === 'custom' && <option value="custom">{t('integrations.preset_custom')}</option>}
-        </select>
+        </Select>
       </Field>
       <Field label={t('integrations.f_rights')}>
         <div style={{ display: 'grid', gap: 8 }}>
@@ -261,10 +260,10 @@ function TokenForm({ d, token, onClose, onSaved }: { d: Integrations; token: Api
           <input className="input" inputMode="numeric" value={rate} onChange={(e) => setRate(e.target.value.replace(/\D/g, ''))} />
         </Field>
         <Field label={t('integrations.f_expiry')} help={token ? (token.expiresAt ? dateTime(token.expiresAt) : t('integrations.no_expiry')) : undefined}>
-          <select className="input" value={expiry} onChange={(e) => setExpiry(e.target.value)}>
+          <Select className="input" value={expiry} onChange={(e) => setExpiry(e.target.value)}>
             {token && <option value="keep">{t('integrations.exp_keep')}</option>}
             {expiryOptions.map((o) => <option key={o.id} value={o.id}>{t(o.label)}</option>)}
-          </select>
+          </Select>
         </Field>
       </div>
     </Modal>

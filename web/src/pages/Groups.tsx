@@ -2,7 +2,7 @@ import { FormEvent, useState } from 'react'
 import { del, get, GrantRow, Group, Node, patch, post, XrayTemplateInfo } from '../api'
 import { GroupExtras, useExtras } from '../extras'
 import { t, Trans } from '../i18n'
-import { Empty, Field, Icon, Loading, Modal, useAction, useConfirm, useLoad } from '../ui'
+import { Empty, Field, Icon, Loading, Modal, Select, useAction, useConfirm, useLoad } from '../ui'
 
 const kindLabel: Record<string, string> = {
   xray_template: t('groups.template_kind'),
@@ -136,7 +136,7 @@ export function Groups() {
                     ))}
                   </div>
                   {(availableRules.length > 0 || availableCascades.length > 0 || availableExternals.length > 0) && (
-                    <select
+                    <Select
                       className="input"
                       style={{ marginTop: 12 }}
                       value=""
@@ -180,7 +180,7 @@ export function Groups() {
                           ))}
                         </optgroup>
                       )}
-                    </select>
+                    </Select>
                   )}
                   <GroupExtras group={g} grants={grants.data || []} extras={extras} onChanged={grants.reload} />
                 </div>

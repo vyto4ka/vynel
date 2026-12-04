@@ -32,9 +32,9 @@ func (s *Service) migrateLegacyTx(ctx context.Context, q store.DBTX) error {
 	if err != nil {
 		return err
 	}
-	hasCfg := map[int64]bool{}
+	cfgByNode := map[int64]*store.NodeXrayConfig{}
 	for _, nc := range existingConfigs {
-		hasCfg[nc.NodeID] = true
+		cfgByNode[nc.NodeID] = nc
 	}
 
 	// Migrate any custom YAML profile_templates into custom JSON xray_templates as well.
@@ -76,7 +76,20 @@ func (s *Service) migrateLegacyTx(ctx context.Context, q store.DBTX) error {
 	}
 
 	for _, n := range nodes {
-		if hasCfg[n.ID] {
+		if nc := cfgByNode[n.ID]; nc != nil {
+			// Reconcile any orphaned node_inbounds rows whose tags do not exist in node_configs.
+			if doc, pErr := xrayconf.ParseConfigJSON(nc.ConfigJSON); pErr == nil {
+				validTags := validNodeConfigTags(doc)
+				if len(validTags) > 0 {
+					for _, ni := range nisByNode[n.ID] {
+						if !validTags[ni.Tag] {
+							if err := store.DeleteNodeInbound(ctx, q, ni.ID); err != nil {
+								return err
+							}
+						}
+					}
+				}
+			}
 			continue
 		}
 		nis := nisByNode[n.ID]
@@ -101,6 +114,7 @@ func (s *Service) migrateLegacyTx(ctx context.Context, q store.DBTX) error {
 		var clientJSON string
 		singleTplID := ""
 		multiTpl := false
+		migratedIDs := map[int64]bool{}
 
 		for _, ni := range nis {
 			if ni.ProfileID == 0 {
@@ -139,11 +153,19 @@ func (s *Service) migrateLegacyTx(ctx context.Context, q store.DBTX) error {
 			}
 			inboundsJSON = append(inboundsJSON, r.Inbound)
 			allRenderedForRules = append(allRenderedForRules, r)
+			migratedIDs[ni.ID] = true
 		}
 
 		if len(inboundsJSON) == 0 && len(nis) > 0 {
 			// Inbounds still missing required variables (e.g. unconfigured wizard node): skip until configured.
 			continue
+		}
+		for _, ni := range nis {
+			if !migratedIDs[ni.ID] {
+				if err := store.DeleteNodeInbound(ctx, q, ni.ID); err != nil {
+					return err
+				}
+			}
 		}
 
 		rules, _ := legacyRulesFromInbounds(allRenderedForRules)
@@ -175,6 +197,25 @@ func (s *Service) migrateLegacyTx(ctx context.Context, q store.DBTX) error {
 		}
 	}
 	return nil
+}
+
+func validNodeConfigTags(doc map[string]any) map[string]bool {
+	tags := map[string]bool{}
+	for _, raw := range anyList(doc["inbounds"]) {
+		inMap, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		proto := str(inMap["protocol"])
+		tag := strings.TrimSpace(str(inMap["tag"]))
+		if proto == "dokodemo-door" && (tag == "api" || tag == "API") {
+			continue
+		}
+		if tag != "" && xrayconf.AcceptsClients(proto) {
+			tags[tag] = true
+		}
+	}
+	return tags
 }
 
 func (s *Service) renderLegacyNodeInbound(

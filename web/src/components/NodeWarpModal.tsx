@@ -1,6 +1,6 @@
 import { FormEvent, useEffect, useState } from 'react'
 import { get, Node, NodeWarpView, post, put, WarpCheckResult, WarpTransport } from '../api'
-import { Badge, Field, Icon, Loading, Modal, Switch, useAction, useConfirm, useToast } from '../ui'
+import { Badge, ComboInput, Field, Icon, Loading, Modal, Select, Switch, useAction, useConfirm, useToast } from '../ui'
 import { t } from '../i18n'
 import { RuleListInput } from './RuleListInput'
 
@@ -276,26 +276,23 @@ export function NodeWarpPanel({
         <summary>{t('warp.advanced_title')}</summary>
         <div className="form-section-body" style={{ paddingLeft: 0, display: 'flex', flexDirection: 'column', gap: 10 }}>
           <Field label={t('warp.transport_label')}>
-            <select className="input" value={transport} onChange={(e) => handleTransportChange(e.target.value as WarpTransport)}>
+            <Select className="input" value={transport} onChange={(e) => handleTransportChange(e.target.value as WarpTransport)}>
               <option value="masque-h3">{t('warp.transport_masque_h3')}</option>
               <option value="masque-h2">{t('warp.transport_masque_h2')}</option>
               <option value="wireguard">{t('warp.transport_wireguard')}</option>
-            </select>
+            </Select>
           </Field>
           <div className="grid2">
             <Field label={t('warp.endpoint')}>
-              <input className="input mono" value={endpoint} onChange={(e) => setEndpoint(e.target.value)} list="warp-endpoints" />
-              <datalist id="warp-endpoints">
-                {endpointOptions.map((ep) => <option key={ep} value={ep} />)}
-              </datalist>
+              <ComboInput className="input mono" options={endpointOptions} value={endpoint} onChange={(e) => setEndpoint(e.target.value)} />
             </Field>
             <Field label={t('warp.domain_strategy')}>
-              <select className="input" value={domainStrategy} onChange={(e) => setDomainStrategy(e.target.value)}>
+              <Select className="input" value={domainStrategy} onChange={(e) => setDomainStrategy(e.target.value)}>
                 <option value="ForceIPv4v6">ForceIPv4v6 (IPv4 + IPv6)</option>
                 <option value="ForceIPv4">ForceIPv4</option>
                 <option value="ForceIPv6">ForceIPv6</option>
                 <option value="ForceIPv6v4">ForceIPv6v4</option>
-              </select>
+              </Select>
             </Field>
           </div>
           <div className="grid2">

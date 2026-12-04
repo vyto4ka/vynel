@@ -240,4 +240,6 @@ export default {
   initial_template_label: 'Xray template (apply right away)',
   initial_template_help: 'Xray config, port rules and Reality keys are prepared immediately so the node works right after install.',
   choose_template_later: 'Choose after installation',
+  delete_inbound_confirm: 'Delete inbound <b>{tag}</b> from this node? It will be removed from the node config and subscriptions.',
+  inbound_deleted: 'Inbound deleted',
 }

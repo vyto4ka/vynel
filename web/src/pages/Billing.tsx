@@ -1,14 +1,14 @@
 import { FormEvent, useState } from 'react'
 import { Billing as BillingT, BillingNode, del, get, patch, post, Provider, put } from '../api'
 import { addMonths, bytes, date, fromDateInput, GiB, toDateInput } from '../format'
-import { Bar, Empty, Field, Icon, Info, Loading, Menu, Modal, useAction, useConfirm, useLoad } from '../ui'
+import { Bar, DatePicker, Empty, Field, Icon, Info, Loading, Menu, Modal, Select, useAction, useConfirm, useLoad } from '../ui'
 import { t, Trans } from '../i18n'
 
 // Биллинг — где арендованы серверы, сколько стоят, до когда оплачены и сколько трафика им можно.
 // За 5 дней до оплаты бот присылает напоминание; ноду, которая вот-вот выйдет за лимит трафика
 // провайдера, панель выключает до нового периода.
 
-const countLabels: Record<BillingNode['trafficCount'], string> = { both: t('billing.incoming_outgoing'), out: t('billing.outgoing_only'), in: t('billing.incoming_only') }
+const PRESET_CURRENCIES = ['₽', '€', '$'] as const
 
 const money = (v: number) => (Number.isInteger(v) ? String(v) : v.toFixed(2)).replace(/\B(?=(\d{3})+(?!\d))/g, ' ')
 
@@ -195,15 +195,22 @@ function ProviderForm({ p, onClose, onSaved }: { p: Provider | null; onClose: ()
 function NodeBillingForm({ n, providers, margin, remindDays, onClose, onSaved, onNewProvider }: {
   n: BillingNode; providers: Provider[]; margin: number; remindDays: number; onClose: () => void; onSaved: () => void; onNewProvider: () => void
 }) {
+  const initialCurrency = n.currency || '₽'
   const [providerId, setProviderId] = useState(n.providerId || 0)
   const [cost, setCost] = useState(n.cost ? String(n.cost) : '')
-  const [currency, setCurrency] = useState(n.currency)
+  const [currency, setCurrency] = useState(initialCurrency)
+  const [customCurrency, setCustomCurrency] = useState(() => !PRESET_CURRENCIES.includes(initialCurrency as (typeof PRESET_CURRENCIES)[number]))
   const [period, setPeriod] = useState(n.costPeriod)
   const [paid, setPaid] = useState(toDateInput(n.paidUntil))
   const [limit, setLimit] = useState(n.trafficLimit ? String(Math.round((n.trafficLimit / GiB) * 100) / 100) : '')
   const [resetDay, setResetDay] = useState(String(n.resetDay || 1))
   const [count, setCount] = useState(n.trafficCount)
   const act = useAction()
+  const countLabels: Record<BillingNode['trafficCount'], string> = {
+    both: t('billing.incoming_outgoing'),
+    out: t('billing.outgoing_only'),
+    in: t('billing.incoming_only'),
+  }
   // «+1 месяц» / «+1 год» от текущей даты оплаты (или от сегодня).
   const extend = (months: number) => {
     const base = paid ? new Date(paid + 'T12:00:00') : new Date()
@@ -225,26 +232,56 @@ function NodeBillingForm({ n, providers, margin, remindDays, onClose, onSaved, o
       <form id="node-billing" onSubmit={submit}>
         <Field label={t('common.provider')}>
           <div className="input-row">
-            <select className="input" value={providerId} onChange={(e) => setProviderId(Number(e.target.value))}>
+            <Select className="input" value={providerId} onChange={(e) => setProviderId(Number(e.target.value))}>
               <option value={0}>{t('common.not_set')}</option>
               {providers.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-            </select>
+            </Select>
             <button type="button" className="btn ghost" onClick={onNewProvider}><Icon name="plus" /> {t('billing.new')}</button>
           </div>
         </Field>
         <div className="grid3">
           <Field label={t('billing.price')}><input className="input" inputMode="decimal" value={cost} onChange={(e) => setCost(e.target.value)} placeholder="0" /></Field>
-          <Field label={t('billing.currency')}><input className="input" value={currency} maxLength={8} onChange={(e) => setCurrency(e.target.value)} list="currencies" /></Field>
+          <Field label={t('billing.currency')}>
+            <Select
+              className="input"
+              value={customCurrency ? '__custom' : currency}
+              onChange={(e) => {
+                const v = e.target.value
+                if (v === '__custom') {
+                  setCustomCurrency(true)
+                  if (PRESET_CURRENCIES.includes(currency as (typeof PRESET_CURRENCIES)[number])) setCurrency('')
+                } else {
+                  setCustomCurrency(false)
+                  setCurrency(v)
+                }
+              }}
+            >
+              <option value="₽">₽ · {t('billing.currency_rub')}</option>
+              <option value="€">€ · {t('billing.currency_eur')}</option>
+              <option value="$">$ · {t('billing.currency_usd')}</option>
+              <option value="__custom">{t('billing.currency_custom')}</option>
+            </Select>
+            {customCurrency && (
+              <input
+                className="input"
+                style={{ marginTop: 6 }}
+                value={currency}
+                maxLength={8}
+                autoFocus
+                placeholder="USDT"
+                onChange={(e) => setCurrency(e.target.value)}
+              />
+            )}
+          </Field>
           <Field label={t('billing.per')}>
-            <select className="input" value={period} onChange={(e) => setPeriod(e.target.value as BillingNode['costPeriod'])}>
+            <Select className="input" value={period} onChange={(e) => setPeriod(e.target.value as BillingNode['costPeriod'])}>
               <option value="month">{t('billing.month')}</option><option value="year">{t('billing.year')}</option>
-            </select>
+            </Select>
           </Field>
         </div>
-        <datalist id="currencies"><option value="₽" /><option value="$" /><option value="€" /></datalist>
         <Field label={t('billing.paid_until')} help={t('billing.the_bot_reminds_you_days', { remindDays })}>
           <div className="input-row">
-            <input className="input" type="date" value={paid} onChange={(e) => setPaid(e.target.value)} />
+            <DatePicker className="input" value={paid} onChange={(e) => setPaid(e.target.value)} />
             <button type="button" className="btn ghost" onClick={() => extend(period === 'year' ? 12 : 1)}>+1 {period === 'year' ? t('billing.year') : t('billing.mo')}</button>
           </div>
         </Field>
@@ -254,9 +291,9 @@ function NodeBillingForm({ n, providers, margin, remindDays, onClose, onSaved, o
           <Field label={t('billing.limit_gb')} help={t('common.empty_no_limit')}><input className="input" inputMode="decimal" value={limit} onChange={(e) => setLimit(e.target.value)} placeholder="∞" /></Field>
           <Field label={t('billing.reset_day')} help={t('billing.every_month')}><input className="input" inputMode="numeric" value={resetDay} onChange={(e) => setResetDay(e.target.value.replace(/\D/g, ''))} /></Field>
           <Field label={t('billing.count')}>
-            <select className="input" value={count} onChange={(e) => setCount(e.target.value as BillingNode['trafficCount'])}>
+            <Select className="input" value={count} onChange={(e) => setCount(e.target.value as BillingNode['trafficCount'])}>
               {Object.entries(countLabels).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
-            </select>
+            </Select>
           </Field>
         </div>
         <div className="small text-2"><Trans k="billing.now_since" v={{ v: bytes(n.used), v2: date(n.periodFrom) }} />{n.trafficLimit > 0 && <>{' '}<Trans k="billing.of_2" v={{ v: bytes(n.trafficLimit) }} /></>}

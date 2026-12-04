@@ -4,7 +4,7 @@ import { getUIState, prefetch, setUIState } from '../cache'
 import { CodeEditor } from '../code'
 import { ExternalList } from '../extras'
 import { RoutingChain, RoutingForm } from '../routing'
-import { Badge, Field, Icon, Info, Loading, Modal, Switch, Tabs, useAction, useConfirm, useLoad } from '../ui'
+import { Badge, ComboInput, Field, Icon, Info, Loading, Modal, Select, Switch, Tabs, useAction, useConfirm, useLoad } from '../ui'
 import { lang, t, Trans } from '../i18n'
 import { useUnsavedChanges } from '../unsaved'
 import { useEngineer } from '../mode'
@@ -190,10 +190,10 @@ export function Subscription({ initialTab }: { initialTab?: string } = {}) {
                   <Info>{t('subscription.preview_hint')}</Info>
                 </div>
                 <div className="row" style={{ gap: 6, flexWrap: 'nowrap', maxWidth: '100%' }}>
-                  <select className="input sm" style={{ width: 170, maxWidth: 'calc(100vw - 96px)' }} value={userId} onChange={(e) => setUserId(Number(e.target.value))}>
+                  <Select className="input sm" style={{ width: 170, maxWidth: 'calc(100vw - 96px)' }} value={userId} onChange={(e) => setUserId(Number(e.target.value))}>
                     <option value={0}>{t('subscription.first_user')}</option>
                     {(users.data || []).map((u) => <option key={u.id} value={u.id}>{u.username}</option>)}
-                  </select>
+                  </Select>
                   <a className="btn ghost icon sm" href={`api/subscription/preview?user=${userId}&open=1`} target="_blank" rel="noopener noreferrer" title={t('subscription.open_saved_page')}>
                     <Icon name="external" />
                   </a>
@@ -297,7 +297,7 @@ function BasicsTab({ b, set }: { b: SubBasics; set: (b: SubBasics) => void }) {
 }
 
 function PageTab({ p, set, onReset }: { p: SubPage; set: (p: SubPage) => void; onReset: () => void }) {
-  const f = (k: keyof SubPage) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => set({ ...p, [k]: e.target.value })
+  const f = (k: keyof SubPage) => (e: { target: { value: string } }) => set({ ...p, [k]: e.target.value })
   const accents = ['#39c5bb', '#ff5fa2', '#7c9cff', '#f2b84b', '#4ade80', '#e2e8f0']
   return (
     <div className="card card-pad">
@@ -311,11 +311,11 @@ function PageTab({ p, set, onReset }: { p: SubPage; set: (p: SubPage) => void; o
       </Field>
       <div className="grid2">
         <Field label={t('subscription.theme')}>
-          <select className="input" value={p.theme} onChange={f('theme')}>
+          <Select className="input" value={p.theme} onChange={f('theme')}>
             <option value="dark">{t('subscription.dark')}</option>
             <option value="light">{t('subscription.light')}</option>
             <option value="auto">{t('subscription.as_in_the_system')}</option>
-          </select>
+          </Select>
         </Field>
         <Field label={t('subscription.accent_colour')}>
           <div className="row" style={{ flexWrap: 'nowrap' }}>
@@ -534,10 +534,10 @@ function HeaderForm({ h, onClose, onSave }: { h: SubHeader; onClose: () => void;
         <input type="checkbox" checked={v.base64} onChange={(e) => setV({ ...v, base64: e.target.checked })} />{t('subscription.send_as_base64')}{' '}<Info>{t('subscription.needed_for_russian_text_and')}</Info>
       </label>
       <Field label={t('subscription.which_apps')} help={t('subscription.empty_all')} info={t('subscription.a_regular_expression_on_the')}>
-        <select className="input" value={presets.some(([p]) => p === v.clients) ? v.clients : '__custom'} onChange={(e) => e.target.value !== '__custom' && setV({ ...v, clients: e.target.value })}>
+        <Select className="input" value={presets.some(([p]) => p === v.clients) ? v.clients : '__custom'} onChange={(e) => e.target.value !== '__custom' && setV({ ...v, clients: e.target.value })}>
           {presets.map(([p, n]) => <option key={p} value={p}>{n}</option>)}
           <option value="__custom">{t('subscription.your_own_expression')}</option>
-        </select>
+        </Select>
         <input className="input mono" style={{ marginTop: 8 }} value={v.clients} onChange={(e) => setV({ ...v, clients: e.target.value })} placeholder="(?i)happ" />
       </Field>
     </Modal>
@@ -564,20 +564,19 @@ function TestTab({ headers, basics, users, rules, dirty, routing, page }: { rout
         </div>
         <div className="grid3">
           <Field label={t('subscription.app_user_agent')}>
-            <input className="input mono" list="uas" value={ua} onChange={(e) => setUa(e.target.value)} />
-            <datalist id="uas">{uas.map((u) => <option key={u} value={u} />)}</datalist>
+            <ComboInput className="input mono" options={uas} value={ua} onChange={(e) => setUa(e.target.value)} />
           </Field>
           <Field label={t('common.user')}>
-            <select className="input" value={userId} onChange={(e) => setUserId(Number(e.target.value))}>
+            <Select className="input" value={userId} onChange={(e) => setUserId(Number(e.target.value))}>
               <option value={0}>{t('subscription.first_user')}</option>
               {users.map((u) => <option key={u.id} value={u.id}>{u.username}</option>)}
-            </select>
+            </Select>
           </Field>
           <Field label={t('subscription.explicit_format')}>
-            <select className="input" value={explicitFormat} onChange={(e) => setExplicitFormat(e.target.value)}>
+            <Select className="input" value={explicitFormat} onChange={(e) => setExplicitFormat(e.target.value)}>
               <option value="">{t('subscription.auto_format')}</option>
               {Object.entries(formatNames).map(([key, label]) => <option key={key} value={label ? key : key}>{label}</option>)}
-            </select>
+            </Select>
           </Field>
         </div>
         <div className="grid2">

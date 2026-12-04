@@ -2,7 +2,7 @@ import { FormEvent, useState } from 'react'
 import { del, get, Group, post, put, Template, TemplateGrant } from '../api'
 import { TemplateExtras } from '../extras'
 import { clientTypes, GiB, resetLabels } from '../format'
-import { Badge, Empty, Field, Icon, Loading, Modal, useAction, useConfirm, useLoad } from '../ui'
+import { Badge, Empty, Field, Icon, Loading, Modal, Select, useAction, useConfirm, useLoad } from '../ui'
 import { templateSummary } from './Users'
 import { t as tr, Trans } from '../i18n'
 
@@ -83,15 +83,15 @@ function TemplateForm({ t, groups, onClose, onSaved }: { t: Template | null; gro
           <Field label={tr('templates.and_days')} help={tr('templates.n0_and_0_no_expiry')}><input className="input" inputMode="numeric" value={days} onChange={(e) => setDays(e.target.value.replace(/\D/g, ''))} /></Field>
           <Field label={tr('common.traffic_limit_gb')} help={tr('common.empty_no_limit')}><input className="input" inputMode="decimal" value={limitGB} onChange={(e) => setLimitGB(e.target.value.replace(',', '.'))} placeholder="∞" /></Field>
           <Field label={tr('common.traffic_reset')}>
-            <select className="input" value={reset} onChange={(e) => setReset(e.target.value)}>
+            <Select className="input" value={reset} onChange={(e) => setReset(e.target.value)}>
               {Object.entries(resetLabels).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
-            </select>
+            </Select>
           </Field>
           <Field label={tr('common.device_limit')} help={tr('templates.empty_the_shared_one_from')}><input className="input" inputMode="numeric" value={hwid} onChange={(e) => setHwid(e.target.value.replace(/\D/g, ''))} /></Field>
           <Field label={tr('common.subscription_format')}>
-            <select className="input" value={clientType} onChange={(e) => setClientType(e.target.value)}>
+            <Select className="input" value={clientType} onChange={(e) => setClientType(e.target.value)}>
               {Object.entries(clientTypes).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
-            </select>
+            </Select>
           </Field>
         </div>
         <Field label={tr('common.groups')}>
