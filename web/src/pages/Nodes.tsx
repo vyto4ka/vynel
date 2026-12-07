@@ -6,7 +6,7 @@ import { NodeConfigApplyModal } from '../components/NodeConfigApplyModal'
 import { NodeNeedsSummary } from '../components/PortRulesEditor'
 import { ago, bps, bytes, fmtVersion, nodeStateInfo, uptime } from '../format'
 import { t, Trans } from '../i18n'
-import { useAdvanced } from '../mode'
+import { scrubDemoText, useAdvanced, useDemo } from '../mode'
 import { Badge, Bar, CopyField, Empty, Field, Icon, Loading, Menu, MenuItem, Modal, Select, Switch, useAction, useConfirm, useLoad } from '../ui'
 import { LogTarget, UpdateChip, UpdateLog, useCheckUpdates, useRunUpdate, useUpdates } from '../updates'
 import { ProviderIcon } from './Billing'
@@ -18,6 +18,7 @@ function openNodeIdFromHash(): number | null {
 }
 
 export function Nodes() {
+  const { demo } = useDemo()
   const nodes = useLoad(() => get<Node[]>('nodes'), [], 10000, 'nodes')
   const selfHost = useLoad(() => get<SelfHost>('self-host'), [], 30000, 'self-host')
   const templates = useLoad(() => get<XrayTemplateInfo[]>('xray/templates'), [], 0, 'xray/templates')
@@ -308,14 +309,16 @@ export function Nodes() {
                           {n.configModified && <Badge>{t('nodes.config_modified_badge')}</Badge>}
                         </h3>
                         <div className="card-sub">
-                          {n.domain || t('nodes.no_domain')}{' '}<Trans k="nodes.contact" v={{ v: ago(n.lastSeenAt) }} />
+                          {demo
+                            ? t('nodes.contact', { v: ago(n.lastSeenAt) }).replace(/^·\s*/, '')
+                            : <>{n.domain || t('nodes.no_domain')}{' '}<Trans k="nodes.contact" v={{ v: ago(n.lastSeenAt) }} /></>}
                         </div>
                       </div>
                       <span className="node-title-arrow" aria-hidden>
                         <Icon name="expand" size={16} />
                       </span>
                     </button>
-                    {n.provider && (
+                    {!demo && n.provider && (
                       <div className="row small node-provider-row">
                         <a
                           className="provider-chip"
@@ -378,7 +381,7 @@ export function Nodes() {
                   {n.problems.length > 0 && (
                     <div className="alert pink" style={{ marginBottom: 14 }}>
                       <ul className="list-plain" style={{ color: 'inherit' }}>
-                        {n.problems.map((p, i) => <li key={i}>{p}</li>)}
+                        {n.problems.map((p, i) => <li key={i}>{demo ? scrubDemoText(p) : p}</li>)}
                       </ul>
                     </div>
                   )}
@@ -423,7 +426,7 @@ export function Nodes() {
                           }}
                         />
                       </div>
-                      {n.addresses.length > 0 && (
+                      {!demo && n.addresses.length > 0 && (
                         <div className="row small" style={{ marginTop: 8, gap: 6 }}>
                           {n.addresses.map((a) => (
                             <span key={a.id} className="chip static mono">
@@ -466,15 +469,16 @@ export function Nodes() {
                               <b className="mono">{i.tag}</b>{' '}
                               {i.profileName && <span className="muted small">· {i.profileName}</span>}
                               <div className="small text-2 mono num">
-                                {i.listen}:{i.port}
-                                {i.host && ` → ${i.host.address}:${i.host.port} · ${i.host.network}/${i.host.security}`}
+                                {demo
+                                  ? `:${i.port}${i.host ? `${i.host.port !== i.port ? ` → :${i.host.port}` : ''} · ${i.host.network}/${i.host.security}` : ''}`
+                                  : `${i.listen}:${i.port}${i.host ? ` → ${i.host.address}:${i.host.port} · ${i.host.network}/${i.host.security}` : ''}`}
                               </div>
                               {i.host && (
                                 <div className="small muted">
-                                  «{i.host.remark}»{i.host.sni && ` · SNI ${i.host.sni}`}{i.host.hidden && t('nodes.hidden_from_subscriptions')}
+                                  «{demo ? scrubDemoText(i.host.remark) : i.host.remark}»{!demo && i.host.sni && ` · SNI ${i.host.sni}`}{i.host.hidden && t('nodes.hidden_from_subscriptions')}
                                 </div>
                               )}
-                              {i.error && <div className="small pink-text">{i.error}</div>}
+                              {i.error && <div className="small pink-text">{demo ? scrubDemoText(i.error) : i.error}</div>}
                             </div>
                             <Switch
                               checked={i.enabled}
@@ -542,6 +546,7 @@ function SelfHostCard({ sh, panelUpd, latest, onUpdate, onLog, onReload }: {
   onLog: () => void
   onReload: () => void
 }) {
+  const { demo } = useDemo()
   const act = useAction()
   const confirm = useConfirm()
   const [busyDomain, setBusyDomain] = useState<string | null>(null)
@@ -549,7 +554,7 @@ function SelfHostCard({ sh, panelUpd, latest, onUpdate, onLog, onReload }: {
   const certs = sh.certs || []
 
   const renew = async (domain: string) => {
-    const label = domain || domains.join(', ')
+    const label = demo ? 'TLS' : (domain || domains.join(', '))
     if (!(await confirm(t('nodes.cert_reissue_confirm', { v: label }), t('nodes.cert_reissue'), false))) return
     setBusyDomain(domain || '*')
     const r = await act(() => post('self-host/certs/renew', { domain }), t('nodes.cert_reissued'))
@@ -564,9 +569,11 @@ function SelfHostCard({ sh, panelUpd, latest, onUpdate, onLog, onReload }: {
           <span className="flag"><Icon name="nodes" size={20} /></span>
           <div>
             <h3>{t('nodes.panel_this_server')}</h3>
-            <div className="card-sub">
-              {domains.length > 0 ? domains.join(' · ') : t('nodes.no_domain')}
-            </div>
+            {!demo && (
+              <div className="card-sub">
+                {domains.length > 0 ? domains.join(' · ') : t('nodes.no_domain')}
+              </div>
+            )}
           </div>
         </div>
         <div className="row" style={{ gap: 6 }}>
@@ -733,6 +740,7 @@ function NodeWizardModal({
   templates: XrayTemplateInfo[]
   onClose: () => void
 }) {
+  const { demo } = useDemo()
   const [node, setNode] = useState(initial)
   const [step, setStep] = useState(() => (initial.hasConfig || initial.inbounds.length > 0 ? 3 : 2))
   const { data: wizard, error } = useLoad(
@@ -834,7 +842,7 @@ function NodeWizardModal({
                   <span className="check-icon">{stepIcon[s.state]}</span>
                   <div>
                     <div>{s.title}</div>
-                    {s.detail && <div className={'small ' + (s.state === 'fail' ? 'pink-text' : 'muted')}>{s.detail}</div>}
+                    {s.detail && <div className={'small ' + (s.state === 'fail' ? 'pink-text' : 'muted')}>{demo ? scrubDemoText(s.detail) : s.detail}</div>}
                   </div>
                 </div>
               ))}
@@ -861,6 +869,7 @@ function NodeWizardModal({
 const installStepKeys = new Set(['joined', 'online', 'applied', 'xray', 'web'])
 
 function NodeSetup({ j, node, onClose, onDone }: { j?: JoinInfo; node?: Node; onClose: () => void; onDone?: (n: Node) => void }) {
+  const { demo } = useDemo()
   const id = j?.id ?? node!.id
   const title = j ? t('nodes.add_a_server_step_2') : t('nodes.checking_the_node', { name: node!.name })
   const { data, error } = useLoad(() => get<Step[]>(`nodes/${id}/checklist`), [id], 5000)
@@ -903,21 +912,21 @@ function NodeSetup({ j, node, onClose, onDone }: { j?: JoinInfo; node?: Node; on
       ? <><button className="btn ghost" onClick={onClose}>{t('nodes.finish_later')}</button><button className="btn primary" onClick={proceed}>{t('nodes.next_step_setup')}</button></>
       : <button className="btn primary" onClick={onClose}>{done ? t('common.done') : t('common.close')}</button>}>
       {j && <WizardSteps at={1} all />}
-      {j?.warnings && j.warnings.length > 0 && <div className="alert amber" style={{ marginBottom: 14 }}>{j.warnings.join(' · ')}</div>}
-      {j && (j.error ? <div className="alert pink">{j.error}</div> : (
+      {j?.warnings && j.warnings.length > 0 && <div className="alert amber" style={{ marginBottom: 14 }}>{demo ? scrubDemoText(j.warnings.join(' · ')) : j.warnings.join(' · ')}</div>}
+      {j && (j.error ? <div className="alert pink">{demo ? scrubDemoText(j.error) : j.error}</div> : (!demo && (
         <>
           <p className="text-2" style={{ marginTop: 0 }}>{t('nodes.on_the_new_server_ubuntu')}</p>
           <CopyField value={j.command || ''} wrap />
           <p className="muted small"><Trans k="nodes.the_command_is_single_use" v={{ ttl: j.ttl }} /></p>
         </>
-      ))}
+      )))}
       <div className="checklist">
         {!visible ? <Loading error={error} /> : visible.map((s, i) => (
           <div key={s.key} className={'check-step ' + s.state + (i === firstOpen && s.state === 'wait' ? ' current' : '')}>
             <span className="check-icon">{i === firstOpen && s.state === 'wait' ? <span className="spinner" /> : stepIcon[s.state]}</span>
             <div>
               <div>{s.title}</div>
-              {s.detail && <div className={'small ' + (s.state === 'fail' ? 'pink-text' : 'muted')}>{s.detail}</div>}
+              {s.detail && <div className={'small ' + (s.state === 'fail' ? 'pink-text' : 'muted')}>{demo ? scrubDemoText(s.detail) : s.detail}</div>}
             </div>
           </div>
         ))}
@@ -930,6 +939,7 @@ function NodeSetup({ j, node, onClose, onDone }: { j?: JoinInfo; node?: Node; on
 const fragmentMask = { tcp: [{ type: 'fragment', settings: { packets: 'tlshello', length: '10-20', delay: '10-20' } }] }
 
 function HostForm({ i, onClose, onSaved }: { i: Inbound; onClose: () => void; onSaved: () => void }) {
+  const { demo } = useDemo()
   const o = i.hostOverride || {}
   const [remark, setRemark] = useState(String(o.remark ?? ''))
   const [address, setAddress] = useState(String(o.address ?? ''))
@@ -962,11 +972,11 @@ function HostForm({ i, onClose, onSaved }: { i: Inbound; onClose: () => void; on
     <Modal title={t('nodes.connection_point_2', { tag: i.tag })} onClose={onClose}
       footer={<><button className="btn ghost" onClick={onClose}>{t('common.cancel')}</button><button className="btn primary" form="host-form">{t('common.save')}</button></>}>
       <form id="host-form" onSubmit={submit}>
-        <Field label={t('nodes.name_in_the_app')} info={t('nodes.point_info')}><input className="input" value={remark} onChange={(e) => setRemark(e.target.value)} placeholder={h?.remark} /></Field>
+        <Field label={t('nodes.name_in_the_app')} info={t('nodes.point_info')}><input className="input" value={remark} onChange={(e) => setRemark(e.target.value)} placeholder={demo ? (h?.remark ? scrubDemoText(h.remark) : '') : h?.remark} /></Field>
         <div className="grid2">
-          <Field label={t('nodes.address')} help={t('nodes.subscription_address_help')}><input className="input" value={address} onChange={(e) => setAddress(e.target.value)} placeholder={h?.address} /></Field>
+          {!demo && <Field label={t('nodes.address')} help={t('nodes.subscription_address_help')}><input className="input" value={address} onChange={(e) => setAddress(e.target.value)} placeholder={h?.address} /></Field>}
           <Field label={t('nodes.port')} help={t('nodes.subscription_port_help')}><input className="input" inputMode="numeric" value={port} onChange={(e) => setPort(e.target.value.replace(/\D/g, ''))} placeholder={String(h?.port ?? '')} /></Field>
-          <Field label="SNI"><input className="input" value={sni} onChange={(e) => setSni(e.target.value)} placeholder={h?.sni} /></Field>
+          {!demo && <Field label="SNI"><input className="input" value={sni} onChange={(e) => setSni(e.target.value)} placeholder={h?.sni} /></Field>}
           <Field label="Fingerprint"><input className="input" value={fp} onChange={(e) => setFp(e.target.value)} placeholder={h?.fingerprint} /></Field>
         </div>
         <label className="check"><input type="checkbox" checked={hidden} onChange={(e) => setHidden(e.target.checked)} />{' '}{t('nodes.hide_from_subscriptions')}</label>

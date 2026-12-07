@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { NodeNeeds, PortRule, PortRuleKind, RuleProblem, WizardCheck } from '../api'
 import { t } from '../i18n'
+import { scrubDemoText, useDemo } from '../mode'
 import { Badge, copyText, Field, Icon, Info, Select, useToast } from '../ui'
 
 export function extractInboundTagsFromJson(raw: string): string[] {
@@ -366,6 +367,7 @@ export function NodeNeedsSummary({
   checklist?: WizardCheck[]
   compact?: boolean
 }) {
+  const { demo } = useDemo()
   if (!needs && (!checklist || checklist.length === 0)) return null
   const ports = needs?.ports || []
   const domains = needs?.domains || []
@@ -375,7 +377,7 @@ export function NodeNeedsSummary({
     return (
       <div className="row small" style={{ gap: 6, flexWrap: 'wrap' }}>
         {needs?.needsDomain && <Badge color="amber">{t('profiles.needs_node_domain')}</Badge>}
-        {domains
+        {!demo && domains
           .filter((d) => d !== '$NODE_DOMAIN')
           .map((d) => (
             <span key={d} className="chip static mono">
@@ -404,7 +406,7 @@ export function NodeNeedsSummary({
                 <span className="check-icon">{checkIcons[s.state] || '–'}</span>
                 <div>
                   <div>{s.title}</div>
-                  {s.detail && <div className={'small ' + (s.state === 'fail' ? 'pink-text' : 'muted')}>{s.detail}</div>}
+                  {s.detail && <div className={'small ' + (s.state === 'fail' ? 'pink-text' : 'muted')}>{demo ? scrubDemoText(s.detail) : s.detail}</div>}
                 </div>
               </div>
             ))}
@@ -418,7 +420,7 @@ export function NodeNeedsSummary({
               ) : (
                 domains.map((d) => (
                   <span key={d} className="chip static mono">
-                    {d === '$NODE_DOMAIN' ? t('profiles.needs_domain_a_record') : `${d} (A → IP)`}
+                    {d === '$NODE_DOMAIN' || demo ? t('profiles.needs_domain_a_record') : `${d} (A → IP)`}
                   </span>
                 ))
               )}

@@ -2,6 +2,7 @@ import { FormEvent, useEffect, useState } from 'react'
 import { get, Node, NodeWarpView, post, put, WarpCheckResult, WarpTransport } from '../api'
 import { Badge, ComboInput, Field, Icon, Loading, Modal, Select, Switch, useAction, useConfirm, useToast } from '../ui'
 import { t } from '../i18n'
+import { scrubDemoText, useDemo } from '../mode'
 import { RuleListInput } from './RuleListInput'
 
 interface Props {
@@ -189,6 +190,7 @@ export function NodeWarpPanel({
     }
   }
 
+  const { demo } = useDemo()
   const endpointOptions = transport === 'wireguard' ? WG_ENDPOINTS : MASQUE_ENDPOINTS
 
   if (loading || !data) return <Loading />
@@ -206,7 +208,7 @@ export function NodeWarpPanel({
             {data.hasCredentials ? (
               <Badge color={data.lastCheckOk ? 'green' : undefined} dot>
                 {data.lastCheckOk && data.lastCheckColo
-                  ? `${data.lastCheckIp} · ${data.lastCheckColo} · ${data.lastCheckMs} ms`
+                  ? (demo ? `${data.lastCheckColo} · ${data.lastCheckMs} ms` : `${data.lastCheckIp} · ${data.lastCheckColo} · ${data.lastCheckMs} ms`)
                   : t('warp.status_ready', { type: data.accountType || 'free' })}
               </Badge>
             ) : (
@@ -226,7 +228,7 @@ export function NodeWarpPanel({
         </div>
         <div className="muted small">{t('warp.enable_hint')}</div>
         {data.lastCheckAt > 0 && !data.lastCheckOk && data.lastCheckErr && (
-          <div className="small" style={{ color: 'var(--red)' }}>{data.lastCheckErr}</div>
+          <div className="small" style={{ color: 'var(--red)' }}>{demo ? scrubDemoText(data.lastCheckErr) : data.lastCheckErr}</div>
         )}
         {data.connected && !data.canWarp && (
           <div className="small" style={{ color: 'var(--amber)' }}>{t('warp.agent_old_warp')}</div>
@@ -303,7 +305,7 @@ export function NodeWarpPanel({
               <input className="input" type="number" min={576} max={9000} value={mtu} onChange={(e) => setMtu(Number(e.target.value))} />
             </Field>
           </div>
-          {data.hasCredentials && (
+          {!demo && data.hasCredentials && (
             <div className="muted small mono">
               {data.addrV4}{data.addrV6 ? ` · ${data.addrV6}` : ''}{data.reserved?.length === 3 ? ` · reserved [${data.reserved.join(', ')}]` : ''}
             </div>

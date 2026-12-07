@@ -6,6 +6,7 @@ import { NodeWarpPanel } from '../components/NodeWarpModal'
 import { extractInboundTagsFromJson, NodeNeedsSummary, PortRulesEditor, TokenBar } from '../components/PortRulesEditor'
 import { ago, bps, bytes, date, dateTime, fmtVersion, nodeStateInfo, uptime } from '../format'
 import { t, Trans } from '../i18n'
+import { scrubDemoText, useDemo } from '../mode'
 import { ProviderIcon } from './Billing'
 import { Badge, Bar, CopyField, copyText, Field, Icon, Loading, Menu, MenuItem, Select, Switch, Tabs, useAction, useConfirm, useEscape, useLoad, useToast } from '../ui'
 
@@ -43,6 +44,7 @@ export function CertsList({ certs, canRenew, busyDomain, onRenew }: {
   busyDomain: string | null
   onRenew: (domain: string) => void
 }) {
+  const { demo } = useDemo()
   if (certs.length === 0) {
     return <div className="muted small">{t('nodes.certs_empty')}</div>
   }
@@ -55,7 +57,7 @@ export function CertsList({ certs, canRenew, busyDomain, onRenew }: {
           <div key={c.domain} className="cert-row">
             <div className="grow" style={{ minWidth: 0 }}>
               <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
-                <b className="mono">{c.domain}</b>
+                {!demo && <b className="mono">{c.domain}</b>}
                 <Badge color={st.color} dot>{st.label}</Badge>
                 {(c.roles || []).map((r) => <span key={r} className="chip static">{certRoleLabel(r)}</span>)}
               </div>
@@ -70,7 +72,7 @@ export function CertsList({ certs, canRenew, busyDomain, onRenew }: {
                 {!c.ok && t('nodes.cert_missing_hint')}
               </div>
               {c.lastError && (
-                <div className="small pink-text" style={{ marginTop: 4 }}>{c.lastError}</div>
+                <div className="small pink-text" style={{ marginTop: 4 }}>{demo ? scrubDemoText(c.lastError) : c.lastError}</div>
               )}
             </div>
             {canRenew && (
@@ -124,6 +126,7 @@ export function NodeInspector({
   onEditConfig?: (inb: Inbound) => void
   onReload: () => void
 }) {
+  const { demo } = useDemo()
   const act = useAction()
   const confirm = useConfirm()
   const toast = useToast()
@@ -216,7 +219,7 @@ export function NodeInspector({
   const canRenew = !node.manual && !!node.certsSupported && (node.local || online)
 
   const renewCerts = async (targetDomain: string) => {
-    const label = targetDomain || certs.map((c) => c.domain).join(', ')
+    const label = demo ? 'TLS' : (targetDomain || certs.map((c) => c.domain).join(', '))
     if (!(await confirm(t('nodes.cert_reissue_confirm', { v: label }), t('nodes.cert_reissue'), false))) return
     setBusyDomain(targetDomain || '*')
     const r = await act(() => post<{ detail?: string; certs?: CertInfo[] }>(`nodes/${node.id}/certs/renew`, { domain: targetDomain }), t('nodes.cert_reissued'))
@@ -230,7 +233,7 @@ export function NodeInspector({
   const memTotal = hw?.memTotal || m?.memTotal || 0
   const memUsed = m?.memUsed ?? hw?.memUsed ?? 0
   const uptimeSec = inv.data?.live && os?.uptime ? os.uptime : m?.uptime || os?.uptime || 0
-  const ifaceCount = allIfaces.length || node.addresses.length || undefined
+  const ifaceCount = allIfaces.length || (demo ? undefined : node.addresses.length) || undefined
 
   return (
     <div>
@@ -256,8 +259,9 @@ export function NodeInspector({
               )}
             </div>
             <div className="muted small">
-              {node.domain || t('nodes.no_domain')}
-              {' · '}<Trans k="nodes.contact" v={{ v: ago(node.lastSeenAt) }} />
+              {demo
+                ? t('nodes.contact', { v: ago(node.lastSeenAt) }).replace(/^·\s*/, '')
+                : <>{node.domain || t('nodes.no_domain')}{' · '}<Trans k="nodes.contact" v={{ v: ago(node.lastSeenAt) }} /></>}
               {uptimeSec > 0 ? ` · ${t('nodes.uptime').toLowerCase()} ${uptime(uptimeSec)}` : ''}
             </div>
           </div>
@@ -278,7 +282,7 @@ export function NodeInspector({
 
       {node.problems.length > 0 && (
         <div className="alert pink" style={{ marginBottom: 16 }}>
-          <ul className="list-plain" style={{ color: 'inherit' }}>{node.problems.map((p, i) => <li key={i}>{p}</li>)}</ul>
+          <ul className="list-plain" style={{ color: 'inherit' }}>{node.problems.map((p, i) => <li key={i}>{demo ? scrubDemoText(p) : p}</li>)}</ul>
         </div>
       )}
 
@@ -390,8 +394,12 @@ export function NodeInspector({
                   <div className="k">{t('nodes.inv_os_virt')}</div>
                   <div>{os?.virtualization ? <Badge>{os.virtualization}</Badge> : '—'}</div>
 
-                  <div className="k">{t('nodes.inv_os_hostname')}</div>
-                  <div className="mono">{os?.hostname || '—'}</div>
+                  {!demo && (
+                    <>
+                      <div className="k">{t('nodes.inv_os_hostname')}</div>
+                      <div className="mono">{os?.hostname || '—'}</div>
+                    </>
+                  )}
 
                   <div className="k">{t('nodes.inv_os_tz_ntp')}</div>
                   <div className="row" style={{ gap: 8 }}>
@@ -462,7 +470,7 @@ export function NodeInspector({
                     {hw ? (hw.swapTotal > 0 ? `${bytes(hw.swapUsed)} / ${bytes(hw.swapTotal)}` : <span className="muted">{t('nodes.inv_swap_off')}</span>) : '—'}
                   </div>
 
-                  {(hw?.vendor || hw?.product || node.provider) && (
+                  {!demo && (hw?.vendor || hw?.product || node.provider) && (
                     <>
                       <div className="k">{t('nodes.inv_platform')}</div>
                       <div className="row" style={{ gap: 8 }}>
@@ -568,7 +576,7 @@ export function NodeInspector({
                   <thead>
                     <tr>
                       <th>{t('nodes.ifaces_col_name')}</th>
-                      <th>{t('nodes.ifaces_col_addrs')}</th>
+                      {!demo && <th>{t('nodes.ifaces_col_addrs')}</th>}
                       <th>{t('nodes.ifaces_col_link')}</th>
                       <th style={{ textAlign: 'right' }}>{t('nodes.ifaces_col_traffic')}</th>
                       <th style={{ textAlign: 'right' }}>{t('nodes.ifaces_col_errors')}</th>
@@ -590,39 +598,41 @@ export function NodeInspector({
                               {ifc.kind === 'loopback' && <Badge>{t('nodes.iface_kind_loopback')}</Badge>}
                             </div>
                           </td>
-                          <td>
-                            {ifc.addresses.length === 0 ? (
-                              <span className="muted small">—</span>
-                            ) : (
-                              <div className="row" style={{ gap: 6 }}>
-                                {ifc.addresses.map((addr) => {
-                                  const plainIp = addr.split('/')[0]
-                                  return (
-                                    <button
-                                      key={addr}
-                                      type="button"
-                                      className="chip static mono iface-addr-btn"
-                                      title={t('ui.copy')}
-                                      onClick={() => copyText(plainIp).then(() => toast(t('ui.copied')))}
-                                    >
-                                      {addr}
-                                    </button>
-                                  )
-                                })}
-                              </div>
-                            )}
-                            {ifc.defaultGateway && (
-                              <div className="muted small mono" style={{ marginTop: 4 }}>
-                                {t('nodes.iface_gateway', { v: ifc.defaultGateway })}
-                              </div>
-                            )}
-                          </td>
+                          {!demo && (
+                            <td>
+                              {ifc.addresses.length === 0 ? (
+                                <span className="muted small">—</span>
+                              ) : (
+                                <div className="row" style={{ gap: 6 }}>
+                                  {ifc.addresses.map((addr) => {
+                                    const plainIp = addr.split('/')[0]
+                                    return (
+                                      <button
+                                        key={addr}
+                                        type="button"
+                                        className="chip static mono iface-addr-btn"
+                                        title={t('ui.copy')}
+                                        onClick={() => copyText(plainIp).then(() => toast(t('ui.copied')))}
+                                      >
+                                        {addr}
+                                      </button>
+                                    )
+                                  })}
+                                </div>
+                              )}
+                              {ifc.defaultGateway && (
+                                <div className="muted small mono" style={{ marginTop: 4 }}>
+                                  {t('nodes.iface_gateway', { v: ifc.defaultGateway })}
+                                </div>
+                              )}
+                            </td>
+                          )}
                           <td className="small">
                             <div className="num">
                               MTU {ifc.mtu}
                               {speed ? ` · ${speed}` : ''}
                             </div>
-                            {ifc.mac && <div className="muted mono">{ifc.mac}</div>}
+                            {!demo && ifc.mac && <div className="muted mono">{ifc.mac}</div>}
                           </td>
                           <td className="num nowrap" style={{ textAlign: 'right' }}>
                             <div>↓ {bytes(ifc.rxBytes)} · ↑ {bytes(ifc.txBytes)}</div>
@@ -650,36 +660,38 @@ export function NodeInspector({
             <div className="alert amber">{t('nodes.inv_update_hint')}</div>
           ) : null}
 
-          <div className="card">
-            <div className="card-head">
-              <div>
-                <h3>{t('nodes.panel_addrs_title')}</h3>
-                <div className="card-sub">{t('nodes.panel_addrs_sub')}</div>
+          {!demo && (
+            <div className="card">
+              <div className="card-head">
+                <div>
+                  <h3>{t('nodes.panel_addrs_title')}</h3>
+                  <div className="card-sub">{t('nodes.panel_addrs_sub')}</div>
+                </div>
+              </div>
+              <div className="card-pad">
+                {node.addresses.length === 0 ? (
+                  <div className="muted small">{t('settings.the_node_has_not_reported')}</div>
+                ) : (
+                  <div className="row" style={{ gap: 8 }}>
+                    {node.addresses.map((a) => (
+                      <button
+                        key={a.id}
+                        type="button"
+                        className="chip static mono iface-addr-btn"
+                        title={t('ui.copy')}
+                        onClick={() => copyText(a.ip).then(() => toast(t('ui.copied')))}
+                      >
+                        <span>{a.ip}</span>
+                        {a.interface && <span className="muted">· {a.interface}</span>}
+                        {a.primary && <span className="miku-text">★</span>}
+                        {!a.onInterface && <span className="amber-text">{t('nodes.not_on_the_interface')}</span>}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
-            <div className="card-pad">
-              {node.addresses.length === 0 ? (
-                <div className="muted small">{t('settings.the_node_has_not_reported')}</div>
-              ) : (
-                <div className="row" style={{ gap: 8 }}>
-                  {node.addresses.map((a) => (
-                    <button
-                      key={a.id}
-                      type="button"
-                      className="chip static mono iface-addr-btn"
-                      title={t('ui.copy')}
-                      onClick={() => copyText(a.ip).then(() => toast(t('ui.copied')))}
-                    >
-                      <span>{a.ip}</span>
-                      {a.interface && <span className="muted">· {a.interface}</span>}
-                      {a.primary && <span className="miku-text">★</span>}
-                      {!a.onInterface && <span className="amber-text">{t('nodes.not_on_the_interface')}</span>}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
+          )}
         </div>
       )}
 
@@ -709,9 +721,11 @@ export function NodeInspector({
               </Field>
             </div>
 
-            <Field label={t('nodes.domain')} info={t('nodes.changing_the_domain_changes')}>
-              <input className="input" value={domain} onChange={(e) => setDomain(e.target.value)} />
-            </Field>
+            {!demo && (
+              <Field label={t('nodes.domain')} info={t('nodes.changing_the_domain_changes')}>
+                <input className="input" value={domain} onChange={(e) => setDomain(e.target.value)} />
+              </Field>
+            )}
 
             {!node.manual && (
               <Field
@@ -723,15 +737,17 @@ export function NodeInspector({
               </Field>
             )}
 
-            <Field
-              label={t('common.provider')}
-              help={<><Trans k="nodes.price_payment_and_traffic_limit" v={{ v: <a href="#/billing">{t('nodes.billing')}</a> }} /></>}
-            >
-              <Select className="input" value={providerId} onChange={(e) => setProviderId(Number(e.target.value))}>
-                <option value={0}>{t('common.not_set')}</option>
-                {(providers.data?.providers || []).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-              </Select>
-            </Field>
+            {!demo && (
+              <Field
+                label={t('common.provider')}
+                help={<><Trans k="nodes.price_payment_and_traffic_limit" v={{ v: <a href="#/billing">{t('nodes.billing')}</a> }} /></>}
+              >
+                <Select className="input" value={providerId} onChange={(e) => setProviderId(Number(e.target.value))}>
+                  <option value={0}>{t('common.not_set')}</option>
+                  {(providers.data?.providers || []).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                </Select>
+              </Field>
+            )}
 
             <div className="row" style={{ justifyContent: 'flex-end', paddingTop: 4 }}>
               <button type="submit" className="btn primary">
@@ -783,10 +799,11 @@ function NodeXrayConfigTab({
   onEditHost: (inb: Inbound) => void
   onReload: () => void
 }) {
+  const { demo } = useDemo()
   const [showSecrets, setShowSecrets] = useState(false)
   const detail = useLoad<NodeXrayConfigDetail>(
-    () => get<NodeXrayConfigDetail>(`nodes/${node.id}/xray-config?secrets=${showSecrets ? 1 : 0}`),
-    [node.id, showSecrets],
+    () => get<NodeXrayConfigDetail>(`nodes/${node.id}/xray-config?secrets=${!demo && showSecrets ? 1 : 0}`),
+    [node.id, showSecrets, demo],
     0,
   )
   const [view, setView] = useState<'edit' | 'compiled' | 'nginx'>('edit')
@@ -893,10 +910,12 @@ function NodeXrayConfigTab({
             <button type="button" className="btn sm" onClick={() => setApplyModal('paste')}>
               <Icon name="code" /> {t('nodes.paste_config_btn')}
             </button>
-            <button type="button" className="btn sm" onClick={() => setPickerOpen(true)}>
-              <Icon name="plus" /> {t('profiles.add_inbound_from_template')}
-            </button>
-            {dirty && (
+            {!demo && (
+              <button type="button" className="btn sm" onClick={() => setPickerOpen(true)}>
+                <Icon name="plus" /> {t('profiles.add_inbound_from_template')}
+              </button>
+            )}
+            {dirty && !demo && (
               <button
                 type="button"
                 className="btn sm ghost"
@@ -912,7 +931,7 @@ function NodeXrayConfigTab({
             <button
               type="button"
               className="btn sm primary"
-              disabled={!dirty || !!syntaxErr || saving}
+              disabled={demo || !dirty || !!syntaxErr || saving}
               onClick={saveConfig}
             >
               {saving ? <span className="spinner" /> : <Icon name="check" />} {t('common.save')}
@@ -921,7 +940,7 @@ function NodeXrayConfigTab({
         </div>
       </div>
 
-      {d.lastError && <div className="alert pink">{d.lastError}</div>}
+      {d.lastError && <div className="alert pink">{demo ? scrubDemoText(d.lastError) : d.lastError}</div>}
 
       <div className="editor-split">
         {/* Left: node config.json / compiled xray / compiled nginx */}
@@ -939,12 +958,15 @@ function NodeXrayConfigTab({
               </button>
             </div>
             <div className="row" style={{ gap: 8 }}>
-              {view === 'edit' && (
+              {view === 'edit' && !demo && (
                 <button type="button" className="btn sm ghost" onClick={formatJson}>
                   {t('nodes.format_json_btn')}
                 </button>
               )}
-              {view === 'compiled' && (
+              {view === 'edit' && demo && (
+                <span className="muted small">{t('nodes.demo_hidden_readonly')}</span>
+              )}
+              {view === 'compiled' && !demo && (
                 <label className="check small">
                   <input
                     type="checkbox"
@@ -961,34 +983,43 @@ function NodeXrayConfigTab({
           </div>
           <div className="card-pad">
             {view === 'edit' ? (
-              <>
-                <TokenBar />
+              demo ? (
                 <CodeEditor
                   lang="json"
-                  value={configText}
-                  onChange={(v) => {
-                    setConfigText(v)
-                    setDirty(true)
-                  }}
-                  onValidity={setSyntaxErr}
+                  value={scrubDemoText(configText)}
+                  readOnly
                   height="max(440px, calc(100vh - 340px))"
                 />
-                {syntaxErr && (
-                  <div className="small pink-text" style={{ marginTop: 6 }}>
-                    {syntaxErr}
-                  </div>
-                )}
-              </>
+              ) : (
+                <>
+                  <TokenBar />
+                  <CodeEditor
+                    lang="json"
+                    value={configText}
+                    onChange={(v) => {
+                      setConfigText(v)
+                      setDirty(true)
+                    }}
+                    onValidity={setSyntaxErr}
+                    height="max(440px, calc(100vh - 340px))"
+                  />
+                  {syntaxErr && (
+                    <div className="small pink-text" style={{ marginTop: 6 }}>
+                      {syntaxErr}
+                    </div>
+                  )}
+                </>
+              )
             ) : view === 'compiled' ? (
               <CodeEditor
                 lang="json"
-                value={d.compiledXray}
+                value={demo ? scrubDemoText(d.compiledXray) : d.compiledXray}
                 readOnly
                 height="max(440px, calc(100vh - 340px))"
               />
             ) : (
               <pre className="code" style={{ maxHeight: 'calc(100vh - 340px)', fontSize: 12.5, lineHeight: 1.55 }}>
-                {d.compiledNginx}
+                {demo ? scrubDemoText(d.compiledNginx) : d.compiledNginx}
               </pre>
             )}
           </div>
@@ -996,17 +1027,19 @@ function NodeXrayConfigTab({
 
         {/* Right: Ports & Forwarding + Node Needs + Subscription Endpoints */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          <PortRulesEditor
-            rules={ports}
-            onChange={(next) => {
-              setPorts(next)
-              setDirty(true)
-            }}
-            inboundTags={inboundTags}
-            needs={d.needs}
-            onDetect={detectRules}
-            detecting={detecting}
-          />
+          {!demo && (
+            <PortRulesEditor
+              rules={ports}
+              onChange={(next) => {
+                setPorts(next)
+                setDirty(true)
+              }}
+              inboundTags={inboundTags}
+              needs={d.needs}
+              onDetect={detectRules}
+              detecting={detecting}
+            />
+          )}
 
           <NodeNeedsSummary needs={d.needs} checklist={d.checklist} />
 
@@ -1030,11 +1063,10 @@ function NodeXrayConfigTab({
                             {ep.security ? `/${ep.security}` : ''}
                           </span>
                           <div className="small text-2 mono num">
-                            {ep.address}:{ep.port}
-                            {ep.sni ? ` · SNI ${ep.sni}` : ''}
+                            {demo ? `:${ep.port}` : `${ep.address}:${ep.port}${ep.sni ? ` · SNI ${ep.sni}` : ''}`}
                           </div>
                           <div className="small muted">
-                            «{ep.remark}»{ep.hidden ? t('nodes.hidden_from_subscriptions') : ''}
+                            «{demo ? scrubDemoText(ep.remark) : ep.remark}»{ep.hidden ? t('nodes.hidden_from_subscriptions') : ''}
                           </div>
                         </div>
                         {ep.nodeInboundId ? (
@@ -1053,7 +1085,7 @@ function NodeXrayConfigTab({
                         ) : null}
                       </div>
 
-                      {node.addresses.length > 1 && ep.nodeInboundId && (
+                      {!demo && node.addresses.length > 1 && ep.nodeInboundId && (
                         <div className="grid2" style={{ gap: 8, marginTop: 8 }}>
                           <Field label={t('nodes.listen_ip')}>
                             <Select
@@ -1115,7 +1147,7 @@ function NodeXrayConfigTab({
                         </div>
                       )}
 
-                      {ep.sampleLink && (
+                      {!demo && ep.sampleLink && (
                         <div style={{ marginTop: 8 }}>
                           <CopyField value={ep.sampleLink} />
                         </div>

@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client'
 import './styles.css'
 import { get, post, setUnauthorizedHandler, UpdateInfo } from './api'
 import { getUIState, prefetch, setCacheEntry, setUIState } from './cache'
-import { clearLoadCache, ConfirmProvider, Icon, Logo, Modal, SideTooltip, Tabs, ToastProvider, useAction, useEscape, useLoad } from './ui'
+import { clearLoadCache, ConfirmProvider, Icon, Logo, Modal, SideTooltip, Switch, Tabs, ToastProvider, useAction, useEscape, useLoad } from './ui'
 import { fmtVersion } from './format'
 import { initTelegramMiniApp, openExternal } from './telegram'
 import { Login } from './pages/Login'
@@ -27,7 +27,7 @@ import { Api } from './pages/Api'
 import { Account } from './pages/Account'
 import { GeoFiles } from './pages/GeoFiles'
 import { languages, lang, setLang, t } from './i18n'
-import { Mode, ModeProvider, isMigrant, markModeChosen, modeChosen, modeRank, setMigrant, useEngineer, useMode } from './mode'
+import { Mode, ModeProvider, isMigrant, markModeChosen, modeChosen, modeRank, setMigrant, useDemo, useEngineer, useMode } from './mode'
 import { confirmPageLeave } from './unsaved'
 
 type RouteTarget = { page: string; sub?: string }
@@ -591,10 +591,29 @@ function Shell({ login, version, onLogout, inTelegram }: { login: string; versio
           <button className="btn ghost icon burger" onClick={() => setMobileOpen(true)} aria-label={t('main.menu')}><Icon name="menu" /></button>
           <h1>{p.title}</h1>
           <div className="spacer" />
+          {route.page === 'nodes' && <DemoModeToggle />}
           {inTelegram && <BrowserButton />}
         </header>
         <main className="content">{p.el(route.sub)}</main>
       </div>
+    </div>
+  )
+}
+
+function DemoModeToggle() {
+  const { demo, setDemo } = useDemo()
+  return (
+    <div
+      className={'demo-toggle' + (demo ? ' on' : '')}
+      title={t('nodes.demo_mode_hint')}
+      onClick={(e) => {
+        if (!(e.target as HTMLElement).closest('.switch')) setDemo(!demo)
+      }}
+    >
+      <Icon name={demo ? 'eye-off' : 'eye'} size={15} />
+      <span className="demo-toggle-label">{t('nodes.demo_mode')}</span>
+      <span className="demo-toggle-short">{t('nodes.demo_mode_short')}</span>
+      <Switch checked={demo} onChange={setDemo} />
     </div>
   )
 }

@@ -242,4 +242,8 @@ export default {
   choose_template_later: 'Choose after installation',
   delete_inbound_confirm: 'Delete inbound <b>{tag}</b> from this node? It will be removed from the node config and subscriptions.',
   inbound_deleted: 'Inbound deleted',
+  demo_mode: 'Demo mode',
+  demo_mode_short: 'Demo',
+  demo_mode_hint: 'Hides all IP addresses, domains and hosting provider links',
+  demo_hidden_readonly: 'Editing is hidden in demo mode',
 }

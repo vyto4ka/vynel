@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -508,5 +509,68 @@ func TestBackupEndpoints(t *testing.T) {
 	migMeta, err := backup.Inspect(strings.NewReader(wMig.Body.String()))
 	if err != nil || migMeta.Nodes != 1 || !migMeta.Migration || migMeta.Users != 1 {
 		t.Fatalf("migration backup meta: %v %+v", err, migMeta)
+	}
+}
+
+func TestBillingExpensesAPI(t *testing.T) {
+	c, svc, pw := newServer(t)
+	ctx := context.Background()
+	nl, err := svc.EnsureLocalNode(ctx, service.NodeInput{Name: "NL", Country: "nl", Domain: "nl.example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := c.do("POST", "/api/login", `{"login":"boss","password":"`+pw+`"}`, true); w.Code != 200 {
+		t.Fatalf("login: %d", w.Code)
+	}
+
+	// Node billing with custom 3-month period.
+	if w := c.do("PATCH", fmt.Sprintf("/api/nodes/%d/billing", nl.ID), `{"cost":900,"currency":"€","costPeriod":"month","costEvery":3}`, true); w.Code != 200 {
+		t.Fatalf("patch node billing: %d %s", w.Code, w.Body.String())
+	}
+
+	// Create custom expense.
+	wCreate := c.do("POST", "/api/billing/expenses", `{"name":"Domain example.com","cost":12,"currency":"$","costPeriod":"year","costEvery":1,"note":"DNS"}`, true)
+	if wCreate.Code != 200 {
+		t.Fatalf("create expense: %d %s", wCreate.Code, wCreate.Body.String())
+	}
+	var created expenseDTO
+	if err := json.Unmarshal(wCreate.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.ID == 0 || created.MonthlyCost != 1 || created.CostPeriod != "year" {
+		t.Fatalf("unexpected created expense: %+v", created)
+	}
+
+	// Update custom expense.
+	wUpd := c.do("PUT", fmt.Sprintf("/api/billing/expenses/%d", created.ID), `{"name":"S3 Backup","cost":15,"currency":"₽","costPeriod":"day","costEvery":1,"note":""}`, true)
+	if wUpd.Code != 200 {
+		t.Fatalf("update expense: %d %s", wUpd.Code, wUpd.Body.String())
+	}
+
+	// Read combined GET /api/billing.
+	wBill := c.do("GET", "/api/billing", "", false)
+	if wBill.Code != 200 {
+		t.Fatalf("get billing: %d %s", wBill.Code, wBill.Body.String())
+	}
+	var bill struct {
+		Nodes []struct {
+			CostEvery   int     `json:"costEvery"`
+			MonthlyCost float64 `json:"monthlyCost"`
+		} `json:"nodes"`
+		Expenses []expenseDTO `json:"expenses"`
+	}
+	if err := json.Unmarshal(wBill.Body.Bytes(), &bill); err != nil {
+		t.Fatal(err)
+	}
+	if len(bill.Nodes) != 1 || bill.Nodes[0].CostEvery != 3 || bill.Nodes[0].MonthlyCost != 300 {
+		t.Fatalf("unexpected node billing in GET /api/billing: %+v", bill.Nodes)
+	}
+	if len(bill.Expenses) != 1 || bill.Expenses[0].Name != "S3 Backup" || bill.Expenses[0].MonthlyCost != 450 {
+		t.Fatalf("unexpected expenses in GET /api/billing: %+v", bill.Expenses)
+	}
+
+	// Delete custom expense.
+	if w := c.do("DELETE", fmt.Sprintf("/api/billing/expenses/%d", created.ID), "", true); w.Code != 200 {
+		t.Fatalf("delete expense: %d %s", w.Code, w.Body.String())
 	}
 }

@@ -1553,3 +1553,31 @@ input[type="time"], input[type="date"] { color-scheme: dark; }
   border-top: 1px solid color-mix(in srgb, var(--outline-variant) 65%, transparent);
 }
 
+/* ---------- demo mode toggle in Nodes topbar ---------- */
+.demo-toggle {
+  display: inline-flex; align-items: center; gap: 8px;
+  height: 34px; padding: 0 10px; border-radius: var(--shape-sm);
+  border: 1px solid color-mix(in srgb, var(--outline-variant) 85%, transparent);
+  background: var(--container-low); color: var(--on-surface-variant);
+  font-size: 13px; font-weight: 500; cursor: pointer; user-select: none; white-space: nowrap;
+  transition: background-color .15s var(--ease), border-color .15s var(--ease), color .15s var(--ease);
+}
+.demo-toggle:hover {
+  background: var(--container-high);
+  border-color: color-mix(in srgb, var(--primary) 36%, var(--outline-variant));
+  color: var(--on-surface);
+}
+.demo-toggle.on {
+  background: var(--miku-soft);
+  border-color: color-mix(in srgb, var(--primary) 52%, transparent);
+  color: var(--on-surface);
+}
+.demo-toggle.on > svg { color: var(--primary); }
+.demo-toggle-short { display: none; }
+@media (max-width: 600px) {
+  .demo-toggle-label { display: none; }
+  .demo-toggle-short { display: inline; }
+  .demo-toggle { height: 32px; padding: 0 8px; gap: 6px; font-size: 12.5px; }
+}
+
+

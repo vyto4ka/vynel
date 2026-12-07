@@ -77,7 +77,8 @@ type NodeBilling struct {
 	ProviderID     *int64
 	Cost           float64
 	Currency       string
-	CostPeriod     string // month | year
+	CostPeriod     string // day | week | month | year
+	CostEvery      int    // step of CostPeriod (>= 1)
 	PaidUntil      *int64
 	RemindedFor    int64
 	TrafficLimit   int64 // bytes per period, 0 = none
@@ -87,21 +88,24 @@ type NodeBilling struct {
 	OverridePeriod int64  // the period the admin switched it back on anyway
 }
 
-const billingCols = `node_id, provider_id, cost, currency, cost_period, paid_until, reminded_for, traffic_limit, reset_day,
+const billingCols = `node_id, provider_id, cost, currency, cost_period, cost_every, paid_until, reminded_for, traffic_limit, reset_day,
 	traffic_count, off_period, override_period`
 
 func scanBilling(sc interface{ Scan(...any) error }) (*NodeBilling, error) {
 	b := &NodeBilling{}
-	if err := sc.Scan(&b.NodeID, &b.ProviderID, &b.Cost, &b.Currency, &b.CostPeriod, &b.PaidUntil, &b.RemindedFor, &b.TrafficLimit,
+	if err := sc.Scan(&b.NodeID, &b.ProviderID, &b.Cost, &b.Currency, &b.CostPeriod, &b.CostEvery, &b.PaidUntil, &b.RemindedFor, &b.TrafficLimit,
 		&b.ResetDay, &b.TrafficCount, &b.OffPeriod, &b.OverridePeriod); err != nil {
 		return nil, mapErr(err)
+	}
+	if b.CostEvery < 1 {
+		b.CostEvery = 1
 	}
 	return b, nil
 }
 
 // DefaultBilling is a node's billing before anything is set.
 func DefaultBilling(nodeID int64) *NodeBilling {
-	return &NodeBilling{NodeID: nodeID, Currency: "₽", CostPeriod: "month", ResetDay: 1, TrafficCount: "both"}
+	return &NodeBilling{NodeID: nodeID, Currency: "₽", CostPeriod: "month", CostEvery: 1, ResetDay: 1, TrafficCount: "both"}
 }
 
 // GetNodeBilling reads a node's billing (the default when none is stored).
@@ -133,14 +137,93 @@ func ListNodeBilling(ctx context.Context, q DBTX) (map[int64]*NodeBilling, error
 
 // SaveNodeBilling stores a node's billing.
 func SaveNodeBilling(ctx context.Context, q DBTX, b *NodeBilling) error {
-	_, err := q.ExecContext(ctx, `INSERT INTO node_billing (`+billingCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	every := max(b.CostEvery, 1)
+	_, err := q.ExecContext(ctx, `INSERT INTO node_billing (`+billingCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (node_id) DO UPDATE SET provider_id=excluded.provider_id, cost=excluded.cost, currency=excluded.currency,
-		cost_period=excluded.cost_period, paid_until=excluded.paid_until, reminded_for=excluded.reminded_for,
+		cost_period=excluded.cost_period, cost_every=excluded.cost_every, paid_until=excluded.paid_until, reminded_for=excluded.reminded_for,
 		traffic_limit=excluded.traffic_limit, reset_day=excluded.reset_day, traffic_count=excluded.traffic_count,
 		off_period=excluded.off_period, override_period=excluded.override_period`,
-		b.NodeID, b.ProviderID, b.Cost, b.Currency, b.CostPeriod, b.PaidUntil, b.RemindedFor, b.TrafficLimit, b.ResetDay,
+		b.NodeID, b.ProviderID, b.Cost, b.Currency, b.CostPeriod, every, b.PaidUntil, b.RemindedFor, b.TrafficLimit, b.ResetDay,
 		b.TrafficCount, b.OffPeriod, b.OverridePeriod)
 	return mapErr(err)
+}
+
+// BillingExpense is a custom infrastructure expense (domains, storage, extra IPs, etc.).
+type BillingExpense struct {
+	ID          int64
+	Name        string
+	ProviderID  *int64
+	Cost        float64
+	Currency    string
+	CostPeriod  string // day | week | month | year
+	CostEvery   int
+	PaidUntil   *int64
+	RemindedFor int64
+	Note        string
+	CreatedAt   int64
+}
+
+const expenseCols = `id, name, provider_id, cost, currency, cost_period, cost_every, paid_until, reminded_for, note, created_at`
+
+func scanExpense(sc interface{ Scan(...any) error }) (*BillingExpense, error) {
+	e := &BillingExpense{}
+	if err := sc.Scan(&e.ID, &e.Name, &e.ProviderID, &e.Cost, &e.Currency, &e.CostPeriod, &e.CostEvery,
+		&e.PaidUntil, &e.RemindedFor, &e.Note, &e.CreatedAt); err != nil {
+		return nil, mapErr(err)
+	}
+	if e.CostEvery < 1 {
+		e.CostEvery = 1
+	}
+	return e, nil
+}
+
+// CreateBillingExpense inserts a custom billing expense.
+func CreateBillingExpense(ctx context.Context, q DBTX, e *BillingExpense) error {
+	e.CreatedAt = unix()
+	every := max(e.CostEvery, 1)
+	res, err := q.ExecContext(ctx, `INSERT INTO billing_expenses (name, provider_id, cost, currency, cost_period, cost_every, paid_until, reminded_for, note, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		e.Name, e.ProviderID, e.Cost, e.Currency, e.CostPeriod, every, e.PaidUntil, e.RemindedFor, e.Note, e.CreatedAt)
+	if err != nil {
+		return mapErr(err)
+	}
+	e.ID, err = res.LastInsertId()
+	return err
+}
+
+// UpdateBillingExpense updates a custom billing expense.
+func UpdateBillingExpense(ctx context.Context, q DBTX, e *BillingExpense) error {
+	every := max(e.CostEvery, 1)
+	return execOne(ctx, q, `UPDATE billing_expenses SET name=?, provider_id=?, cost=?, currency=?, cost_period=?, cost_every=?, paid_until=?, reminded_for=?, note=? WHERE id=?`,
+		e.Name, e.ProviderID, e.Cost, e.Currency, e.CostPeriod, every, e.PaidUntil, e.RemindedFor, e.Note, e.ID)
+}
+
+// GetBillingExpense reads one custom billing expense.
+func GetBillingExpense(ctx context.Context, q DBTX, id int64) (*BillingExpense, error) {
+	return scanExpense(q.QueryRowContext(ctx, `SELECT `+expenseCols+` FROM billing_expenses WHERE id=?`, id))
+}
+
+// ListBillingExpenses lists custom billing expenses sorted by name.
+func ListBillingExpenses(ctx context.Context, q DBTX) ([]*BillingExpense, error) {
+	rows, err := q.QueryContext(ctx, `SELECT `+expenseCols+` FROM billing_expenses ORDER BY name COLLATE NOCASE, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*BillingExpense
+	for rows.Next() {
+		e, err := scanExpense(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// DeleteBillingExpense removes a custom billing expense.
+func DeleteBillingExpense(ctx context.Context, q DBTX, id int64) error {
+	return execOne(ctx, q, `DELETE FROM billing_expenses WHERE id=?`, id)
 }
 
 // SetNodeEnabled switches a node on or off.

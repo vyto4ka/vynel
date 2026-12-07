@@ -505,5 +505,11 @@
  "отклонён редирект с HTTPS на незашифрованный HTTP": "refused redirect from HTTPS to plain HTTP",
  "VLESS XHTTP за nginx / CDN": "VLESS XHTTP behind nginx / CDN",
  "XHTTP на локальном порту за TLS-прокси nginx. Подходит для CDN и совместной работы с сайтами на 443.": "XHTTP on a loopback port behind nginx TLS reverse proxy. Fits CDNs and sharing port 443 with web sites.",
- "Два протокола в одном конфиге: VLESS Reality на TCP 443 и Hysteria2 QUIC на UDP 443 с общим доменом и сертификатом.": "Two protocols in one config: VLESS Reality on TCP 443 and Hysteria2 QUIC on UDP 443 sharing one domain and certificate."
+ "Два протокола в одном конфиге: VLESS Reality на TCP 443 и Hysteria2 QUIC на UDP 443 с общим доменом и сертификатом.": "Two protocols in one config: VLESS Reality on TCP 443 and Hysteria2 QUIC on UDP 443 sharing one domain and certificate.",
+ "Название": "Name",
+ "Заметка": "Note",
+ "day, week, month или year": "day, week, month or year",
+ "шаг от 1 до 3650": "step from 1 to 3650",
+ "от 1 до 120 символов": "from 1 to 120 characters",
+ "не длиннее 500 символов": "at most 500 characters"
 }
