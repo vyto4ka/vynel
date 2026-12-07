@@ -397,7 +397,34 @@ func hostName(u string) string {
 	return strings.TrimPrefix(p.Hostname(), "www.")
 }
 
-// ---- node billing ----
+// ---- node billing & custom expenses ----
+
+// MonthlyCost converts a price per (every × period) into an equivalent monthly price
+// (using a 30-day month for day/week periods).
+func MonthlyCost(cost float64, every int, period string) float64 {
+	if cost <= 0 {
+		return 0
+	}
+	if every < 1 {
+		every = 1
+	}
+	var m float64
+	switch period {
+	case "day":
+		m = cost * 30 / float64(every)
+	case "week":
+		m = cost * 30 / float64(7*every)
+	case "year":
+		m = cost / float64(12*every)
+	default:
+		m = cost / float64(every)
+	}
+	return math.Round(m*100) / 100
+}
+
+func validCostPeriod(p string) bool {
+	return p == "day" || p == "week" || p == "month" || p == "year"
+}
 
 // NodeBillingInput changes a node's billing; nil fields stay as they are.
 type NodeBillingInput struct {
@@ -405,6 +432,7 @@ type NodeBillingInput struct {
 	Cost         *float64
 	Currency     *string
 	CostPeriod   *string
+	CostEvery    *int
 	PaidUntil    *int64 // 0 = not tracked
 	TrafficLimit *int64 // bytes, 0 = none
 	ResetDay     *int
@@ -437,7 +465,7 @@ func (s *Service) SetNodeBilling(ctx context.Context, actor Actor, nodeID int64,
 				}
 			}
 			if in.Cost != nil {
-				if *in.Cost < 0 || math.IsNaN(*in.Cost) || *in.Cost > 1e9 {
+				if *in.Cost < 0 || math.IsNaN(*in.Cost) || math.IsInf(*in.Cost, 0) || *in.Cost > 1e9 {
 					return InField("Стоимость", invalid("нужно число от 0"))
 				}
 				b.Cost = math.Round(*in.Cost*100) / 100
@@ -450,10 +478,16 @@ func (s *Service) SetNodeBilling(ctx context.Context, actor Actor, nodeID int64,
 				b.Currency = c
 			}
 			if in.CostPeriod != nil {
-				if *in.CostPeriod != "month" && *in.CostPeriod != "year" {
-					return InField("Период оплаты", invalid("month или year"))
+				if !validCostPeriod(*in.CostPeriod) {
+					return InField("Период оплаты", invalid("day, week, month или year"))
 				}
 				b.CostPeriod = *in.CostPeriod
+			}
+			if in.CostEvery != nil {
+				if *in.CostEvery < 1 || *in.CostEvery > 3650 {
+					return InField("Период оплаты", invalid("шаг от 1 до 3650"))
+				}
+				b.CostEvery = *in.CostEvery
 			}
 			if in.PaidUntil != nil {
 				if *in.PaidUntil <= 0 {
@@ -504,6 +538,140 @@ func (s *Service) SetNodeBilling(ctx context.Context, actor Actor, nodeID int64,
 	return b, err
 }
 
+// ExpenseInput creates or updates a custom infrastructure expense.
+type ExpenseInput struct {
+	Name       string
+	ProviderID int64 // 0 = none
+	Cost       float64
+	Currency   string
+	CostPeriod string // day | week | month | year ("" -> month)
+	CostEvery  int    // 0 -> 1
+	PaidUntil  int64  // <= 0 -> not tracked
+	Note       string
+}
+
+func fillExpense(ctx context.Context, q store.DBTX, e *store.BillingExpense, in ExpenseInput) error {
+	name := strings.TrimSpace(in.Name)
+	if name == "" || len([]rune(name)) > 120 {
+		return InField("Название", invalid("от 1 до 120 символов"))
+	}
+	e.Name = name
+
+	if in.ProviderID == 0 {
+		e.ProviderID = nil
+	} else {
+		if _, err := store.GetProvider(ctx, q, in.ProviderID); err != nil {
+			return invalid("провайдер #%d не найден", in.ProviderID)
+		}
+		id := in.ProviderID
+		e.ProviderID = &id
+	}
+
+	if in.Cost < 0 || math.IsNaN(in.Cost) || math.IsInf(in.Cost, 0) || in.Cost > 1e9 {
+		return InField("Стоимость", invalid("нужно число от 0"))
+	}
+	e.Cost = math.Round(in.Cost*100) / 100
+
+	cur := strings.TrimSpace(in.Currency)
+	if cur == "" {
+		cur = "₽"
+	}
+	if len([]rune(cur)) > 8 {
+		return InField("Валюта", invalid("от 1 до 8 символов"))
+	}
+	e.Currency = cur
+
+	period := in.CostPeriod
+	if period == "" {
+		period = "month"
+	}
+	if !validCostPeriod(period) {
+		return InField("Период оплаты", invalid("day, week, month или year"))
+	}
+	e.CostPeriod = period
+
+	every := in.CostEvery
+	if every == 0 {
+		every = 1
+	}
+	if every < 1 || every > 3650 {
+		return InField("Период оплаты", invalid("шаг от 1 до 3650"))
+	}
+	e.CostEvery = every
+
+	if in.PaidUntil <= 0 {
+		e.PaidUntil = nil
+	} else if e.PaidUntil == nil || *e.PaidUntil != in.PaidUntil {
+		v := in.PaidUntil
+		e.PaidUntil, e.RemindedFor = &v, 0
+	}
+
+	note := strings.TrimSpace(in.Note)
+	if len([]rune(note)) > 500 {
+		return InField("Заметка", invalid("не длиннее 500 символов"))
+	}
+	e.Note = note
+	return nil
+}
+
+// CreateExpense creates a custom infrastructure expense.
+func (s *Service) CreateExpense(ctx context.Context, actor Actor, in ExpenseInput) (*store.BillingExpense, error) {
+	e := &store.BillingExpense{}
+	err := s.mutate(ctx, change{actor: actor, action: "expense.create", entity: "expense", entityID: func() int64 { return e.ID }, diff: in},
+		func(q store.DBTX) error {
+			if err := fillExpense(ctx, q, e, in); err != nil {
+				return err
+			}
+			return store.CreateBillingExpense(ctx, q, e)
+		})
+	return e, err
+}
+
+// UpdateExpense edits a custom infrastructure expense.
+func (s *Service) UpdateExpense(ctx context.Context, actor Actor, id int64, in ExpenseInput) (*store.BillingExpense, error) {
+	var e *store.BillingExpense
+	err := s.mutate(ctx, change{actor: actor, action: "expense.update", entity: "expense", entityID: func() int64 { return id }, diff: in},
+		func(q store.DBTX) error {
+			var err error
+			if e, err = store.GetBillingExpense(ctx, q, id); err != nil {
+				return err
+			}
+			if err := fillExpense(ctx, q, e, in); err != nil {
+				return err
+			}
+			return store.UpdateBillingExpense(ctx, q, e)
+		})
+	return e, err
+}
+
+// DeleteExpense deletes a custom infrastructure expense.
+func (s *Service) DeleteExpense(ctx context.Context, actor Actor, id int64) error {
+	return s.mutate(ctx, change{actor: actor, action: "expense.delete", entity: "expense", entityID: func() int64 { return id }},
+		func(q store.DBTX) error { return store.DeleteBillingExpense(ctx, q, id) })
+}
+
+// ExpenseBill is one custom expense item on the billing page.
+type ExpenseBill struct {
+	Expense     *store.BillingExpense
+	MonthlyCost float64
+}
+
+// ExpensesOverview lists every custom billing expense with its monthly equivalent.
+func (s *Service) ExpensesOverview(ctx context.Context) ([]ExpenseBill, error) {
+	list, err := store.ListBillingExpenses(ctx, s.st.DB)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ExpenseBill, 0, len(list))
+	for _, e := range list {
+		out = append(out, ExpenseBill{
+			Expense:     e,
+			MonthlyCost: MonthlyCost(e.Cost, e.CostEvery, e.CostPeriod),
+		})
+	}
+	return out, nil
+}
+
 // BillingPeriod is the traffic period that contains now: from the reset day of this month
 // (or of the last one) at midnight in loc, to the same day of the next month. A day past a
 // month's end means its last day.
@@ -549,7 +717,7 @@ type NodeBill struct {
 	PeriodFrom  int64
 	PeriodTo    int64
 	OffByLimit  bool
-	MonthlyCost float64 // the cost per month (a yearly one divided by 12)
+	MonthlyCost float64 // the cost per month
 }
 
 // BillingOverview lists every node with its billing and traffic.
@@ -574,10 +742,7 @@ func (s *Service) BillingOverview(ctx context.Context) ([]NodeBill, error) {
 		if err != nil {
 			return nil, err
 		}
-		monthly := b.Cost
-		if b.CostPeriod == "year" {
-			monthly = math.Round(b.Cost/12*100) / 100
-		}
+		monthly := MonthlyCost(b.Cost, b.CostEvery, b.CostPeriod)
 		out = append(out, NodeBill{Node: n, Billing: b, Used: used, PeriodFrom: period[0], PeriodTo: period[1],
 			OffByLimit: b.OffPeriod != 0 && !n.Enabled, MonthlyCost: monthly})
 	}
@@ -657,6 +822,20 @@ func (s *Service) checkBilling(ctx context.Context) error {
 				esc(nodeTitle(n)), gb(used), gb(b.TrafficLimit), time.Unix(period[1], 0).In(loc).Format("02.01 15:04"))})
 		}
 	}
+
+	expenses, err := store.ListBillingExpenses(ctx, q)
+	if err != nil {
+		return err
+	}
+	for _, e := range expenses {
+		if e.PaidUntil != nil && e.RemindedFor != *e.PaidUntil && time.Unix(*e.PaidUntil, 0).Sub(now) <= PayReminder {
+			e.RemindedFor = *e.PaidUntil
+			if err := store.UpdateBillingExpense(ctx, q, e); err != nil {
+				return err
+			}
+			s.notify(Notice{Kind: "billing", Text: s.expensePayText(ctx, e)})
+		}
+	}
 	return nil
 }
 
@@ -684,27 +863,49 @@ func nodeSwitchedOn(ctx context.Context, q store.DBTX, nodeID int64) error {
 	return store.SaveNodeBilling(ctx, q, b)
 }
 
-func (s *Service) payText(ctx context.Context, n *store.Node, b *store.NodeBilling) string {
-	until := time.Unix(*b.PaidUntil, 0)
-	days := int(math.Ceil(until.Sub(s.now()).Hours() / 24))
-	when := fmt.Sprintf("через %d дн.", days)
-	switch {
-	case days < 0:
-		when = "оплата просрочена"
-	case days == 0:
-		when = "сегодня"
-	}
-	text := fmt.Sprintf("💳 Оплата ноды <b>%s</b>: оплачена до %s — %s", esc(nodeTitle(n)), until.In(s.BotLocation(ctx)).Format("02.01.2006"), when)
-	if b.Cost > 0 {
-		text += fmt.Sprintf("\nСтоимость: %s %s", money(b.Cost), esc(b.Currency))
-		if b.CostPeriod == "year" {
-			text += " в год"
-		} else {
-			text += " в месяц"
+func costPeriodSuffix(every int, period string) string {
+	if every <= 1 {
+		switch period {
+		case "day":
+			return " в день"
+		case "week":
+			return " в неделю"
+		case "year":
+			return " в год"
+		default:
+			return " в месяц"
 		}
 	}
-	if b.ProviderID != nil {
-		if p, err := store.GetProvider(ctx, s.st.DB, *b.ProviderID); err == nil {
+	switch period {
+	case "day":
+		return fmt.Sprintf(" за %d дн.", every)
+	case "week":
+		return fmt.Sprintf(" за %d нед.", every)
+	case "year":
+		return fmt.Sprintf(" за %d г.", every)
+	default:
+		return fmt.Sprintf(" за %d мес.", every)
+	}
+}
+
+func (s *Service) dueWhenText(until time.Time) string {
+	days := int(math.Ceil(until.Sub(s.now()).Hours() / 24))
+	switch {
+	case days < 0:
+		return "оплата просрочена"
+	case days == 0:
+		return "сегодня"
+	default:
+		return fmt.Sprintf("через %d дн.", days)
+	}
+}
+
+func (s *Service) appendBillDetails(ctx context.Context, text string, cost float64, currency string, every int, period string, providerID *int64, note string) string {
+	if cost > 0 {
+		text += fmt.Sprintf("\nСтоимость: %s %s", money(cost), esc(currency)) + costPeriodSuffix(every, period)
+	}
+	if providerID != nil {
+		if p, err := store.GetProvider(ctx, s.st.DB, *providerID); err == nil {
 			link := p.LoginURL
 			if link == "" {
 				link = p.URL
@@ -715,7 +916,22 @@ func (s *Service) payText(ctx context.Context, n *store.Node, b *store.NodeBilli
 			}
 		}
 	}
+	if note != "" {
+		text += "\nЗаметка: " + esc(note)
+	}
 	return text
+}
+
+func (s *Service) payText(ctx context.Context, n *store.Node, b *store.NodeBilling) string {
+	until := time.Unix(*b.PaidUntil, 0)
+	text := fmt.Sprintf("💳 Оплата ноды <b>%s</b>: оплачена до %s — %s", esc(nodeTitle(n)), until.In(s.BotLocation(ctx)).Format("02.01.2006"), s.dueWhenText(until))
+	return s.appendBillDetails(ctx, text, b.Cost, b.Currency, b.CostEvery, b.CostPeriod, b.ProviderID, "")
+}
+
+func (s *Service) expensePayText(ctx context.Context, e *store.BillingExpense) string {
+	until := time.Unix(*e.PaidUntil, 0)
+	text := fmt.Sprintf("💳 Оплата <b>%s</b>: оплачено до %s — %s", esc(e.Name), until.In(s.BotLocation(ctx)).Format("02.01.2006"), s.dueWhenText(until))
+	return s.appendBillDetails(ctx, text, e.Cost, e.Currency, e.CostEvery, e.CostPeriod, e.ProviderID, e.Note)
 }
 
 func (s *Service) nodeLabel(ctx context.Context, id int64) string {

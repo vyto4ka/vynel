@@ -242,4 +242,8 @@ export default {
   choose_template_later: 'Выбрать после установки',
   delete_inbound_confirm: 'Удалить инбаунд <b>{tag}</b> с этой ноды? Он пропадёт из конфига ноды и подписок.',
   inbound_deleted: 'Инбаунд удалён',
+  demo_mode: 'Режим демонстрации',
+  demo_mode_short: 'Демо',
+  demo_mode_hint: 'Скрывает все IP-адреса, домены и привязки к хостингам',
+  demo_hidden_readonly: 'В режиме демонстрации редактирование скрыто',
 }

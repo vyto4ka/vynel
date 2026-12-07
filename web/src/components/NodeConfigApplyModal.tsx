@@ -11,6 +11,7 @@ import {
 } from '../api'
 import { CodeEditor, pretty } from '../code'
 import { t } from '../i18n'
+import { scrubDemoText, useDemo } from '../mode'
 import { Badge, CopyField, Field, Icon, Loading, Modal, useAction, useLoad } from '../ui'
 import { extractInboundTagsFromJson, NodeNeedsSummary, PortRulesEditor } from './PortRulesEditor'
 
@@ -27,6 +28,7 @@ export function NodeConfigApplyModal({
   onClose: () => void
   onApplied: () => void
 }) {
+  const { demo } = useDemo()
   const templates = useLoad(() => get<XrayTemplateInfo[]>('xray/templates'), [], 0, {
     cacheKey: 'xray/templates',
     staleTimeMs: 15000,
@@ -385,16 +387,16 @@ export function NodeConfigApplyModal({
 
             <div className="card-pad">
               {previewErr ? (
-                <div className="alert pink">{previewErr}</div>
+                <div className="alert pink">{demo ? scrubDemoText(previewErr) : previewErr}</div>
               ) : !preview ? (
                 <div className="muted small">
                   {mode === 'paste' && !rawPaste.trim() ? t('nodes.paste_to_see_preview') : t('common.loading')}
                 </div>
               ) : previewTab === 'xray' ? (
-                <CodeEditor lang="json" value={preview.compiledXray} readOnly height={420} />
+                <CodeEditor lang="json" value={demo ? scrubDemoText(preview.compiledXray) : preview.compiledXray} readOnly height={420} />
               ) : previewTab === 'nginx' ? (
                 <pre className="code" style={{ maxHeight: 420, fontSize: 12.5, lineHeight: 1.55 }}>
-                  {preview.compiledNginx}
+                  {demo ? scrubDemoText(preview.compiledNginx) : preview.compiledNginx}
                 </pre>
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -402,7 +404,7 @@ export function NodeConfigApplyModal({
                     <div className="alert pink">
                       <ul className="list-plain" style={{ color: 'inherit' }}>
                         {preview.problems.map((p, i) => (
-                          <li key={i}>{p}</li>
+                          <li key={i}>{demo ? scrubDemoText(p) : p}</li>
                         ))}
                       </ul>
                     </div>
@@ -439,14 +441,13 @@ export function NodeConfigApplyModal({
                                 {ep.security ? `/${ep.security}` : ''}
                               </span>
                               <div className="small text-2 mono num">
-                                {ep.address}:{ep.port}
-                                {ep.sni ? ` · SNI ${ep.sni}` : ''}
+                                {demo ? `:${ep.port}` : `${ep.address}:${ep.port}${ep.sni ? ` · SNI ${ep.sni}` : ''}`}
                                 {ep.path ? ` · ${ep.path}` : ''}
                               </div>
                             </div>
-                            <Badge color="green">{ep.remark}</Badge>
+                            <Badge color="green">{demo ? scrubDemoText(ep.remark) : ep.remark}</Badge>
                           </div>
-                          {ep.sampleLink && (
+                          {!demo && ep.sampleLink && (
                             <div style={{ marginTop: 8 }}>
                               <CopyField value={ep.sampleLink} />
                             </div>

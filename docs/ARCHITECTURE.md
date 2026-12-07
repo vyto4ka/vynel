@@ -208,7 +208,8 @@ user_ref_daily      user_id, ref(i<инбаунд>|c<каскад>), day, up, do
 user_ips            user_id, ip, node_id, first_at, last_at    -- 90 дней по last_at
 node_iface_hourly   node_id, hour, rx, tx                     -- 90 дней, трафик интерфейса для лимита провайдера
 providers           id, name, url, login_url, icon
-node_billing        node_id, provider_id, cost, currency, cost_period, paid_until, traffic_limit, reset_day, ...
+node_billing        node_id, provider_id, cost, currency, cost_period, cost_every, paid_until, traffic_limit, reset_day, ...
+billing_expenses    id, name, provider_id, cost, currency, cost_period, cost_every, paid_until, note
 user_traffic_daily  user_id, day, up, down                     -- бессрочно
 node_traffic_hourly node_id, hour_ts, up, down                 -- 30 дней, потом daily
 node_metrics        node_id, ts, cpu, mem, load1, rx_bps, tx_bps, online   -- 7 дней, прореживание

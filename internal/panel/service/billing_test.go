@@ -248,3 +248,124 @@ func TestRaiseLimitWithColdSettings(t *testing.T) {
 		t.Fatal("not back on")
 	}
 }
+
+func TestMonthlyCostAndFlexiblePeriods(t *testing.T) {
+	cases := []struct {
+		cost   float64
+		every  int
+		period string
+		want   float64
+	}{
+		{0, 1, "month", 0},
+		{450, 1, "month", 450},
+		{900, 3, "month", 300},
+		{1800, 6, "month", 300},
+		{1200, 1, "year", 100},
+		{2400, 2, "year", 100},
+		{15, 1, "day", 450},
+		{450, 30, "day", 450},
+		{70, 1, "week", 300},
+	}
+	for _, c := range cases {
+		if got := MonthlyCost(c.cost, c.every, c.period); got != c.want {
+			t.Errorf("MonthlyCost(%v, %d, %q) = %v, want %v", c.cost, c.every, c.period, got, c.want)
+		}
+	}
+
+	f := newFixture(t)
+	nl, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "DE", Country: "de", Domain: "de.example.com"}))
+	cost, cur, period, every := 900.0, "€", "month", 3
+	must(f.s.SetNodeBilling(f.ctx, ActorCLI, nl.ID, NodeBillingInput{
+		Cost: &cost, Currency: &cur, CostPeriod: &period, CostEvery: &every,
+	}))
+	bills := must(f.s.BillingOverview(f.ctx))
+	if len(bills) != 1 || bills[0].MonthlyCost != 300 || bills[0].Billing.CostEvery != 3 {
+		t.Fatalf("unexpected node bill: %+v / %+v", bills[0], bills[0].Billing)
+	}
+	badPeriod := "century"
+	if _, err := f.s.SetNodeBilling(f.ctx, ActorCLI, nl.ID, NodeBillingInput{CostPeriod: &badPeriod}); err == nil {
+		t.Fatal("accepted invalid costPeriod")
+	}
+	badEvery := 0
+	if _, err := f.s.SetNodeBilling(f.ctx, ActorCLI, nl.ID, NodeBillingInput{CostEvery: &badEvery}); err == nil {
+		t.Fatal("accepted zero costEvery")
+	}
+}
+
+func TestCustomExpensesCRUDAndReminders(t *testing.T) {
+	f := newFixture(t)
+	p := must(f.s.CreateProvider(f.ctx, ActorCLI, ProviderInput{Name: "Namecheap", URL: "https://namecheap.com"}))
+	until := f.now.Add(4 * 24 * time.Hour).Unix()
+
+	e := must(f.s.CreateExpense(f.ctx, ActorCLI, ExpenseInput{
+		Name:       "Домен подписок",
+		ProviderID: p.ID,
+		Cost:       12,
+		Currency:   "$",
+		CostPeriod: "year",
+		CostEvery:  1,
+		PaidUntil:  until,
+		Note:       "автопродление выключено",
+	}))
+	if e.ID == 0 || e.ProviderID == nil || *e.ProviderID != p.ID {
+		t.Fatalf("created expense: %+v", e)
+	}
+
+	overview := must(f.s.ExpensesOverview(f.ctx))
+	if len(overview) != 1 || overview[0].MonthlyCost != 1 {
+		t.Fatalf("overview: %+v", overview)
+	}
+
+	// Reminder fires once within 5 days, includes note & provider.
+	drainNotices(f.s)
+	must0(t, f.s.Maintenance(f.ctx, false))
+	ns := drainNotices(f.s)
+	if len(ns) != 1 || !strings.Contains(ns[0].Text, "Домен подписок") || !strings.Contains(ns[0].Text, "12 $ в год") ||
+		!strings.Contains(ns[0].Text, "Namecheap") || !strings.Contains(ns[0].Text, "автопродление выключено") {
+		t.Fatalf("expense reminder notices: %+v", ns)
+	}
+	must0(t, f.s.Maintenance(f.ctx, false))
+	if ns := drainNotices(f.s); len(ns) != 0 {
+		t.Fatalf("reminded twice: %+v", ns)
+	}
+
+	// Update expense with 3-month period & new paidUntil -> reminds again when due.
+	nextUntil := until + 90*86400
+	e2 := must(f.s.UpdateExpense(f.ctx, ActorCLI, e.ID, ExpenseInput{
+		Name:       "Резервное S3-хранилище",
+		ProviderID: p.ID,
+		Cost:       600,
+		Currency:   "₽",
+		CostPeriod: "month",
+		CostEvery:  3,
+		PaidUntil:  nextUntil,
+	}))
+	if e2.CostEvery != 3 || e2.Name != "Резервное S3-хранилище" {
+		t.Fatalf("updated expense: %+v", e2)
+	}
+	overview = must(f.s.ExpensesOverview(f.ctx))
+	if overview[0].MonthlyCost != 200 {
+		t.Fatalf("monthly after update: %+v", overview[0])
+	}
+
+	// Deleting provider unlinks it without deleting the expense.
+	must0(t, f.s.DeleteProvider(f.ctx, ActorCLI, p.ID))
+	overview = must(f.s.ExpensesOverview(f.ctx))
+	if len(overview) != 1 || overview[0].Expense.ProviderID != nil {
+		t.Fatalf("after provider delete: %+v", overview[0].Expense)
+	}
+
+	// Validation errors.
+	if _, err := f.s.CreateExpense(f.ctx, ActorCLI, ExpenseInput{Name: "   ", Cost: 10}); err == nil {
+		t.Fatal("accepted empty name")
+	}
+	if _, err := f.s.CreateExpense(f.ctx, ActorCLI, ExpenseInput{Name: "X", Cost: -5}); err == nil {
+		t.Fatal("accepted negative cost")
+	}
+
+	// Delete expense.
+	must0(t, f.s.DeleteExpense(f.ctx, ActorCLI, e.ID))
+	if overview = must(f.s.ExpensesOverview(f.ctx)); len(overview) != 0 {
+		t.Fatalf("not deleted: %+v", overview)
+	}
+}

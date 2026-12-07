@@ -454,6 +454,8 @@ export interface SelfHost {
   certs: CertInfo[]
 }
 
+export type CostPeriod = 'day' | 'week' | 'month' | 'year'
+
 // Нода в «Биллинге»: стоимость, оплата и лимит трафика у провайдера.
 export interface BillingNode {
   id: number
@@ -464,7 +466,8 @@ export interface BillingNode {
   providerId: number | null
   cost: number
   currency: string
-  costPeriod: 'month' | 'year'
+  costPeriod: CostPeriod
+  costEvery: number
   monthlyCost: number
   paidUntil: number | null
   trafficLimit: number // байты, 0 — без лимита
@@ -477,9 +480,24 @@ export interface BillingNode {
   overridden: boolean
 }
 
+// Произвольная статья расходов инфраструктуры (домен, хранилище, доп. IP и т.д.).
+export interface BillingExpense {
+  id: number
+  name: string
+  providerId: number | null
+  cost: number
+  currency: string
+  costPeriod: CostPeriod
+  costEvery: number
+  monthlyCost: number
+  paidUntil: number | null
+  note: string
+}
+
 export interface Billing {
   providers: Provider[]
   nodes: BillingNode[]
+  expenses: BillingExpense[]
   margin: number
   remindDays: number
 }
