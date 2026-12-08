@@ -106,7 +106,6 @@ type Agent struct {
 	nginx        *nginx.Manager
 
 	mu           sync.Mutex
-	closed       bool
 	cur          *state.State
 	api          *xray.API
 	apiAddr      string
@@ -231,7 +230,6 @@ func New(cfg Config) (*Agent, error) {
 func (a *Agent) Close() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.closed = true
 	a.proc.Close()
 	if a.caddy != nil {
 		a.caddy.Close()
@@ -246,13 +244,24 @@ func (a *Agent) Close() {
 }
 
 // recoverXray restores hot user changes and current block rules after an unexpected exit.
-func (a *Agent) recoverXray() error {
+func (a *Agent) recoverXray(superseded <-chan struct{}) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.closed || a.cur == nil || a.proc.Running() {
+	// A snapshot or shutdown may have won the agent lock before this retry.
+	select {
+	case <-superseded:
+		return nil
+	default:
+	}
+	if a.cur == nil {
 		return nil
 	}
-	return a.restartLocked(context.Background(), a.cur)
+	if err := a.restartLocked(context.Background(), a.cur); err != nil {
+		// A replacement may have a PID but no working API. Its own supervisor takes
+		// over on exit. A failure before launch leaves this retry active.
+		return errors.Join(err, a.proc.AbortStartup())
+	}
+	return nil
 }
 
 // AppliedHash returns the hash of the applied state ("" if none).

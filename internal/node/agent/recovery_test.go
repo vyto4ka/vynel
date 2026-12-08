@@ -121,7 +121,17 @@ func TestXrayCrashRetainsHotUserChanges(t *testing.T) {
 	t.Setenv("TEST_XRAY_BINARY", bin.Path)
 	bin.Path = filepath.Join(dir, "xray-wrapper")
 	if err := os.WriteFile(bin.Path, []byte(`#!/bin/sh
-if [ "$1" = run ] && [ "$2" = -c ]; then echo $$ > "$TEST_XRAY_PIDFILE"; fi
+if [ "$2" = -test ] && [ -f "$TEST_XRAY_PIDFILE.fail-once" ]; then
+    mv "$TEST_XRAY_PIDFILE.fail-once" "$TEST_XRAY_PIDFILE.unready"
+    exit 1
+fi
+if [ "$1" = run ] && [ "$2" = -c ]; then
+    if [ -f "$TEST_XRAY_PIDFILE.unready" ]; then
+        rm "$TEST_XRAY_PIDFILE.unready"
+        exec sleep 120
+    fi
+    echo $$ > "$TEST_XRAY_PIDFILE"
+fi
 exec "$TEST_XRAY_BINARY" "$@"
 `), 0o700); err != nil {
 		t.Fatal(err)
@@ -157,11 +167,15 @@ exec "$TEST_XRAY_BINARY" "$@"
 		t.Fatal(err)
 	}
 	defer func() { _ = proc.Release() }()
+	// Validation fails once, then the first replacement hangs before opening its API.
+	if err := os.WriteFile(pidFile+".fail-once", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := proc.Kill(); err != nil {
 		t.Fatal(err)
 	}
 
-	wait, cancel := context.WithTimeout(ctx, 15*time.Second)
+	wait, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	for wait.Err() == nil {
 		if latest, err := os.ReadFile(pidFile); err == nil && len(latest) > 0 && string(latest) != string(raw) {

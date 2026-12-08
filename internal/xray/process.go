@@ -19,13 +19,15 @@ type Process struct {
 	Bin        Binary
 	ConfigPath string
 	Log        *slog.Logger
-	// RestartAfterCrash lets the owner restore state changed through the API. Set before
-	// Apply. A nil callback restarts Xray from ConfigPath.
-	RestartAfterCrash func() error
+	// RestartAfterCrash lets the owner restore state changed through the API. Its channel
+	// closes when a new process starts or Close stops recovery. Set before Apply.
+	// A nil callback restarts Xray from ConfigPath.
+	RestartAfterCrash func(superseded <-chan struct{}) error
 
 	mu       sync.Mutex
 	cmd      *exec.Cmd
 	done     chan struct{}
+	recovery chan struct{}
 	stopping bool
 	tail     *ring
 	closed   bool
@@ -74,6 +76,20 @@ func (p *Process) Running() bool {
 	return p.cmd != nil
 }
 
+// AbortStartup terminates an unready child so its supervisor can try another start.
+func (p *Process) AbortStartup() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.cmd == nil || p.closed {
+		return nil
+	}
+	err := p.cmd.Process.Kill()
+	if errors.Is(err, os.ErrProcessDone) {
+		return nil
+	}
+	return err
+}
+
 // Tail returns the last lines Xray printed.
 func (p *Process) Tail() []string { return p.tail.lines() }
 
@@ -82,16 +98,28 @@ func (p *Process) Close() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.closed = true
+	p.cancelRecoveryLocked()
 	p.stopLocked()
 }
 
+func (p *Process) cancelRecoveryLocked() {
+	if p.recovery != nil {
+		close(p.recovery)
+		p.recovery = nil
+	}
+}
+
 func (p *Process) startLocked() error {
+	if p.closed {
+		return errors.New("process closed")
+	}
 	cmd := p.Bin.command(context.Background(), "run", "-c", p.ConfigPath)
 	cmd.Stdout, cmd.Stderr = p.tail, p.tail
 	cmd.SysProcAttr = processGroup()
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start xray: %w", err)
 	}
+	p.cancelRecoveryLocked()
 	done := make(chan struct{})
 	p.cmd, p.done, p.stopping = cmd, done, false
 	p.Log.Info("xray started", "pid", cmd.Process.Pid)
@@ -108,26 +136,35 @@ func (p *Process) wait(cmd *exec.Cmd, done chan struct{}) {
 		return
 	}
 	p.cmd = nil
-	stopped := p.stopping || p.closed
+	if p.stopping || p.closed {
+		p.mu.Unlock()
+		return
+	}
+	superseded := make(chan struct{})
+	p.recovery = superseded
 	p.mu.Unlock()
-	if stopped {
-		return
-	}
 	p.Log.Warn("xray exited unexpectedly, restarting in 2s", "err", err, "tail", lastLines(joinLines(p.tail.lines()), 3))
-	time.Sleep(2 * time.Second)
-	p.mu.Lock()
-	if p.cmd != nil || p.closed {
-		p.mu.Unlock()
-		return
-	}
-	if restart := p.RestartAfterCrash; restart != nil {
-		p.mu.Unlock()
-		err = restart()
-	} else {
-		err = p.startLocked()
-		p.mu.Unlock()
-	}
-	if err != nil {
+	for delay := 2 * time.Second; ; delay = min(2*delay, 30*time.Second) {
+		select {
+		case <-superseded:
+			return
+		case <-time.After(delay):
+		}
+		p.mu.Lock()
+		if p.recovery != superseded {
+			p.mu.Unlock()
+			return
+		}
+		if restart := p.RestartAfterCrash; restart != nil {
+			p.mu.Unlock()
+			err = restart(superseded)
+		} else {
+			err = p.startLocked()
+			p.mu.Unlock()
+		}
+		if err == nil {
+			return
+		}
 		p.Log.Error("xray restart failed", "err", err)
 	}
 }
