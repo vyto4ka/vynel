@@ -134,7 +134,7 @@ func DeleteAccessRulesByRef(ctx context.Context, q DBTX, kind string, refID int6
 
 // DeleteAccessRulesByTemplate removes rules pointing at a deleted Xray template id.
 func DeleteAccessRulesByTemplate(ctx context.Context, q DBTX, templateID string) error {
-	_, err := q.ExecContext(ctx, `DELETE FROM group_access WHERE (kind='xray_template' AND ref_key=?) OR (kind='template_inbound' AND ref_key LIKE ? || ':%')`,
+	_, err := q.ExecContext(ctx, `DELETE FROM group_access WHERE (kind='xray_template' AND ref_key=?) OR (kind='template_inbound' AND instr(ref_key, ? || ':') = 1)`,
 		templateID, templateID)
 	return err
 }
@@ -488,13 +488,8 @@ func UsersGroups(ctx context.Context, q DBTX, ids []int64) (map[int64][]int64, e
 	if len(ids) == 0 {
 		return out, nil
 	}
-	args := make([]any, len(ids))
-	marks := make([]string, len(ids))
-	for i, id := range ids {
-		args[i], marks[i] = id, "?"
-	}
-	rows, err := q.QueryContext(ctx, `SELECT user_id, group_id FROM user_groups WHERE user_id IN (`+strings.Join(marks, ",")+`)
-		ORDER BY user_id, group_id`, args...)
+	rows, err := q.QueryContext(ctx, `SELECT user_id, group_id FROM user_groups WHERE user_id IN (SELECT value FROM json_each(?))
+		ORDER BY user_id, group_id`, toJSON(ids))
 	if err != nil {
 		return nil, err
 	}

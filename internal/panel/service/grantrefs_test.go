@@ -7,6 +7,42 @@ import (
 	"github.com/vyto4ka/vynel/internal/panel/store"
 )
 
+func TestDeleteTemplateRulesWithUnderscore(t *testing.T) {
+	f := newFixture(t)
+	g := must(f.s.GroupByName(f.ctx, "Основная"))
+	for _, key := range []string{"us_east:in", "us-east:in"} {
+		must0(t, store.AddAccessRule(f.ctx, f.s.st.DB, &store.AccessRule{GroupID: g.ID, Kind: store.AccessTemplateInbound, RefKey: key}))
+	}
+	must0(t, store.DeleteAccessRulesByTemplate(f.ctx, f.s.st.DB, "us_east"))
+	var keys []string
+	for _, r := range must(f.s.AccessRules(f.ctx, g.ID)) {
+		if r.Kind == store.AccessTemplateInbound {
+			keys = append(keys, r.RefKey)
+		}
+	}
+	if len(keys) != 1 || keys[0] != "us-east:in" {
+		t.Fatalf("remaining inbound rules: %v", keys)
+	}
+}
+
+func TestDeletedGroupRemovedFromUserTemplate(t *testing.T) {
+	f := newFixture(t)
+	keep := must(f.s.GroupByName(f.ctx, "Основная"))
+	old := must(f.s.CreateGroup(f.ctx, ActorCLI, "old", ""))
+	tpl := must(f.s.CreateUserTemplate(f.ctx, ActorCLI, UserTemplateInput{Name: "plan", GroupIDs: []int64{old.ID, keep.ID}}))
+	must0(t, f.s.DeleteGroup(f.ctx, ActorCLI, old.ID))
+	checkGroups := func(name string) {
+		t.Helper()
+		u := must(f.s.CreateUser(f.ctx, ActorCLI, CreateUserInput{Username: name, TemplateID: tpl.ID}))
+		if got := must(f.s.UserGroupIDs(f.ctx, u.ID)); len(got) != 1 || got[0] != keep.ID {
+			t.Fatalf("new user %s joined groups %v, want only %d", name, got, keep.ID)
+		}
+	}
+	checkGroups("after-delete")
+	must(f.s.CreateGroup(f.ctx, ActorCLI, "replacement", ""))
+	checkGroups("after-create")
+}
+
 // A cascade that goes with its inbound takes its grants along, and a new cascade never gets an
 // old one's id, so nobody inherits access to it.
 func TestCascadeGoneWithInboundTakesGrants(t *testing.T) {

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/vyto4ka/vynel/internal/panel/store"
@@ -141,6 +142,11 @@ func periodStart(now time.Time, strategy string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+func trafficResetDue(u *store.User, now time.Time) bool {
+	start, ok := periodStart(now, u.ResetStrategy)
+	return ok && u.CreatedAt < start.Unix() && (u.LastResetAt == nil || *u.LastResetAt < start.Unix())
+}
+
 // ResetDueTraffic zeroes period counters of users whose reset period has started since their
 // last reset (or creation). It returns how many users were reset.
 func (s *Service) ResetDueTraffic(ctx context.Context) (int, error) {
@@ -151,23 +157,24 @@ func (s *Service) ResetDueTraffic(ctx context.Context) (int, error) {
 	now := s.now()
 	n := 0
 	for _, u := range users {
-		start, ok := periodStart(now, u.ResetStrategy)
-		if !ok {
+		if !trafficResetDue(u, now) {
 			continue
 		}
-		baseline := u.CreatedAt
-		if u.LastResetAt != nil && *u.LastResetAt > baseline {
-			baseline = *u.LastResetAt
-		}
-		if baseline >= start.Unix() {
-			continue
-		}
-		if _, err := s.updateUser(ctx, ActorSystem, u.ID, "user.auto_reset", map[string]string{"strategy": u.ResetStrategy}, func(_ store.DBTX, u *store.User) error {
+		diff := map[string]string{}
+		_, err := s.updateUser(ctx, ActorSystem, u.ID, "user.auto_reset", diff, func(_ store.DBTX, u *store.User) error {
+			if !trafficResetDue(u, now) {
+				return errUserUnchanged
+			}
+			diff["strategy"] = u.ResetStrategy
 			u.TrafficUsedBytes = 0
 			ts := now.Unix()
 			u.LastResetAt = &ts
 			return nil
-		}); err != nil {
+		})
+		if errors.Is(err, errUserUnchanged) || errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
 			return n, err
 		}
 		n++

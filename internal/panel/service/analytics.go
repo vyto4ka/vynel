@@ -92,21 +92,22 @@ func (s *Service) Statistics(ctx context.Context, key string) (*Stats, error) {
 		st.Total += p.Up + p.Down
 	}
 	// Hourly rows are kept 7 days: the week before a 7-day view is only in the daily table.
-	prevBucket := rg.Bucket
+	prevFrom, prevTo, prevBucket := from-span, from, rg.Bucket
 	if span >= 7*86400 {
 		prevBucket = 86400
+		prevFrom, prevTo = store.Day(prevFrom), store.Day(prevTo)
 	}
-	prev, err := store.UserTrafficSeries(ctx, q, store.Day(from-span), store.Day(from), prevBucket, 0)
+	prev, err := store.UserTrafficSeries(ctx, q, prevFrom, prevTo, prevBucket, 0)
 	if err != nil {
 		return nil, err
 	}
 	for _, p := range prev {
 		st.PrevTotal += p.Up + p.Down
 	}
-	if st.ActiveUsers, err = store.ActiveUsers(ctx, q, from, to); err != nil {
+	if st.ActiveUsers, err = store.ActiveUsers(ctx, q, from, to, rg.Bucket); err != nil {
 		return nil, err
 	}
-	if st.PrevActive, err = store.ActiveUsers(ctx, q, from-span, from); err != nil {
+	if st.PrevActive, err = store.ActiveUsers(ctx, q, prevFrom, prevTo, prevBucket); err != nil {
 		return nil, err
 	}
 	if st.OnlineNow, err = store.CountOnlineSince(ctx, q, now-int64(OnlineWindow/time.Second)); err != nil {
@@ -176,7 +177,7 @@ func (s *Service) Statistics(ctx context.Context, key string) (*Stats, error) {
 		}
 	}
 
-	if st.TopUsers, err = store.TopUsersBetween(ctx, q, from, to, 10); err != nil {
+	if st.TopUsers, err = store.TopUsersBetween(ctx, q, from, to, rg.Bucket, 10); err != nil {
 		return nil, err
 	}
 	loc := s.BotLocation(ctx)

@@ -112,3 +112,65 @@ func TestResetDueTraffic(t *testing.T) {
 		t.Fatalf("double reset %d", n)
 	}
 }
+
+func TestBufferedStatsPreserveLatestOnlineTime(t *testing.T) {
+	f := newFixture(t)
+	live, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "Live", Country: "nl"}))
+	buffered, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "Buffered", Country: "de"}))
+	u := must(f.s.CreateUser(f.ctx, ActorCLI, CreateUserInput{Username: "alice"}))
+	batch := &nodev1.StatsBatch{Epoch: "e", Seq: 1, Ts: f.now.Unix(),
+		Online: []*nodev1.OnlineUser{{Email: UserEmail(u.ID)}},
+	}
+	must0(t, f.s.IngestStats(f.ctx, live.ID, batch))
+	batch.Ts = f.now.Add(-time.Hour).Unix()
+	must0(t, f.s.IngestStats(f.ctx, buffered.ID, batch))
+	if online := must(f.s.Overview(f.ctx)).OnlineNow; online != 1 {
+		t.Fatalf("online users after a buffered report: got %d, want 1", online)
+	}
+}
+
+func TestRefreshStatusesPreservesRenewalDuringScan(t *testing.T) {
+	f := newFixture(t)
+	expires := f.now.Add(time.Hour)
+	for _, name := range []string{"first", "second"} {
+		must(f.s.CreateUser(f.ctx, ActorCLI, CreateUserInput{Username: name, ExpireAt: &expires}))
+	}
+	second := must(f.s.UserByUsername(f.ctx, "second"))
+	f.now = f.now.AddDate(0, 0, 1)
+
+	f.s.OnChange = func() {
+		f.s.OnChange = nil
+		must(f.s.ExtendUser(f.ctx, ActorCLI, second.ID, 0, 30))
+	}
+	if n := must(f.s.RefreshStatuses(f.ctx)); n != 1 {
+		t.Fatalf("refreshed %d users, want only the first", n)
+	}
+	if got := must(f.s.User(f.ctx, second.ID)).Status; got != store.StatusActive {
+		t.Fatalf("renewed user has status %s", got)
+	}
+}
+
+func TestResetDueTrafficPreservesManualResetDuringScan(t *testing.T) {
+	f := newFixture(t)
+	first := must(f.s.CreateUser(f.ctx, ActorCLI, CreateUserInput{Username: "first", ResetStrategy: "day"}))
+	second := must(f.s.CreateUser(f.ctx, ActorCLI, CreateUserInput{Username: "second", ResetStrategy: "day"}))
+	node, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl"}))
+	f.now = f.now.AddDate(0, 0, 1)
+	var pending int64
+	f.s.OnChange = func() {
+		f.s.OnChange = nil
+		pending = second.ID
+		if must(store.ListAudit(f.ctx, f.s.st.DB, 1))[0].EntityID == second.ID {
+			pending = first.ID
+		}
+		must(f.s.ResetUserTraffic(f.ctx, ActorCLI, pending))
+		must0(t, f.s.IngestStats(f.ctx, node.ID, &nodev1.StatsBatch{Epoch: "e", Seq: 1, Ts: f.now.Unix(),
+			Users: []*nodev1.UserTraffic{{Email: UserEmail(pending), Down: 10}}}))
+	}
+	if n := must(f.s.ResetDueTraffic(f.ctx)); n != 1 {
+		t.Fatalf("reset %d users, want only the first", n)
+	}
+	if got := must(f.s.User(f.ctx, pending)).TrafficUsedBytes; got != 10 {
+		t.Fatalf("traffic after manual reset: %d, want 10", got)
+	}
+}

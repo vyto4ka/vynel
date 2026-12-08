@@ -78,7 +78,7 @@ func NewTrafficWriter(ctx context.Context, q DBTX) (*TrafficWriter, error) {
 			ON CONFLICT (user_id, node_id, day) DO UPDATE SET up = up + excluded.up, down = down + excluded.down`},
 		{&w.ref, `INSERT INTO user_ref_daily (user_id, ref, day, up, down) VALUES (?, ?, ?, ?, ?)
 			ON CONFLICT (day, user_id, ref) DO UPDATE SET up = up + excluded.up, down = down + excluded.down`},
-		{&w.online, `UPDATE users SET online_at=? WHERE id=?`},
+		{&w.online, markOnlineSQL},
 	} {
 		st, err := p.PrepareContext(ctx, s.sql)
 		if err != nil {
@@ -158,9 +158,11 @@ func AddNodeTraffic(ctx context.Context, q DBTX, nodeID, ts, up, down int64) err
 	return err
 }
 
-// MarkOnline sets online_at for users seen online.
+const markOnlineSQL = `UPDATE users SET online_at=?1 WHERE id=?2 AND (online_at IS NULL OR online_at < ?1)`
+
+// MarkOnline records the latest sighting, including when nodes replay queued reports.
 func MarkOnline(ctx context.Context, q DBTX, userID, ts int64) error {
-	_, err := q.ExecContext(ctx, `UPDATE users SET online_at=? WHERE id=?`, ts, userID)
+	_, err := q.ExecContext(ctx, markOnlineSQL, ts, userID)
 	return err
 }
 

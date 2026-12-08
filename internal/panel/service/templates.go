@@ -21,7 +21,8 @@ import (
 
 type templateCache struct {
 	mu     sync.Mutex
-	stamp  int64 // store.ProfileTemplatesStamp of the loaded set; -1 = not loaded
+	stamp  int64 // store.ProfileTemplatesStamp of the loaded set
+	rows   []*store.ProfileTemplate
 	custom map[string]*xrayconf.Template
 	broken map[string]string // id -> why the stored source does not parse (e.g. after an upgrade)
 }
@@ -34,25 +35,32 @@ func (s *Service) syncTemplates(ctx context.Context) error {
 	}
 	c := &s.tpl
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.custom != nil && c.stamp == stamp {
+	loaded := c.custom != nil && c.stamp >= stamp
+	c.mu.Unlock()
+	if loaded {
 		return nil
 	}
+	// Transactions look up templates while holding the store's one connection.
+	// Release the cache lock before waiting for that connection.
 	rows, err := store.ListProfileTemplates(ctx, s.st.DB)
 	if err != nil {
 		return err
 	}
-	c.custom, c.broken = map[string]*xrayconf.Template{}, map[string]string{}
+	custom, broken := map[string]*xrayconf.Template{}, map[string]string{}
 	for _, r := range rows {
 		t, err := xrayconf.ParseTemplate([]byte(r.Source))
 		if err != nil {
-			c.broken[r.ID] = err.Error()
+			broken[r.ID] = err.Error()
 			continue
 		}
 		t.Custom = true
-		c.custom[t.ID] = t
+		custom[t.ID] = t
 	}
-	c.stamp = stamp
+	c.mu.Lock()
+	if c.custom == nil || c.stamp < stamp {
+		c.rows, c.custom, c.broken, c.stamp = rows, custom, broken, stamp
+	}
+	c.mu.Unlock()
 	return nil
 }
 
@@ -104,11 +112,7 @@ func (s *Service) ProfileTemplates(ctx context.Context) ([]TemplateInfo, error) 
 	}
 	s.tpl.mu.Lock()
 	defer s.tpl.mu.Unlock()
-	rows, err := store.ListProfileTemplates(ctx, s.st.DB)
-	if err != nil {
-		return nil, err
-	}
-	for _, r := range rows {
+	for _, r := range s.tpl.rows {
 		if t, ok := s.tpl.custom[r.ID]; ok {
 			out = append(out, TemplateInfo{Template: t, Profiles: nonNil(used[r.ID])})
 		} else {
@@ -227,7 +231,7 @@ func (s *Service) SaveTemplate(ctx context.Context, actor Actor, oldID, source s
 			for _, r := range existing {
 				has[r.ID] = true
 			}
-			if oldID == "" && has[t.ID] {
+			if oldID != t.ID && has[t.ID] {
 				return fmt.Errorf("%w: template %s already exists", ErrConflict, t.ID)
 			}
 			if oldID != "" && !has[oldID] {

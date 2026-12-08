@@ -6,6 +6,34 @@ import (
 	"testing"
 )
 
+func TestUsersGroupsExceedsSQLiteVariableLimit(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	u := &User{Username: "alice", UUID: "uuid", SubToken: "token", ResetStrategy: "no", ClientType: "auto", Status: StatusActive}
+	g := &Group{Name: "group"}
+	if err := CreateUser(ctx, st.DB, u); err != nil {
+		t.Fatal(err)
+	}
+	if err := CreateGroup(ctx, st.DB, g); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetUserGroups(ctx, st.DB, u.ID, []int64{g.ID}); err != nil {
+		t.Fatal(err)
+	}
+	ids := make([]int64, 40_000)
+	for i := range ids {
+		ids[i] = int64(len(ids) - i)
+	}
+	got, err := UsersGroups(ctx, st.DB, ids)
+	if err != nil || len(got) != 1 || !slices.Equal(got[u.ID], []int64{g.ID}) {
+		t.Fatalf("groups for a full export: %v, %v", got, err)
+	}
+}
+
 // The users table sorts on the server (it comes in pages): "never" goes last going up, a bad key
 // falls back to the id.
 func TestListUsersSort(t *testing.T) {

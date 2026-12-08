@@ -31,9 +31,9 @@ func ListProfileTemplates(ctx context.Context, q DBTX) ([]*ProfileTemplate, erro
 
 // ProfileTemplatesStamp changes whenever a custom template is added, edited or removed.
 func ProfileTemplatesStamp(ctx context.Context, q DBTX) (int64, error) {
-	var n, rev int64
-	err := q.QueryRowContext(ctx, `SELECT count(*), coalesce(sum(rev), 0) FROM profile_templates`).Scan(&n, &rev)
-	return n<<32 | rev, err
+	var revision int64
+	err := q.QueryRowContext(ctx, `SELECT revision FROM profile_templates_revision`).Scan(&revision)
+	return revision, err
 }
 
 // SaveProfileTemplate inserts or updates a template.
