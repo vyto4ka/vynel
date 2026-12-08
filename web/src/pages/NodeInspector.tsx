@@ -61,7 +61,7 @@ export function CertsList({ certs, canRenew, busyDomain, onRenew }: {
               <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
                 {!demo && <b className="mono">{c.domain}</b>}
                 <Badge color={st.color} dot>{st.label}</Badge>
-                {(c.roles || []).map((r) => <span key={r} className="chip static">{certRoleLabel(r)}</span>)}
+                {(c.roles || []).map((r) => <Badge key={r}>{certRoleLabel(r)}</Badge>)}
               </div>
               <div className="muted small cert-meta">
                 {c.ok && !c.placeholder && c.notAfter > 0 && (
@@ -453,7 +453,7 @@ export function NodeInspector({
                           <Icon name="copy" size={12} />
                         </button>
                         {node.addresses.length > 1 && (
-                          <button type="button" className="chip" onClick={() => setTab('interfaces')}>
+                          <button type="button" className="ip-pill" onClick={() => setTab('interfaces')}>
                             {t('nodes.more_ips', { n: node.addresses.length - 1 })}
                           </button>
                         )}
