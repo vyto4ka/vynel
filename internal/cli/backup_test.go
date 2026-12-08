@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,24 @@ import (
 	"github.com/vyto4ka/vynel/internal/panel/service"
 	"github.com/vyto4ka/vynel/internal/panel/store"
 )
+
+func TestRestoreRecognizesDefaultPanelDirectoryWithTrailingSlash(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "systemctl"), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	archive := filepath.Join(dir, "backup.tar.gz")
+	if err := os.WriteFile(archive, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := newRootCommand()
+	cmd.SetArgs([]string{"restore", "--yes", "--data-dir", DefaultPanelDataDir + "/", archive})
+	err := cmd.ExecuteContext(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "vynel.service is running") {
+		t.Fatalf("restore should have refused the active panel directory, got %v", err)
+	}
+}
 
 func TestAdminBackupMigrationAndInspectShell(t *testing.T) {
 	ctx := context.Background()

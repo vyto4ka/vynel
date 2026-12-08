@@ -61,6 +61,8 @@ type SetupInfo struct {
 
 const format = 1
 
+var errRestoreBusy = errors.New("another restore is in progress")
+
 // Create writes a .tar.gz with meta.json, panel.db and ca/ to w. The database is copied with
 // VACUUM INTO, which is consistent while the panel keeps running.
 func Create(ctx context.Context, st *store.Store, dataDir, version string, w io.Writer) (*Meta, error) {
@@ -293,11 +295,14 @@ func walk(r io.Reader, fn func(name string, h *tar.Header, body io.Reader) error
 	if err != nil {
 		return fmt.Errorf("not a .tar.gz: %w", err)
 	}
+	defer func() { _ = gz.Close() }()
 	tr := tar.NewReader(gz)
 	for {
 		h, err := tr.Next()
 		if errors.Is(err, io.EOF) {
-			return nil
+			// tar can reach its end marker before gzip checks the trailer.
+			_, err = io.Copy(io.Discard, gz)
+			return err
 		}
 		if err != nil {
 			return err
@@ -348,6 +353,11 @@ func Restore(archive, dataDir, password string) (*Meta, string, error) {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, "", err
 	}
+	lock, err := lockRestoreDir(dataDir)
+	if err != nil {
+		return nil, "", fmt.Errorf("lock restore directory %s: %w", dataDir, err)
+	}
+	defer lock.Close()
 	stage, err := os.MkdirTemp(dataDir, ".restore-")
 	if err != nil {
 		return nil, "", err
@@ -393,34 +403,90 @@ func Restore(archive, dataDir, password string) (*Meta, string, error) {
 	if !gotDB {
 		return nil, "", errors.New("the backup has no panel.db")
 	}
-	aside := filepath.Join(dataDir, ".before-restore-"+time.Now().Format("20060102-150405"))
-	moved := false
-	for _, name := range []string{"panel.db", "panel.db-wal", "panel.db-shm", "ca"} {
-		src := filepath.Join(dataDir, name)
-		if _, err := os.Stat(src); err != nil {
-			continue
-		}
-		if err := os.MkdirAll(aside, 0o700); err != nil {
-			return nil, "", err
-		}
-		if err := os.Rename(src, filepath.Join(aside, name)); err != nil {
-			return nil, "", err
-		}
-		moved = true
+	if err := prepareRestoreDB(filepath.Join(stage, "panel.db")); err != nil {
+		return nil, "", fmt.Errorf("invalid backup database: %w", err)
 	}
-	for _, name := range []string{"panel.db", "ca"} {
-		src := filepath.Join(stage, name)
-		if _, err := os.Stat(src); err != nil {
-			continue
-		}
-		if err := os.Rename(src, filepath.Join(dataDir, name)); err != nil {
-			return nil, "", err
-		}
-	}
-	if !moved {
-		aside = ""
+	aside, err := installSnapshot(stage, dataDir)
+	if err != nil {
+		return nil, aside, err
 	}
 	return meta, aside, nil
+}
+
+// Check the staged snapshot before store.Open can initialize an empty database.
+// Run migrations there too, while the working panel and its CA are still intact.
+func prepareRestoreDB(path string) error {
+	ctx := context.Background()
+	db, err := openSnapshotDB(ctx, path)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, `SELECT 1 FROM users, nodes, settings LIMIT 0`); err != nil {
+		return err
+	}
+	var result string
+	if err := db.QueryRowContext(ctx, `PRAGMA quick_check(1)`).Scan(&result); err != nil {
+		return err
+	}
+	if result != "ok" {
+		return errors.New(result)
+	}
+	if err := db.Close(); err != nil {
+		return err
+	}
+	st, err := store.Open(ctx, path)
+	if err != nil {
+		return err
+	}
+	return st.Close()
+}
+
+// installSnapshot moves the stopped panel's database and CA together. If a
+// rename fails, undo the completed renames before the caller removes the stage.
+func installSnapshot(stage, dataDir string) (string, error) {
+	aside, err := os.MkdirTemp(dataDir, ".before-restore-"+time.Now().Format("20060102-150405")+"-")
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = os.Remove(aside) }() // only removes an empty directory
+
+	type move struct{ from, to string }
+	var moves []move
+	for _, name := range []string{"panel.db", "panel.db-wal", "panel.db-shm", "panel.db-journal", "ca"} {
+		p := filepath.Join(dataDir, name)
+		if _, err := os.Lstat(p); errors.Is(err, fs.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return "", err
+		}
+		moves = append(moves, move{p, filepath.Join(aside, name)})
+	}
+	hasPrevious := len(moves) > 0
+	moves = append(moves, move{filepath.Join(stage, "panel.db"), filepath.Join(dataDir, "panel.db")})
+	stagedCA := filepath.Join(stage, "ca")
+	if _, err := os.Stat(stagedCA); err == nil {
+		moves = append(moves, move{stagedCA, filepath.Join(dataDir, "ca")})
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return "", err
+	}
+	for i, m := range moves {
+		if err := os.Rename(m.from, m.to); err != nil {
+			var rollbackErr error
+			for j := i - 1; j >= 0; j-- {
+				prev := moves[j]
+				rollbackErr = errors.Join(rollbackErr, os.Rename(prev.to, prev.from))
+			}
+			if rollbackErr != nil {
+				return aside, errors.Join(err, fmt.Errorf("restore previous files from %s: %w", aside, rollbackErr))
+			}
+			return "", err
+		}
+	}
+	if hasPrevious {
+		return aside, nil
+	}
+	return "", nil
 }
 
 // InspectSetup opens a backup archive (plain .tar.gz or encrypted .age) in a temporary directory,

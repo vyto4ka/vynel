@@ -18,7 +18,6 @@ import (
 	"github.com/vyto4ka/vynel/internal/buildinfo"
 	"github.com/vyto4ka/vynel/internal/panel/backup"
 	"github.com/vyto4ka/vynel/internal/panel/service"
-	"github.com/vyto4ka/vynel/internal/panel/store"
 )
 
 func adminBotCmd() *cobra.Command {
@@ -198,6 +197,19 @@ func writeShellKV(w io.Writer, vals map[string]string) error {
 	return nil
 }
 
+// isDefaultPanelDir also recognizes relative paths and symlinks to the active data directory.
+func isDefaultPanelDir(dir string) bool {
+	if filepath.Clean(dir) == DefaultPanelDataDir {
+		return true
+	}
+	defaultDir, err := os.Stat(DefaultPanelDataDir)
+	if err != nil {
+		return false
+	}
+	target, err := os.Stat(dir)
+	return err == nil && os.SameFile(defaultDir, target)
+}
+
 func restoreCmd() *cobra.Command {
 	var dataDir, password string
 	var yes, inspectShell bool
@@ -253,7 +265,7 @@ func restoreCmd() *cobra.Command {
 					"BACKUP_WEB_DOMAIN":    info.WebDomain,
 				})
 			}
-			if dataDir == DefaultPanelDataDir && exec.CommandContext(cmd.Context(), "systemctl", "is-active", "--quiet", "vynel.service").Run() == nil {
+			if isDefaultPanelDir(dataDir) && exec.CommandContext(cmd.Context(), "systemctl", "is-active", "--quiet", "vynel.service").Run() == nil {
 				return fmt.Errorf("vynel.service is running: stop it before restoring (`systemctl stop vynel`)")
 			}
 			meta, err := backup.InspectFile(args[0], password)
@@ -270,12 +282,6 @@ func restoreCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			// Check that the restored database opens and migrates.
-			st, err := store.Open(cmd.Context(), filepath.Join(dataDir, "panel.db"))
-			if err != nil {
-				return fmt.Errorf("restored database does not open: %w", err)
-			}
-			st.Close()
 			fmt.Fprintf(w, "restored into %s\n", dataDir)
 			if aside != "" {
 				fmt.Fprintf(w, "the previous data is in %s\n", aside)
