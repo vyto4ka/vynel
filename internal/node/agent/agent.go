@@ -106,6 +106,7 @@ type Agent struct {
 	nginx        *nginx.Manager
 
 	mu           sync.Mutex
+	closed       bool
 	cur          *state.State
 	api          *xray.API
 	apiAddr      string
@@ -198,6 +199,7 @@ func New(cfg Config) (*Agent, error) {
 		nginx: &nginx.Manager{Bin: cfg.NginxBin, DataDir: web, WWWDir: www, User: cfg.NginxUser, DecoySeed: cfg.DecoySeed, Log: cfg.Log.With("component", "nginx"),
 			CaddyStorage: filepath.Join(web, "caddy", "caddy")},
 		statsCh: make(chan struct{}, 1), certKick: make(chan struct{}, 1), certReportCh: make(chan struct{}, 1)}
+	a.proc.RestartAfterCrash = a.recoverXray
 	if err := a.ensureGeoDir(); err != nil {
 		st.Close()
 		return nil, err
@@ -227,6 +229,9 @@ func New(cfg Config) (*Agent, error) {
 
 // Close stops Xray and closes the state.
 func (a *Agent) Close() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.closed = true
 	a.proc.Close()
 	if a.caddy != nil {
 		a.caddy.Close()
@@ -234,12 +239,20 @@ func (a *Agent) Close() {
 	if a.nginx != nil {
 		a.nginx.Close()
 	}
-	a.mu.Lock()
 	if a.api != nil {
 		a.api.Close()
 	}
-	a.mu.Unlock()
 	a.st.Close()
+}
+
+// recoverXray restores hot user changes and current block rules after an unexpected exit.
+func (a *Agent) recoverXray() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed || a.cur == nil || a.proc.Running() {
+		return nil
+	}
+	return a.restartLocked(context.Background(), a.cur)
 }
 
 // AppliedHash returns the hash of the applied state ("" if none).
@@ -400,13 +413,19 @@ func (a *Agent) Run(ctx context.Context) error {
 	a.refreshFacts(ctx)
 	a.mu.Lock()
 	if a.cur != nil {
-		if err := a.applyWebLocked(ctx, a.cur.Caddy, a.cur.Nginx); err != nil {
-			a.log.Error("cannot start the web server from saved state", "err", err)
+		webErr := a.applyWebLocked(ctx, a.cur.Caddy, a.cur.Nginx)
+		if webErr != nil {
+			a.log.Error("cannot start the web server from saved state", "err", webErr)
 		}
-		if err := a.restartLocked(ctx, a.cur); err != nil {
-			a.log.Error("cannot start xray from saved state", "err", err)
+		xrayErr := a.restartLocked(ctx, a.cur)
+		if xrayErr != nil {
+			a.log.Error("cannot start xray from saved state", "err", xrayErr)
 		} else {
 			a.log.Info("xray started from saved state", "revision", a.cur.Revision)
+		}
+		if webErr != nil || xrayErr != nil {
+			// A matching hash would tell the panel to skip the snapshot needed to recover.
+			a.cur.Hash = ""
 		}
 	}
 	a.mu.Unlock()
@@ -1001,7 +1020,9 @@ func (a *Agent) ApplyDelta(ctx context.Context, d *nodev1.Delta) error {
 func (a *Agent) syncUsersLocked(ctx context.Context, cur, next *state.State) error {
 	for _, in := range next.Inbounds {
 		old := map[string]string{}
+		var accountChanged bool
 		if ci := cur.Inbound(in.Tag); ci != nil {
+			accountChanged = ci.Flow != in.Flow || ci.Protocol != in.Protocol
 			for _, u := range ci.Users {
 				old[u.Email] = u.ID
 			}
@@ -1011,14 +1032,14 @@ func (a *Agent) syncUsersLocked(ctx context.Context, cur, next *state.State) err
 			want[u.Email] = u.ID
 		}
 		for email, id := range old {
-			if wid, ok := want[email]; !ok || wid != id {
+			if wid, ok := want[email]; accountChanged || !ok || wid != id {
 				if err := a.api.RemoveUser(ctx, in.Tag, email); err != nil {
 					return err
 				}
 			}
 		}
 		for _, u := range in.Users {
-			if id, ok := old[u.Email]; ok && id == u.ID {
+			if id, ok := old[u.Email]; !accountChanged && ok && id == u.ID {
 				continue
 			}
 			if err := a.addUser(ctx, &in, u); err != nil {

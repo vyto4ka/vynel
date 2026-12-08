@@ -236,6 +236,26 @@ func TestApplyTemplateFleetUpdateAndPasteConfig(t *testing.T) {
 	}
 }
 
+func TestFlowOverrideChangesDesiredHash(t *testing.T) {
+	f := newFixture(t)
+	node, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl", Domain: "nl.example.com"}))
+	f.nginxNode(t, node)
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, node.ID, NodeConfigApplyInput{TemplateID: "vless-reality-selfsteal"}))
+	before := must(f.s.DesiredState(f.ctx, node.ID))
+	if len(before.Inbounds) != 1 || before.Inbounds[0].Flow != "xtls-rprx-vision" {
+		t.Fatalf("expected one VLESS Vision inbound: %+v", before.Inbounds)
+	}
+	bound := must(store.GetNodeInboundByNodeAndTag(f.ctx, f.s.st.DB, node.ID, before.Inbounds[0].Tag))
+	must0(t, f.s.SetHostOverride(f.ctx, ActorCLI, bound.ID, map[string]any{"flow": ""}))
+	after := must(f.s.DesiredState(f.ctx, node.ID))
+	if len(after.Inbounds) != 1 || after.Inbounds[0].Flow != "" || !bytes.Equal(before.Config, after.Config) {
+		t.Fatal("expected only the client flow to change")
+	}
+	if before.Hash == after.Hash {
+		t.Fatal("changed client flow retained the old desired hash")
+	}
+}
+
 func TestMigrateLegacyTwoInboundsWithDisabledAndDetach(t *testing.T) {
 	f := newFixture(t)
 

@@ -19,6 +19,9 @@ type Process struct {
 	Bin        Binary
 	ConfigPath string
 	Log        *slog.Logger
+	// RestartAfterCrash lets the owner restore state changed through the API. Set before
+	// Apply. A nil callback restarts Xray from ConfigPath.
+	RestartAfterCrash func() error
 
 	mu       sync.Mutex
 	cmd      *exec.Cmd
@@ -100,25 +103,33 @@ func (p *Process) wait(cmd *exec.Cmd, done chan struct{}) {
 	err := cmd.Wait()
 	close(done)
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.cmd != cmd {
+		p.mu.Unlock()
 		return
 	}
 	p.cmd = nil
-	if p.stopping || p.closed {
+	stopped := p.stopping || p.closed
+	p.mu.Unlock()
+	if stopped {
 		return
 	}
 	p.Log.Warn("xray exited unexpectedly, restarting in 2s", "err", err, "tail", lastLines(joinLines(p.tail.lines()), 3))
-	go func() {
-		time.Sleep(2 * time.Second)
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		if p.cmd == nil && !p.closed {
-			if err := p.startLocked(); err != nil {
-				p.Log.Error("xray restart failed", "err", err)
-			}
-		}
-	}()
+	time.Sleep(2 * time.Second)
+	p.mu.Lock()
+	if p.cmd != nil || p.closed {
+		p.mu.Unlock()
+		return
+	}
+	if restart := p.RestartAfterCrash; restart != nil {
+		p.mu.Unlock()
+		err = restart()
+	} else {
+		err = p.startLocked()
+		p.mu.Unlock()
+	}
+	if err != nil {
+		p.Log.Error("xray restart failed", "err", err)
+	}
 }
 
 // stopLocked sends SIGTERM and waits up to 5s before killing.

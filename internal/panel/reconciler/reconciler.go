@@ -615,10 +615,10 @@ func (r *Reconciler) desiredFor(nodeID int64) *service.DesiredState {
 }
 
 func (s *session) pushLoop(ctx context.Context) {
+	defer s.cancel()
 	defer func() {
 		if p := recover(); p != nil {
 			s.r.log.Error("reconciler push panic", "node", s.nodeID, "panic", p)
-			s.cancel()
 		}
 	}()
 	tick := time.NewTicker(10 * time.Second)
@@ -680,7 +680,9 @@ func (s *session) next() []*nodev1.PanelMessage {
 			return nil
 		}
 		s.r.log.Warn("node did not acknowledge, resending a snapshot", "node", s.nodeID)
-		s.pending, s.applied = nil, nil
+		// The node may have applied the unacknowledged change, even if the
+		// desired state has since returned to the last acknowledged hash.
+		s.pending, s.applied, s.appliedH = nil, nil, ""
 	}
 	if now.Before(s.holdUntil) {
 		return nil
@@ -693,7 +695,8 @@ func (s *session) next() []*nodev1.PanelMessage {
 	}
 	s.pending, s.pendingAt = ds, now
 	parts := s.hello != nil && slices.Contains(s.hello.Capabilities, CapChunks)
-	if s.applied != nil && bytes.Equal(s.applied.Config, ds.Config) && bytes.Equal(s.applied.Caddy, ds.Caddy) &&
+	if s.applied != nil && slices.Equal(s.applied.Inbounds, ds.Inbounds) &&
+		bytes.Equal(s.applied.Config, ds.Config) && bytes.Equal(s.applied.Caddy, ds.Caddy) &&
 		s.applied.Nginx == ds.Nginx && slices.Equal(s.applied.GeoAssets, ds.GeoAssets) &&
 		slices.Equal(s.applied.OpenPorts, ds.OpenPorts) {
 		d := Delta(s.applied, ds, rev)

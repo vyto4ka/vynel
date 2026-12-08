@@ -36,6 +36,13 @@ const domain = "example.test"
 
 var actor = service.Actor{Kind: "test"}
 
+func nginxBinary() string {
+	if bin := os.Getenv("NGINX_BIN"); bin != "" {
+		return bin
+	}
+	return "/usr/sbin/nginx"
+}
+
 type panelRun struct {
 	*app.Panel
 	stop    func()

@@ -454,6 +454,11 @@ func hashState(ds *DesiredState) string {
 			h.Write([]byte("\x01" + p))
 		}
 	}
+	// Xray's base config has no clients. Their flow is sent separately and a
+	// binding can change it without changing either the config or the users.
+	for _, in := range ds.Inbounds {
+		fmt.Fprintf(h, "\x00inbound %q %q %q", in.Tag, in.Protocol, in.Flow)
+	}
 	tags := make([]string, 0, len(ds.Users))
 	for t := range ds.Users {
 		tags = append(tags, t)
