@@ -9,6 +9,7 @@ print(api.me())
 """
 
 import os
+import threading
 import time
 import uuid
 
@@ -36,8 +37,15 @@ class Vynel:
         self.base = (base or os.environ["VYNEL_API"]).rstrip("/")
         self.token = token or os.environ["VYNEL_TOKEN"]
         self.timeout, self.retries = timeout, retries
-        self.http = requests.Session()
-        self.http.headers["Authorization"] = f"Bearer {self.token}"
+        self._local = threading.local()
+
+        @property
+        def http(self):
+            s = getattr(self._local, "s", None)
+            if s is None:
+                s = self._local.s = requests.Session()
+                s.headers["Authorization"] = f"Bearer {self.token}"
+                return s
 
     def request(self, method, path, json=None, params=None, key=None):
         """Один запрос с повторами. Всё, что меняет данные, уходит с Idempotency-Key, и все повторы
