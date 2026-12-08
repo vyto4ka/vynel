@@ -25,9 +25,28 @@ func (s *Service) IngestStats(ctx context.Context, nodeID int64, b *nodev1.Stats
 		if b.Epoch == n.StatsEpoch && int64(b.Seq) <= n.StatsSeq {
 			return nil // duplicate
 		}
+		now := s.now()
 		ts := b.Ts
 		if ts <= 0 {
-			ts = s.now().Unix()
+			ts = now.Unix()
+		}
+		ids := make([]int64, len(b.Users))
+		if len(ids) > 0 {
+			for i, u := range b.Users {
+				ids[i] = EmailUser(u.Email)
+			}
+			starts := resetPeriods(now)
+			due, err := store.UsersDueReset(ctx, q, starts, ids)
+			if err != nil {
+				return err
+			}
+			for _, u := range due {
+				reset, err := resetUserPeriod(ctx, q, u, now, starts)
+				if err != nil {
+					return err
+				}
+				changed = changed || reset
+			}
 		}
 		tw, err := store.NewTrafficWriter(ctx, q)
 		if err != nil {
@@ -35,8 +54,8 @@ func (s *Service) IngestStats(ctx context.Context, nodeID int64, b *nodev1.Stats
 		}
 		defer tw.Close()
 		touched := false
-		for _, u := range b.Users {
-			id := EmailUser(u.Email) // "<id>.i<inbound>", or "<id>.c<n>" through a cascade
+		for i, u := range b.Users {
+			id := ids[i]
 			if id == 0 {
 				continue // not one of ours (a cascade's service user)
 			}
@@ -93,7 +112,6 @@ func (s *Service) IngestStats(ctx context.Context, nodeID int64, b *nodev1.Stats
 				return err
 			}
 		}
-		now := s.now()
 		for _, id := range over {
 			u, err := store.GetUser(ctx, q, id)
 			if err != nil {
@@ -120,64 +138,79 @@ func (s *Service) IngestStats(ctx context.Context, nodeID int64, b *nodev1.Stats
 		}
 		return store.TouchNode(ctx, q, nodeID)
 	})
-	if err == nil && changed && s.OnChange != nil {
-		s.OnChange()
+	if err == nil && changed {
+		s.Invalidate()
+		if s.OnChange != nil {
+			s.OnChange()
+		}
 	}
 	return err
 }
 
-// periodStart is the start of the current reset period in the server's local time.
-func periodStart(now time.Time, strategy string) (time.Time, bool) {
+// resetPeriods gives the current boundaries in the server's local time.
+func resetPeriods(now time.Time) map[string]int64 {
 	y, m, d := now.Date()
 	day := time.Date(y, m, d, 0, 0, 0, 0, now.Location())
-	switch strategy {
-	case "day":
-		return day, true
-	case "week":
-		offset := (int(day.Weekday()) + 6) % 7 // Monday = 0
-		return day.AddDate(0, 0, -offset), true
-	case "month":
-		return time.Date(y, m, 1, 0, 0, 0, 0, now.Location()), true
+	offset := (int(day.Weekday()) + 6) % 7 // Monday = 0
+	return map[string]int64{
+		"day":   day.Unix(),
+		"week":  day.AddDate(0, 0, -offset).Unix(),
+		"month": time.Date(y, m, 1, 0, 0, 0, 0, now.Location()).Unix(),
 	}
-	return time.Time{}, false
 }
 
-func trafficResetDue(u *store.User, now time.Time) bool {
-	start, ok := periodStart(now, u.ResetStrategy)
-	return ok && u.CreatedAt < start.Unix() && (u.LastResetAt == nil || *u.LastResetAt < start.Unix())
+// resetUserPeriod runs in the caller's transaction, together with the batch when
+// a node is the first to report after midnight.
+func resetUserPeriod(ctx context.Context, q store.DBTX, u *store.User, now time.Time, starts map[string]int64) (bool, error) {
+	start, ok := starts[u.ResetStrategy]
+	if !ok || u.CreatedAt >= start || (u.LastResetAt != nil && *u.LastResetAt >= start) {
+		return false, nil
+	}
+	u.LastResetAt, u.TrafficUsedBytes = &start, 0
+	u.Status = computeStatus(u, now)
+	if err := store.UpdateUser(ctx, q, u); err != nil {
+		return false, err
+	}
+	if err := store.AddAudit(ctx, q, store.AuditEntry{Actor: ActorSystem.Kind, Action: "user.auto_reset", Entity: "user", EntityID: u.ID,
+		Diff: `{"strategy":"` + u.ResetStrategy + `"}`}); err != nil {
+		return false, err
+	}
+	return true, store.AddEvent(ctx, q, EvUserChanged, u.ID, nil)
 }
 
 // ResetDueTraffic zeroes period counters of users whose reset period has started since their
 // last reset (or creation). It returns how many users were reset.
 func (s *Service) ResetDueTraffic(ctx context.Context) (int, error) {
-	users, err := store.UsersDueReset(ctx, s.st.DB)
+	now := s.now()
+	starts := resetPeriods(now)
+	users, err := store.UsersDueReset(ctx, s.st.DB, starts, nil)
 	if err != nil {
 		return 0, err
 	}
-	now := s.now()
 	n := 0
 	for _, u := range users {
-		if !trafficResetDue(u, now) {
-			continue
-		}
-		diff := map[string]string{}
-		_, err := s.updateUser(ctx, ActorSystem, u.ID, "user.auto_reset", diff, func(_ store.DBTX, u *store.User) error {
-			if !trafficResetDue(u, now) {
-				return errUserUnchanged
+		var reset bool
+		err := s.st.Tx(ctx, func(q store.DBTX) error {
+			current, err := store.GetUser(ctx, q, u.ID)
+			if errors.Is(err, store.ErrNotFound) {
+				return nil
 			}
-			diff["strategy"] = u.ResetStrategy
-			u.TrafficUsedBytes = 0
-			ts := now.Unix()
-			u.LastResetAt = &ts
-			return nil
+			if err != nil {
+				return err
+			}
+			reset, err = resetUserPeriod(ctx, q, current, now, starts)
+			return err
 		})
-		if errors.Is(err, errUserUnchanged) || errors.Is(err, store.ErrNotFound) {
-			continue
-		}
 		if err != nil {
 			return n, err
 		}
-		n++
+		if reset {
+			n++
+			s.Invalidate()
+			if s.OnChange != nil {
+				s.OnChange()
+			}
+		}
 	}
 	return n, nil
 }
