@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client'
 import './styles.css'
 import { get, post, setUnauthorizedHandler, UpdateInfo } from './api'
 import { getUIState, prefetch, setCacheEntry, setUIState } from './cache'
-import { clearLoadCache, ConfirmProvider, Icon, Logo, Modal, SideTooltip, Switch, Tabs, ToastProvider, useAction, useEscape, useLoad } from './ui'
+import { clearLoadCache, ConfirmProvider, Icon, Logo, Modal, PageErrorBoundary, SideTooltip, Switch, Tabs, ToastProvider, useAction, useEscape, useLoad } from './ui'
 import { fmtVersion } from './format'
 import { initTelegramMiniApp, openExternal } from './telegram'
 import { Login } from './pages/Login'
@@ -72,15 +72,15 @@ function prefetchSection(id: string) {
 }
 
 // 6 цельных разделов вместо 16 разрозненных пунктов.
-type PageDef = { id: string; title: string; short?: string; icon: string; min?: Mode; el: (sub?: string) => ReactElement }
+type PageDef = { id: string; title: string; short?: string; icon: string; min?: Mode; el: (sub?: string, onSubChange?: (sub?: string) => void) => ReactElement }
 
 const navPages: PageDef[] = [
-  { id: 'overview', title: t('main.dashboard'), icon: 'dashboard', el: (sub) => <OverviewHub initialTab={sub} /> },
-  { id: 'users', title: t('common.users'), icon: 'users', el: (sub) => <UsersHub initialTab={sub} /> },
-  { id: 'nodes', title: t('common.nodes'), icon: 'nodes', el: (sub) => <NodesHub initialTab={sub} /> },
-  { id: 'protocols', title: t('main.protocols'), short: t('main.protocols_short'), icon: 'profiles', el: (sub) => <ProtocolsHub initialTab={sub} /> },
-  { id: 'subscription', title: t('common.subscription'), icon: 'sub', el: (sub) => <Subscription initialTab={sub} /> },
-  { id: 'system', title: t('main.system'), icon: 'settings', el: (sub) => <SystemHub initialTab={sub} /> },
+  { id: 'overview', title: t('main.dashboard'), icon: 'dashboard', el: (sub, onSub) => <OverviewHub initialTab={sub} onSubChange={onSub} /> },
+  { id: 'users', title: t('common.users'), icon: 'users', el: (sub, onSub) => <UsersHub initialTab={sub} onSubChange={onSub} /> },
+  { id: 'nodes', title: t('common.nodes'), icon: 'nodes', el: (sub, onSub) => <NodesHub initialTab={sub} onSubChange={onSub} /> },
+  { id: 'protocols', title: t('main.protocols'), short: t('main.protocols_short'), icon: 'profiles', el: (sub, onSub) => <ProtocolsHub initialTab={sub} onSubChange={onSub} /> },
+  { id: 'subscription', title: t('common.subscription'), icon: 'sub', el: (sub, onSub) => <Subscription initialTab={sub} onSubChange={onSub} /> },
+  { id: 'system', title: t('main.system'), icon: 'settings', el: (sub, onSub) => <SystemHub initialTab={sub} onSubChange={onSub} /> },
 ]
 
 // Совместимость со всеми старыми ссылками (#/groups, #/billing, #/xray и т.д.).
@@ -109,11 +109,21 @@ function parseRoute(): RouteTarget {
   return { page: 'overview' }
 }
 
-function OverviewHub({ initialTab }: { initialTab?: string }) {
+function useSyncSavedTab(page: string, initialTab: string | undefined, tab: string, def: string, onSubChange?: (sub?: string) => void) {
+  useEffect(() => {
+    if (!initialTab && tab !== def) {
+      history.replaceState(null, '', `#/${page}/${tab}`)
+      onSubChange?.(tab)
+    }
+  }, []) // eslint-disable-line react-hooks/exhaustive-deps
+}
+
+function OverviewHub({ initialTab, onSubChange }: { initialTab?: string; onSubChange?: (sub?: string) => void }) {
   const eng = useEngineer()
   const valid = new Set(['summary', 'connections', 'servers', ...(eng ? ['analytics'] : [])])
   const saved = getUIState('hub.overview', 'summary')
   const [tab, setTab] = useState(initialTab && valid.has(initialTab) ? initialTab : valid.has(saved) ? saved : 'summary')
+  useSyncSavedTab('overview', initialTab, tab, 'summary', onSubChange)
   const prevInitial = useRef(initialTab)
   useEffect(() => {
     const changed = prevInitial.current !== initialTab
@@ -128,10 +138,12 @@ function OverviewHub({ initialTab }: { initialTab?: string }) {
       setUIState('hub.overview', 'summary')
       setTab('summary')
     }
-  }, [initialTab, eng])
+  }, [initialTab, eng, tab])
   const pick = (next: string) => {
     setUIState('hub.overview', next)
-    location.replace(next === 'summary' ? '#/overview' : `#/overview/${next}`)
+    const sub = next === 'summary' ? undefined : next
+    history.replaceState(null, '', sub ? `#/overview/${sub}` : '#/overview')
+    onSubChange?.(sub)
     setTab(next)
   }
   return (
@@ -169,14 +181,17 @@ function OverviewHub({ initialTab }: { initialTab?: string }) {
   )
 }
 
-function UsersHub({ initialTab }: { initialTab?: string }) {
+function UsersHub({ initialTab, onSubChange }: { initialTab?: string; onSubChange?: (sub?: string) => void }) {
   const saved = getUIState('hub.users', 'list')
   const isSubTab = initialTab === 'groups' || initialTab === 'tariffs'
   const [tab, setTabState] = useState(isSubTab ? initialTab : initialTab ? 'list' : saved)
+  useSyncSavedTab('users', initialTab, tab, 'list', onSubChange)
   const prevInitial = useRef(initialTab)
   const pick = (next: string) => {
     setUIState('hub.users', next)
-    location.replace(next === 'list' ? '#/users' : `#/users/${next}`)
+    const sub = next === 'list' ? undefined : next
+    location.replace(sub ? `#/users/${sub}` : '#/users')
+    onSubChange?.(sub)
     setTabState(next)
   }
   useEffect(() => {
@@ -223,17 +238,16 @@ function UsersHub({ initialTab }: { initialTab?: string }) {
   )
 }
 
-function NodesHub({ initialTab }: { initialTab?: string }) {
+function NodesHub({ initialTab, onSubChange }: { initialTab?: string; onSubChange?: (sub?: string) => void }) {
   const saved = getUIState('hub.nodes', 'servers')
   const [tab, setTabState] = useState(initialTab === 'billing' ? 'billing' : initialTab ? 'servers' : saved)
+  useSyncSavedTab('nodes', initialTab, tab, 'servers', onSubChange)
   const prevInitial = useRef(initialTab)
   const pick = (next: string) => {
     setUIState('hub.nodes', next)
-    if (next === 'servers') {
-      if (location.hash !== '#/nodes') location.hash = '#/nodes'
-    } else {
-      location.replace(`#/nodes/${next}`)
-    }
+    const sub = next === 'servers' ? undefined : next
+    location.replace(sub ? `#/nodes/${sub}` : '#/nodes')
+    onSubChange?.(sub)
     setTabState(next)
   }
   useEffect(() => {
@@ -266,23 +280,20 @@ function NodesHub({ initialTab }: { initialTab?: string }) {
   )
 }
 
-function ProtocolsHub({ initialTab }: { initialTab?: string }) {
+function ProtocolsHub({ initialTab, onSubChange }: { initialTab?: string; onSubChange?: (sub?: string) => void }) {
   const norm = (x?: string) => (x === 'profiles' ? 'templates' : x)
   const valid = new Set(['templates', 'cascades', 'xray'])
   const saved = norm(getUIState('hub.protocols', 'templates')) || 'templates'
   const init = norm(initialTab)
   const [tab, setTabState] = useState(init && valid.has(init) ? init : valid.has(saved) ? saved : 'templates')
+  useSyncSavedTab('protocols', initialTab, tab, 'templates', onSubChange)
   const prevInitial = useRef(initialTab)
   const pick = (next: string) => {
-    if (next === tab) return
-    const hash = next === 'templates' ? '#/protocols' : `#/protocols/${next}`
-    if (location.hash !== hash) {
-      location.replace(hash)
-      return
-    }
-    // At the section URL the remembered tab can still be the Xray editor.
-    if (!confirmPageLeave()) return
+    if (next === tab || !confirmPageLeave()) return
     setUIState('hub.protocols', next)
+    const sub = next === 'templates' ? undefined : next
+    history.replaceState(null, '', sub ? `#/protocols/${sub}` : '#/protocols')
+    onSubChange?.(sub)
     setTabState(next)
   }
   useEffect(() => {
@@ -323,15 +334,18 @@ function ProtocolsHub({ initialTab }: { initialTab?: string }) {
   )
 }
 
-function SystemHub({ initialTab }: { initialTab?: string }) {
+function SystemHub({ initialTab, onSubChange }: { initialTab?: string; onSubChange?: (sub?: string) => void }) {
   const eng = useEngineer()
   const valid = new Set(['settings', 'resources', 'telegram', 'account', ...(eng ? ['api', 'audit'] : [])])
   const saved = getUIState('hub.system', 'settings')
   const [tab, setTabState] = useState(initialTab && valid.has(initialTab) ? initialTab : valid.has(saved) ? saved : 'settings')
+  useSyncSavedTab('system', initialTab, tab, 'settings', onSubChange)
   const prevInitial = useRef(initialTab)
   const pick = (next: string) => {
     setUIState('hub.system', next)
-    location.replace(next === 'settings' ? '#/system' : `#/system/${next}`)
+    const sub = next === 'settings' ? undefined : next
+    history.replaceState(null, '', sub ? `#/system/${sub}` : '#/system')
+    onSubChange?.(sub)
     setTabState(next)
   }
   useEffect(() => {
@@ -347,7 +361,7 @@ function SystemHub({ initialTab }: { initialTab?: string }) {
       setUIState('hub.system', 'settings')
       setTabState('settings')
     }
-  }, [initialTab, eng])
+  }, [initialTab, eng, tab])
   const items = [
     { id: 'settings', label: t('common.settings') },
     { id: 'resources', label: t('main.resources') },
@@ -484,6 +498,10 @@ function Shell({ login, version, onLogout, inTelegram }: { login: string; versio
     return () => window.removeEventListener('hashchange', h)
   }, [route.page, route.sub])
 
+  const syncSub = useCallback((page: string, sub?: string) => {
+    setRoute((cur) => (cur.page !== page || cur.sub === sub ? cur : { page, sub }))
+  }, [])
+
   const { mode, setMode } = useMode()
   const p = navPages.find((x) => x.id === route.page) ?? navPages[0]
   useEffect(() => {
@@ -602,7 +620,11 @@ function Shell({ login, version, onLogout, inTelegram }: { login: string; versio
           {route.page === 'nodes' && <DemoModeToggle />}
           {inTelegram && <BrowserButton />}
         </header>
-        <main className="content">{p.el(route.sub)}</main>
+        <main className="content">
+          <PageErrorBoundary resetKey={`${route.page}:${route.sub ?? ''}`}>
+            {p.el(route.sub, (sub) => syncSub(p.id, sub))}
+          </PageErrorBoundary>
+        </main>
       </div>
     </div>
   )

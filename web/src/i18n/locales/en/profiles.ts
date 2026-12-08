@@ -70,4 +70,7 @@ export default {
   diff_current_on_node: 'Current on node',
   diff_new_from_template: 'New from template',
   fleet_updated_toast: 'Updated nodes: {ok}, skipped: {skip}',
+  block_ru_title: 'Drop RU traffic',
+  block_ru_desc: 'Russian domains (geosite:category-ru, .ru, .su, .xn--p1ai) and IPs (geoip:ru) are dropped to BLOCK. Applies only to this template.',
+  block_ru_badge: 'Drop RU',
 }

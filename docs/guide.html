@@ -495,11 +495,11 @@ vynel admin template add Год --months 12 --group Основная --default</
   </table></div>
   <h3>Встроенные шаблоны</h3>
   <div class="grid2">
-    <div class="mini"><h4>VLESS + Reality / XHTTP</h4><p>TCP 443 с маскировкой под сайт-заглушку (<code>vless-reality-selfsteal</code>, <code>vless-xhttp-reality-std</code>), XHTTP на сертификате ноды (<code>vless-xhttp-tls</code>) и XHTTP за nginx / CDN (<code>vless-xhttp-nginx</code>).</p></div>
-    <div class="mini"><h4>Hysteria2 и комбо</h4><p>UDP 443 на сертификате домена ноды (<code>hysteria2</code>) или сразу оба протокола на одном домене (<code>reality-and-hysteria2</code>).</p></div>
+    <div class="mini"><h4>VLESS + Reality (self-steal)</h4><p>TCP 443 с маскировкой под сайт-заглушку (<code>vless-reality-selfsteal</code>) и XHTTP поверх Reality на 443 (<code>vless-xhttp-reality-std</code>).</p></div>
+    <div class="mini"><h4>Hysteria2 и XHTTP Legacy</h4><p>QUIC на UDP 443 на сертификате ноды (<code>hysteria2</code>) и XHTTP Legacy поверх обычного TLS для старых клиентов, Karing и Mihomo (<code>vless-xhttp-tls</code>).</p></div>
   </div>
   <div class="code"><div class="code-bar"><span class="code-name">на сервере</span><button class="copy" type="button">Копировать</button></div>
-<pre><code>vynel admin node apply NL --template reality-and-hysteria2
+<pre><code>vynel admin node apply NL --template vless-reality-selfsteal
 vynel admin node apply NL --file ./config.json --import-clients
 vynel admin inbound list                                  <span class="c"># входы: адрес, ключи pbk/sid</span>
 vynel admin inbound set NL/vless-reality --regenerate-keys

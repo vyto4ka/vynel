@@ -655,6 +655,7 @@ table.table { width: 100%; border-collapse: collapse; }
 .alert.pink { background: color-mix(in srgb, var(--error) 12%, transparent); border-color: color-mix(in srgb, var(--error) 28%, transparent); color: var(--on-surface); }
 .alert.green { background: color-mix(in srgb, var(--primary) 12%, transparent); border-color: color-mix(in srgb, var(--primary) 28%, transparent); color: var(--on-surface); }
 .alert.amber { background: color-mix(in srgb, var(--warning) 12%, transparent); border-color: color-mix(in srgb, var(--warning) 28%, transparent); color: var(--on-surface); }
+.alert-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .alert a { color: var(--primary); text-decoration: underline; }
 
 .copy {

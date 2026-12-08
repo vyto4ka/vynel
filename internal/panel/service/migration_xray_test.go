@@ -123,9 +123,63 @@ func TestApplyTemplateFleetUpdateAndPasteConfig(t *testing.T) {
 
 	alice := must(f.s.CreateUser(f.ctx, ActorCLI, CreateUserInput{Username: "alice"}))
 
-	// 1. Apply built-in combo template (Reality + Hysteria2) to both NL and DE (same tags on both nodes!).
-	detNL := must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, nl.ID, NodeConfigApplyInput{TemplateID: "reality-and-hysteria2"}))
-	detDE := must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, de.ID, NodeConfigApplyInput{TemplateID: "reality-and-hysteria2"}))
+	// 1. Create a custom 2-inbound combo template (Reality + Hysteria2) and apply it to both NL and DE.
+	comboCfg := `{
+		"log": { "loglevel": "warning" },
+		"inbounds": [
+			{
+				"tag": "vless-reality",
+				"port": 443,
+				"listen": "0.0.0.0",
+				"protocol": "vless",
+				"settings": { "clients": [], "decryption": "none" },
+				"sniffing": { "enabled": true, "routeOnly": true, "destOverride": ["http", "tls", "quic"] },
+				"streamSettings": {
+					"network": "raw",
+					"security": "reality",
+					"realitySettings": {
+						"xver": 0,
+						"target": "127.0.0.1:8443",
+						"shortIds": ["$REALITY_SHORT_ID"],
+						"privateKey": "$REALITY_PRIVATE_KEY",
+						"serverNames": ["$NODE_DOMAIN"]
+					}
+				}
+			},
+			{
+				"tag": "hysteria2",
+				"port": 443,
+				"listen": "0.0.0.0",
+				"protocol": "hysteria",
+				"settings": { "version": 2, "clients": [] },
+				"sniffing": { "enabled": true, "routeOnly": true, "destOverride": ["http", "tls", "quic"] },
+				"streamSettings": {
+					"network": "hysteria",
+					"security": "tls",
+					"tlsSettings": {
+						"alpn": ["h3"],
+						"certificates": [{ "certificateFile": "vynel:cert:$NODE_DOMAIN", "keyFile": "vynel:key:$NODE_DOMAIN" }]
+					},
+					"hysteriaSettings": { "version": 2, "udpIdleTimeout": 60, "masquerade": { "type": "file", "dir": "vynel:decoy:cloud" } }
+				}
+			}
+		]
+	}`
+	comboPorts := []xrayconf.PortRule{
+		{Kind: xrayconf.RuleDirect, InboundTag: "vless-reality"},
+		{Kind: xrayconf.RuleRealityFallback, InboundTag: "vless-reality"},
+		{Kind: xrayconf.RuleDirect, InboundTag: "hysteria2"},
+		{Kind: xrayconf.RuleCert, Domain: "$NODE_DOMAIN"},
+	}
+	must(f.s.SaveXrayTemplate(f.ctx, ActorCLI, "combo-reality-hy2", XrayTemplateInput{
+		ID:         "combo-reality-hy2",
+		Title:      "Combo Reality + Hysteria2",
+		ConfigJSON: comboCfg,
+		Ports:      comboPorts,
+	}, true))
+
+	detNL := must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, nl.ID, NodeConfigApplyInput{TemplateID: "combo-reality-hy2"}))
+	detDE := must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, de.ID, NodeConfigApplyInput{TemplateID: "combo-reality-hy2"}))
 	if len(detNL.Inbounds) != 2 || len(detDE.Inbounds) != 2 {
 		t.Fatalf("expected 2 inbounds per node, got NL=%d DE=%d", len(detNL.Inbounds), len(detDE.Inbounds))
 	}
@@ -143,7 +197,7 @@ func TestApplyTemplateFleetUpdateAndPasteConfig(t *testing.T) {
 	// 2. Manually edit DE's node config so DE becomes "modified", while NL stays "clean".
 	customDE := strings.Replace(detDE.ConfigJSON, `"loglevel": "warning"`, `"loglevel": "info"`, 1)
 	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, de.ID, NodeConfigApplyInput{
-		TemplateID: "reality-and-hysteria2",
+		TemplateID: "combo-reality-hy2",
 		ConfigJSON: customDE,
 		Ports:      detDE.Ports,
 	}))
@@ -154,22 +208,22 @@ func TestApplyTemplateFleetUpdateAndPasteConfig(t *testing.T) {
 	}
 
 	// 3. Edit the template -> NL is clean outdated, DE is modified outdated.
-	tpl := must(f.s.GetXrayTemplate(f.ctx, "reality-and-hysteria2"))
+	tpl := must(f.s.GetXrayTemplate(f.ctx, "combo-reality-hy2"))
 	updatedTplCfg := strings.Replace(tpl.ConfigJSON, `"udpIdleTimeout": 60`, `"udpIdleTimeout": 120`, 1)
-	must(f.s.SaveXrayTemplate(f.ctx, ActorCLI, "reality-and-hysteria2", XrayTemplateInput{
+	must(f.s.SaveXrayTemplate(f.ctx, ActorCLI, "combo-reality-hy2", XrayTemplateInput{
 		Title:      tpl.Title,
 		Summary:    tpl.Summary,
 		ConfigJSON: updatedTplCfg,
 		Ports:      tpl.Ports,
 	}, false))
 
-	fleetPrev := must(f.s.PreviewTemplateFleetUpdate(f.ctx, "reality-and-hysteria2"))
+	fleetPrev := must(f.s.PreviewTemplateFleetUpdate(f.ctx, "combo-reality-hy2"))
 	if len(fleetPrev.Nodes) != 2 {
 		t.Fatalf("expected 2 nodes in fleet preview, got %d", len(fleetPrev.Nodes))
 	}
 
 	// Run fleet update WITHOUT overwriting modified nodes -> NL updates, DE skipped!
-	updRes := must(f.s.UpdateNodesFromTemplate(f.ctx, ActorCLI, "reality-and-hysteria2", nil, nil))
+	updRes := must(f.s.UpdateNodesFromTemplate(f.ctx, ActorCLI, "combo-reality-hy2", nil, nil))
 	if strings.Join(updRes.Updated, ",") != "NL" || len(updRes.Skipped) != 1 {
 		t.Fatalf("fleet update result = %+v", updRes)
 	}

@@ -36,7 +36,7 @@ function encodeDraft(v: unknown): string {
   return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 }
 
-export function Subscription({ initialTab }: { initialTab?: string } = {}) {
+export function Subscription({ initialTab, onSubChange }: { initialTab?: string; onSubChange?: (sub?: string) => void } = {}) {
   const cfg = useLoad(() => get<SubConfig>('subscription'), [], 0, { cacheKey: 'subscription', staleTimeMs: 30000 })
   const userPage = useLoad(() => get<{ users: User[] }>('users?limit=200'), [], 0, { cacheKey: 'users:200', staleTimeMs: 15000 })
   const users = { ...userPage, data: userPage.data?.users }
@@ -50,9 +50,17 @@ export function Subscription({ initialTab }: { initialTab?: string } = {}) {
     return validIds.has(saved) ? saved : 'basics'
   })
   const prevInitial = useRef(initialTab)
+  useEffect(() => {
+    if (!initialTab && tab !== 'basics') {
+      history.replaceState(null, '', `#/subscription/${tab}`)
+      onSubChange?.(tab)
+    }
+  }, []) // eslint-disable-line react-hooks/exhaustive-deps
   const setTab = (next: string) => {
     setUIState('sub.tab', next)
-    location.replace(next === 'basics' ? '#/subscription' : `#/subscription/${next}`)
+    const sub = next === 'basics' ? undefined : next
+    history.replaceState(null, '', sub ? `#/subscription/${sub}` : '#/subscription')
+    onSubChange?.(sub)
     setTabState(next)
   }
   useEffect(() => {
@@ -68,7 +76,7 @@ export function Subscription({ initialTab }: { initialTab?: string } = {}) {
       setUIState('sub.tab', 'basics')
       setTabState('basics')
     }
-  }, [initialTab, eng])
+  }, [initialTab, tab, eng])
   const [basics, setBasics] = useState<SubBasics | null>(() => cfg.data?.basics ?? null)
   const [page, setPage] = useState<SubPage | null>(() => cfg.data?.page ?? null)
   const [headers, setHeaders] = useState<SubHeader[] | null>(() => cfg.data?.headers ?? null)

@@ -1,15 +1,15 @@
 # Шаблоны Xray и правила портов
 
-> **Статус:** шаблоны хранятся в виде обычного `config.json` Xray и отдельного списка правил портов рядом (`xray_templates`, копии нод в `node_configs`). Встроены шесть готовых пресетов: `vless-reality-selfsteal`, `vless-xhttp-reality-std`, `vless-xhttp-tls`, `vless-xhttp-nginx`, `hysteria2` и комбинированный `reality-and-hysteria2`. При обновлении со старых версий панели прежние YAML-шаблоны и профили автоматически переносятся в `node_configs` без изменения ключей, тегов и итоговых конфигов на нодах.
+> **Статус:** шаблоны хранятся в виде обычного `config.json` Xray и отдельного списка правил портов рядом (`xray_templates`, копии нод в `node_configs`). Встроены четыре готовых пресета: `vless-reality-selfsteal`, `vless-xhttp-reality-std`, `hysteria2` и `vless-xhttp-tls` (XHTTP Legacy). При обновлении со старых версий панели прежние YAML-шаблоны и профили автоматически переносятся в `node_configs` без изменения ключей, тегов и итоговых конфигов на нодах.
 
 Описание встроенных пресетов Xray, правил проброса портов и автоматизации на нодах:
 
-- **VLESS Reality, self-steal** (`vless-reality-selfsteal`). Нода маскируется под собственный сайт с сертификатом Let's Encrypt (§3).
-- **VLESS XHTTP за nginx / CDN** (`vless-xhttp-nginx`, справочная схема для CDN в §4).
-- **VLESS XHTTP + Reality, стандартный** (`vless-xhttp-reality-std`, §10; исторический вариант с cookie-обфускацией описан в §8).
-- **Hysteria2** (`hysteria2`). QUIC на UDP 443 с сертификатом домена ноды (§9).
-- **VLESS XHTTP + TLS** (`vless-xhttp-tls`). XHTTP поверх TLS на сертификате ноды для Karing 1.2.26+, Mihomo 1.19+ и Xray-клиентов (§11).
-- **VLESS Reality + Hysteria2** (`reality-and-hysteria2`). Два протокола в одном конфиге: TCP 443 и UDP 443 на общем домене и сертификате.
+- **VLESS TCP + Reality (self-steal)** (`vless-reality-selfsteal`). Нода маскируется под собственный сайт с сертификатом Let's Encrypt (§3).
+- **VLESS XHTTP + Reality (self-steal)** (`vless-xhttp-reality-std`, §10; исторический вариант с cookie-обфускацией описан в §8).
+- **Hysteria2 (сертификат ноды)** (`hysteria2`). QUIC на UDP 443 с сертификатом домена ноды (§9).
+- **VLESS XHTTP Legacy (TLS, сертификат ноды)** (`vless-xhttp-tls`). XHTTP поверх TLS на сертификате ноды для совместимости со старыми клиентами, Karing 1.2.26+ и Mihomo 1.19+ (§11).
+
+В редакторе каждого шаблона доступен переключатель «Блокировать RU-трафик», который добавляет в `routing.rules` только этого шаблона правила сброса российских доменов (`geosite:category-ru`, `.ru`, `.su`, `.рф`) и адресов (`geoip:ru`) в `BLOCK`.
 
 Цель состоит в том, чтобы готовый конфиг Xray применялся на ноду в два клика: выбором шаблона или прямой вставкой своего `config.json`. Ключи Reality, сертификаты Let's Encrypt, `nginx.conf`, правила файрвола `nftables` и ссылки подписки панель собирает сама.
 
