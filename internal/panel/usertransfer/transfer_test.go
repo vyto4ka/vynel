@@ -134,23 +134,48 @@ func TestImportModes(t *testing.T) {
 		}
 	})
 	t.Run("upsert", func(t *testing.T) {
-		st, _ := local(t)
+		st, u := local(t)
+		u.LastResetAt = i64(123456)
+		u.TrafficUsedBytes = 777
+		if err := store.UpdateUser(ctx, st.DB, u); err != nil {
+			t.Fatal(err)
+		}
 		rep := importTo(t, st, f, ImportOptions{Mode: ModeUpsert})
 		if rep.Updated != 1 || rep.Created != 0 {
 			t.Fatalf("%+v", rep)
 		}
-		if got := mustUser(t, st, "carl"); got.UUID != "uuid-carl" || got.SubToken != "token-carl" {
+		got := mustUser(t, st, "carl")
+		if got.UUID != "uuid-carl" || got.SubToken != "token-carl" {
 			t.Errorf("upsert did not take the export: %+v", got)
+		}
+		if got.TrafficUsedBytes != 777 || deref(got.LastResetAt) != deref(u.LastResetAt) {
+			t.Error("upsert lost the local traffic counter or reset date")
 		}
 	})
 	t.Run("rename", func(t *testing.T) {
 		st, _ := local(t)
 		rep := importTo(t, st, f, ImportOptions{Mode: ModeRename})
-		if rep.Created != 1 || rep.Renamed != 0 {
+		if rep.Created != 1 || rep.Renamed != 1 {
 			t.Fatalf("%+v", rep)
 		}
 		if got := mustUser(t, st, "carl-2"); got.UUID != "uuid-carl" {
 			t.Errorf("renamed user: %+v", got)
+		}
+		rep = importTo(t, st, f, ImportOptions{Mode: ModeRename})
+		if rep.Skipped != 1 || rep.Failed != 0 || rep.Created != 0 {
+			t.Fatalf("reimport of already renamed user: %+v", rep)
+		}
+	})
+	t.Run("token reissue error", func(t *testing.T) {
+		st, before := local(t)
+		im := NewImporter(st, ImportOptions{Mode: ModeUpsert, ReissueTokens: true})
+		im.NewTokenFn = func() (string, error) { return "", errors.New("generation failed") }
+		rep, err := im.Import(ctx, f)
+		if err != nil || rep.Failed != 1 || rep.Updated != 0 || len(rep.Links) != 0 {
+			t.Fatalf("report after token generation failure: %+v, %v", rep, err)
+		}
+		if got := mustUser(t, st, "carl"); got.SubToken != before.SubToken {
+			t.Error("failed token reissue changed the local subscription")
 		}
 	})
 }

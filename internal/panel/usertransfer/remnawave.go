@@ -124,11 +124,11 @@ func FetchRemnawave(ctx context.Context, p RemnawavePanel) (*ExportFile, error) 
 	}
 	var users []TransferUser
 	total := -1
-	for pageIdx, start := 0, 0; total < 0 || start < total; pageIdx, start = pageIdx+1, start+rnPageSize {
+	for pageIdx := 0; total < 0 || len(users) < total; pageIdx++ {
 		if pageIdx >= rnMaxPages {
 			return nil, fmt.Errorf("remnawave: exceeded maximum page limit (%d)", rnMaxPages)
 		}
-		page, n, err := rnPage(ctx, client, base, p.Token, start)
+		page, n, err := rnPage(ctx, client, base, p.Token, len(users))
 		if err != nil {
 			return nil, err
 		}
@@ -137,7 +137,10 @@ func FetchRemnawave(ctx context.Context, p RemnawavePanel) (*ExportFile, error) 
 			total = n
 		}
 		if len(page) == 0 {
-			break // loop guard: a panel that ignores paging answers once
+			if len(users) < n {
+				return nil, fmt.Errorf("remnawave: received only %d of %d users", len(users), n)
+			}
+			break
 		}
 	}
 	f := &ExportFile{Meta: ExportMeta{Format: Format, CreatedAt: unixNow(), Source: SourceRemnawave, Users: len(users)}}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 
 	"github.com/spf13/cobra"
 
@@ -39,7 +40,7 @@ func userTransferCmd() *cobra.Command {
 					return err
 				}
 			}
-			if err := os.WriteFile(path, b, 0o600); err != nil {
+			if err := writeUserExport(path, b); err != nil {
 				return err
 			}
 			out := cmd.OutOrStdout()
@@ -132,9 +133,9 @@ func userTransferCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			// 3x-ui subscription ids are not vynel tokens: everyone gets a fresh link.
-			xuiReissue = true
-			rep, err := importFile(ctx, s, f, usertransfer.ImportOptions{Mode: xuiMode, DryRun: xuiDryRun, ReissueTokens: xuiReissue, Actor: "cli"})
+			rep, err := importFile(ctx, s, f, usertransfer.ImportOptions{
+				Mode: xuiMode, DryRun: xuiDryRun, ReissueTokens: xuiReissue, WithTraffic: true, Actor: "cli",
+			})
 			if err != nil {
 				return err
 			}
@@ -148,6 +149,35 @@ func userTransferCmd() *cobra.Command {
 
 	c.AddCommand(export, importCmd, importRn, importXUI)
 	return c
+}
+
+// writeUserExport replaces regular files atomically. Exports contain live subscription tokens,
+// so the replacement must have private permissions even when an existing file was shared.
+func writeUserExport(path string, data []byte) error {
+	if info, err := os.Stat(path); err == nil {
+		if !info.Mode().IsRegular() {
+			return os.WriteFile(path, data, 0o600) // allow output to a named pipe or device
+		}
+		path, err = filepath.EvalSymlinks(path)
+		if err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".vynel-users-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(f.Name()) }()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
 // importFile runs an import through the service so tokens and links come from it.

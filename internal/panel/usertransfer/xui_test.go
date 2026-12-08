@@ -14,13 +14,14 @@ import (
 func TestFetchXUIClassic(t *testing.T) {
 	db := xuiDB(t, `
 CREATE TABLE inbounds (id INTEGER PRIMARY KEY, settings TEXT);
-CREATE TABLE client_traffics (email TEXT UNIQUE, up INTEGER, down INTEGER);
+CREATE TABLE client_traffics (email TEXT, up INTEGER, down INTEGER);
 INSERT INTO inbounds (settings) VALUES ('{"clients":[
   {"id":"uuid-alice","email":"alice","limitIp":2,"totalGB":10737418240,"expiryTime":1798761600000,"enable":true,"tgId":777,"comment":"vip","reset":3},
   {"id":"uuid-bob","email":"bob","enable":false}]}');
 INSERT INTO inbounds (settings) VALUES ('{"clients":[
   {"id":"uuid-alice2","email":"alice","limitIp":0,"totalGB":21474836480,"expiryTime":0,"enable":true}]}');
 INSERT INTO client_traffics VALUES ('alice', 100, 200);
+INSERT INTO client_traffics VALUES ('alice', 10, 20);
 INSERT INTO client_traffics VALUES ('bob', 1, 2);
 `)
 
@@ -46,7 +47,7 @@ INSERT INTO client_traffics VALUES ('bob', 1, 2);
 	if a.ExpireAt == nil || *a.ExpireAt != 1798761600 {
 		t.Errorf("alice expire: %v", a.ExpireAt)
 	}
-	if a.TrafficUsedBytes != 300 {
+	if a.TrafficUsedBytes != 330 {
 		t.Errorf("alice traffic: %d", a.TrafficUsedBytes)
 	}
 	if a.IPLimit == nil || *a.IPLimit != 2 || a.ResetStrategy != "month" || a.Note != "vip" || a.TelegramID == nil || *a.TelegramID != 777 {

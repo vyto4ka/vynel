@@ -376,61 +376,45 @@ func IndexFile(path string, expectedKind Kind) (*FileIndex, error) {
 			kind = detected
 		}
 
+		category := CategorySummary{Offset: entryOffset, Length: entryLen}
 		switch kind {
 		case KindGeoSite:
 			gs, err := decodeGeoSite(buf)
 			if err != nil {
 				return nil, fmt.Errorf("не удалось прочитать запись GeoSite: %w", err)
 			}
-			code := strings.ToLower(strings.TrimSpace(gs.code))
-			if code == "" {
+			category.Code = strings.ToLower(strings.TrimSpace(gs.code))
+			if category.Code == "" {
 				continue
 			}
 			if !looksLikeGeoSite(&gs) && len(gs.domains) > 0 {
 				return nil, errors.New("файл не является корректной базой GeoSite (.dat)")
 			}
-			attrs := collectAttrs(&gs)
-			idx.EntriesCount += len(gs.domains)
-			if prev, exists := idx.ByCode[code]; exists {
-				idx.Categories[prev].Count += len(gs.domains)
-				idx.Categories[prev].Attributes = mergeUniqueSorted(idx.Categories[prev].Attributes, attrs)
-			} else {
-				idx.ByCode[code] = len(idx.Categories)
-				idx.Categories = append(idx.Categories, CategorySummary{
-					Code:       code,
-					Count:      len(gs.domains),
-					Attributes: attrs,
-					Offset:     entryOffset,
-					Length:     entryLen,
-				})
-			}
+			category.Count = len(gs.domains)
+			category.Attributes = collectAttrs(&gs)
 		case KindGeoIP:
 			gi, err := decodeGeoIP(buf)
 			if err != nil {
 				return nil, fmt.Errorf("не удалось прочитать запись GeoIP: %w", err)
 			}
-			code := strings.ToLower(strings.TrimSpace(gi.code))
-			if code == "" {
+			category.Code = strings.ToLower(strings.TrimSpace(gi.code))
+			if category.Code == "" {
 				continue
 			}
 			if !looksLikeGeoIP(&gi) && len(gi.cidrs) > 0 {
 				return nil, errors.New("файл не является корректной базой GeoIP (.dat)")
 			}
-			idx.EntriesCount += len(gi.cidrs)
-			if prev, exists := idx.ByCode[code]; exists {
-				idx.Categories[prev].Count += len(gi.cidrs)
-			} else {
-				idx.ByCode[code] = len(idx.Categories)
-				idx.Categories = append(idx.Categories, CategorySummary{
-					Code:   code,
-					Count:  len(gi.cidrs),
-					Offset: entryOffset,
-					Length: entryLen,
-				})
-			}
+			category.Count = len(gi.cidrs)
 		default:
 			return nil, fmt.Errorf("неизвестный тип geo-файла: %q", kind)
 		}
+		// Xray stops at the first protobuf record with the requested code.
+		if _, exists := idx.ByCode[category.Code]; exists {
+			continue
+		}
+		idx.ByCode[category.Code] = len(idx.Categories)
+		idx.EntriesCount += category.Count
+		idx.Categories = append(idx.Categories, category)
 	}
 
 	if kind == "" || len(idx.Categories) == 0 {
@@ -780,25 +764,6 @@ func collectAttrs(gs *rawGeoSite) []string {
 	out := make([]string, 0, len(set))
 	for k := range set {
 		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
-}
-
-func mergeUniqueSorted(a, b []string) []string {
-	if len(b) == 0 {
-		return a
-	}
-	set := make(map[string]struct{}, len(a)+len(b))
-	for _, x := range a {
-		set[x] = struct{}{}
-	}
-	for _, x := range b {
-		set[x] = struct{}{}
-	}
-	out := make([]string, 0, len(set))
-	for x := range set {
-		out = append(out, x)
 	}
 	sort.Strings(out)
 	return out

@@ -125,7 +125,7 @@ func (im *Importer) one(ctx context.Context, t TransferUser, rep *Report) error 
 	}
 	// A username may exist with another uuid: the same person on another server. For skip we
 	// still skip (the name is taken); for upsert the export wins.
-	if existing == nil {
+	if existing == nil || im.opt.Mode == ModeRename {
 		if byUUID, err := store.GetUserByUUID(ctx, im.st.DB, t.UUID); err != nil && !isNotFound(err) {
 			return err
 		} else if byUUID != nil {
@@ -136,6 +136,8 @@ func (im *Importer) one(ctx context.Context, t TransferUser, rep *Report) error 
 			rep.Skipped++
 			return nil
 		}
+	}
+	if existing == nil {
 		return im.create(ctx, t, rep)
 	}
 	switch im.opt.Mode {
@@ -145,7 +147,11 @@ func (im *Importer) one(ctx context.Context, t TransferUser, rep *Report) error 
 	case ModeUpsert:
 		return im.upsert(ctx, existing, t, rep)
 	default: // rename
-		return im.create(ctx, im.renamed(ctx, t), rep)
+		if err := im.create(ctx, im.renamed(ctx, t), rep); err != nil {
+			return err
+		}
+		rep.Renamed++
+		return nil
 	}
 }
 
@@ -216,6 +222,7 @@ func (im *Importer) create(ctx context.Context, t TransferUser, rep *Report) err
 func (im *Importer) upsert(ctx context.Context, existing *store.User, t TransferUser, rep *Report) error {
 	u := t.user()
 	u.ID = existing.ID
+	u.LastResetAt = existing.LastResetAt
 	u.TrafficUsedBytes = t.TrafficUsedBytes
 	if !im.opt.WithTraffic {
 		u.TrafficUsedBytes = existing.TrafficUsedBytes
@@ -227,9 +234,11 @@ func (im *Importer) upsert(ctx context.Context, existing *store.User, t Transfer
 		u.SubToken = existing.SubToken
 	}
 	if im.opt.ReissueTokens {
-		if tok, err := im.newToken(); err == nil {
-			u.SubToken = tok
+		tok, err := im.newToken()
+		if err != nil {
+			return err
 		}
+		u.SubToken = tok
 	}
 	if im.opt.DryRun {
 		im.inspectGroupsDryRun(ctx, t.Groups)

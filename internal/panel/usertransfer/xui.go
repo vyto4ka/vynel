@@ -233,7 +233,8 @@ func xuiWithTraffic(ctx context.Context, db *sql.DB, clients []xuiClient) []xuiC
 			continue
 		}
 		if c, ok := byEmail[email]; ok {
-			c.Up, c.Down = up, down
+			c.Up += up
+			c.Down += down
 		}
 	}
 	if err := rows.Err(); err != nil {

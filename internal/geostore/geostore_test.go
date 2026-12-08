@@ -159,6 +159,42 @@ func TestIndexInspectAndSearch(t *testing.T) {
 	}
 }
 
+func TestDuplicateCategoryUsesFirstRecord(t *testing.T) {
+	cases := map[Kind][]byte{
+		KindGeoSite: encodeList(
+			encodeGeoSiteEntry("EXAMPLE", encodeDomain(domainFull, "first.example")),
+			encodeGeoSiteEntry("EXAMPLE", encodeDomain(domainFull, "second.example", "second"))),
+		KindGeoIP: encodeList(
+			encodeGeoIPEntry("EXAMPLE", encodeCIDR(net.ParseIP("192.0.2.0"), 24)),
+			encodeGeoIPEntry("EXAMPLE", encodeCIDR(net.ParseIP("198.51.100.0"), 24))),
+	}
+	for kind, data := range cases {
+		t.Run(string(kind), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "sample.dat")
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			idx, err := IndexFile(path, kind)
+			if err != nil {
+				t.Fatal(err)
+			}
+			details, err := InspectCategory("sample.dat", path, idx, "example", "", "", 0, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if idx.EntriesCount != 1 || len(idx.Categories) != 1 || idx.Categories[0].Count != details.Total || len(idx.Categories[0].Attributes) != 0 {
+				t.Fatalf("index and effective rules disagree: %+v, %+v", idx, details)
+			}
+			if kind == KindGeoIP && (len(details.IPs) != 1 || details.IPs[0].CIDR != "192.0.2.0/24") {
+				t.Fatalf("wrong effective CIDRs: %+v", details.IPs)
+			}
+			if kind == KindGeoSite && (len(details.Domains) != 1 || details.Domains[0].Value != "first.example") {
+				t.Fatalf("wrong effective domains: %+v", details.Domains)
+			}
+		})
+	}
+}
+
 func TestIndexRejectsBadFiles(t *testing.T) {
 	cases := []struct {
 		name string

@@ -40,7 +40,7 @@ func TestFetchRemnawave(t *testing.T) {
 				Name string `json:"name"`
 			}{{Name: "Default"}}},
 		}
-		end := start + size
+		end := start + 2 // the source panel caps the page size below what we request
 		if end > len(all) {
 			end = len(all)
 		}
