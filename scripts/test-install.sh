@@ -167,6 +167,56 @@ for bad_rel in "../evil" "v1.0.0;id" "v1/2" "bad release" ""; do
   [[ "$rc" == 2 ]] || bad "install-aio.sh accepted VYNEL_RELEASE='$bad_rel' (rc=$rc, want 2)"
 done
 
+# A partial download must not execute. A complete installer gets the original arguments.
+mkdir "$tmp/mock-bin"
+cat >"$tmp/mock-bin/curl" <<'EOF'
+#!/usr/bin/env bash
+echo 'printf "%s" "$1" >"$INSTALL_MARKER"'
+exit "$CURL_STATUS"
+EOF
+chmod +x "$tmp/mock-bin/curl"
+rc=0
+PATH="$tmp/mock-bin:$PATH" INSTALL_MARKER="$tmp/ran" CURL_STATUS=22 bash "$tmp/aio/install-aio.sh" || rc=$?
+[[ $rc == 22 && ! -e "$tmp/ran" ]] || bad "install-aio executed a failed download"
+PATH="$tmp/mock-bin:$PATH" INSTALL_MARKER="$tmp/ran" CURL_STATUS=0 bash "$tmp/aio/install-aio.sh" "two words"
+expect "install-aio forwards arguments" "two words" "$(cat "$tmp/ran")"
+
+# Install a binary only after the new file and its rollback copy are ready.
+eval "$(sed -n '/^install_vynel_binary()/,/^)/p' scripts/install.sh)"
+printf 'old' >"$tmp/vynel"
+chmod 755 "$tmp/vynel"
+printf 'new' >"$tmp/new-binary"
+mkdir "$tmp/vynel.prev"
+install_vynel_binary "$tmp/new-binary" "$tmp/vynel" 2>/dev/null && bad "failed backup reported success"
+expect "failed backup preserves running binary" "old" "$(cat "$tmp/vynel")"
+rmdir "$tmp/vynel.prev"
+install_vynel_binary "$tmp/new-binary" "$tmp/vynel"
+expect "installed binary" "new" "$(cat "$tmp/vynel")"
+expect "rollback binary" "old" "$(cat "$tmp/vynel.prev")"
+
+# The installer imports the exported subscription tokens by default.
+(
+  eval "$(sed -n '/^import_users()/,/^}/p' scripts/install.sh)"
+  RESTORE="" USERS_FILE="$tmp/users export.json"
+  touch "$USERS_FILE"
+  info() { :; }; green() { :; }
+  admin() { printf '%s\n' "$@" >"$tmp/import-args"; }
+  import_users
+)
+diff -u <(printf '%s\n' user transfer import --mode upsert "$tmp/users export.json") "$tmp/import-args" || bad "installer changed the user import options"
+
+# The Go download catalogue contains a separate digest for every OS and architecture.
+eval "$(sed -n '/^go_archive_sha256()/,/^}/p' scripts/install.sh)"
+want_go="$(printf 'a%.0s' {1..64})"
+got_go="$(
+  curl() {
+    [[ "${!#}" == 'https://go.dev/dl/?mode=json&include=all' ]] || return 22
+    printf '[{"files":[{"filename":"go.linux-arm64.tar.gz","sha256":"other"},{"filename":"go.linux-amd64.tar.gz","sha256":"%s"}]}]' "$want_go"
+  }
+  go_archive_sha256 go.linux-amd64.tar.gz
+)"
+expect "Go archive checksum by filename" "$want_go" "$got_go"
+
 # ---- xray_digest_ok and caddy_digest_ok are fail-closed ----
 xray_fn="$(sed -n '/^xray_digest_ok()/,/^}/p' scripts/install.sh)"
 caddy_fn="$(sed -n '/^caddy_digest_ok()/,/^}/p' scripts/install.sh)"
@@ -197,5 +247,12 @@ run_digest_test "$caddy_fn" 0 'return 22' caddy_digest_ok v2.9.0 caddy_2.9.0_lin
 run_digest_test "$caddy_fn" 1 'return 22' caddy_digest_ok v2.9.0 caddy_2.9.0_linux_amd64.tar.gz "$tmp/payload.bin" || bad "caddy_digest_ok did not allow missing checksums with ALLOW_UNSIGNED=1"
 run_digest_test "$caddy_fn" 1 "out=''; while [[ \$# -gt 0 ]]; do [[ \"\$1\" == -o ]] && out=\"\$2\"; shift; done; printf '%s  caddy_2.9.0_linux_amd64.tar.gz\n' '$bad_sha' >\"\$out\"" caddy_digest_ok v2.9.0 caddy_2.9.0_linux_amd64.tar.gz "$tmp/payload.bin" && bad "caddy_digest_ok accepted mismatched SHA-256"
 run_digest_test "$caddy_fn" 0 "out=''; while [[ \$# -gt 0 ]]; do [[ \"\$1\" == -o ]] && out=\"\$2\"; shift; done; printf '%s  caddy_2.9.0_linux_amd64.tar.gz\n' '$good_sha' >\"\$out\"" caddy_digest_ok v2.9.0 caddy_2.9.0_linux_amd64.tar.gz "$tmp/payload.bin" || bad "caddy_digest_ok rejected valid SHA-256"
+
+sha512="$(sha512sum "$tmp/payload.bin" | awk '{print $1}')"
+printf '%s  %s\n' "$sha512" caddy_2.11.9_linux_amd64.tar.gz >"$tmp/caddy-sums"
+mock_sums='while [[ "$1" != -o ]]; do shift; done; cp "$CADDY_SUMS" "$2"'
+CADDY_SUMS="$tmp/caddy-sums" run_digest_test "$caddy_fn" 0 "$mock_sums" caddy_digest_ok v2.11.9 caddy_2.11.9_linux_amd64.tar.gz "$tmp/payload.bin" || bad "caddy_digest_ok rejected valid SHA-512"
+printf 'changed' >"$tmp/payload.bin"
+CADDY_SUMS="$tmp/caddy-sums" run_digest_test "$caddy_fn" 1 "$mock_sums" caddy_digest_ok v2.11.9 caddy_2.11.9_linux_amd64.tar.gz "$tmp/payload.bin" && bad "caddy_digest_ok accepted mismatched SHA-512"
 
 exit $fail

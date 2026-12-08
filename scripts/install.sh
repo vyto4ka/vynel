@@ -891,26 +891,34 @@ active_pubkey() {
   fi
 }
 
+go_archive_sha256() {
+  curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 30 'https://go.dev/dl/?mode=json&include=all' |
+    jq -er --arg file "$1" '.[] | .files[] | select(.filename == $file) | .sha256'
+}
+
 ensure_go() {
   export PATH="/usr/local/go/bin:$PATH"
   export GOTOOLCHAIN=auto GOFLAGS=-mod=mod
   if command -v go >/dev/null; then
     local v
-    v="$(go env GOVERSION 2>/dev/null | sed 's/go//')"
-    [[ "$(printf '%s\n1.21\n' "$v" | sort -V | head -1)" == "1.21" ]] && return 0
+    if v="$(go env GOVERSION 2>/dev/null)" && [[ "$v" == go* ]] &&
+       [[ "$(printf '%s\n1.21\n' "${v#go}" | sort -V | head -1)" == "1.21" ]]; then
+      return 0
+    fi
   fi
   local gov tarball tgz want got
   gov="$(curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 30 'https://go.dev/VERSION?m=text' | head -1)"
   [[ -n "$gov" ]] || die "cannot reach go.dev to install Go"
   [[ "$gov" =~ ^go[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || die "unexpected Go version from go.dev: $gov"
   tarball="${gov}.linux-${GOARCH}.tar.gz"
+  command -v jq >/dev/null || ensure_packages jq
   info "installing $gov"
   tgz="$(mktemp)"
   if ! fetch "https://go.dev/dl/${tarball}" "$tgz" "Go"; then
     rm -f "$tgz"
     die "cannot download Go"
   fi
-  want="$(curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 30 "https://go.dev/dl/${tarball}.sha256" 2>/dev/null | tr -d '[:space:]' || true)"
+  want="$(go_archive_sha256 "$tarball" || true)"
   if [[ ! "$want" =~ ^[0-9a-fA-F]{64}$ ]]; then
     if [[ "$ALLOW_UNSIGNED" == "1" ]]; then
       red "  Go: cannot fetch valid SHA-256 checksum for $tarball — proceeding because --allow-unsigned-updates is set"
@@ -1045,7 +1053,7 @@ release_binary() {
   want="$(awk -v f="vynel-linux-$GOARCH" '$2 == f {print $1}' "$1/SHA256SUMS")"
   [[ -n "$want" ]] || return 1
   if [[ -n "$SETUP_BIN" && "$(sha256sum "$SETUP_BIN" 2>/dev/null | awk '{print $1}')" == "$want" ]]; then
-    cp -f "$SETUP_BIN" "$1/vynel" # already downloaded for the setup form
+    cp -f "$SETUP_BIN" "$1/vynel" || die "cannot copy the verified setup binary"
     return 0
   fi
   packed="$(awk -v f="vynel-linux-$GOARCH.xz" '$2 == f {print $1}' "$1/SHA256SUMS")"
@@ -1074,6 +1082,19 @@ release_binary() {
   chmod 755 "$1/vynel"
 }
 
+# Stage both files on the destination filesystem. A failed copy must leave the running
+# binary and its previous backup intact, including when a caller is checking our exit status.
+install_vynel_binary() (
+  local src="$1" dst="$2" stage
+  stage="$(mktemp -d -- "$(dirname "$dst")/.vynel-install.XXXXXX")" || return 1
+  trap 'rm -rf -- "$stage"' EXIT
+  install -m 755 -- "$src" "$stage/vynel" || return 1
+  if [[ -x "$dst" ]]; then
+    cp -p -- "$dst" "$stage/previous" && mv -fT -- "$stage/previous" "$dst.prev" || return 1
+  fi
+  mv -fT -- "$stage/vynel" "$dst"
+)
+
 install_release_binary() {
   local tmp want have rc=0
   tmp="$(mktemp -d)"
@@ -1095,9 +1116,10 @@ install_release_binary() {
     return $rc
   fi
   [[ ! -t 1 ]] && echo "  → установка нового бинарника /usr/local/bin/vynel..."
-  [[ -x /usr/local/bin/vynel ]] && cp -f /usr/local/bin/vynel /usr/local/bin/vynel.prev
-  install -m 755 "$tmp/vynel" /usr/local/bin/vynel.new
-  mv -f /usr/local/bin/vynel.new /usr/local/bin/vynel
+  if ! install_vynel_binary "$tmp/vynel" /usr/local/bin/vynel; then
+    rm -rf "$tmp"
+    die "could not install the verified vynel binary"
+  fi
   rm -rf "$tmp"
   return 0
 }
@@ -1131,9 +1153,8 @@ build_from_source() {
   local commit
   commit="$(git -C "$SRC" rev-parse --short HEAD)"
   with_progress "building vynel $commit from source (10–20 minutes on a small VPS)" \
-    bash -c "cd '$SRC' && CGO_ENABLED=0 go build -trimpath -ldflags '-s -w -X github.com/vyto4ka/vynel/internal/buildinfo.Version=$commit -X github.com/vyto4ka/vynel/internal/buildinfo.Commit=$commit' -o /usr/local/bin/vynel.new ./cmd/vynel"
-  [[ -x /usr/local/bin/vynel ]] && cp -f /usr/local/bin/vynel /usr/local/bin/vynel.prev
-  mv /usr/local/bin/vynel.new /usr/local/bin/vynel
+    bash -c "cd '$SRC' && CGO_ENABLED=0 go build -trimpath -ldflags '-s -w -X github.com/vyto4ka/vynel/internal/buildinfo.Version=$commit -X github.com/vyto4ka/vynel/internal/buildinfo.Commit=$commit' -o bin/vynel ./cmd/vynel"
+  install_vynel_binary "$SRC/bin/vynel" /usr/local/bin/vynel || die "could not install the compiled vynel binary"
   red "  note: a source build has no web UI inside (it is built in CI); the panel will say so. Use the release when it is available."
 }
 
@@ -1162,9 +1183,7 @@ install_vynel() {
     local ver
     ver="$(chmod 755 "$LOCAL_BIN" 2>/dev/null; "$LOCAL_BIN" version 2>/dev/null)" || die "--binary: $LOCAL_BIN does not run here (wrong architecture?)"
     info "vynel: installing the binary you gave ($ver); the next \`vynel update\` returns this server to its channel"
-    [[ -x /usr/local/bin/vynel ]] && cp -f /usr/local/bin/vynel /usr/local/bin/vynel.prev
-    install -m 755 "$LOCAL_BIN" /usr/local/bin/vynel.new
-    mv -f /usr/local/bin/vynel.new /usr/local/bin/vynel
+    install_vynel_binary "$LOCAL_BIN" /usr/local/bin/vynel || die "could not install $LOCAL_BIN"
     VYNEL_CHANGED=1
     green "  installed $(/usr/local/bin/vynel version)"
     return 0
@@ -1426,7 +1445,7 @@ nginx_stream_missing() {
   [[ -f "${dir:-/usr/lib/nginx/modules}/ngx_stream_module.so" ]] || echo "${dir:-/usr/lib/nginx/modules}/ngx_stream_module.so"
 }
 
-# caddy_digest_ok VERSION ASSET FILE: FILE against Caddy's caddy_<ver>_checksums.txt (SHA-256).
+# caddy_digest_ok VERSION ASSET FILE: FILE against Caddy's published SHA-512 or SHA-256 digest.
 # Taken straight from GitHub when it answers, through --gh-proxy otherwise. Fail-closed unless
 # --allow-unsigned-updates is set.
 caddy_digest_ok() {
@@ -1445,15 +1464,18 @@ caddy_digest_ok() {
   fi
   want="$(awk -v f="$asset" '$2 == f {print $1; exit}' "$d")"
   rm -f "$d"
-  if [[ ! "$want" =~ ^[0-9a-fA-F]{64}$ ]]; then
+  if [[ "$want" =~ ^[0-9a-fA-F]{128}$ ]]; then
+    got="$(sha512sum "$file" | awk '{print $1}')"
+  elif [[ "$want" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    got="$(sha256sum "$file" | awk '{print $1}')"
+  else
     if [[ "$ALLOW_UNSIGNED" == "1" ]]; then
-      red "  Caddy: checksums file has no valid SHA-256 for $asset — proceeding because --allow-unsigned-updates is set"
+      red "  Caddy: checksums file has no valid digest for $asset — proceeding because --allow-unsigned-updates is set"
       return 0
     fi
-    red "  Caddy: checksums file has no valid SHA-256 for $asset — refusing unverified download (pass --allow-unsigned-updates to bypass)"
+    red "  Caddy: checksums file has no valid digest for $asset — refusing unverified download (pass --allow-unsigned-updates to bypass)"
     return 1
   fi
-  got="$(sha256sum "$file" | awk '{print $1}')"
   if [[ "$got" != "${want,,}" ]]; then
     red "  Caddy: the download does not match its checksum (changed on the way?)"
     return 1
@@ -1786,7 +1808,7 @@ import_users() {
   [[ -f "$USERS_FILE" ]] || die "users export file $USERS_FILE not found"
   info "importing users from $USERS_FILE"
   local out
-  out="$(admin user transfer import --mode upsert --reissue-tokens "$USERS_FILE" 2>&1)" || die "users import failed: $out"
+  out="$(admin user transfer import --mode upsert "$USERS_FILE" 2>&1)" || die "users import failed: $out"
   USERS_IMPORT="${out%%$'\n'*}"
   green "  $USERS_IMPORT"
 }
@@ -1837,7 +1859,7 @@ print_bot_block() {
   if [[ -n "$USERS_IMPORT" ]]; then
     pink "  Пользователи перенесены"
     echo "  $USERS_IMPORT"
-    echo "  Новые ссылки подписок: vynel admin user links USERNAME или в панели: Пользователи."
+    echo "  Ссылки подписок: vynel admin user links USERNAME или в панели: Пользователи."
     echo
   fi
 }
@@ -2264,7 +2286,7 @@ do_update() {
   ensure_ntp
   ensure_packages "${BASE_PKGS[@]}"
   backup_before_update
-  install_vynel || exit 1
+  install_vynel
   if [[ $PANEL_WITH_NODE -eq 1 || $NODE_INSTALLED -eq 1 ]]; then install_xray force; fi
   # nginx replaces Caddy: the new agent switches as soon as it runs; Caddy's binary and
   # certificates stay for a rollback to the previous vynel.

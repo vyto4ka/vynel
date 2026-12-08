@@ -20,4 +20,7 @@ if [[ "$RELEASE" == latest ]]; then
 else
   url="https://github.com/vyto4ka/vynel/releases/download/$RELEASE/install.sh"
 fi
-exec bash <(curl -fsSL --proto '=https' --proto-redir '=https' "$url") "$@"
+installer="$(mktemp)"
+trap 'rm -f -- "$installer"' EXIT
+curl -fsSL --proto '=https' --proto-redir '=https' "$url" >"$installer"
+bash "$installer" "$@"
