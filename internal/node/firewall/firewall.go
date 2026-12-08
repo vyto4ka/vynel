@@ -1,12 +1,14 @@
 // Package firewall keeps an nftables table that lets in only what this server really serves:
 // SSH, the Xray inbounds, the nginx sites and the node gateway. Everything else is dropped
-// silently, and an address that knocks on many closed ports is taken for a scanner and dropped
-// entirely for a day, so the server looks like a plain web server with nothing else on it
+// silently, malformed stealth-scan packets are dropped before conntrack, open ports have soft
+// per-IP flood limits (no IP bans, sized for VLESS+Vision, Hysteria2 and carrier NAT), and an
+// address that knocks on many closed ports is taken for a scanner and dropped for 30 minutes
 // (docs/INSTALL_GUIDE.md §10).
 //
-// Addresses that proved they are ours are never banned and skip the SSH limit: a successful SSH
-// login, an open web panel session, a connected VPN user. A browser retrying a port that has just
-// moved or a client pinging every server of a subscription must not lock the admin out.
+// Addresses that proved they are ours are never banned and skip every rate limit: a successful
+// SSH login, an open web panel session, a connected VPN user, known node/panel peers, and any
+// address or CIDR in Conf.Trusted. A browser retrying a port that has just moved or a client
+// pinging every server of a subscription must not lock the admin or VPN users out.
 //
 // The table is built from the configs the node already runs, so a new inbound on another port
 // opens that port by itself. It is switched on and off with `vynel firewall on|off`; the state
@@ -20,6 +22,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -66,8 +69,10 @@ func (p Port) String() string { return strconv.Itoa(p.Port) + "/" + p.Proto }
 type Conf struct {
 	Enabled bool     `json:"enabled"`
 	Allow   []string `json:"allow,omitempty"`   // extra ports: "8080", "5000/udp"
+	Trusted []string `json:"trusted,omitempty"` // permanent whitelist: IP or CIDR, never banned or rate-limited
 	NoTrap  bool     `json:"noTrap,omitempty"`  // do not ban port scanners
 	NoPing  bool     `json:"noPing,omitempty"`  // do not answer ping
+	NoDDoS  bool     `json:"noDdos,omitempty"`  // do not rate-limit open TCP/UDP ports
 	SSHRate int      `json:"sshRate,omitempty"` // new SSH connections per minute per address, 0 = 10
 	// GatewayOpen lets everyone reach ports limited to some addresses (the node gateway), e.g.
 	// when a node's address changed: `vynel firewall gateway open`.
@@ -107,6 +112,105 @@ func ParsePort(s string) (Port, error) {
 		return Port{}, fmt.Errorf("%q: expected PORT or PORT/udp", s)
 	}
 	return Port{Port: n, Proto: proto, Why: "allowed by hand"}, nil
+}
+
+// ParseTrusted validates and normalizes a permanent whitelist entry (IPv4/IPv6 address or CIDR).
+// Loopback, unspecified, multicast and /0 catch-all prefixes are rejected.
+func ParseTrusted(s string) (string, error) {
+	raw := strings.TrimSpace(s)
+	if raw == "" {
+		return "", fmt.Errorf("%q: expected IP or CIDR", s)
+	}
+	if strings.Contains(raw, "/") {
+		p, err := netip.ParsePrefix(raw)
+		if err != nil {
+			return "", fmt.Errorf("%q: expected IP or CIDR", s)
+		}
+		addr := p.Addr()
+		bits := p.Bits()
+		if addr.Is4In6() {
+			if bits < 96 {
+				return "", fmt.Errorf("%q: invalid IPv4-mapped prefix", s)
+			}
+			addr = addr.Unmap()
+			bits -= 96
+		}
+		if bits == 0 || addr.IsLoopback() || addr.IsUnspecified() || addr.IsMulticast() {
+			return "", fmt.Errorf("%q: address or prefix cannot be whitelisted", s)
+		}
+		p = netip.PrefixFrom(addr, bits).Masked()
+		if p.IsSingleIP() {
+			return p.Addr().String(), nil
+		}
+		return p.String(), nil
+	}
+	addr, err := netip.ParseAddr(raw)
+	if err != nil {
+		return "", fmt.Errorf("%q: expected IP or CIDR", s)
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() || addr.IsUnspecified() || addr.IsMulticast() {
+		return "", fmt.Errorf("%q: address cannot be whitelisted", s)
+	}
+	return addr.String(), nil
+}
+
+// collapsePrefixes normalizes entries into non-overlapping IPv4 and IPv6 lists so nftables
+// interval sets never fail with an overlap error.
+func collapsePrefixes(entries []string) (v4, v6 []string) {
+	var p4, p6 []netip.Prefix
+	for _, raw := range entries {
+		norm, err := ParseTrusted(raw)
+		if err != nil {
+			continue
+		}
+		var p netip.Prefix
+		if strings.Contains(norm, "/") {
+			p = netip.MustParsePrefix(norm)
+		} else {
+			a := netip.MustParseAddr(norm)
+			p = netip.PrefixFrom(a, a.BitLen())
+		}
+		if p.Addr().Is4() {
+			p4 = append(p4, p)
+		} else {
+			p6 = append(p6, p)
+		}
+	}
+	collapse := func(ps []netip.Prefix) []string {
+		sort.Slice(ps, func(i, j int) bool {
+			if ps[i].Bits() != ps[j].Bits() {
+				return ps[i].Bits() < ps[j].Bits()
+			}
+			return ps[i].Addr().Compare(ps[j].Addr()) < 0
+		})
+		var kept []netip.Prefix
+		for _, p := range ps {
+			covered := false
+			for _, k := range kept {
+				if k.Contains(p.Addr()) {
+					covered = true
+					break
+				}
+			}
+			if !covered {
+				kept = append(kept, p)
+			}
+		}
+		sort.Slice(kept, func(i, j int) bool {
+			return kept[i].Addr().Compare(kept[j].Addr()) < 0
+		})
+		out := make([]string, 0, len(kept))
+		for _, p := range kept {
+			if p.IsSingleIP() {
+				out = append(out, p.Addr().String())
+			} else {
+				out = append(out, p.String())
+			}
+		}
+		return out
+	}
+	return collapse(p4), collapse(p6)
 }
 
 // ---- what the server serves ----
@@ -263,9 +367,10 @@ func SSHPorts(ctx context.Context) []int {
 
 // Spec is everything Render needs.
 type Spec struct {
-	SSH   []int
-	Ports []Port
-	Conf  Conf
+	SSH         []int
+	Ports       []Port
+	Conf        Conf
+	NoConnLimit bool // fallback when the kernel does not support nft_connlimit (ct count)
 }
 
 func dedupe(ps []Port) []Port {
@@ -316,46 +421,10 @@ func ints(ns []int) string {
 }
 
 // Render builds the nft script. It replaces the whole table in one transaction, so there is no
-// moment without rules, and established connections (your SSH session) are never cut.
+// moment without rules, and established connections (SSH sessions and active VPN tunnels) are
+// never cut.
 func Render(s Spec) string {
 	ports := dedupe(s.Ports)
-	rate := s.Conf.SSHRate
-	if rate <= 0 {
-		rate = 10
-	}
-	var b strings.Builder
-	w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
-	w("# managed by vynel: `vynel firewall status`, emergency off: `vynel firewall off`")
-	w("table inet %s {}", Table)
-	w("delete table inet %s", Table)
-	w("table inet %s {", Table)
-	w("  set scanners4 { type ipv4_addr; flags timeout; timeout 1d; }")
-	w("  set scanners6 { type ipv6_addr; flags timeout; timeout 1d; }")
-	w("  set trusted4 { type ipv4_addr; flags timeout; timeout 1h; }")
-	w("  set trusted6 { type ipv6_addr; flags timeout; timeout 1h; }")
-	w("  chain input {")
-	w("    type filter hook input priority filter - 5; policy drop;")
-	w(`    iif "lo" accept`)
-	w("    ct state established,related accept")
-	w("    ct state invalid drop")
-	ssh := ints(s.SSH)
-	w("    ip saddr @trusted4 tcp dport %s accept", ssh)
-	w("    ip6 saddr @trusted6 tcp dport %s accept", ssh)
-	w("    ip saddr @scanners4 drop")
-	w("    ip6 saddr @scanners6 drop")
-	// ICMP: what a normal server answers. Ping is rate-limited; timestamps and the rest are not
-	// answered (they fingerprint the host). IPv6 needs neighbour discovery to work at all.
-	if !s.Conf.NoPing {
-		w("    icmp type echo-request limit rate 5/second burst 10 packets accept")
-		w("    icmpv6 type echo-request limit rate 5/second burst 10 packets accept")
-	}
-	w("    icmp type { destination-unreachable, time-exceeded, parameter-problem } accept")
-	w("    icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept")
-	w("    ip6 saddr fe80::/10 udp dport 546 accept")
-	// SSH stays open on every port it listens on; new connections are rate-limited per address.
-	w("    tcp dport %s ct state new meter ssh4 size 65535 { ip saddr limit rate over %d/minute burst %d packets } drop", ssh, rate, rate)
-	w("    tcp dport %s ct state new meter ssh6 size 65535 { ip6 saddr limit rate over %d/minute burst %d packets } drop", ssh, rate, rate)
-	w("    tcp dport %s accept", ssh)
 	var open, limited []Port
 	for _, p := range ports {
 		if (p.Restricted || len(p.From) > 0) && !s.Conf.GatewayOpen {
@@ -364,9 +433,87 @@ func Render(s Spec) string {
 			open = append(open, p)
 		}
 	}
-	ports = open
-	if set := portSet(ports, "tcp", s.SSH); set != "" {
-		w("    tcp dport %s accept", set)
+	openTCP := portSet(open, "tcp", s.SSH)
+	openUDP := portSet(open, "udp", nil)
+	allow4, allow6 := collapsePrefixes(s.Conf.Trusted)
+	rate := s.Conf.SSHRate
+	if rate <= 0 {
+		rate = 10
+	}
+	ssh := ints(s.SSH)
+
+	var b strings.Builder
+	w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
+	w("# managed by vynel: `vynel firewall status`, emergency off: `vynel firewall off`")
+	w("table inet %s {}", Table)
+	w("delete table inet %s", Table)
+	w("table inet %s {", Table)
+	w("  set scanners4 { type ipv4_addr; size 65535; flags dynamic,timeout; timeout 30m; }")
+	w("  set scanners6 { type ipv6_addr; size 65535; flags dynamic,timeout; timeout 30m; }")
+	w("  set trusted4 { type ipv4_addr; flags timeout; timeout 1h; }")
+	w("  set trusted6 { type ipv6_addr; flags timeout; timeout 1h; }")
+	if len(allow4) > 0 {
+		w("  set allow4 { type ipv4_addr; flags interval; elements = { %s }; }", strings.Join(allow4, ", "))
+	}
+	if len(allow6) > 0 {
+		w("  set allow6 { type ipv6_addr; flags interval; elements = { %s }; }", strings.Join(allow6, ", "))
+	}
+	w("  set ssh_rate4 { type ipv4_addr; size 65535; flags dynamic,timeout; timeout 1m; }")
+	w("  set ssh_rate6 { type ipv6_addr; size 65535; flags dynamic,timeout; timeout 1m; }")
+	if !s.Conf.NoDDoS && openTCP != "" {
+		w("  set syn_rate4 { type ipv4_addr; size 65535; flags dynamic,timeout; timeout 1m; }")
+		w("  set syn_rate6 { type ipv6_addr; size 65535; flags dynamic,timeout; timeout 1m; }")
+		if !s.NoConnLimit {
+			// ct count sets must not declare timeout: conntrack garbage-collects entries at count 0.
+			w("  set conn_lim4 { type ipv4_addr; size 65535; flags dynamic; }")
+			w("  set conn_lim6 { type ipv6_addr; size 65535; flags dynamic; }")
+		}
+	}
+	if !s.Conf.NoDDoS && openUDP != "" {
+		w("  set udp_rate4 { type ipv4_addr; size 65535; flags dynamic,timeout; timeout 1m; }")
+		w("  set udp_rate6 { type ipv6_addr; size 65535; flags dynamic,timeout; timeout 1m; }")
+	}
+	if !s.Conf.NoTrap {
+		w("  set trap_rate4 { type ipv4_addr; size 65535; flags dynamic,timeout; timeout 1m; }")
+		w("  set trap_rate6 { type ipv6_addr; size 65535; flags dynamic,timeout; timeout 1m; }")
+	}
+
+	// Pre-conntrack stateless filter: drops malformed stealth scans (NULL, XMAS, FIN, SYN+FIN,
+	// SYN+RST, FIN+RST, URG/PSH without ACK) and bogus tiny MSS before conntrack allocates memory.
+	// TFO SYN+DATA sets SYN+PSH without ACK, so the PSH rule explicitly excludes SYN.
+	w("  chain prerouting {")
+	w("    type filter hook prerouting priority raw - 5; policy accept;")
+	w(`    iif "lo" accept`)
+	w("    tcp flags & (fin | syn | rst | psh | ack | urg) == 0 drop")
+	w("    tcp flags & (fin | syn | rst | psh | ack | urg) == fin | syn | rst | psh | ack | urg drop")
+	w("    tcp flags & (fin | psh | urg) == fin | psh | urg drop")
+	w("    tcp flags & (fin | syn) == fin | syn drop")
+	w("    tcp flags & (syn | rst) == syn | rst drop")
+	w("    tcp flags & (fin | rst) == fin | rst drop")
+	w("    tcp flags & (fin | ack) == fin drop")
+	w("    tcp flags & (urg | ack) == urg drop")
+	w("    tcp flags & (syn | psh | ack) == psh drop")
+	w("    tcp flags & (syn | ack) == syn tcp option maxseg size 1-535 drop")
+	w("  }")
+
+	// Trusted addresses (manual whitelist + SSH/panel/VPN/nodes) skip bans, rate limits and the
+	// scanner trap on every port, while still reaching only the ports this server serves.
+	w("  chain trusted_in {")
+	if !s.Conf.NoPing {
+		w("    icmp type echo-request accept")
+		w("    icmpv6 type echo-request accept")
+	}
+	w("    icmp type { destination-unreachable, time-exceeded, parameter-problem } accept")
+	w("    icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept")
+	w("    ip6 saddr fe80::/10 udp dport 546 accept")
+	w("    tcp dport %s accept", ssh)
+	w("    jump open_ports")
+	w("    drop")
+	w("  }")
+
+	w("  chain open_ports {")
+	if openTCP != "" {
+		w("    tcp dport %s accept", openTCP)
 	}
 	for _, p := range limited {
 		var v4, v6 []string
@@ -386,16 +533,67 @@ func Render(s Spec) string {
 			w("    ip6 saddr { %s } %s dport %d accept", strings.Join(v6, ", "), p.Proto, p.Port)
 		}
 	}
-	if set := portSet(ports, "udp", nil); set != "" {
-		w("    udp dport %s accept", set)
+	if openUDP != "" {
+		w("    udp dport %s accept", openUDP)
 	}
-	// Ours knocking on a closed port: just no answer, never a ban.
-	w("    ip saddr @trusted4 drop")
-	w("    ip6 saddr @trusted6 drop")
-	// Port scanners: many new TCP connections to closed ports in a minute -> silence for a day.
+	w("  }")
+
+	w("  chain input {")
+	w("    type filter hook input priority filter - 5; policy drop;")
+	w(`    iif "lo" accept`)
+	w("    ct state established,related accept")
+	w("    ct state invalid drop")
+	// Reject ACK/Window/Maimon scans and spoofed mid-stream packets before touching services.
+	w("    ct state new tcp flags & (fin | syn | rst | ack) != syn drop")
+	if len(allow4) > 0 {
+		w("    ip saddr @allow4 goto trusted_in")
+	}
+	if len(allow6) > 0 {
+		w("    ip6 saddr @allow6 goto trusted_in")
+	}
+	w("    ip saddr @trusted4 goto trusted_in")
+	w("    ip6 saddr @trusted6 goto trusted_in")
+	w("    ip saddr @scanners4 drop")
+	w("    ip6 saddr @scanners6 drop")
+	// ICMP: what a normal server answers. Ping and error packets are rate-limited; timestamps and
+	// the rest are not answered (they fingerprint the host). IPv6 neighbor discovery stays open.
+	if !s.Conf.NoPing {
+		w("    icmp type echo-request limit rate 5/second burst 10 packets accept")
+		w("    icmpv6 type echo-request limit rate 5/second burst 10 packets accept")
+	}
+	w("    icmp type { destination-unreachable, time-exceeded, parameter-problem } limit rate 50/second burst 100 packets accept")
+	w("    icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem } limit rate 50/second burst 100 packets accept")
+	w("    icmpv6 type { nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept")
+	w("    ip6 saddr fe80::/10 udp dport 546 accept")
+	// Drop unsolicited UDP reflection from well-known amplification source ports (< 1024 only,
+	// so ephemeral CGNAT client ports 1024-65535 are never affected; replies to our own queries
+	// already passed via ct state established).
+	w("    udp sport { 17, 19, 53, 111, 123, 137, 161, 389 } ct state new drop")
+	// SSH stays open on every port it listens on; new connections are rate-limited per address.
+	w("    tcp dport %s ct state new update @ssh_rate4 { ip saddr limit rate over %d/minute burst %d packets } drop", ssh, rate, rate)
+	w("    tcp dport %s ct state new update @ssh_rate6 { ip6 saddr limit rate over %d/minute burst %d packets } drop", ssh, rate, rate)
+	w("    tcp dport %s accept", ssh)
+	// Soft per-IP DDoS guards on open ports: excess new connections are dropped without banning
+	// the IP, with headroom for VLESS+Vision multi-connection bursts and shared mobile CGNAT.
+	if !s.Conf.NoDDoS && openTCP != "" {
+		w("    tcp dport %s ct state new update @syn_rate4 { ip saddr limit rate over 120/second burst 240 packets } drop", openTCP)
+		w("    tcp dport %s ct state new update @syn_rate6 { ip6 saddr limit rate over 120/second burst 240 packets } drop", openTCP)
+		if !s.NoConnLimit {
+			w("    tcp dport %s ct state new add @conn_lim4 { ip saddr ct count over 512 } drop", openTCP)
+			w("    tcp dport %s ct state new add @conn_lim6 { ip6 saddr ct count over 512 } drop", openTCP)
+		}
+	}
+	if !s.Conf.NoDDoS && openUDP != "" {
+		// Established Hysteria2/QUIC tunnels already passed at ct state established; this caps
+		// only bursts of new UDP flows (such as randomized-port UDP floods).
+		w("    udp dport %s ct state new update @udp_rate4 { ip saddr limit rate over 30/second burst 60 packets } drop", openUDP)
+		w("    udp dport %s ct state new update @udp_rate6 { ip6 saddr limit rate over 30/second burst 60 packets } drop", openUDP)
+	}
+	w("    jump open_ports")
+	// Port scanners: many new TCP connections to closed ports in a minute -> silence for 30m.
 	if !s.Conf.NoTrap {
-		w("    tcp flags & (syn | ack) == syn meter trap4 size 65535 { ip saddr limit rate over 20/minute burst 20 packets } add @scanners4 { ip saddr } drop")
-		w("    tcp flags & (syn | ack) == syn meter trap6 size 65535 { ip6 saddr limit rate over 20/minute burst 20 packets } add @scanners6 { ip6 saddr } drop")
+		w("    tcp flags & (syn | ack) == syn update @trap_rate4 { ip saddr limit rate over 20/minute burst 20 packets } add @scanners4 { ip saddr } drop")
+		w("    tcp flags & (syn | ack) == syn update @trap_rate6 { ip6 saddr limit rate over 20/minute burst 20 packets } add @scanners6 { ip6 saddr } drop")
 	}
 	w("  }")
 	w("}")
@@ -439,15 +637,16 @@ func AppliedPath() string { return strings.TrimSuffix(ConfPath(), ".json") + ".a
 // Manager keeps the table in step with the configs it is given and with firewall.json.
 type Manager struct {
 	Log *slog.Logger
-	// Trusted lists addresses that proved they are ours (web panel sessions, VPN users);
+	// Trusted lists addresses that proved they are ours (web panel sessions, VPN users, node/panel peers);
 	// SSH logins are found by the manager itself.
 	Trusted func() []string
 
-	mu      sync.Mutex
-	applied string // last script loaded
-	broken  string // last error, logged once
-	sshAt   time.Time
-	sshIPs  []string
+	mu          sync.Mutex
+	applied     string // last script loaded
+	broken      string // last error, logged once
+	noConnLimit bool   // fallback when kernel lacks nft_connlimit
+	sshAt       time.Time
+	sshIPs      []string
 }
 
 // Sync applies the rules for these ports, or removes the table when the firewall is off. It is
@@ -471,6 +670,7 @@ func (m *Manager) Sync(ctx context.Context, ports []Port) error {
 			log.Info("firewall off: table removed")
 		}
 		m.applied = ""
+		m.noConnLimit = false
 		return nil
 	}
 	for _, a := range conf.Allow {
@@ -481,12 +681,21 @@ func (m *Manager) Sync(ctx context.Context, ports []Port) error {
 		}
 		ports = append(ports, p)
 	}
-	script := Render(Spec{SSH: SSHPorts(ctx), Ports: ports, Conf: conf})
+	sshPorts := SSHPorts(ctx)
+	script := Render(Spec{SSH: sshPorts, Ports: ports, Conf: conf, NoConnLimit: m.noConnLimit})
 	if script == m.applied && Present(ctx) {
 		m.trust(ctx, false)
 		return nil
 	}
 	out, err := Runner(ctx, script, "-f", "-")
+	if err != nil && !conf.NoDDoS && !m.noConnLimit {
+		fallback := Render(Spec{SSH: sshPorts, Ports: ports, Conf: conf, NoConnLimit: true})
+		if out2, err2 := Runner(ctx, fallback, "-f", "-"); err2 == nil {
+			log.Warn("firewall: kernel rejected connlimit rule, running without per-IP connection cap", "err", strings.TrimSpace(string(out)))
+			m.noConnLimit = true
+			script, out, err = fallback, out2, nil
+		}
+	}
 	if err != nil {
 		e := fmt.Sprintf("nft: %v: %s", err, bytes.TrimSpace(out))
 		if e != m.broken {
@@ -628,7 +837,8 @@ func Unblock(ctx context.Context, who string) error {
 func SSHPortsString(script string) string {
 	for _, l := range strings.Split(script, "\n") {
 		l = strings.TrimSpace(l)
-		if strings.HasPrefix(l, "tcp dport {") && strings.HasSuffix(l, "} accept") && !strings.Contains(l, "meter") {
+		if strings.HasPrefix(l, "tcp dport {") && strings.HasSuffix(l, "} accept") &&
+			!strings.Contains(l, "meter") && !strings.Contains(l, "update") && !strings.Contains(l, "add @") {
 			return strings.TrimSuffix(strings.TrimPrefix(l, "tcp dport "), " accept")
 		}
 	}

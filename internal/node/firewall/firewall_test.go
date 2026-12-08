@@ -39,17 +39,86 @@ func TestPortsFromConfigs(t *testing.T) {
 
 func TestRender(t *testing.T) {
 	s := Render(Spec{SSH: []int{2222}, Ports: []Port{{Port: 443, Proto: "tcp", Why: "a"}, {Port: 443, Proto: "tcp", Why: "b"}, {Port: 443, Proto: "udp"}, {Port: 2222, Proto: "tcp"}}})
-	for _, want := range []string{"policy drop", "tcp dport { 2222 } accept", "tcp dport { 443 } accept", "udp dport { 443 } accept", "@scanners4", "echo-request"} {
+	for _, want := range []string{
+		"policy drop",
+		"timeout 30m",
+		"size 65535; flags dynamic,timeout",
+		"hook prerouting priority raw - 5",
+		"tcp flags & (syn | psh | ack) == psh drop",
+		"tcp option maxseg size 1-535 drop",
+		"ct state new tcp flags & (fin | syn | rst | ack) != syn drop",
+		"ip saddr @trusted4 goto trusted_in",
+		"ip saddr @scanners4 drop",
+		"udp sport { 17, 19, 53, 111, 123, 137, 161, 389 } ct state new drop",
+		"update @ssh_rate4",
+		"update @syn_rate4",
+		"add @conn_lim4 { ip saddr ct count over 512 } drop",
+		"update @udp_rate4",
+		"tcp dport { 2222 } accept",
+		"tcp dport { 443 } accept",
+		"udp dport { 443 } accept",
+		"add @scanners4",
+		"echo-request",
+	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("no %q in\n%s", want, s)
 		}
 	}
+	// Trusted addresses must bypass scanner bans before @scanners4 drop.
+	if strings.Index(s, "ip saddr @trusted4 goto trusted_in") > strings.Index(s, "ip saddr @scanners4 drop") {
+		t.Fatalf("@trusted4 must precede @scanners4 drop:\n%s", s)
+	}
 	if SSHPortsString(s) != "{ 2222 }" {
 		t.Errorf("ssh %q", SSHPortsString(s))
 	}
-	quiet := Render(Spec{SSH: []int{22}, Conf: Conf{NoTrap: true, NoPing: true}})
-	if strings.Contains(quiet, "add @scanners4") || strings.Contains(quiet, "echo-request") {
-		t.Errorf("trap or ping left in\n%s", quiet)
+	quiet := Render(Spec{SSH: []int{22}, Ports: []Port{{Port: 443, Proto: "tcp"}, {Port: 443, Proto: "udp"}}, Conf: Conf{NoTrap: true, NoPing: true, NoDDoS: true}})
+	for _, unwanted := range []string{"add @scanners4", "trap_rate4", "echo-request", "syn_rate4", "conn_lim4", "udp_rate4"} {
+		if strings.Contains(quiet, unwanted) {
+			t.Errorf("unexpected %q left in\n%s", unwanted, quiet)
+		}
+	}
+}
+
+func TestParseTrustedAndCollapse(t *testing.T) {
+	good := map[string]string{
+		"203.0.113.5":        "203.0.113.5",
+		"198.51.100.7/24":    "198.51.100.0/24",
+		"203.0.113.9/32":     "203.0.113.9",
+		"2001:db8::1":        "2001:db8::1",
+		"2001:db8:0:1::5/64": "2001:db8:0:1::/64",
+		"::ffff:203.0.113.8": "203.0.113.8",
+	}
+	for in, want := range good {
+		got, err := ParseTrusted(in)
+		if err != nil || got != want {
+			t.Errorf("ParseTrusted(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	for _, bad := range []string{"", "not-an-ip", "127.0.0.1", "::1", "0.0.0.0", "0.0.0.0/0", "::/0", "224.0.0.1", "224.0.0.0/4", "198.51.100.1/33"} {
+		if got, err := ParseTrusted(bad); err == nil {
+			t.Errorf("ParseTrusted(%q) accepted as %q", bad, got)
+		}
+	}
+	v4, v6 := collapsePrefixes([]string{
+		"198.51.100.5", "198.51.100.0/24", "198.51.100.128/25", "203.0.113.9", "203.0.113.9",
+		"2001:db8::1", "2001:db8::/48", "junk",
+	})
+	if strings.Join(v4, ",") != "198.51.100.0/24,203.0.113.9" {
+		t.Fatalf("collapse v4 = %v", v4)
+	}
+	if strings.Join(v6, ",") != "2001:db8::/48" {
+		t.Fatalf("collapse v6 = %v", v6)
+	}
+	s := Render(Spec{SSH: []int{22}, Ports: []Port{{Port: 443, Proto: "tcp"}}, Conf: Conf{Trusted: []string{"198.51.100.5", "198.51.100.0/24", "2001:db8::/48"}}})
+	for _, want := range []string{
+		"set allow4 { type ipv4_addr; flags interval; elements = { 198.51.100.0/24 }; }",
+		"set allow6 { type ipv6_addr; flags interval; elements = { 2001:db8::/48 }; }",
+		"ip saddr @allow4 goto trusted_in",
+		"ip6 saddr @allow6 goto trusted_in",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("missing %q in\n%s", want, s)
+		}
 	}
 }
 
@@ -133,15 +202,44 @@ func TestSync(t *testing.T) {
 	}
 }
 
+func TestSyncFallsBackWithoutConnLimit(t *testing.T) {
+	t.Setenv("VYNEL_FIREWALL_CONF", filepath.Join(t.TempDir(), "firewall.json"))
+	loaded := ""
+	Runner = func(_ context.Context, stdin string, args ...string) ([]byte, error) {
+		switch {
+		case args[0] == "-f" && strings.Contains(stdin, "ct count over"):
+			return []byte("Error: Could not process rule: Operation not supported"), errors.New("exit 1")
+		case args[0] == "-f" && strings.Contains(stdin, "table inet "+Table):
+			loaded = stdin
+		case args[0] == "list" && loaded == "":
+			return nil, errors.New("no table")
+		case args[0] == "list" && loaded != "":
+			return []byte("table exists"), nil
+		}
+		return nil, nil
+	}
+	defer func() { Runner = defaultRunner }()
+	if err := SaveConf(Conf{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	m := &Manager{sshAt: time.Now()}
+	if err := m.Sync(context.Background(), []Port{{Port: 443, Proto: "tcp"}}); err != nil {
+		t.Fatalf("expected fallback to succeed: %v", err)
+	}
+	if strings.Contains(loaded, "ct count") || !strings.Contains(loaded, "update @syn_rate4") {
+		t.Fatalf("expected syn_rate without ct count:\n%s", loaded)
+	}
+}
+
 func TestBannedSkipsNonIPAndEmptyEntries(t *testing.T) {
 	orig := Runner
 	defer func() { Runner = orig }()
 	Runner = func(_ context.Context, _ string, args ...string) ([]byte, error) {
 		switch args[len(args)-1] {
 		case "scanners4":
-			return []byte("table inet vynel {\n\tset scanners4 {\n\t\telements = { , 198.51.100.7 timeout 24h expires 23h, comment_junk,   }\n\t}\n}\n"), nil
+			return []byte("table inet vynel {\n\tset scanners4 {\n\t\telements = { , 198.51.100.7 timeout 30m expires 29m, comment_junk,   }\n\t}\n}\n"), nil
 		case "scanners6":
-			return []byte("table inet vynel {\n\tset scanners6 {\n\t\telements = { 2001:db8::9 timeout 24h, not-an-ip }\n\t}\n}\n"), nil
+			return []byte("table inet vynel {\n\tset scanners6 {\n\t\telements = { 2001:db8::9 timeout 30m, not-an-ip }\n\t}\n}\n"), nil
 		default:
 			return nil, errors.New("unexpected set")
 		}

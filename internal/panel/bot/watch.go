@@ -342,8 +342,16 @@ func (b *Bot) showFirewall(ctx context.Context, api *client, chat, msg int64, no
 	}
 	var kb Keyboard
 	if loaded {
+		if conf.NoDDoS {
+			sb.WriteString("Защита от DDoS на открытых портах: выключена (<code>--no-ddos</code>)\n")
+		} else {
+			sb.WriteString("Защита от DDoS: включена (SYN/UDP/соединения + фильтр стелс-сканов)\n")
+		}
+		if len(conf.Trusted) > 0 {
+			fmt.Fprintf(&sb, "Постоянный белый список: <b>%d</b>\n", len(conf.Trusted))
+		}
 		banned := firewall.Banned(ctx)
-		fmt.Fprintf(&sb, "\nЗаблокировано сканеров: <b>%d</b> (на сутки)\n", len(banned))
+		fmt.Fprintf(&sb, "\nЗаблокировано сканеров: <b>%d</b> (на 30 мин)\n", len(banned))
 		shown := 0
 		for _, e := range banned {
 			f := strings.Fields(e)
@@ -357,7 +365,7 @@ func (b *Bot) showFirewall(ctx context.Context, api *client, chat, msg int64, no
 			sb.WriteString("<code>" + esc(f[0]) + "</code>\n")
 			shown++
 		}
-		sb.WriteString("\n<i>Свои не блокируются: вошедшие по SSH, в веб-панель и подключённые к VPN. Если заблокировало вас до входа — «Разблокировать всех».</i>")
+		sb.WriteString("\n<i>Свои не блокируются на всех портах: вошедшие по SSH, в веб-панель, подключённые к VPN, ноды и постоянный белый список. Если заблокировало вас до входа — «Разблокировать всех».</i>")
 		if len(banned) > 0 {
 			kb = append(kb, row(btn("🔓 Разблокировать всех", "fwu")))
 		}

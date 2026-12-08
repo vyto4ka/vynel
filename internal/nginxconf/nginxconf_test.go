@@ -189,3 +189,60 @@ func TestCustomDecoyPath(t *testing.T) {
 		}
 	}
 }
+
+func TestAntiDDoSAndStrictHTTP(t *testing.T) {
+	// Strict site (no CDN Default): :80 drops unknown hosts, decoy/proxy get L7 limits, stream does not.
+	c, err := Build(Spec{Sites: []Site{
+		{Domain: "a.example.com", Routes: []Route{
+			{Kind: KindStream, PathPrefix: "/xhttp", Upstream: "127.0.0.1:8085"},
+			{Kind: KindProxy, PathPrefix: "/s/", Upstream: "127.0.0.1:2096"},
+			{Kind: KindDecoy, Decoy: "cloud"},
+		}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"worker_connections 16384;",
+		"client_header_timeout 10s;",
+		"client_body_timeout 15s;",
+		"send_timeout 15s;",
+		"reset_timedout_connection on;",
+		"limit_req_zone $vynel_limit_key zone=vynel_decoy:4m rate=30r/s;",
+		"limit_req_zone $vynel_limit_key zone=vynel_proxy:4m rate=15r/s;",
+		"limit_conn_zone $vynel_limit_key zone=vynel_conn:4m;",
+		"map $host $vynel_http_known",
+		"if ($vynel_http_known = 0) { return 444; }",
+		"error_page 403 405 500 502 503 504 =404 /404.html;",
+		"limit_req zone=vynel_proxy burst=40 nodelay;",
+		"limit_req zone=vynel_decoy burst=60 nodelay;",
+	} {
+		if !strings.Contains(c, want) {
+			t.Errorf("missing %q in:\n%s", want, c)
+		}
+	}
+	// KindStream must keep 1h send_timeout and no limit_req/limit_conn so XHTTP is never throttled.
+	idx := strings.Index(c, "location ^~ /xhttp {")
+	end := strings.Index(c[idx:], "}")
+	streamBlock := c[idx : idx+end]
+	if !strings.Contains(streamBlock, "send_timeout 1h;") || strings.Contains(streamBlock, "limit_req") || strings.Contains(streamBlock, "limit_conn") {
+		t.Fatalf("bad KindStream block:\n%s", streamBlock)
+	}
+
+	// CDN origin (Default: true): no per-IP limit_req on the CDN site itself and no strict :80 drop.
+	cdn, err := Build(Spec{Sites: []Site{
+		{Domain: "origin.example.com", Default: true, Routes: []Route{
+			{Kind: KindStream, PathPrefix: "/upload", Upstream: "127.0.0.1:8085"},
+			{Kind: KindDecoy, Decoy: "docs"},
+		}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(cdn, "$vynel_http_known") {
+		t.Fatalf("CDN origin should not enable strict :80 drop:\n%s", cdn)
+	}
+	if strings.Contains(cdn, "limit_req zone=vynel_decoy burst=60") {
+		t.Fatalf("CDN origin decoy must not rate-limit shared CDN edge IPs:\n%s", cdn)
+	}
+}

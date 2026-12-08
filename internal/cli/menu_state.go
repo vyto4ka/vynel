@@ -32,10 +32,11 @@ func (m *commandMenu) firewallMenu(cmd *cobra.Command) error {
 		items := []menuItem{
 			{menuText{"Файрвол", "включение и отключение защиты"}, "enabled"},
 			{menuText{"Блокировка сканеров", "защита от обращений к закрытым портам"}, "scanners"},
+			{menuText{"Защита от DDoS", "мягкие per-IP лимиты SYN, UDP и соединений на открытых портах"}, "ddos"},
 			{menuText{"Ответы на ping", "разрешить или запретить ICMP"}, "ping"},
 			{menuText{"Открытый шлюз нод", "всем адресам или только адресам нод"}, "gateway"},
 		}
-		for _, name := range []string{"status", "allow", "deny", "unblock"} {
+		for _, name := range []string{"status", "allow", "deny", "trust", "untrust", "unblock"} {
 			for _, child := range menuChildren(cmd) {
 				if child.Name() == name {
 					items = append(items, menuItem{commandText(child), name})
@@ -52,7 +53,7 @@ func (m *commandMenu) firewallMenu(cmd *cobra.Command) error {
 		}
 		selected = choice
 		switch choice {
-		case "enabled", "scanners", "ping", "gateway":
+		case "enabled", "scanners", "ddos", "ping", "gateway":
 			err = m.firewallSetting(choice)
 		default:
 			for _, child := range menuChildren(cmd) {
@@ -70,7 +71,8 @@ func (m *commandMenu) firewallMenu(cmd *cobra.Command) error {
 func (m *commandMenu) firewallSetting(key string) error {
 	texts := map[string]menuText{
 		"enabled":  {"Файрвол", "При включении работающая панель или нода применит защиту в течение 15 секунд: только SSH и порты сервисов vynel. При отключении правила снимаются сразу. Остальные настройки сохраняются."},
-		"scanners": {"Блокировка сканеров", "Блокировать адреса, которые обращаются к закрытым портам, на сутки. Работающая панель или нода применит изменение в течение 15 секунд."},
+		"scanners": {"Блокировка сканеров", "Блокировать адреса, которые обращаются к закрытым портам, на 30 минут. Доверенные адреса и белый список не блокируются никогда. Работающая панель или нода применит изменение в течение 15 секунд."},
+		"ddos":     {"Защита от DDoS", "Ограничивать скорость новых подключений (SYN/UDP) и число одновременных соединений с одного IP на открытых портах без бана IP. Активные VPN-туннели и доверенные адреса не ограничиваются."},
 		"ping":     {"Ответы на ping", "Разрешить ответы ICMP с ограничением частоты. Работающая панель или нода применит изменение в течение 15 секунд."},
 		"gateway":  {"Открытый шлюз нод", "Включено — шлюз доступен с любого IP. Выключено — только с адресов нод и на время подключения новой ноды. Проверка сертификатов остаётся обязательной."},
 	}
@@ -82,6 +84,8 @@ func (m *commandMenu) firewallSetting(key string) error {
 			return c.Enabled, err
 		case "scanners":
 			return !c.NoTrap, err
+		case "ddos":
+			return !c.NoDDoS, err
 		case "ping":
 			return !c.NoPing, err
 		default:
@@ -97,13 +101,20 @@ func (m *commandMenu) firewallSetting(key string) error {
 			argv := []string{"firewall", "off"}
 			if on {
 				// `firewall on` has defaults for these flags; carry the actual state so enabling
-				// protection does not silently reset the scanner and ping settings.
-				argv = []string{"firewall", "on", "--no-trap=" + strconv.FormatBool(c.NoTrap), "--no-ping=" + strconv.FormatBool(c.NoPing)}
+				// protection does not silently reset the scanner, DDoS and ping settings.
+				argv = []string{
+					"firewall", "on",
+					"--no-trap=" + strconv.FormatBool(c.NoTrap),
+					"--no-ping=" + strconv.FormatBool(c.NoPing),
+					"--no-ddos=" + strconv.FormatBool(c.NoDDoS),
+				}
 			}
 			_, err = m.commandResult(argv)
 			return err
 		case "scanners":
 			c.NoTrap = !on
+		case "ddos":
+			c.NoDDoS = !on
 		case "ping":
 			c.NoPing = !on
 		case "gateway":

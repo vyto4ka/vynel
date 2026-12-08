@@ -133,6 +133,8 @@ func Build(spec Spec) ([]byte, error) {
 			"routes":                  routes,
 			"tls_connection_policies": []any{map[string]any{}},
 			"automatic_https":         map[string]any{"disable_redirects": true},
+			"read_header_timeout":     "10s",
+			"idle_timeout":            "60s",
 			"max_header_bytes":        256 << 10, // XHTTP uplink data travels in cookies
 			// No HTTP/3: UDP 443 belongs to Hysteria2 inbounds, and the sites need nothing beyond h2.
 			"protocols": []string{"h1", "h2"},
@@ -164,7 +166,10 @@ func Build(spec Spec) ([]byte, error) {
 		}
 	}
 	httpServers["http"] = map[string]any{
-		"listen": binds,
+		"listen":              binds,
+		"read_header_timeout": "10s",
+		"idle_timeout":        "15s",
+		"max_header_bytes":    16 << 10,
 		"routes": []any{map[string]any{"handle": []any{hideServer(), map[string]any{
 			"handler": "static_response", "status_code": 301,
 			"headers": map[string]any{"Location": []string{"https://{http.request.host}{http.request.uri}"}},

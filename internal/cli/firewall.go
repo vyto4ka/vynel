@@ -18,7 +18,7 @@ import (
 func firewallCmd() *cobra.Command {
 	c := &cobra.Command{Use: "firewall", Short: "Firewall: only SSH and what vynel serves is open, port scanners are banned"}
 
-	var noTrap, noPing bool
+	var noTrap, noPing, noDDoS bool
 	var allow []string
 	on := &cobra.Command{
 		Use: "on", Short: "Turn the firewall on",
@@ -35,7 +35,7 @@ func firewallCmd() *cobra.Command {
 					conf.Allow = append(conf.Allow, a)
 				}
 			}
-			conf.Enabled, conf.NoTrap, conf.NoPing = true, noTrap, noPing
+			conf.Enabled, conf.NoTrap, conf.NoPing, conf.NoDDoS = true, noTrap, noPing, noDDoS
 			if err := firewall.SaveConf(conf); err != nil {
 				return err
 			}
@@ -45,6 +45,7 @@ func firewallCmd() *cobra.Command {
 	}
 	on.Flags().BoolVar(&noTrap, "no-trap", false, "do not ban addresses that scan closed ports")
 	on.Flags().BoolVar(&noPing, "no-ping", false, "do not answer ping")
+	on.Flags().BoolVar(&noDDoS, "no-ddos", false, "do not rate-limit open TCP/UDP ports")
 	on.Flags().StringSliceVar(&allow, "allow", nil, "extra ports to open, e.g. 8080,5000/udp")
 
 	off := &cobra.Command{
@@ -94,6 +95,45 @@ func firewallCmd() *cobra.Command {
 	allowCmd := &cobra.Command{Use: "allow PORT[/udp]...", Short: "Open extra ports (for your own services)", Args: cobra.MinimumNArgs(1), RunE: editAllow(true)}
 	deny := &cobra.Command{Use: "deny PORT[/udp]...", Short: "Close ports opened with allow", Args: cobra.MinimumNArgs(1), RunE: editAllow(false)}
 
+	editTrusted := func(add bool) func(cmd *cobra.Command, args []string) error {
+		return func(cmd *cobra.Command, args []string) error {
+			conf, err := firewall.LoadConf()
+			if err != nil {
+				return err
+			}
+			for _, raw := range args {
+				norm, err := firewall.ParseTrusted(raw)
+				if err != nil {
+					return err
+				}
+				conf.Trusted = slices.DeleteFunc(conf.Trusted, func(x string) bool {
+					if x == norm || x == raw {
+						return true
+					}
+					xn, err := firewall.ParseTrusted(x)
+					return err == nil && xn == norm
+				})
+				if add {
+					conf.Trusted = append(conf.Trusted, norm)
+				}
+			}
+			if err := firewall.SaveConf(conf); err != nil {
+				return err
+			}
+			if len(conf.Trusted) == 0 {
+				fmt.Fprintln(cmd.OutOrStdout(), "trusted: none")
+			} else {
+				fmt.Fprintf(cmd.OutOrStdout(), "trusted: %s\n", strings.Join(conf.Trusted, " "))
+			}
+			if !conf.Enabled {
+				fmt.Fprintln(cmd.OutOrStdout(), "note: firewall is currently off (enable with: vynel firewall on)")
+			}
+			return nil
+		}
+	}
+	trustCmd := &cobra.Command{Use: "trust IP[/PREFIX]...", Short: "Always trust these IPs or CIDRs (never banned or rate-limited)", Args: cobra.MinimumNArgs(1), RunE: editTrusted(true)}
+	untrustCmd := &cobra.Command{Use: "untrust IP[/PREFIX]...", Short: "Remove IPs or CIDRs from the permanent whitelist", Args: cobra.MinimumNArgs(1), RunE: editTrusted(false)}
+
 	unblock := &cobra.Command{
 		Use: "unblock IP|all", Short: "Lift the scanner ban from an address (or everyone)", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -140,7 +180,7 @@ func firewallCmd() *cobra.Command {
 			return nil
 		},
 	}
-	c.AddCommand(status, on, off, allowCmd, deny, unblock, gateway)
+	c.AddCommand(status, on, off, allowCmd, deny, trustCmd, untrustCmd, unblock, gateway)
 	return c
 }
 
@@ -170,20 +210,31 @@ func firewallStatus(ctx context.Context, cmd *cobra.Command) error {
 	script, _ := os.ReadFile(firewall.AppliedPath())
 	ssh := firewall.SSHPortsString(string(script))
 	fmt.Fprintf(w, "ssh        %s (new connections limited per address)\n", ssh)
+	seenOpen := map[string]bool{}
 	for _, l := range strings.Split(string(script), "\n") {
 		l = strings.TrimSpace(l)
-		if strings.HasSuffix(l, " accept") && !strings.Contains(l, "meter") && (strings.HasPrefix(l, "tcp dport") || strings.HasPrefix(l, "udp dport")) {
+		if strings.HasSuffix(l, " accept") && !strings.Contains(l, "meter") && !strings.Contains(l, "update") && !strings.Contains(l, "add @") &&
+			(strings.HasPrefix(l, "tcp dport") || strings.HasPrefix(l, "udp dport")) {
 			proto, rest, _ := strings.Cut(l, " dport ")
 			if rest = strings.TrimSuffix(rest, " accept"); proto == "tcp" && rest == ssh {
 				continue
 			}
+			key := proto + " " + rest
+			if seenOpen[key] {
+				continue
+			}
+			seenOpen[key] = true
 			fmt.Fprintf(w, "open %s   %s\n", proto, rest)
 		}
 	}
 	if len(conf.Allow) > 0 {
 		fmt.Fprintf(w, "by hand    %s\n", strings.Join(conf.Allow, " "))
 	}
+	if len(conf.Trusted) > 0 {
+		fmt.Fprintf(w, "trusted    %s\n", strings.Join(conf.Trusted, " "))
+	}
 	fmt.Fprintf(w, "ping       %s\n", map[bool]string{true: "not answered", false: "answered (rate-limited)"}[conf.NoPing])
+	fmt.Fprintf(w, "ddos       %s\n", map[bool]string{true: "off (--no-ddos)", false: "on (SYN/UDP/connection limits, stealth-scan filter)"}[conf.NoDDoS])
 	if conf.NoTrap {
 		fmt.Fprintln(w, "scanners   not banned (--no-trap)")
 		return nil
@@ -196,6 +247,6 @@ func firewallStatus(ctx context.Context, cmd *cobra.Command) error {
 		fmt.Fprintf(w, "banned     %s\n", e)
 	}
 	n := len(banned)
-	fmt.Fprintf(w, "scanners   %d banned for a day; lift: vynel firewall unblock IP|all\n", n)
+	fmt.Fprintf(w, "scanners   %d banned for 30m; lift: vynel firewall unblock IP|all\n", n)
 	return nil
 }

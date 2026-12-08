@@ -677,7 +677,7 @@ ask_security() {
   echo
   pink "  Защита сервера"
   echo "  Файрвол: открыты только SSH и то, что обслуживает vynel (порты он знает сам)."
-  echo "  Всё остальное молчит, адрес, который перебирает закрытые порты, блокируется на сутки."
+  echo "  Всё остальное молчит, стелс-сканы и флуд отсекаются, сканер закрытых портов блокируется на 30 минут."
   if ask_yes "Включить файрвол?" y; then FIREWALL=on; else FIREWALL=off; fi
   if [[ "$(ssh_value passwordauthentication)" == yes ]]; then
     if has_ssh_keys; then
@@ -736,8 +736,14 @@ write_sshd() {
       echo "KbdInteractiveAuthentication no"
       echo "PermitRootLogin prohibit-password"
     fi
+    echo "PermitEmptyPasswords no"
     echo "MaxAuthTries 3"
     echo "LoginGraceTime 30"
+    echo "MaxStartups 10:30:60"
+    echo "X11Forwarding no"
+    echo "AllowAgentForwarding no"
+    echo "ClientAliveInterval 60"
+    echo "ClientAliveCountMax 3"
     local p
     for p in "$@"; do echo "Port $p"; done
   } >"$SSHD_DROPIN.new"
@@ -808,7 +814,7 @@ print_security_block() {
   if [[ "$st" == "firewall   on"* ]]; then
     line "  файрвол" "включён"
     awk '$1=="ssh" || $1=="open" {sub(/^[ \t]*/, ""); print "    " $0}' <<<"$st"
-    line "  сканеры портов" "блокируются на сутки (vynel firewall status)"
+    line "  сканеры и DDoS" "бан сканеров на 30 мин, лимиты SYN/UDP/соединений (vynel firewall status)"
   else
     line "  файрвол" "выключен (включить: install.sh --mode harden)"
   fi
@@ -2385,6 +2391,7 @@ do_harden() {
   echo
   line "  что открыто" "vynel firewall status"
   line "  открыть порт" "vynel firewall allow 8080"
+  line "  белый список" "vynel firewall trust IP"
   line "  снять блокировку" "vynel firewall unblock IP"
   line "  выключить" "vynel firewall off"
   echo

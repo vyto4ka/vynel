@@ -354,4 +354,91 @@ func testNginxServes(t *testing.T, reject bool) {
 	if resp.StatusCode != 301 || resp.Header.Get("Location") != "https://a.test/x?y=1" {
 		t.Fatalf("redirect %d %q", resp.StatusCode, resp.Header.Get("Location"))
 	}
+	// POST to static decoy must render the decoy's 404 page instead of stock nginx 405 HTML.
+	c, b, _ = get("a.test", "a.test", "POST", "/", "probe")
+	check("decoy POST masked as 404", c, b, 404, "one not found")
+}
+
+// TestNginxStrictHTTP80 verifies that without a CDN default site, port 80 silently closes (444)
+// requests for bare IPs or unknown Host headers while keeping ACME HTTP-01 and known-host 301s.
+func TestNginxStrictHTTP80(t *testing.T) {
+	bin := nginxBin(t)
+	root := t.TempDir()
+	_ = os.Chmod(root, 0o755)
+	httpsPort, httpPort := freePort(t), freePort(t)
+	conf, err := Build(Spec{
+		HTTPPort: httpPort,
+		Sites:    []Site{{Domain: "strict.test", LocalPort: httpsPort, Routes: []Route{{Kind: KindDecoy, Decoy: "one"}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	certs, decoys, acme, run := filepath.Join(root, "certs"), filepath.Join(root, "decoy"), filepath.Join(root, "acme"), filepath.Join(root, "run")
+	_ = os.MkdirAll(run, 0o755)
+	selfSigned(t, certs, "strict.test")
+	selfSigned(t, certs, "dummy.invalid")
+	write(t, filepath.Join(decoys, "one/index.html"), "one home")
+	write(t, filepath.Join(decoys, "one/404.html"), "one not found")
+	write(t, filepath.Join(acme, ".well-known/acme-challenge/tok"), "tok.thumb")
+	user := ""
+	if os.Getuid() == 0 {
+		user = "root"
+	}
+	dummy := filepath.Join(certs, "dummy.invalid")
+	final := Finalize(conf, Local{User: user, Run: run, Certs: certs, Decoy: decoys, ACME: acme,
+		DummyCert: filepath.Join(dummy, "fullchain.pem"), DummyKey: filepath.Join(dummy, "privkey.pem")})
+	cfgPath := filepath.Join(root, "nginx.conf")
+	write(t, cfgPath, final)
+	if out, err := exec.Command(bin, "-t", "-q", "-p", run, "-c", cfgPath).CombinedOutput(); err != nil {
+		t.Fatalf("nginx -t: %v\n%s\n%s", err, out, final)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "-p", run, "-c", cfgPath, "-g", "daemon off;")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cmd.Process.Signal(os.Interrupt); _ = cmd.Wait() }()
+	want := strconv.Itoa(cmd.Process.Pid)
+	for i := 0; ; i++ {
+		if b, err := os.ReadFile(filepath.Join(run, "nginx.pid")); err == nil && strings.TrimSpace(string(b)) == want {
+			break
+		}
+		if i == 100 {
+			t.Fatal("nginx did not start")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	baseURL := "http://127.0.0.1:" + strconv.Itoa(httpPort)
+	tr := &http.Transport{DisableKeepAlives: true}
+	// Bare IP / unknown host: silent close (444 -> transport EOF error, no response).
+	req, _ := http.NewRequest("GET", baseURL+"/", nil)
+	if resp, err := tr.RoundTrip(req); err == nil {
+		resp.Body.Close()
+		t.Fatalf("expected bare-IP request on :80 to be closed silently, got HTTP %d", resp.StatusCode)
+	}
+	// Known host: 301 redirect.
+	req, _ = http.NewRequest("GET", baseURL+"/hello", nil)
+	req.Host = "strict.test"
+	resp, err := tr.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("known host on :80 failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 301 || resp.Header.Get("Location") != "https://strict.test/hello" {
+		t.Fatalf("known host redirect: %d %q", resp.StatusCode, resp.Header.Get("Location"))
+	}
+	// ACME HTTP-01 still works.
+	req, _ = http.NewRequest("GET", baseURL+"/.well-known/acme-challenge/tok", nil)
+	req.Host = "strict.test"
+	resp, err = tr.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("acme on :80 failed: %v", err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || string(b) != "tok.thumb" {
+		t.Fatalf("acme: %d %q", resp.StatusCode, b)
+	}
 }

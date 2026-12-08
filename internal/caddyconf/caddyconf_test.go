@@ -27,7 +27,7 @@ func TestBuildMergesRoutesOfOneDomain(t *testing.T) {
 	if proxy < 0 || decoy < 0 || proxy > decoy {
 		t.Fatalf("the prefixed proxy route must come before the catch-all decoy: %s", s)
 	}
-	for _, want := range []string{`"127.0.0.1:8443"`, `":80"`, `"tls-alpn":{"disabled":true}`, `"automate":["nl.example.com"]`, `"status_code":301`} {
+	for _, want := range []string{`"127.0.0.1:8443"`, `":80"`, `"tls-alpn":{"disabled":true}`, `"automate":["nl.example.com"]`, `"status_code":301`, `"read_header_timeout":"10s"`, `"idle_timeout":"60s"`} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("missing %s in %s", want, s)
 		}

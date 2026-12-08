@@ -1026,12 +1026,17 @@ func (a *Agent) applyWebLocked(ctx context.Context, caddyCfg []byte, nginxCfg st
 	return nil
 }
 
-// TrustedIPs are the addresses of connected VPN users: they proved who they are with their key,
-// so the scanner trap never bans them (docs/INSTALL_GUIDE.md §10).
+// TrustedIPs are the addresses of connected VPN users and the node's own panel: they proved
+// who they are, so the firewall never bans or rate-limits them (docs/INSTALL_GUIDE.md §10).
 func (a *Agent) TrustedIPs() []string {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	return append([]string(nil), a.vpnIPs...)
+	ips := append([]string(nil), a.vpnIPs...)
+	dir := a.cfg.DataDir
+	a.mu.Unlock()
+	if ip := panelIP(dir); ip != "" {
+		ips = append(ips, ip)
+	}
+	return ips
 }
 
 // syncFirewall opens new ports right after a config change instead of at the next tick.
