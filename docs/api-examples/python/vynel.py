@@ -39,13 +39,13 @@ class Vynel:
         self.timeout, self.retries = timeout, retries
         self._local = threading.local()
 
-        @property
-        def http(self):
-            s = getattr(self._local, "s", None)
-            if s is None:
-                s = self._local.s = requests.Session()
-                s.headers["Authorization"] = f"Bearer {self.token}"
-                return s
+    @property
+    def http(self):
+        s = getattr(self._local, "s", None)
+        if s is None:
+            s = self._local.s = requests.Session()
+            s.headers["Authorization"] = f"Bearer {self.token}"
+        return s
 
     def request(self, method, path, json=None, params=None, key=None):
         """Один запрос с повторами. Всё, что меняет данные, уходит с Idempotency-Key, и все повторы
