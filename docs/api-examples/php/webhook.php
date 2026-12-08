@@ -5,6 +5,11 @@
 // Для проверки без веб-сервера: VYNEL_WEBHOOK_SECRET=whsec_... php -S 127.0.0.1:8000 webhook.php
 
 $secret = getenv('VYNEL_WEBHOOK_SECRET');
+if ($secret === false || $secret === '') {
+    http_response_code(500);
+    error_log('set VYNEL_WEBHOOK_SECRET');
+    exit;
+}
 $raw = file_get_contents('php://input');          // подпись считается по сырому телу
 $ts = $_SERVER['HTTP_X_VYNEL_TIMESTAMP'] ?? '';
 $sig = $_SERVER['HTTP_X_VYNEL_SIGNATURE'] ?? '';

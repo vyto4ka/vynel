@@ -8,6 +8,7 @@ import { createServer } from 'node:http'
 import { createHmac, timingSafeEqual } from 'node:crypto'
 
 const secret = process.env.VYNEL_WEBHOOK_SECRET
+if (!secret) throw new Error('set VYNEL_WEBHOOK_SECRET')
 const seen = new Set() // id обработанных событий; в настоящей программе — таблица в базе
 
 function verify(headers, raw) {

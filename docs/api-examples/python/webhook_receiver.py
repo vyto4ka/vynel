@@ -15,7 +15,9 @@ import sys
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-SECRET = os.environ["VYNEL_WEBHOOK_SECRET"]
+SECRET = os.environ.get("VYNEL_WEBHOOK_SECRET")
+if not SECRET:
+    sys.exit("set VYNEL_WEBHOOK_SECRET")
 TOLERANCE = 300  # секунд: старше — это повтор перехваченного запроса
 seen = set()  # id уже обработанных событий; в настоящей программе — таблица в базе
 

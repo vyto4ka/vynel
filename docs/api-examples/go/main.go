@@ -25,6 +25,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -63,17 +64,23 @@ func newKey() string {
 func (c *Client) Do(method, path string, query url.Values, in, out any, key string) error {
 	var body []byte
 	if in != nil {
-		body, _ = json.Marshal(in)
+		var err error
+		if body, err = json.Marshal(in); err != nil {
+			return err
+		}
 	}
 	if key == "" {
 		key = newKey()
 	}
-	u := c.Base + path
+	u := strings.TrimRight(c.Base, "/") + path
 	if len(query) > 0 {
 		u += "?" + query.Encode()
 	}
 	for attempt := 0; ; attempt++ {
-		req, _ := http.NewRequest(method, u, bytes.NewReader(body))
+		req, err := http.NewRequest(method, u, bytes.NewReader(body))
+		if err != nil {
+			return err
+		}
 		req.Header.Set("Authorization", "Bearer "+c.Token)
 		if in != nil {
 			req.Header.Set("Content-Type", "application/json")
@@ -82,33 +89,39 @@ func (c *Client) Do(method, path string, query url.Values, in, out any, key stri
 			req.Header.Set("Idempotency-Key", key)
 		}
 		res, err := c.HTTP.Do(req)
+		var data []byte
 		if err == nil {
-			data, _ := io.ReadAll(res.Body)
+			data, err = io.ReadAll(res.Body)
 			res.Body.Close()
-			switch {
-			case (res.StatusCode == 429 || res.StatusCode >= 500) && attempt < c.Retries:
-				wait, _ := strconv.Atoi(res.Header.Get("Retry-After"))
-				if res.StatusCode != 429 {
-					wait = int(math.Min(math.Pow(2, float64(attempt)), 20))
-				}
-				time.Sleep(time.Duration(max(wait, 1)) * time.Second)
-				continue
-			case res.StatusCode >= 400:
-				var e struct {
-					Error Error `json:"error"`
-				}
-				_ = json.Unmarshal(data, &e)
-				e.Error.Status = res.StatusCode
-				return &e.Error
-			case out != nil && len(data) > 0:
-				return json.Unmarshal(data, out)
-			}
-			return nil
 		}
-		if attempt >= c.Retries {
+		if attempt < c.Retries && (err != nil || res.StatusCode == 429 || res.StatusCode >= 500) {
+			wait := int(math.Min(math.Pow(2, float64(attempt)), 20))
+			if res != nil && res.StatusCode == 429 {
+				if seconds, parseErr := strconv.Atoi(res.Header.Get("Retry-After")); parseErr == nil {
+					wait = max(seconds, 1)
+				}
+			}
+			time.Sleep(time.Duration(wait) * time.Second)
+			continue
+		}
+		if err != nil {
 			return err
 		}
-		time.Sleep(time.Duration(math.Min(math.Pow(2, float64(attempt)), 20)) * time.Second)
+		if res.StatusCode >= 400 {
+			var e struct {
+				Error Error `json:"error"`
+			}
+			_ = json.Unmarshal(data, &e)
+			if e.Error.Code == "" {
+				e.Error.Code, e.Error.Message = "unknown", res.Status
+			}
+			e.Error.Status = res.StatusCode
+			return &e.Error
+		}
+		if out != nil && res.StatusCode != http.StatusNoContent {
+			return json.Unmarshal(data, out)
+		}
+		return nil
 	}
 }
 
@@ -129,7 +142,7 @@ type userList struct {
 
 func (c *Client) FindUser(username string) (*User, error) {
 	var l userList
-	if err := c.Do("GET", "/users", url.Values{"username": {username}}, nil, &l, ""); err != nil || len(l.Items) == 0 {
+	if err := c.Do("GET", "/users", url.Values{"username": {username}, "include": {"subscription"}}, nil, &l, ""); err != nil || len(l.Items) == 0 {
 		return nil, err
 	}
 	return &l.Items[0], nil
@@ -137,7 +150,7 @@ func (c *Client) FindUser(username string) (*User, error) {
 
 func (c *Client) CreateUser(username string) (*User, error) {
 	var u User
-	err := c.Do("POST", "/users", nil, map[string]any{"username": username}, &u, "create-"+username)
+	err := c.Do("POST", "/users", nil, map[string]any{"username": username}, &u, "")
 	return &u, err
 }
 
@@ -165,6 +178,9 @@ func Verify(secret string, h http.Header, raw []byte) bool {
 
 func receive(addr string) {
 	secret := os.Getenv("VYNEL_WEBHOOK_SECRET")
+	if secret == "" {
+		log.Fatal("set VYNEL_WEBHOOK_SECRET")
+	}
 	var mu sync.Mutex
 	seen := map[string]bool{} // handled event ids; in a real program, a table in the database
 	log.Printf("listening on %s", addr)
@@ -196,10 +212,18 @@ func receive(addr string) {
 }
 
 func main() {
+	const usage = "usage: me | user NAME | extend NAME MONTHS | receive ADDR"
 	if len(os.Args) < 2 {
-		log.Fatal("usage: me | user NAME | extend NAME MONTHS | receive ADDR")
+		log.Fatal(usage)
+	}
+	n, known := map[string]int{"me": 0, "user": 1, "extend": 2, "receive": 1}[os.Args[1]]
+	if !known || len(os.Args[2:]) != n {
+		log.Fatal(usage)
 	}
 	c := NewClient()
+	if os.Args[1] != "receive" && (c.Base == "" || c.Token == "") {
+		log.Fatal("set VYNEL_API and VYNEL_TOKEN")
+	}
 	switch os.Args[1] {
 	case "me":
 		var me map[string]any
@@ -215,12 +239,15 @@ func main() {
 		}
 		fmt.Printf("%d %s %s\n", u.ID, u.Username, deref(u.SubscriptionURL))
 	case "extend":
+		months, err := strconv.Atoi(os.Args[3])
+		if err != nil || months < 1 || months > 1200 {
+			log.Fatal("MONTHS must be a number from 1 to 1200")
+		}
 		u, err := c.FindUser(os.Args[2])
 		check(err)
 		if u == nil {
 			log.Fatal("no such user")
 		}
-		months, _ := strconv.Atoi(os.Args[3])
 		u, err = c.Extend(u.ID, months, "")
 		check(err)
 		fmt.Println(u.Username, "until", deref(u.ExpireAt))

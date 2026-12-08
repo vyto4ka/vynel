@@ -24,12 +24,14 @@ export class Vynel {
   async request(method, path, { json, params, key } = {}) {
     const url = this.base + path + (params ? '?' + new URLSearchParams(params) : '')
     const headers = { Authorization: `Bearer ${this.token}` }
+    const data = json !== undefined ? JSON.stringify(json) : undefined
     if (json !== undefined) headers['Content-Type'] = 'application/json'
     if (method !== 'GET') headers['Idempotency-Key'] = key ?? randomUUID()
     for (let attempt = 0; ; attempt++) {
-      let res
+      let res, text
       try {
-        res = await fetch(url, { method, headers, body: json !== undefined ? JSON.stringify(json) : undefined, signal: AbortSignal.timeout(15000) })
+        res = await fetch(url, { method, headers, body: data, signal: AbortSignal.timeout(15000) })
+        text = await res.text()
       } catch (e) {
         if (attempt >= this.retries) throw e
         await sleep(Math.min(2 ** attempt, 20) * 1000)
@@ -39,10 +41,12 @@ export class Vynel {
         await sleep((res.status === 429 ? Number(res.headers.get('retry-after') ?? 1) : Math.min(2 ** attempt, 20)) * 1000)
         continue
       }
-      const text = await res.text()
-      const body = text ? JSON.parse(text) : null
-      if (!res.ok) throw new VynelError(res.status, body?.error)
-      return body
+      if (!res.ok) {
+        let error
+        try { error = JSON.parse(text)?.error } catch { /* a proxy can return plain text */ }
+        throw new VynelError(res.status, error ?? { code: 'unknown', message: text || res.statusText })
+      }
+      return text ? JSON.parse(text) : null
     }
   }
 
