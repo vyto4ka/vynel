@@ -40,6 +40,18 @@ func TestSprintf(t *testing.T) {
 	}
 }
 
+func TestUnknownLanguageIsNotRetained(t *testing.T) {
+	const lang = "no-such-catalog"
+	if Supported(lang) {
+		t.Fatalf("unexpected catalog for %q", lang)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if _, ok := catalogs[lang]; ok {
+		t.Errorf("retained unknown language %q", lang)
+	}
+}
+
 func TestFromRequest(t *testing.T) {
 	for _, c := range []struct{ lang, query, accept, want string }{
 		{"en", "", "", "en"},

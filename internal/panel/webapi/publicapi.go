@@ -531,7 +531,7 @@ const maxV1Body = 1 << 20
 func v1Decode(r *http.Request, v any) error {
 	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, maxV1Body))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(v); err != nil {
+	if err := decodeSingleValue(dec, v); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			return apiErr(http.StatusRequestEntityTooLarge, "body_too_large", "the request body is over 1 MiB")
@@ -540,9 +540,6 @@ func v1Decode(r *http.Request, v any) error {
 			return apiErr(http.StatusBadRequest, "bad_json", "a JSON body is required")
 		}
 		return apiErr(http.StatusBadRequest, "bad_json", "bad JSON: "+err.Error())
-	}
-	if dec.More() {
-		return apiErr(http.StatusBadRequest, "bad_json", "bad JSON: extra data after the object")
 	}
 	return nil
 }

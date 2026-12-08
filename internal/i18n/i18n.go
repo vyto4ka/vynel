@@ -77,7 +77,6 @@ func load(lang string) *catalog {
 	}
 	raw, err := files.ReadFile("locales/" + lang + ".json")
 	if err != nil {
-		catalogs[lang] = nil
 		return nil
 	}
 	var m map[string]string

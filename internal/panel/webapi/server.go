@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -454,7 +455,7 @@ func decodeImport(r *http.Request, v any) error { return decodeLimit(r, v, maxIm
 
 func decodeLimit(r *http.Request, v any, limit int64) error {
 	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, limit))
-	if err := dec.Decode(v); err != nil {
+	if err := decodeSingleValue(dec, v); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			return &httpError{http.StatusRequestEntityTooLarge, "request body is too large"}
@@ -462,6 +463,20 @@ func decodeLimit(r *http.Request, v any, limit int64) error {
 		return badRequest("bad JSON: " + err.Error())
 	}
 	return nil
+}
+
+func decodeSingleValue(dec *json.Decoder, v any) error {
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	_, err := dec.Token()
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return errors.New("extra data after the JSON value")
 }
 
 func pathID(r *http.Request, name string) (int64, error) {
