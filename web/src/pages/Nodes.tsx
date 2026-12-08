@@ -294,7 +294,7 @@ export function Nodes() {
             const certsSummary = summarizeCerts(n.certs)
             return (
               <div key={n.id} className="card">
-                <div className="card-head">
+                <div className="card-head node-card-head">
                   <div className="node-head-col">
                     <button
                       type="button"
@@ -325,7 +325,7 @@ export function Nodes() {
                       </span>
                     </button>
                     {!demo && (n.primaryIp || n.provider) && (
-                      <div className="row small node-provider-row node-meta-row">
+                      <div className="row small node-meta-row">
                         {n.primaryIp && (
                           <button
                             type="button"
@@ -340,7 +340,7 @@ export function Nodes() {
                         {n.addresses.length > 1 && (
                           <button
                             type="button"
-                            className="chip"
+                            className="ip-pill"
                             onClick={() => openNode(n.id, 'interfaces')}
                           >
                             {t('nodes.more_ips', { n: n.addresses.length - 1 })}
@@ -360,7 +360,7 @@ export function Nodes() {
                       </div>
                     )}
                   </div>
-                  <div className="row" style={{ gap: 6 }}>
+                  <div className="row node-card-actions">
                     {updOf(n) && (
                       <UpdateChip
                         n={updOf(n)!}
@@ -371,21 +371,21 @@ export function Nodes() {
                     {n.templateOutdated && (
                       <button
                         type="button"
-                        className="chip-btn"
+                        className="badge-btn"
                         onClick={() => setApplyTarget({ node: n, mode: 'template' })}
                       >
                         <Badge color="amber" dot>{t('nodes.template_outdated_badge')}</Badge>
                       </button>
                     )}
                     {certsSummary && (
-                      <button type="button" className="chip-btn" onClick={() => openNode(n.id, 'certs')} title={t('nodes.certs_title')}>
+                      <button type="button" className="badge-btn" onClick={() => openNode(n.id, 'certs')} title={t('nodes.certs_title')}>
                         <Badge color={certsSummary.color} dot>{certsSummary.label}</Badge>
                       </button>
                     )}
                     {n.warp?.enabled && (
                       <button
                         type="button"
-                        className="chip-btn"
+                        className="badge-btn"
                         onClick={() => openNode(n.id, 'warp')}
                         title={n.warp.colo ? `WARP · ${n.warp.colo}` : 'WARP'}
                       >
@@ -428,7 +428,7 @@ export function Nodes() {
                     </div>
                   )}
 
-                  <div className="cards" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))' }}>
+                  <div className="node-body-grid">
                     <div>
                       {m ? (
                         <>

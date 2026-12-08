@@ -144,19 +144,13 @@ export function NodeAccessTab({
                         disabled={busyGroupId === g.id}
                         onChange={(on) => toggleGroup(g, on)}
                       />
-                      <div style={{ minWidth: 0 }}>
-                        <div className="row" style={{ gap: 6 }}>
-                          <b className="ellipsis">{g.name}</b>
-                          <span className="muted small num">{t('nodes.access_users_count', { n: g.usersCount })}</span>
-                        </div>
-                        {(g.viaAll || (g.inherited && g.inherited.length > 0)) && (
-                          <div className="row" style={{ gap: 4, marginTop: 4 }}>
-                            {g.viaAll && <span className="chip static">{t('nodes.access_via_all')}</span>}
-                            {(g.inherited || []).map((r, i) => (
-                              <span key={`${r.kind}:${r.label}:${i}`} className="chip static">{ruleRefLabel(r)}</span>
-                            ))}
-                          </div>
-                        )}
+                      <div className="row" style={{ gap: '4px 8px', flex: 1, minWidth: 0 }}>
+                        <b className="ellipsis">{g.name}</b>
+                        <span className="muted small num nowrap">{t('nodes.access_users_count', { n: g.usersCount })}</span>
+                        {g.viaAll && <Badge>{t('nodes.access_via_all')}</Badge>}
+                        {(g.inherited || []).map((r, i) => (
+                          <Badge key={`${r.kind}:${r.label}:${i}`}>{ruleRefLabel(r)}</Badge>
+                        ))}
                       </div>
                     </div>
                     <Badge color={g.hasAccess ? 'green' : undefined}>
@@ -291,7 +285,7 @@ export function NodeAccessTab({
                         <td>
                           <div className="row" style={{ gap: 5 }}>
                             {u.groups.map((gid) => (
-                              <span key={gid} className="chip static">{groupNameById.get(gid) || `#${gid}`}</span>
+                              <Badge key={gid}>{groupNameById.get(gid) || `#${gid}`}</Badge>
                             ))}
                             {u.directActive && (
                               <Badge color="green">
