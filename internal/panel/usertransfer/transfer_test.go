@@ -205,6 +205,73 @@ func TestDryRunAndReissue(t *testing.T) {
 	}
 }
 
+func TestUpsertUsesCurrentTrafficAndReset(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		withTraffic bool
+		wantTraffic int64
+	}{
+		{"keep local traffic", false, 73},
+		{"import traffic", true, 120},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			st := seedPanel(t, testStore(t))
+			alice := mustUser(t, st, "alice")
+			file := &ExportFile{Users: []TransferUser{{
+				Username: alice.Username, UUID: alice.UUID, TrafficUsedBytes: 120, ResetStrategy: "month",
+			}}}
+			im := NewImporter(st, ImportOptions{Mode: ModeUpsert, WithTraffic: tt.withTraffic, ReissueTokens: true})
+			im.NewTokenFn = func() (string, error) {
+				// A reset and a status change finish between matching the user and saving the import.
+				_, err := st.DB.ExecContext(t.Context(), `UPDATE users SET traffic_used_bytes=73, last_reset_at=900,
+					status='disabled', disabled=1 WHERE id=?`, alice.ID)
+				return "new-token-alice", err
+			}
+			report, err := im.Import(t.Context(), file)
+			if err != nil || report.Updated != 1 {
+				t.Fatalf("import = %+v, %v", report, err)
+			}
+			got := mustUser(t, st, alice.Username)
+			if got.TrafficUsedBytes != tt.wantTraffic || deref(got.LastResetAt) != 900 || !got.Disabled || got.Status != store.StatusDisabled || got.SubToken != "new-token-alice" {
+				t.Fatalf("import overwrote the latest local state or failed to rotate the token: %+v", got)
+			}
+		})
+	}
+}
+
+func TestUpsertTrafficPreservesLifetimeTotal(t *testing.T) {
+	st := testStore(t)
+	user := &store.User{Username: "alice", UUID: "uuid-alice", SubToken: "token-alice",
+		Status: store.StatusActive, ResetStrategy: "month", TrafficUsedBytes: 10, LifetimeUsedBytes: 90}
+	if err := store.CreateUser(t.Context(), st.DB, user); err != nil {
+		t.Fatal(err)
+	}
+	file := &ExportFile{Users: []TransferUser{{Username: user.Username, UUID: user.UUID, ResetStrategy: user.ResetStrategy}}}
+	for _, step := range []struct {
+		withTraffic bool
+		imported    int64
+		wantPeriod  int64
+		wantTotal   int64
+	}{
+		{false, 500, 10, 90},
+		{true, 500, 500, 500},
+		{true, 500, 500, 500}, // retry
+		{true, 20, 20, 500},   // import a smaller period after a reset
+		{false, 900, 20, 500},
+	} {
+		file.Users[0].TrafficUsedBytes = step.imported
+		report := importTo(t, st, file, ImportOptions{Mode: ModeUpsert, WithTraffic: step.withTraffic})
+		if report.Updated != 1 {
+			t.Fatalf("import: %+v", report)
+		}
+		got := mustUser(t, st, user.Username)
+		if got.TrafficUsedBytes != step.wantPeriod || got.LifetimeUsedBytes != step.wantTotal {
+			t.Fatalf("import %d with traffic=%t: period/total = %d/%d, want %d/%d", step.imported,
+				step.withTraffic, got.TrafficUsedBytes, got.LifetimeUsedBytes, step.wantPeriod, step.wantTotal)
+		}
+	}
+}
+
 // A missing uuid or name fails that user alone; the rest import.
 func TestBadRowsDoNotSinkTheImport(t *testing.T) {
 	st := testStore(t)

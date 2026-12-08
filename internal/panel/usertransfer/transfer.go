@@ -53,7 +53,7 @@ type TransferUser struct {
 type ImportOptions struct {
 	Mode          string // skip (default), upsert or rename
 	DryRun        bool
-	WithTraffic   bool // copy TrafficUsedBytes (always true when the file has it and upsert)
+	WithTraffic   bool // copy current-period traffic and preserve any higher local lifetime total
 	ReissueTokens bool
 	CreateGroups  bool // create groups missing on this panel and grant them AccessAll
 	Actor         string
