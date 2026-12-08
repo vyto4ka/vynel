@@ -10,16 +10,19 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/vyto4ka/vynel/internal/node/inventory"
 	"github.com/vyto4ka/vynel/internal/panel/service"
 	"github.com/vyto4ka/vynel/internal/panel/store"
 	nodev1 "github.com/vyto4ka/vynel/internal/proto/vynel/node/v1"
@@ -46,7 +49,8 @@ type Reconciler struct {
 	AckTimeout    time.Duration // resend if a node does not answer
 	RetryAfterErr time.Duration // back off after a node reports an apply error
 
-	kick chan struct{}
+	kick     chan struct{}
+	stopping atomic.Bool
 
 	recomputeMu sync.Mutex // the loop and a node's Hello may recompute at once
 	mu          sync.Mutex
@@ -89,6 +93,7 @@ func (r *Reconciler) Notify() {
 
 // Run recomputes on changes until ctx ends.
 func (r *Reconciler) Run(ctx context.Context) error {
+	defer r.stopping.Store(true)
 	lastEvent, err := store.LastEventID(ctx, r.svc.Store().DB)
 	if err != nil {
 		return err
@@ -319,6 +324,11 @@ func (r *Reconciler) Serve(nodeID int64, stream Stream) (err error) {
 			if blocks, changed := r.svc.IPs().Evaluate(); changed {
 				r.setBlocks(blocks)
 			}
+			if !r.stopping.Load() {
+				if derr := r.svc.RecordNodeDisconnect(context.WithoutCancel(ctx), nodeID); derr != nil {
+					r.log.Warn("record node disconnect", "node", nodeID, "err", derr)
+				}
+			}
 		}
 	}()
 
@@ -389,9 +399,21 @@ func (s *session) handle(ctx context.Context, msg *nodev1.NodeMessage) error {
 		if err := store.SetNodeFacts(ctx, svc.Store().DB, s.nodeID, facts); err != nil {
 			return err
 		}
-		if !refresh && len(h.InventoryJson) > 0 {
-			if ierr := svc.SaveNodeInventory(ctx, s.nodeID, h.InventoryJson); ierr != nil {
-				s.r.log.Warn("node inventory", "node", s.nodeID, "err", ierr)
+		if !refresh {
+			var agentInfo *inventory.AgentRuntimeInfo
+			if len(h.InventoryJson) > 0 {
+				var snap inventory.Snapshot
+				if json.Unmarshal(h.InventoryJson, &snap) == nil {
+					agentInfo = snap.Agent
+				}
+			}
+			if rerr := svc.RecordNodeReconnect(ctx, s.nodeID, agentInfo); rerr != nil {
+				s.r.log.Warn("record node reconnect", "node", s.nodeID, "err", rerr)
+			}
+			if len(h.InventoryJson) > 0 {
+				if ierr := svc.SaveNodeInventory(ctx, s.nodeID, h.InventoryJson); ierr != nil {
+					s.r.log.Warn("node inventory", "node", s.nodeID, "err", ierr)
+				}
 			}
 		}
 		capsChanged := prev.NginxVersion != h.NginxVersion || !slices.Equal(prev.Capabilities, h.Capabilities)

@@ -227,6 +227,7 @@ export interface Node {
   country: string
   flag: string
   domain: string
+  primaryIp?: string
   decoyPath: string
   local: boolean
   manual: boolean
@@ -877,20 +878,141 @@ export interface GrantRow {
   id: number
   userId: number | null
   groupId: number | null
-  kind: 'cascade' | 'external'
+  kind: 'cascade' | 'external' | 'node'
   refId: number
   expireAt: number | null
 }
 
 // Что есть у пользователя: своя выдача и/или через группы; одно и то же — один раз.
 export interface UserGrant {
-  kind: 'cascade' | 'external'
+  kind: 'cascade' | 'external' | 'node'
   refId: number
   expireAt: number | null
   grantId: number
   groups: number[]
   active: boolean
   problem?: string
+}
+
+// ---- доступность нод (падения по сети / полные падения) ----
+
+export interface AvailabilitySummary {
+  uptimePct: number
+  totalOutages: number
+  networkOutages: number
+  fullOutages: number
+  ongoingOutages: number
+  totalDowntimeSec: number
+  networkDowntimeSec: number
+  fullDowntimeSec: number
+  ongoingDowntimeSec: number
+  avgDurationSec: number
+  maxDurationSec: number
+  affectedNodes: number
+  watchedNodes: number
+}
+
+export interface AvailabilityBucket {
+  t: number
+  network: number
+  full: number
+  ongoing: number
+  downtimeSec: number
+}
+
+export interface NodeAvailability {
+  id: number
+  code: string
+  name: string
+  flag: string
+  enabled: boolean
+  online: boolean
+  uptimePct: number
+  totalOutages: number
+  networkOutages: number
+  fullOutages: number
+  ongoing: boolean
+  ongoingSince?: number
+  totalDowntimeSec: number
+  networkDowntimeSec: number
+  fullDowntimeSec: number
+  avgDurationSec: number
+  maxDurationSec: number
+  lastOutageAt?: number
+  lastOutageKind?: string
+}
+
+export interface AvailabilityEvent {
+  id: number
+  nodeId: number
+  nodeCode: string
+  nodeName: string
+  nodeFlag: string
+  startedAt: number
+  endedAt: number | null
+  durationSec: number
+  kind: 'network' | 'full' | 'unknown'
+  ongoing: boolean
+  agentLostAt?: number
+  agentUptime?: number
+}
+
+export interface AvailabilityReport {
+  range: string
+  bucket: number
+  from: number
+  to: number
+  summary: AvailabilitySummary
+  timeline: AvailabilityBucket[]
+  nodes: NodeAvailability[]
+  events: AvailabilityEvent[]
+}
+
+// ---- доступы конкретной ноды ----
+
+export interface NodeAccessRuleRef {
+  kind: 'xray_template' | 'template_inbound' | 'profile' | 'node_inbound'
+  label: string
+}
+
+export interface NodeAccessGroup {
+  id: number
+  name: string
+  usersCount: number
+  direct: boolean
+  viaAll: boolean
+  inherited?: NodeAccessRuleRef[]
+  hasAccess: boolean
+}
+
+export interface NodeDirectUser {
+  grantId: number
+  userId: number
+  username: string
+  status: 'active' | 'disabled' | 'limited' | 'expired'
+  expireAt: number | null
+  active: boolean
+}
+
+export interface NodeAccessUser {
+  id: number
+  username: string
+  status: 'active' | 'disabled' | 'limited' | 'expired'
+  onlineAt: number | null
+  groups: number[]
+  directGrantId: number
+  directExpireAt: number | null
+  directActive: boolean
+}
+
+export interface NodeAccessView {
+  nodeId: number
+  groups: NodeAccessGroup[]
+  directUsers: NodeDirectUser[]
+  users: NodeAccessUser[]
+  totalUsers: number
+  filteredUsers: number
+  activeUsers: number
 }
 
 // ---- интеграции: API-токены и вебхуки ----

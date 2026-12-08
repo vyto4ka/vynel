@@ -167,6 +167,11 @@ func (s *Service) UpdateNode(ctx context.Context, actor Actor, id int64, in Node
 					return err
 				}
 			}
+			if !enabled && n.Enabled {
+				if _, err := store.CloseAllOpenNodeOutages(ctx, q, id, s.now().Unix(), store.OutageFull, nil, nil); err != nil {
+					return err
+				}
+			}
 			n.Enabled = enabled
 			return store.UpdateNode(ctx, q, n)
 		})
@@ -236,6 +241,7 @@ func (s *Service) DeleteNode(ctx context.Context, actor Actor, id int64) error {
 			if err := store.DeleteAccessRulesByRef(ctx, q, store.AccessNode, id); err != nil {
 				return err
 			}
+			_, _ = q.ExecContext(ctx, `DELETE FROM grants WHERE kind=? AND ref_id=?`, store.GrantNode, id)
 			_, _ = q.ExecContext(ctx, `DELETE FROM settings WHERE key=?`, nodeInventoryKey(id))
 			return store.DeleteNode(ctx, q, id)
 		})

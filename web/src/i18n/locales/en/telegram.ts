@@ -26,7 +26,7 @@ export default {
   node_notifications: 'Node notifications',
   not_set_up: 'not set up',
   on_a_backup_cannot_be: 'On: a backup cannot be opened without the password',
-  one_message_per_outage_it: 'One message per outage: it updates (since when, how long, last check) and turns into “back in service” when the node returns. The bot always reports a config apply error.',
+  one_message_per_outage_it: 'One message per outage: it updates (since when, how long, last check) and turns into “back in service” with the failure type (network outage or full outage) when the node returns. The bot always reports a config apply error.',
   open_bot: 'Open bot',
   press_open_bot_in_the: 'Press “Open bot” in the Telegram account you want to link, then “Start”:',
   report_when_a_node_is: 'Report when a node is unreachable',

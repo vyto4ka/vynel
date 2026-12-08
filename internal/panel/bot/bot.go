@@ -246,6 +246,8 @@ func (b *Bot) nextTick(ctx context.Context, tick <-chan time.Time) bool {
 				b.onIPLimit(ctx, n)
 			case n.Kind == "billing":
 				b.toAdmins(ctx, n.Text)
+			case n.Kind == "node-state":
+				b.checkNodes(ctx)
 			}
 		case <-tick:
 			return true

@@ -3,6 +3,7 @@ package webapi
 import (
 	"math"
 	"net/http"
+	"strconv"
 
 	"github.com/vyto4ka/vynel/internal/panel/service"
 	"github.com/vyto4ka/vynel/internal/panel/store"
@@ -64,14 +65,22 @@ func countsDTO(cs []store.Count) []map[string]any {
 	return out
 }
 
-// serverLoad serves the dashboard's «Серверы»: GET /api/stats/load?range=24h|7d|30d|90d. Each
-// point is [t, cpu %, cpu max %, steal %, memory bytes, rx B/s, tx B/s, rx max, tx max].
+// serverLoad serves the dashboard's «Серверы»: GET /api/stats/load?range=24h|7d|30d|90d[&node=ID].
+// Each point is [t, cpu %, cpu max %, steal %, memory bytes, rx B/s, tx B/s, rx max, tx max].
 func (s *Server) serverLoad(r *http.Request) (any, error) {
 	key := r.URL.Query().Get("range")
 	if key == "" {
 		key = "24h"
 	}
-	l, err := s.svc.ServerLoad(r.Context(), key)
+	var nodeID int64
+	if raw := r.URL.Query().Get("node"); raw != "" {
+		id, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || id <= 0 {
+			return nil, badRequest("bad node id")
+		}
+		nodeID = id
+	}
+	l, err := s.svc.ServerLoadForNode(r.Context(), key, nodeID)
 	if err != nil {
 		return nil, err
 	}
@@ -86,6 +95,23 @@ func (s *Server) serverLoad(r *http.Request) (any, error) {
 			"memTotal": n.MemTotal, "points": pts})
 	}
 	return map[string]any{"range": l.Range, "bucket": l.Bucket, "from": l.From, "to": l.To, "nodes": nodes}, nil
+}
+
+// serverAvailability serves node outage and uptime stats: GET /api/stats/availability?range=24h|7d|30d|90d[&node=ID].
+func (s *Server) serverAvailability(r *http.Request) (any, error) {
+	key := r.URL.Query().Get("range")
+	if key == "" {
+		key = "7d"
+	}
+	var nodeID int64
+	if raw := r.URL.Query().Get("node"); raw != "" {
+		id, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || id <= 0 {
+			return nil, badRequest("bad node id")
+		}
+		nodeID = id
+	}
+	return s.svc.ServerAvailability(r.Context(), key, nodeID)
 }
 
 func round1(v float64) float64 { return math.Round(v*10) / 10 }

@@ -7,7 +7,7 @@ import { NodeNeedsSummary } from '../components/PortRulesEditor'
 import { ago, bps, bytes, fmtVersion, nodeStateInfo, uptime } from '../format'
 import { t, Trans } from '../i18n'
 import { scrubDemoText, useAdvanced, useDemo } from '../mode'
-import { Badge, Bar, CopyField, Empty, Field, Icon, Loading, Menu, MenuItem, Modal, Select, Switch, useAction, useConfirm, useLoad } from '../ui'
+import { Badge, Bar, CopyField, copyText, Empty, Field, Icon, Loading, Menu, MenuItem, Modal, Select, Switch, useAction, useConfirm, useLoad, useToast } from '../ui'
 import { LogTarget, UpdateChip, UpdateLog, useCheckUpdates, useRunUpdate, useUpdates } from '../updates'
 import { ProviderIcon } from './Billing'
 import { CertsList, NodeDetailTab, NodeInspector, summarizeCerts } from './NodeInspector'
@@ -19,6 +19,7 @@ function openNodeIdFromHash(): number | null {
 
 export function Nodes() {
   const { demo } = useDemo()
+  const toast = useToast()
   const nodes = useLoad(() => get<Node[]>('nodes'), [], 10000, 'nodes')
   const selfHost = useLoad(() => get<SelfHost>('self-host'), [], 30000, 'self-host')
   const templates = useLoad(() => get<XrayTemplateInfo[]>('xray/templates'), [], 0, 'xray/templates')
@@ -80,6 +81,7 @@ export function Nodes() {
     const online = n.state === 'in sync' || n.state === 'syncing'
     return [
       { label: t('nodes.open_node_card'), icon: 'nodes', onClick: () => openNode(n.id, 'system') },
+      { label: t('nodes.tab_access'), icon: 'users', onClick: () => openNode(n.id, 'access') },
       { label: t('nodes.tab_xray_config'), icon: 'code', onClick: () => openNode(n.id, 'xray') },
       { label: t('nodes.apply_template_btn'), icon: 'profiles', onClick: () => setApplyTarget({ node: n, mode: 'template' }) },
       { label: t('nodes.paste_config_btn'), icon: 'code', onClick: () => setApplyTarget({ node: n, mode: 'paste' }) },
@@ -301,15 +303,15 @@ export function Nodes() {
                       onMouseEnter={() => prefetch(`node-inv:${n.id}`, () => get(`nodes/${n.id}/inventory`), 15000)}
                       onClick={() => openNode(n.id, 'system')}
                     >
-                      <span className="flag">{n.flag || '🌐'}</span>
+                      <span className="flag">{n.flag || <Icon name="globe" size={18} />}</span>
                       <div className="node-title-main">
                         <h3>
                           <span className="node-title-name">{n.name}</span>
-                          {' '}<span className="muted small">{n.code}</span>{' '}
-                          {!n.enabled && <Badge color="amber">{t('nodes.node_turned_off')}</Badge>}{' '}
-                          {n.local && <Badge>{t('nodes.on_the_panel_server')}</Badge>}{' '}
-                          {n.manual && <Badge>{t('nodes.manual_node')}</Badge>}{' '}
-                          {n.templateTitle && <Badge>{n.templateTitle}</Badge>}{' '}
+                          <span className="muted small">{n.code}</span>
+                          {!n.enabled && <Badge color="amber">{t('nodes.node_turned_off')}</Badge>}
+                          {n.local && <Badge>{t('nodes.on_the_panel_server')}</Badge>}
+                          {n.manual && <Badge>{t('nodes.manual_node')}</Badge>}
+                          {n.templateTitle && <Badge>{n.templateTitle}</Badge>}
                           {n.configModified && <Badge>{t('nodes.config_modified_badge')}</Badge>}
                         </h3>
                         <div className="card-sub">
@@ -322,17 +324,39 @@ export function Nodes() {
                         <Icon name="expand" size={16} />
                       </span>
                     </button>
-                    {!demo && n.provider && (
-                      <div className="row small node-provider-row">
-                        <a
-                          className="provider-chip"
-                          href={n.provider.loginUrl || n.provider.url || '#/billing'}
-                          target={n.provider.loginUrl || n.provider.url ? '_blank' : undefined}
-                          rel="noreferrer"
-                          title={n.provider.loginUrl ? t('nodes.sign_in_to_the_provider') : t('nodes.provider_s_site')}
-                        >
-                          <ProviderIcon p={n.provider} size={16} />{n.provider.name}
-                        </a>
+                    {!demo && (n.primaryIp || n.provider) && (
+                      <div className="row small node-provider-row node-meta-row">
+                        {n.primaryIp && (
+                          <button
+                            type="button"
+                            className="ip-pill mono"
+                            title={t('nodes.copy_ip')}
+                            onClick={() => copyText(n.primaryIp!).then(() => toast(t('ui.copied')))}
+                          >
+                            <span>{n.primaryIp}</span>
+                            <Icon name="copy" size={12} />
+                          </button>
+                        )}
+                        {n.addresses.length > 1 && (
+                          <button
+                            type="button"
+                            className="chip"
+                            onClick={() => openNode(n.id, 'interfaces')}
+                          >
+                            {t('nodes.more_ips', { n: n.addresses.length - 1 })}
+                          </button>
+                        )}
+                        {n.provider && (
+                          <a
+                            className="provider-chip"
+                            href={n.provider.loginUrl || n.provider.url || '#/billing'}
+                            target={n.provider.loginUrl || n.provider.url ? '_blank' : undefined}
+                            rel="noreferrer"
+                            title={n.provider.loginUrl ? t('nodes.sign_in_to_the_provider') : t('nodes.provider_s_site')}
+                          >
+                            <ProviderIcon p={n.provider} size={16} />{n.provider.name}
+                          </a>
+                        )}
                       </div>
                     )}
                   </div>
@@ -430,12 +454,18 @@ export function Nodes() {
                           }}
                         />
                       </div>
-                      {!demo && n.addresses.length > 0 && (
+                      {!demo && n.addresses.length > 1 && (
                         <div className="row small" style={{ marginTop: 8, gap: 6 }}>
-                          {n.addresses.map((a) => (
-                            <span key={a.id} className="chip static mono">
-                              {a.ip}{a.primary && ' ★'}{!a.onInterface && t('nodes.not_on_the_interface')}
-                            </span>
+                          {n.addresses.filter((a) => a.ip !== n.primaryIp).map((a) => (
+                            <button
+                              key={a.id}
+                              type="button"
+                              className="chip static mono iface-addr-btn"
+                              title={t('nodes.copy_ip')}
+                              onClick={() => copyText(a.ip).then(() => toast(t('ui.copied')))}
+                            >
+                              {a.ip}{!a.onInterface && t('nodes.not_on_the_interface')}
+                            </button>
                           ))}
                         </div>
                       )}

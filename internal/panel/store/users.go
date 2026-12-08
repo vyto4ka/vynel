@@ -608,3 +608,45 @@ func GroupMemberCounts(ctx context.Context, q DBTX) (map[int64]int, error) {
 	}
 	return out, rows.Err()
 }
+
+// ListUsersByIDs loads users whose ids are in ids.
+func ListUsersByIDs(ctx context.Context, q DBTX, ids []int64) ([]*User, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := q.QueryContext(ctx, `SELECT `+userCols+` FROM users WHERE id IN (SELECT value FROM json_each(?))`, toJSON(ids))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*User
+	for rows.Next() {
+		u, err := scanUser(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+// GroupMemberUserIDs returns distinct user ids that belong to at least one of groupIDs.
+func GroupMemberUserIDs(ctx context.Context, q DBTX, groupIDs []int64) ([]int64, error) {
+	if len(groupIDs) == 0 {
+		return nil, nil
+	}
+	rows, err := q.QueryContext(ctx, `SELECT DISTINCT user_id FROM user_groups WHERE group_id IN (SELECT value FROM json_each(?)) ORDER BY user_id`, toJSON(groupIDs))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}

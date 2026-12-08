@@ -178,6 +178,7 @@ func DeleteExternalSub(ctx context.Context, q DBTX, id int64) error {
 const (
 	GrantCascade  = "cascade"
 	GrantExternal = "external"
+	GrantNode     = "node"
 )
 
 // Grant gives a cascade or an external subscription to a user or to everyone in a group.

@@ -87,6 +87,18 @@ export function uptime(s: number): string {
   return t('format.uptime_hours', { h, m })
 }
 
+export function duration(sec: number): string {
+  const s = Math.max(0, Math.round(sec))
+  if (s < 60) return t('format.dur_sec', { s })
+  const d = Math.floor(s / 86400)
+  const h = Math.floor((s % 86400) / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  const remS = s % 60
+  if (d > 0) return t('format.uptime_days', { d, h })
+  if (h > 0) return t('format.uptime_hours', { h, m })
+  return remS > 0 && m < 10 ? t('format.dur_min_sec', { m, s: remS }) : t('format.dur_min', { m })
+}
+
 // Labels are looked up when used, so they follow the interface language.
 export const statusInfo: Record<string, { label: string; color: string }> = {
   active: { get label() { return t('format.status_active') }, color: 'green' },

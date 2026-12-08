@@ -36,6 +36,11 @@ type Load struct {
 
 // ServerLoad reads the servers' load for a period key (24h, 7d, 30d, 90d).
 func (s *Service) ServerLoad(ctx context.Context, key string) (*Load, error) {
+	return s.ServerLoadForNode(ctx, key, 0)
+}
+
+// ServerLoadForNode reads servers' load for key, optionally scoped to a single nodeID (> 0).
+func (s *Service) ServerLoadForNode(ctx context.Context, key string, nodeID int64) (*Load, error) {
 	rg, ok := LoadRanges[key]
 	if !ok {
 		return nil, invalid("unknown period %q (24h, 7d, 30d, 90d)", key)
@@ -53,10 +58,16 @@ func (s *Service) ServerLoad(ctx context.Context, key string) (*Load, error) {
 	}
 	by := map[int64][]store.LoadPoint{}
 	for _, p := range pts {
+		if nodeID > 0 && p.NodeID != nodeID {
+			continue
+		}
 		by[p.NodeID] = append(by[p.NodeID], p)
 	}
 	out := &Load{Range: rg.Key, Bucket: rg.Bucket, From: from, To: to}
 	for _, n := range nodes {
+		if nodeID > 0 && n.ID != nodeID {
+			continue
+		}
 		nl := NodeLoad{ID: n.ID, Code: n.Code, Name: n.Name, Country: n.Country, Points: by[n.ID]}
 		if l := len(nl.Points); l > 0 {
 			nl.MemTotal = nl.Points[l-1].MemTotal

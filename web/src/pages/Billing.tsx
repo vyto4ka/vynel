@@ -25,7 +25,7 @@ function presetKeyOf(every: number, period: CostPeriod): string | null {
   return PERIOD_PRESETS.some((p) => p.key === k) ? k : null
 }
 
-function fmtPeriodShort(every: number, period: CostPeriod): string {
+export function fmtPeriodShort(every: number, period: CostPeriod): string {
   const n = Math.max(1, every || 1)
   if (n === 1) {
     if (period === 'day') return t('billing.d_short')
@@ -57,7 +57,7 @@ function extendPaidDate(paid: string, every: number, period: CostPeriod): string
   return toDateInput(Math.floor(next.getTime() / 1000))
 }
 
-const money = (v: number) => (Number.isInteger(v) ? String(v) : v.toFixed(2)).replace(/\B(?=(\d{3})+(?!\d))/g, ' ')
+export const money = (v: number) => (Number.isInteger(v) ? String(v) : v.toFixed(2)).replace(/\B(?=(\d{3})+(?!\d))/g, ' ')
 
 // Сколько дней до даты (отрицательное — уже прошла).
 const daysTo = (ts: number) => Math.ceil((ts * 1000 - Date.now()) / 86400000)
@@ -370,14 +370,14 @@ export function Billing() {
   )
 }
 
-function PaidLeft({ ts }: { ts: number }) {
+export function PaidLeft({ ts }: { ts: number }) {
   const d = daysTo(ts)
   if (d < 0) return <span className="pink-text"><Trans k="billing.overdue_by_d" v={{ v: -d }} /></span>
   if (d === 0) return <span className="pink-text">{t('billing.today')}</span>
   return <span className={d <= 5 ? 'pink-text' : 'muted'}><Trans k="billing.d_left" v={{ d: d }} /></span>
 }
 
-function PriceCurrencyPeriodFields({
+export function PriceCurrencyPeriodFields({
   cost,
   setCost,
   currency,
@@ -489,7 +489,7 @@ function PriceCurrencyPeriodFields({
   )
 }
 
-function ProviderForm({ p, onClose, onSaved }: { p: Provider | null; onClose: () => void; onSaved: () => void }) {
+export function ProviderForm({ p, onClose, onSaved }: { p: Provider | null; onClose: () => void; onSaved: (created?: Provider) => void }) {
   const [url, setUrl] = useState(p?.url || '')
   const [loginUrl, setLoginUrl] = useState(p?.loginUrl || '')
   const [name, setName] = useState(p?.name || '')
@@ -499,9 +499,9 @@ function ProviderForm({ p, onClose, onSaved }: { p: Provider | null; onClose: ()
     e.preventDefault()
     setBusy(true)
     const body = { name, url, loginUrl }
-    const r = await act(() => (p ? put(`providers/${p.id}`, body) : post('providers', body)), p ? t('common.saved') : t('billing.provider_added'))
+    const r = await act(() => (p ? put<Provider>(`providers/${p.id}`, body) : post<Provider>('providers', body)), p ? t('common.saved') : t('billing.provider_added'))
     setBusy(false)
-    if (r !== undefined) onSaved()
+    if (r !== undefined) onSaved(r)
   }
   return (
     <Modal title={p ? p.name : t('billing.new_provider')} onClose={onClose}
@@ -522,8 +522,24 @@ function ProviderForm({ p, onClose, onSaved }: { p: Provider | null; onClose: ()
   )
 }
 
-function NodeBillingForm({ n, providers, margin, remindDays, onClose, onSaved, onNewProvider }: {
-  n: BillingNode; providers: Provider[]; margin: number; remindDays: number; onClose: () => void; onSaved: () => void; onNewProvider: () => void
+export function NodeBillingEditor({
+  n,
+  providers,
+  margin,
+  remindDays,
+  formId = 'node-billing',
+  inlineSubmit = false,
+  onSaved,
+  onNewProvider,
+}: {
+  n: BillingNode
+  providers: Provider[]
+  margin: number
+  remindDays: number
+  formId?: string
+  inlineSubmit?: boolean
+  onSaved: () => void
+  onNewProvider: () => void
 }) {
   const { demo } = useDemo()
   const initialCurrency = n.currency || '₽'
@@ -540,6 +556,7 @@ function NodeBillingForm({ n, providers, margin, remindDays, onClose, onSaved, o
   const [limit, setLimit] = useState(toGiBInput(n.trafficLimit))
   const [resetDay, setResetDay] = useState(String(n.resetDay || 1))
   const [count, setCount] = useState<BillingNode['trafficCount']>(n.trafficCount || 'both')
+  const [saving, setSaving] = useState(false)
   const act = useAction()
   const countLabels: Record<BillingNode['trafficCount'], string> = {
     both: t('billing.incoming_outgoing'),
@@ -550,6 +567,7 @@ function NodeBillingForm({ n, providers, margin, remindDays, onClose, onSaved, o
 
   const submit = async (e: FormEvent) => {
     e.preventDefault()
+    setSaving(true)
     const body = {
       providerId,
       cost: Number(cost.replace(',', '.')) || 0,
@@ -562,61 +580,102 @@ function NodeBillingForm({ n, providers, margin, remindDays, onClose, onSaved, o
       trafficCount: count,
     }
     const r = await act(() => patch(`nodes/${n.id}/billing`, body), t('common.saved'))
+    setSaving(false)
     if (r !== undefined) onSaved()
   }
+
   return (
-    <Modal title={<>{n.flag} {n.name} <span className="muted small">{n.code}</span></>} onClose={onClose}
-      footer={<><button className="btn ghost" onClick={onClose}>{t('common.cancel')}</button><button className="btn primary" form="node-billing">{t('common.save')}</button></>}>
-      <form id="node-billing" onSubmit={submit}>
-        {!demo && (
-          <Field label={t('common.provider')}>
-            <div className="input-row">
-              <Select className="input" value={providerId} onChange={(e) => setProviderId(Number(e.target.value))}>
-                <option value={0}>{t('common.not_set')}</option>
-                {providers.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-              </Select>
-              <button type="button" className="btn ghost" onClick={onNewProvider}><Icon name="plus" /> {t('billing.new')}</button>
-            </div>
-          </Field>
-        )}
-        <PriceCurrencyPeriodFields
-          cost={cost}
-          setCost={setCost}
-          currency={currency}
-          setCurrency={setCurrency}
-          customCurrency={customCurrency}
-          setCustomCurrency={setCustomCurrency}
-          period={period}
-          setPeriod={setPeriod}
-          every={every}
-          setEvery={setEvery}
-          customPeriod={customPeriod}
-          setCustomPeriod={setCustomPeriod}
-        />
-        <Field label={t('billing.paid_until')} help={t('billing.the_bot_reminds_you_days', { remindDays })}>
+    <form id={formId} onSubmit={submit}>
+      {!demo && (
+        <Field label={t('common.provider')}>
           <div className="input-row">
-            <DatePicker className="input" value={paid} onChange={(e) => setPaid(e.target.value)} />
-            <button type="button" className="btn ghost nowrap" onClick={() => setPaid(extendPaidDate(paid, everyNum, period))}>
-              {extendBtnLabel(everyNum, period)}
-            </button>
+            <Select className="input" value={providerId} onChange={(e) => setProviderId(Number(e.target.value))}>
+              <option value={0}>{t('common.not_set')}</option>
+              {providers.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+            </Select>
+            <button type="button" className="btn ghost nowrap" onClick={onNewProvider}><Icon name="plus" /> {t('billing.new')}</button>
           </div>
         </Field>
-        <div className="label" style={{ margin: '6px 0 8px' }}>{t('billing.provider_traffic')}<Info><Trans k="billing.counted_on_the_server_s" v={{ v: bytes(margin) }} /></Info>
+      )}
+      <PriceCurrencyPeriodFields
+        cost={cost}
+        setCost={setCost}
+        currency={currency}
+        setCurrency={setCurrency}
+        customCurrency={customCurrency}
+        setCustomCurrency={setCustomCurrency}
+        period={period}
+        setPeriod={setPeriod}
+        every={every}
+        setEvery={setEvery}
+        customPeriod={customPeriod}
+        setCustomPeriod={setCustomPeriod}
+      />
+      <Field label={t('billing.paid_until')} help={t('billing.the_bot_reminds_you_days', { remindDays })}>
+        <div className="input-row">
+          <DatePicker className="input" value={paid} onChange={(e) => setPaid(e.target.value)} />
+          <button type="button" className="btn ghost nowrap" onClick={() => setPaid(extendPaidDate(paid, everyNum, period))}>
+            {extendBtnLabel(everyNum, period)}
+          </button>
         </div>
-        <div className="grid3">
-          <Field label={t('billing.limit_gb')} help={t('common.empty_no_limit')}><TrafficLimitInput className="input num" value={limit} onChange={setLimit} /></Field>
-          <Field label={t('billing.reset_day')} help={t('billing.every_month')}><input className="input num" inputMode="numeric" value={resetDay} onChange={(e) => setResetDay(e.target.value.replace(/\D/g, ''))} /></Field>
-          <Field label={t('billing.count')}>
-            <Select className="input" value={count} onChange={(e) => setCount(e.target.value as BillingNode['trafficCount'])}>
-              {Object.entries(countLabels).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
-            </Select>
-          </Field>
+      </Field>
+      <div className="label" style={{ margin: '6px 0 8px' }}>
+        {t('billing.provider_traffic')}
+        <Info><Trans k="billing.counted_on_the_server_s" v={{ v: bytes(margin) }} /></Info>
+      </div>
+      <div className="billing-traffic-grid">
+        <Field label={t('billing.limit_gb')} help={t('common.empty_no_limit')}>
+          <TrafficLimitInput className="input num" value={limit} onChange={setLimit} />
+        </Field>
+        <Field label={t('billing.reset_day')} help={t('billing.every_month')}>
+          <input className="input num" inputMode="numeric" value={resetDay} onChange={(e) => setResetDay(e.target.value.replace(/\D/g, ''))} />
+        </Field>
+        <Field label={t('billing.count')}>
+          <Select className="input" value={count} onChange={(e) => setCount(e.target.value as BillingNode['trafficCount'])}>
+            {Object.entries(countLabels).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+          </Select>
+        </Field>
+      </div>
+      {n.trafficLimit > 0 && (
+        <div style={{ marginBottom: 8 }}>
+          <Bar value={n.used} max={n.trafficLimit} />
         </div>
-        <div className="small text-2"><Trans k="billing.now_since" v={{ v: bytes(n.used), v2: date(n.periodFrom) }} />{n.trafficLimit > 0 && <>{' '}<Trans k="billing.of_2" v={{ v: bytes(n.trafficLimit) }} /></>}
-          {n.offByLimit && <span className="pink-text">{' '}{t('billing.switched_off_by_the_limit_2')}</span>}
-          {n.overridden && <span>{' '}{t('billing.switched_on_manually_until')}</span>}
+      )}
+      <div className="small text-2">
+        <Trans k="billing.now_since" v={{ v: bytes(n.used), v2: date(n.periodFrom) }} />
+        {n.trafficLimit > 0 && <>{' '}<Trans k="billing.of_2" v={{ v: bytes(n.trafficLimit) }} /></>}
+        {n.offByLimit && <span className="pink-text">{' '}{t('billing.switched_off_by_the_limit_2')}</span>}
+        {n.overridden && <span>{' '}{t('billing.switched_on_manually_until')}</span>}
+      </div>
+      {inlineSubmit && (
+        <div className="row" style={{ justifyContent: 'flex-end', paddingTop: 14 }}>
+          <button type="submit" className="btn primary" disabled={saving}>
+            <Icon name="check" /> {t('common.save')}
+          </button>
         </div>
-      </form>
+      )}
+    </form>
+  )
+}
+
+function NodeBillingForm({ n, providers, margin, remindDays, onClose, onSaved, onNewProvider }: {
+  n: BillingNode; providers: Provider[]; margin: number; remindDays: number; onClose: () => void; onSaved: () => void; onNewProvider: () => void
+}) {
+  return (
+    <Modal
+      title={<>{n.flag} {n.name} <span className="muted small">{n.code}</span></>}
+      onClose={onClose}
+      footer={<><button className="btn ghost" onClick={onClose}>{t('common.cancel')}</button><button className="btn primary" form="node-billing">{t('common.save')}</button></>}
+    >
+      <NodeBillingEditor
+        n={n}
+        providers={providers}
+        margin={margin}
+        remindDays={remindDays}
+        formId="node-billing"
+        onSaved={onSaved}
+        onNewProvider={onNewProvider}
+      />
     </Modal>
   )
 }

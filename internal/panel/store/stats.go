@@ -358,6 +358,7 @@ func PruneStats(ctx context.Context, q DBTX, now int64) error {
 		{`DELETE FROM node_traffic_hourly WHERE hour < ?`, 90 * 86400},
 		{`DELETE FROM node_metrics WHERE ts < ?`, 7 * 86400},
 		{`DELETE FROM node_metrics_5m WHERE ts < ?`, 90 * 86400},
+		{`DELETE FROM node_outages WHERE ended_at IS NOT NULL AND ended_at < ?`, 90 * 86400},
 		{`DELETE FROM events_outbox WHERE ts < ?`, 30 * 86400},
 	}
 	for _, st := range stmts {

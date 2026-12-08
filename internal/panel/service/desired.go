@@ -131,6 +131,39 @@ func (s *Service) desiredStatesWithOverrides(ctx context.Context, baseJSON *stri
 			set[m.UserID] = m.UUID
 		}
 	}
+	// Direct per-user node grants (kind = "node").
+	if grants, err := store.ListGrants(ctx, q); err != nil {
+		return nil, err
+	} else if len(grants) > 0 {
+		activeUUIDs, err := store.ActiveUUIDs(ctx, q)
+		if err != nil {
+			return nil, err
+		}
+		now := s.now().Unix()
+		for _, g := range grants {
+			if g.Kind != store.GrantNode || g.UserID == nil {
+				continue
+			}
+			if g.ExpireAt != nil && *g.ExpireAt <= now {
+				continue
+			}
+			uuid, ok := activeUUIDs[*g.UserID]
+			if !ok {
+				continue
+			}
+			for _, ni := range nisByNode[g.RefID] {
+				if !ni.Enabled {
+					continue
+				}
+				set := usersByInbound[ni.ID]
+				if set == nil {
+					set = map[int64]string{}
+					usersByInbound[ni.ID] = set
+				}
+				set[*g.UserID] = uuid
+			}
+		}
+	}
 
 	// Cascades: their users on entry inbounds, outbounds and rules on entry nodes, the entry
 	// nodes' own users on exit inbounds.

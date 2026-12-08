@@ -87,7 +87,7 @@ func (s *Service) UserInbounds(ctx context.Context, userID int64) ([]*store.Node
 	if err != nil {
 		return nil, err
 	}
-	return snap.userInbounds(groups), nil
+	return snap.userInbounds(userID, groups, s.now().Unix()), nil
 }
 
 // UserHosts builds the connection points of a user, ordered by node and inbound.
@@ -101,7 +101,7 @@ func (s *Service) UserHosts(ctx context.Context, userID int64) ([]Host, error) {
 	if err != nil {
 		return nil, err
 	}
-	return snap.userHosts(groups), nil
+	return snap.userHosts(userID, groups, s.now().Unix()), nil
 }
 
 // HostFor builds the connection point of one node inbound.

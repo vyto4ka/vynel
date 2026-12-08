@@ -14,6 +14,7 @@ import (
 
 	"github.com/vyto4ka/vynel/internal/panel/backup"
 	"github.com/vyto4ka/vynel/internal/panel/service"
+	"github.com/vyto4ka/vynel/internal/panel/store"
 	"github.com/vyto4ka/vynel/internal/xrayconf"
 )
 
@@ -21,15 +22,20 @@ import (
 //
 // A node that is away longer than bot.alert_delay gets ONE message per admin. While it stays
 // down the message is edited (since when, for how long, last check); when it is back the same
-// message turns into "back up, was down N min" and a short reply makes the phone ring.
+// message turns into "back up, was down N min" with network vs full outage classification and
+// a short reply makes the phone ring.
 
-const editEvery = time.Minute // Telegram rate limits: one edit per alert per minute is plenty
+const (
+	editEvery    = time.Minute     // Telegram rate limits: one edit per alert per minute is plenty
+	helloWaitMax = 5 * time.Second // brief wait between TCP connect and Hello outage classification
+)
 
 type nodeAlert struct {
-	DownSince int64           `json:"downSince"` // first check that saw the node away
-	LastSeen  int64           `json:"lastSeen"`  // last contact before it went away
-	Messages  map[int64]int64 `json:"messages"`  // admin chat -> message id; empty = not sent yet
-	lastEdit  time.Time
+	DownSince   int64           `json:"downSince"` // first check that saw the node away
+	LastSeen    int64           `json:"lastSeen"`  // last contact before it went away
+	Messages    map[int64]int64 `json:"messages"`  // admin chat -> message id; empty = not sent yet
+	lastEdit    time.Time
+	waitHelloAt time.Time
 }
 
 type alertState struct {
@@ -118,6 +124,7 @@ func (b *Bot) checkNodes(ctx context.Context) {
 				changed = true
 			}
 		case down:
+			a.waitHelloAt = time.Time{}
 			if now.Sub(a.lastEdit) >= editEvery {
 				text := b.downText(ctx, n.Name, n.Code, n.Country, a, now)
 				for chat, msg := range a.Messages {
@@ -127,13 +134,30 @@ func (b *Bot) checkNodes(ctx context.Context) {
 			}
 		case a != nil:
 			// Back (or no longer watched): close the alert.
-			if len(a.Messages) > 0 {
-				text := b.upText(ctx, n.Name, n.Code, n.Country, a, now)
+			if watched && len(a.Messages) > 0 {
+				outage, oerr := b.svc.LatestNodeOutage(ctx, n.ID)
+				if oerr == nil && outage.EndedAt == nil {
+					if a.waitHelloAt.IsZero() {
+						a.waitHelloAt = now
+					}
+					if now.Sub(a.waitHelloAt) < helloWaitMax {
+						continue
+					}
+				}
+				kind := store.OutageFull
+				if oerr == nil && outage.EndedAt != nil && *outage.EndedAt >= a.DownSince-30 && outage.Kind == store.OutageNetwork {
+					kind = store.OutageNetwork
+				}
+				text := b.upText(ctx, n.Name, n.Code, n.Country, a, now, kind)
+				reply := b.upReplyText(n.Name, n.Country, kind)
 				for chat, msg := range a.Messages {
 					_ = api.edit(ctx, chat, msg, text, nil)
-					if watched {
-						_ = api.reply(ctx, chat, msg, "🟢 "+xrayconf.CountryFlag(n.Country)+" "+esc(n.Name)+" снова работает")
-					}
+					_ = api.reply(ctx, chat, msg, reply)
+				}
+			} else if len(a.Messages) > 0 {
+				text := b.upText(ctx, n.Name, n.Code, n.Country, a, now, store.OutageUnknown)
+				for chat, msg := range a.Messages {
+					_ = api.edit(ctx, chat, msg, text, nil)
 				}
 			}
 			delete(b.alerts.nodes, n.ID)
@@ -160,15 +184,35 @@ func (b *Bot) downText(ctx context.Context, name, code, country string, a *nodeA
 		fmt.Fprintf(&sb, "последняя связь: %s\n", b.fmtTime(ctx, a.LastSeen, "02.01 15:04:05"))
 	}
 	fmt.Fprintf(&sb, "последняя проверка: %s\n\n", b.fmtTime(ctx, now.Unix(), "15:04:05"))
-	sb.WriteString("<i>Сообщение обновляется, пока нода не вернётся. На ноде: journalctl -u vynel-node -e</i>")
+	sb.WriteString("<i>Тип сбоя (сеть или полное падение) определится после восстановления связи. На ноде: journalctl -u vynel-node -e</i>")
 	return sb.String()
 }
 
-func (b *Bot) upText(ctx context.Context, name, code, country string, a *nodeAlert, now time.Time) string {
+func (b *Bot) upText(ctx context.Context, name, code, country string, a *nodeAlert, now time.Time, kind string) string {
 	since := time.Unix(a.DownSince, 0)
-	return fmt.Sprintf("🟢 <b>Нода %s %s (%s) снова в строю</b>\n\nбыла недоступна %s – %s (%s)",
-		xrayconf.CountryFlag(country), esc(name), code, b.fmtTime(ctx, since.Unix(), "02.01 15:04"),
+	var cause string
+	switch kind {
+	case store.OutageNetwork:
+		cause = "Тип сбоя: <b>падение по сети</b> (агент оставался в работе)\n"
+	case store.OutageFull:
+		cause = "Тип сбоя: <b>полное падение</b> (перезапуск агента или сервера)\n"
+	}
+	return fmt.Sprintf("🟢 <b>Нода %s %s (%s) снова в строю</b>\n\n%sбыла недоступна %s – %s (%s)",
+		xrayconf.CountryFlag(country), esc(name), code, cause,
+		b.fmtTime(ctx, since.Unix(), "02.01 15:04"),
 		b.fmtTime(ctx, now.Unix(), "15:04"), duration(now.Sub(since)))
+}
+
+func (b *Bot) upReplyText(name, country, kind string) string {
+	base := "🟢 " + xrayconf.CountryFlag(country) + " " + esc(name) + " снова работает"
+	switch kind {
+	case store.OutageNetwork:
+		return base + " · падение по сети (агент не останавливался)"
+	case store.OutageFull:
+		return base + " · полное падение (перезапуск агента/сервера)"
+	default:
+		return base
+	}
 }
 
 // ---- backups ----

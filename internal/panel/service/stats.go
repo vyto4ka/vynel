@@ -239,6 +239,9 @@ func (s *Service) Maintenance(ctx context.Context, prune bool) error {
 	if err := s.checkBilling(ctx); err != nil {
 		return err
 	}
+	if err := s.reconcileOfflineNodes(ctx); err != nil {
+		return err
+	}
 	if prune {
 		if err := s.pruneAPI(ctx); err != nil {
 			return err

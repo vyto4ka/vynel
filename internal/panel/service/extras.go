@@ -325,8 +325,13 @@ func (s *Service) PutGrant(ctx context.Context, actor Actor, in GrantInput) (*st
 				_, err = store.GetCascade(ctx, q, in.RefID)
 			case store.GrantExternal:
 				_, err = store.GetExternalSub(ctx, q, in.RefID)
+			case store.GrantNode:
+				if in.UserID == 0 {
+					return invalid("direct node grant is for a user; use group access rules for groups")
+				}
+				_, err = store.GetNode(ctx, q, in.RefID)
 			default:
-				return invalid("kind must be cascade or external")
+				return invalid("kind must be cascade, external or node")
 			}
 			if err != nil {
 				return err

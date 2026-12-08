@@ -98,9 +98,10 @@ const (
 
 // Service is the entry point to the business logic.
 type Service struct {
-	st  *store.Store
-	now func() time.Time
-	tpl templateCache
+	st        *store.Store
+	now       func() time.Time
+	startedAt time.Time
+	tpl       templateCache
 	// OnChange is called after every committed change (the reconciler hooks in here for instant pushes).
 	OnChange func()
 
@@ -142,7 +143,7 @@ type Service struct {
 
 // New creates a service over a store.
 func New(st *store.Store) *Service {
-	return &Service{st: st, now: time.Now}
+	return &Service{st: st, now: time.Now, startedAt: time.Now()}
 }
 
 // Store exposes the underlying store for read-heavy components (reconciler, gateway).
@@ -151,6 +152,7 @@ func (s *Service) Store() *store.Store { return s.st }
 // SetClock replaces the clock (tests).
 func (s *Service) SetClock(now func() time.Time) {
 	s.now = now
+	s.startedAt = now()
 	store.Now = now
 }
 
