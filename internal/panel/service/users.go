@@ -17,6 +17,8 @@ import (
 
 var usernameRe = regexp.MustCompile(`^[\p{L}\p{N}_.\-@]{1,64}$`)
 
+var errUserUnchanged = errors.New("user already up to date")
+
 // ---- groups ----
 
 // CreateGroup adds a group.
@@ -569,10 +571,24 @@ func (s *Service) RefreshStatuses(ctx context.Context) (int, error) {
 		if st == u.Status {
 			continue
 		}
-		id, from := u.ID, u.Status
-		if err := s.mutate(ctx, change{actor: ActorSystem, action: "user.status", entity: "user", entityID: func() int64 { return id }, event: EvUserChanged,
-			diff: map[string]string{"from": from, "to": st}},
-			func(q store.DBTX) error { return store.SetUserStatus(ctx, q, id, st) }); err != nil {
+		diff := map[string]string{}
+		err := s.mutate(ctx, change{actor: ActorSystem, action: "user.status", entity: "user", entityID: idOf(&u.ID), event: EvUserChanged, diff: diff},
+			func(q store.DBTX) error {
+				current, err := store.GetUser(ctx, q, u.ID)
+				if err != nil {
+					return err
+				}
+				st := computeStatus(current, now)
+				if st == current.Status {
+					return errUserUnchanged
+				}
+				diff["from"], diff["to"] = current.Status, st
+				return store.SetUserStatus(ctx, q, current.ID, st)
+			})
+		if errors.Is(err, errUserUnchanged) || errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
 			return changed, err
 		}
 		changed++
@@ -602,21 +618,11 @@ func (s *Service) CountUsers(ctx context.Context, f store.UserFilter) (int, erro
 
 // UsersGroups returns the groups of many users in one go.
 func (s *Service) UsersGroups(ctx context.Context, users []*store.User) (map[int64][]int64, error) {
-	out := map[int64][]int64{}
-	for i := 0; i < len(users); i += 500 {
-		ids := make([]int64, 0, 500)
-		for _, u := range users[i:min(i+500, len(users))] {
-			ids = append(ids, u.ID)
-		}
-		m, err := store.UsersGroups(ctx, s.st.DB, ids)
-		if err != nil {
-			return nil, err
-		}
-		for k, v := range m {
-			out[k] = v
-		}
+	ids := make([]int64, len(users))
+	for i, u := range users {
+		ids[i] = u.ID
 	}
-	return out, nil
+	return store.UsersGroups(ctx, s.st.DB, ids)
 }
 
 // UserGroupIDs lists a user's groups.

@@ -35,7 +35,11 @@ for n in "$@"; do
   done
   top="$(hwm "$pid")"
   if [ "$top" -gt "$peak" ]; then peak="$top"; fi
-  printf '%-8s %-10s %-10s %s\n' "$n" "$idle" "$peak" "$(grep -o '[0-9]* req/s.*' "$d/hammer.txt" | head -1)"
   kill "$pid"
   wait "$pid" 2>/dev/null || true
+  if ! wait "$h"; then
+    cat "$d/hammer.txt" >&2
+    exit 1
+  fi
+  printf '%-8s %-10s %-10s %s\n' "$n" "$idle" "$peak" "$(grep -o '[0-9]* req/s.*' "$d/hammer.txt" | head -1)"
 done

@@ -125,17 +125,19 @@ func (im *Importer) one(ctx context.Context, t TransferUser, rep *Report) error 
 	}
 	// A username may exist with another uuid: the same person on another server. For skip we
 	// still skip (the name is taken); for upsert the export wins.
-	if existing == nil {
+	if existing == nil || im.opt.Mode == ModeRename {
 		if byUUID, err := store.GetUserByUUID(ctx, im.st.DB, t.UUID); err != nil && !isNotFound(err) {
 			return err
 		} else if byUUID != nil {
 			// Same uuid, different name: same person renamed on this panel. Upsert updates them.
 			if im.opt.Mode == ModeUpsert {
-				return im.upsert(ctx, byUUID, t, rep)
+				return im.upsert(ctx, byUUID.ID, t, rep)
 			}
 			rep.Skipped++
 			return nil
 		}
+	}
+	if existing == nil {
 		return im.create(ctx, t, rep)
 	}
 	switch im.opt.Mode {
@@ -143,9 +145,13 @@ func (im *Importer) one(ctx context.Context, t TransferUser, rep *Report) error 
 		rep.Skipped++
 		return nil
 	case ModeUpsert:
-		return im.upsert(ctx, existing, t, rep)
+		return im.upsert(ctx, existing.ID, t, rep)
 	default: // rename
-		return im.create(ctx, im.renamed(ctx, t), rep)
+		if err := im.create(ctx, im.renamed(ctx, t), rep); err != nil {
+			return err
+		}
+		rep.Renamed++
+		return nil
 	}
 }
 
@@ -213,23 +219,16 @@ func (im *Importer) create(ctx context.Context, t TransferUser, rep *Report) err
 	return nil
 }
 
-func (im *Importer) upsert(ctx context.Context, existing *store.User, t TransferUser, rep *Report) error {
+func (im *Importer) upsert(ctx context.Context, id int64, t TransferUser, rep *Report) error {
 	u := t.user()
-	u.ID = existing.ID
-	u.TrafficUsedBytes = t.TrafficUsedBytes
-	if !im.opt.WithTraffic {
-		u.TrafficUsedBytes = existing.TrafficUsedBytes
-	}
-	u.Status = normalizeImportStatus(u.Status, existing.Status)
-	u.Disabled = u.Status == store.StatusDisabled
+	u.ID = id
 	u.ResetStrategy = normalizeImportReset(u.ResetStrategy)
-	if u.SubToken == "" || !safeImportSubTokenRe.MatchString(u.SubToken) {
-		u.SubToken = existing.SubToken
-	}
 	if im.opt.ReissueTokens {
-		if tok, err := im.newToken(); err == nil {
-			u.SubToken = tok
+		tok, err := im.newToken()
+		if err != nil {
+			return err
 		}
+		u.SubToken = tok
 	}
 	if im.opt.DryRun {
 		im.inspectGroupsDryRun(ctx, t.Groups)
@@ -237,6 +236,24 @@ func (im *Importer) upsert(ctx context.Context, existing *store.User, t Transfer
 		return nil
 	}
 	err := im.st.Tx(ctx, func(q store.DBTX) error {
+		current, err := store.GetUser(ctx, q, id)
+		if err != nil {
+			return err
+		}
+		u.LastResetAt = current.LastResetAt
+		if !im.opt.WithTraffic {
+			u.TrafficUsedBytes = current.TrafficUsedBytes
+		} else if u.TrafficUsedBytes > current.LifetimeUsedBytes {
+			// The export carries one period. It sets a floor for lifetime usage.
+			if _, err := q.ExecContext(ctx, `UPDATE users SET lifetime_used_bytes=? WHERE id=?`, u.TrafficUsedBytes, id); err != nil {
+				return err
+			}
+		}
+		u.Status = normalizeImportStatus(u.Status, current.Status)
+		u.Disabled = u.Status == store.StatusDisabled
+		if !im.opt.ReissueTokens && !safeImportSubTokenRe.MatchString(u.SubToken) {
+			u.SubToken = current.SubToken
+		}
 		if err := im.resolveUniqueCollisions(ctx, q, u); err != nil {
 			return err
 		}

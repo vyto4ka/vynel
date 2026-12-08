@@ -94,7 +94,7 @@ func TestHysteria2NextToReality(t *testing.T) {
 
 	nodeDir := filepath.Join(t.TempDir(), "node")
 	a, err := agent.New(agent.Config{
-		DataDir: nodeDir, Xray: bin, Version: "test", CaddyBin: caddyBin, NginxUser: nginxUser(),
+		DataDir: nodeDir, Xray: bin, Version: "test", CaddyBin: caddyBin, NginxBin: nginxBinary(), NginxUser: nginxUser(),
 		Dial: app.LocalDialer(ctx, panel.Reconciler, node.ID), Log: logger("hy2-node"),
 		Addresses: func() []*nodev1.Address { return nil }, MaxBackoff: 500 * time.Millisecond,
 		StatsInterval: 200 * time.Millisecond, CertInterval: 200 * time.Millisecond,
@@ -216,7 +216,7 @@ func TestHysteria2NextToReality(t *testing.T) {
 
 	// The diagnostics report sees all of it and leaks no user ids.
 	var rep bytes.Buffer
-	agent.Diagnose(ctx, &rep, nodeDir, "test", bin, caddyBin, "/usr/sbin/nginx")
+	agent.Diagnose(ctx, &rep, nodeDir, "test", bin, caddyBin, nginxBinary())
 	report := rep.String()
 	for _, want := range []string{"hysteria on 127.0.0.1:", "vless on 127.0.0.1:", "xray -test: OK", "SNI " + domain + ": OK", "issuer=\"vynel local CA"} {
 		if !strings.Contains(report, want) {

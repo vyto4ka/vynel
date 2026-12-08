@@ -81,7 +81,7 @@ func TestAllInOneOneIPOneDomain(t *testing.T) {
 	var updState atomic.Pointer[update.Status]
 	updFollow := make(chan string, 1) // the release and branch the update was told to follow
 	a, err := agent.New(agent.Config{
-		DataDir: filepath.Join(t.TempDir(), "node"), Xray: bin, Version: "test", CaddyBin: caddyBin, NginxUser: nginxUser(),
+		DataDir: filepath.Join(t.TempDir(), "node"), Xray: bin, Version: "test", CaddyBin: caddyBin, NginxBin: nginxBinary(), NginxUser: nginxUser(),
 		Dial: app.LocalDialer(ctx, panel.Reconciler, node.ID), Log: logger("aio-node"),
 		Addresses: func() []*nodev1.Address { return nil }, MaxBackoff: 500 * time.Millisecond, StatsInterval: 200 * time.Millisecond,
 		Restart: func() { restarted <- "service" }, Reboot: func() error { restarted <- "reboot"; return nil },

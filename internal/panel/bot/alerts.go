@@ -267,16 +267,21 @@ func pruneBackups(dir string, keep int) {
 	if err != nil {
 		return
 	}
-	var names []string
+	var archives []os.FileInfo
 	for _, e := range es {
-		if strings.HasSuffix(e.Name(), ".tar.gz") {
-			names = append(names, e.Name())
+		name := strings.TrimSuffix(e.Name(), backup.EncryptedExt)
+		if !e.Type().IsRegular() || !strings.HasPrefix(name, "vynel-backup-") || !strings.HasSuffix(name, ".tar.gz") {
+			continue
+		}
+		if info, err := e.Info(); err == nil {
+			archives = append(archives, info)
 		}
 	}
-	sort.Strings(names) // names end with the date: oldest first
-	for len(names) > keep {
-		_ = os.Remove(filepath.Join(dir, names[0]))
-		names = names[1:]
+	sort.SliceStable(archives, func(i, j int) bool {
+		return archives[i].ModTime().After(archives[j].ModTime())
+	})
+	for i := keep; i < len(archives); i++ {
+		_ = os.Remove(filepath.Join(dir, archives[i].Name()))
 	}
 }
 

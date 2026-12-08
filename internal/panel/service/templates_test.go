@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -17,6 +18,38 @@ func customSource(t *testing.T, id, fingerprint string) string {
 	src := strings.Replace(b.Source, "id: vless-reality-selfsteal", "id: "+id, 1)
 	src = strings.Replace(src, "fingerprint: ${FINGERPRINT}", "fingerprint: "+fingerprint, 1)
 	return strings.Replace(src, "title: VLESS Reality (self-steal)", "title: Моя Reality", 1)
+}
+
+func TestRenameCustomTemplateRejectsDuplicate(t *testing.T) {
+	f := newFixture(t)
+	other := customSource(t, "other-template", "safari")
+	must(f.s.SaveTemplate(f.ctx, ActorCLI, "", customSource(t, "old-template", "chrome")))
+	must(f.s.SaveTemplate(f.ctx, ActorCLI, "", other))
+
+	if _, err := f.s.SaveTemplate(f.ctx, ActorCLI, "old-template", customSource(t, "other-template", "chrome")); !errors.Is(err, ErrConflict) {
+		t.Fatalf("rename over another template: %v", err)
+	}
+	if tpl := must(f.s.template(f.ctx, "other-template")); tpl.Source != other {
+		t.Fatal("rename overwrote the destination")
+	}
+}
+
+func TestRenameCustomTemplateRefreshesCache(t *testing.T) {
+	f := newFixture(t)
+	reader := New(f.s.st)
+	must(f.s.SaveTemplate(f.ctx, ActorCLI, "", customSource(t, "old-template", "chrome")))
+	must0(t, reader.syncTemplates(f.ctx))
+	newSource := customSource(t, "new-template", "chrome")
+	must(f.s.SaveTemplate(f.ctx, ActorCLI, "old-template", newSource))
+	for _, s := range []*Service{f.s, reader} {
+		must0(t, s.syncTemplates(f.ctx))
+		if _, err := s.template(f.ctx, "old-template"); err == nil {
+			t.Fatal("renamed template still found under its old id")
+		}
+		if tpl := must(s.template(f.ctx, "new-template")); tpl.Source != newSource {
+			t.Fatal("renamed template was not loaded")
+		}
+	}
 }
 
 // A profile on a template that is no longer built in keeps working: on start the panel stores

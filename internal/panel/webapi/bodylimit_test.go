@@ -52,6 +52,28 @@ func TestDecodeLimit(t *testing.T) {
 	}
 }
 
+func TestDecodeRequiresOneCompleteValue(t *testing.T) {
+	for name, fn := range map[string]func(*http.Request, any) error{
+		"panel":  decode,
+		"public": v1Decode,
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, body := range []string{`{"note":"new"}}`, `{"note":"new"}]`, `{"note":"new"} {}`} {
+				r := httptest.NewRequest("POST", "/", strings.NewReader(body))
+				var v map[string]string
+				if err := fn(r, &v); err == nil {
+					t.Errorf("accepted trailing data in %q", body)
+				}
+			}
+			r := httptest.NewRequest("POST", "/", strings.NewReader("{} \r\n"))
+			var v map[string]string
+			if err := fn(r, &v); err != nil {
+				t.Errorf("trailing whitespace: %v", err)
+			}
+		})
+	}
+}
+
 func TestV1DecodeBodyLimit(t *testing.T) {
 	oversized := `{"uuid":true,"pad":"` + strings.Repeat("x", maxV1Body+1) + `"}`
 	for name, fn := range map[string]func(*http.Request, any) error{

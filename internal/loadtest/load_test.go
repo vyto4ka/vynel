@@ -57,7 +57,9 @@ func seed(t *testing.T, n int) *world {
 	return seedAt(t, filepath.Join(t.TempDir(), "panel.db"), n)
 }
 
-// seedAt is seed into a given database file; tokens are "tok<i>".
+func fixtureToken(i int) string { return "loaduser-" + strconv.Itoa(i) }
+
+// seedAt creates the same fixture in a temporary or explicitly named database.
 func seedAt(t *testing.T, path string, n int) *world {
 	t.Helper()
 	ctx := context.Background()
@@ -91,7 +93,7 @@ func seedAt(t *testing.T, path string, n int) *world {
 	must(t, st.Tx(ctx, func(q store.DBTX) error {
 		for i := 0; i < n; i++ {
 			uuid, _ := xrayconf.NewUUID()
-			u := &store.User{Username: "u" + strconv.Itoa(i), UUID: uuid, SubToken: "tok" + strconv.Itoa(i), Status: store.StatusActive,
+			u := &store.User{Username: "u" + strconv.Itoa(i), UUID: uuid, SubToken: fixtureToken(i), Status: store.StatusActive,
 				ResetStrategy: "no", ClientType: "auto", CreatedBy: "load"}
 			if err := store.CreateUser(ctx, q, u); err != nil {
 				return err
@@ -172,6 +174,14 @@ func (r result) String() string {
 	return fmt.Sprintf("%6.0f req/s  p50 %-8v p99 %-8v max %-8v errors %d", r.rps, r.p50.Round(10*time.Microsecond), r.p99.Round(10*time.Microsecond), r.max.Round(time.Millisecond), r.errors)
 }
 
+func (r result) report(t *testing.T, name string) {
+	t.Helper()
+	t.Logf("%s: %v", name, r)
+	if r.errors > 0 {
+		t.Errorf("%s failed on %d of %d requests", name, r.errors, r.n)
+	}
+}
+
 func TestLoad(t *testing.T) {
 	ctx := context.Background()
 	for _, n := range sizes() {
@@ -205,6 +215,8 @@ func TestLoad(t *testing.T) {
 			states2, _ := svc.DesiredStates(ctx)
 			delta := reconciler.Delta(ds, states2[ds.NodeID], 2)
 			t.Logf("disable one user: write %v, delta ops %d", d.Round(time.Millisecond), len(delta.Ops))
+			_, err := svc.SetUserEnabled(ctx, actor, w.ids[0], true)
+			must(t, err)
 
 			// 3. Subscriptions: apps fetching at random, as Happ/v2rayNG (links) and KeqDroid (Xray JSON).
 			h := subscription.NewHandler(svc, nil)
@@ -223,8 +235,8 @@ func TestLoad(t *testing.T) {
 					return nil
 				}
 			}
-			t.Logf("subscription v2rayNG x32: %v", hammer(32, 5*time.Second, get("v2rayNG/1.9")))
-			t.Logf("subscription KeqDroid x32: %v", hammer(32, 5*time.Second, get("keqdroid/0.25")))
+			hammer(32, 5*time.Second, get("v2rayNG/1.9")).report(t, "subscription v2rayNG x32")
+			hammer(32, 5*time.Second, get("keqdroid/0.25")).report(t, "subscription KeqDroid x32")
 
 			// 4. Admin changes while apps fetch: how long a change waits.
 			stop := make(chan struct{})
@@ -245,10 +257,10 @@ func TestLoad(t *testing.T) {
 					}
 				}(uint64(i))
 			}
-			t.Logf("extend user under subscription load x4: %v", hammer(4, 5*time.Second, func(r *rand.Rand) error {
+			hammer(4, 5*time.Second, func(r *rand.Rand) error {
 				_, err := svc.ExtendUser(ctx, actor, w.ids[r.IntN(len(w.ids))], 0, 1)
 				return err
-			}))
+			}).report(t, "extend user under subscription load x4")
 			close(stop)
 			bg.Wait()
 
@@ -327,15 +339,18 @@ func sizeOf(parts []*nodev1.Snapshot) int {
 func TestSubProfile(t *testing.T) {
 	w := seed(t, 2000)
 	h := subscription.NewHandler(w.svc, nil)
-	t.Logf("%v", hammer(32, 5*time.Second, func(r *rand.Rand) error {
+	hammer(32, 5*time.Second, func(r *rand.Rand) error {
 		i := r.IntN(len(w.tokens))
 		req := httptest.NewRequest(http.MethodGet, "/s/"+w.tokens[i], nil)
 		req.Header.Set("User-Agent", "v2rayNG/1.9")
 		req.Header.Set("x-hwid", "hw-"+strconv.Itoa(i))
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			return fmt.Errorf("status %d", rec.Code)
+		}
 		return nil
-	}))
+	}).report(t, "subscription profile")
 }
 
 // TestDesiredProfile computes the node states repeatedly (go test -cpuprofile).
@@ -367,7 +382,7 @@ func TestSeedPanel(t *testing.T) {
 }
 
 // TestHTTPHammer fetches subscriptions of a running panel over HTTP: LOAD_URL is the prefix
-// (http://127.0.0.1:2096/s/), tokens tok0..tok<LOAD_USERS-1>, LOAD_SECONDS long.
+// (http://127.0.0.1:2096/s/) of the panel seeded by TestSeedPanel, LOAD_SECONDS long.
 func TestHTTPHammer(t *testing.T) {
 	base := os.Getenv("LOAD_URL")
 	if base == "" {
@@ -380,9 +395,12 @@ func TestHTTPHammer(t *testing.T) {
 	}
 	hc := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{MaxIdleConnsPerHost: 64, Proxy: nil}}
 	for _, ua := range []string{"v2rayNG/1.9", "keqdroid/0.25"} {
-		t.Logf("%s x32 over HTTP: %v", ua, hammer(32, time.Duration(secs)*time.Second/2, func(r *rand.Rand) error {
+		hammer(32, time.Duration(secs)*time.Second/2, func(r *rand.Rand) error {
 			i := r.IntN(n)
-			req, _ := http.NewRequest(http.MethodGet, base+"tok"+strconv.Itoa(i), nil)
+			req, err := http.NewRequest(http.MethodGet, base+fixtureToken(i), nil)
+			if err != nil {
+				return err
+			}
 			req.Header.Set("User-Agent", ua)
 			req.Header.Set("x-hwid", "hw-"+strconv.Itoa(i))
 			resp, err := hc.Do(req)
@@ -395,6 +413,6 @@ func TestHTTPHammer(t *testing.T) {
 				return fmt.Errorf("status %d", resp.StatusCode)
 			}
 			return nil
-		}))
+		}).report(t, ua+" x32 over HTTP")
 	}
 }

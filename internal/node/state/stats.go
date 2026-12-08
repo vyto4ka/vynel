@@ -67,14 +67,10 @@ func (s *Store) Enqueue(b *nodev1.StatsBatch) error {
 		if err := meta.Put(keySeq, key); err != nil {
 			return err
 		}
-		for st.Stats().KeyN >= MaxQueuedBatches {
-			k, _ := st.Cursor().First()
-			if k == nil {
-				break
-			}
-			if err := st.Delete(k); err != nil {
-				return err
-			}
+		// Sequence numbers are contiguous and acknowledgements only remove a prefix.
+		// At most one batch falls outside the window when the new batch is appended.
+		if seq > MaxQueuedBatches {
+			return st.Delete(binary.BigEndian.AppendUint64(nil, seq-MaxQueuedBatches))
 		}
 		return nil
 	})

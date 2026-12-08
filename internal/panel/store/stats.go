@@ -17,11 +17,15 @@ func SetStatsCursor(ctx context.Context, q DBTX, nodeID int64, epoch string, seq
 	return execOne(ctx, q, `UPDATE nodes SET stats_epoch=?, stats_seq=? WHERE id=?`, epoch, seq, nodeID)
 }
 
+// A batch from before the last reset still belongs in the lifetime and history totals.
+const addUserTrafficSQL = `UPDATE users SET
+	traffic_used_bytes = traffic_used_bytes + CASE WHEN last_reset_at IS NULL OR ?3 >= last_reset_at THEN ?1 ELSE 0 END,
+	lifetime_used_bytes = lifetime_used_bytes + ?1 WHERE id=?2`
+
 // AddUserTraffic adds a traffic delta to a user and to all per-user aggregates.
 // It returns false when the user no longer exists.
 func AddUserTraffic(ctx context.Context, q DBTX, userID, nodeID, ts, up, down int64) (bool, error) {
-	res, err := q.ExecContext(ctx, `UPDATE users SET traffic_used_bytes = traffic_used_bytes + ?, lifetime_used_bytes = lifetime_used_bytes + ? WHERE id=?`,
-		up+down, up+down, userID)
+	res, err := q.ExecContext(ctx, addUserTrafficSQL, up+down, userID, ts)
 	if err != nil {
 		return false, err
 	}
@@ -69,7 +73,7 @@ func NewTrafficWriter(ctx context.Context, q DBTX) (*TrafficWriter, error) {
 		dst **sql.Stmt
 		sql string
 	}{
-		{&w.user, `UPDATE users SET traffic_used_bytes = traffic_used_bytes + ?1, lifetime_used_bytes = lifetime_used_bytes + ?1 WHERE id=?2`},
+		{&w.user, addUserTrafficSQL},
 		{&w.hourly, `INSERT INTO user_traffic_hourly (user_id, hour, up, down) VALUES (?, ?, ?, ?)
 			ON CONFLICT (user_id, hour) DO UPDATE SET up = up + excluded.up, down = down + excluded.down`},
 		{&w.daily, `INSERT INTO user_traffic_daily (user_id, day, up, down) VALUES (?, ?, ?, ?)
@@ -78,7 +82,7 @@ func NewTrafficWriter(ctx context.Context, q DBTX) (*TrafficWriter, error) {
 			ON CONFLICT (user_id, node_id, day) DO UPDATE SET up = up + excluded.up, down = down + excluded.down`},
 		{&w.ref, `INSERT INTO user_ref_daily (user_id, ref, day, up, down) VALUES (?, ?, ?, ?, ?)
 			ON CONFLICT (day, user_id, ref) DO UPDATE SET up = up + excluded.up, down = down + excluded.down`},
-		{&w.online, `UPDATE users SET online_at=? WHERE id=?`},
+		{&w.online, markOnlineSQL},
 	} {
 		st, err := p.PrepareContext(ctx, s.sql)
 		if err != nil {
@@ -101,7 +105,7 @@ func (w *TrafficWriter) Close() {
 
 // Add is AddUserTraffic with the prepared statements.
 func (w *TrafficWriter) Add(ctx context.Context, userID, nodeID, ts, up, down int64) (bool, error) {
-	res, err := w.user.ExecContext(ctx, up+down, userID)
+	res, err := w.user.ExecContext(ctx, up+down, userID, ts)
 	if err != nil {
 		return false, err
 	}
@@ -127,8 +131,8 @@ func (w *TrafficWriter) Ref(ctx context.Context, userID int64, ref string, ts, u
 }
 
 // Online is MarkOnline with the prepared statement.
-func (w *TrafficWriter) Online(ctx context.Context, userID, ts int64) error {
-	_, err := w.online.ExecContext(ctx, ts, userID)
+func (w *TrafficWriter) Online(ctx context.Context, userID, ts, received int64) error {
+	_, err := w.online.ExecContext(ctx, ts, userID, received)
 	return err
 }
 
@@ -158,9 +162,14 @@ func AddNodeTraffic(ctx context.Context, q DBTX, nodeID, ts, up, down int64) err
 	return err
 }
 
-// MarkOnline sets online_at for users seen online.
+// A queued report cannot replace a newer valid sighting. The panel's receipt
+// time also bounds sightings from fast node clocks and repairs old future values.
+const markOnlineSQL = `UPDATE users SET online_at=min(?1, ?3) WHERE id=?2
+	AND (online_at IS NULL OR online_at < ?1 OR online_at > ?3)`
+
+// MarkOnline records the latest sighting, including when nodes replay queued reports.
 func MarkOnline(ctx context.Context, q DBTX, userID, ts int64) error {
-	_, err := q.ExecContext(ctx, `UPDATE users SET online_at=? WHERE id=?`, ts, userID)
+	_, err := q.ExecContext(ctx, markOnlineSQL, ts, userID, unix())
 	return err
 }
 
@@ -359,9 +368,17 @@ func PruneStats(ctx context.Context, q DBTX, now int64) error {
 	return nil
 }
 
-// UsersDueReset lists users whose reset strategy is not "no".
-func UsersDueReset(ctx context.Context, q DBTX) ([]*User, error) {
-	rows, err := q.QueryContext(ctx, `SELECT `+userCols+` FROM users WHERE reset_strategy != 'no'`)
+// UsersDueReset lists users whose current period started after creation and the last reset.
+// Pass nil to check everyone during maintenance, or the users named in a stats batch.
+func UsersDueReset(ctx context.Context, q DBTX, starts map[string]int64, ids []int64) ([]*User, error) {
+	query := `SELECT ` + userCols + ` FROM users WHERE max(created_at, coalesce(last_reset_at, created_at)) <
+		CASE reset_strategy WHEN 'day' THEN ? WHEN 'week' THEN ? WHEN 'month' THEN ? END`
+	args := []any{starts["day"], starts["week"], starts["month"]}
+	if ids != nil {
+		query += ` AND id IN (SELECT value FROM json_each(?))`
+		args = append(args, toJSON(ids))
+	}
+	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

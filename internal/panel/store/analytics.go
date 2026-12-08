@@ -11,15 +11,18 @@ type TrafficPoint struct {
 	Up, Down int64
 }
 
+func userTrafficBuckets(bucket int64) string {
+	if bucket >= 86400 {
+		return `(SELECT day AS ts, user_id, up, down FROM user_traffic_daily)`
+	}
+	return `(SELECT hour AS ts, user_id, up, down FROM user_traffic_hourly)`
+}
+
 // UserTrafficSeries sums users' traffic (one user when userID > 0) per bucket in [from, to).
 // Hourly buckets read the hourly table (kept 7 days), daily ones the daily table.
 func UserTrafficSeries(ctx context.Context, q DBTX, from, to, bucket, userID int64) ([]TrafficPoint, error) {
-	query := `SELECT (hour - hour % ?) AS t, sum(up), sum(down) FROM user_traffic_hourly
-		WHERE hour >= ? AND hour < ? AND (? = 0 OR user_id = ?) GROUP BY t ORDER BY t`
-	if bucket >= 86400 {
-		query = `SELECT (day - day % ?) AS t, sum(up), sum(down) FROM user_traffic_daily
-		WHERE day >= ? AND day < ? AND (? = 0 OR user_id = ?) GROUP BY t ORDER BY t`
-	}
+	query := `SELECT (ts - ts % ?) AS t, sum(up), sum(down) FROM ` + userTrafficBuckets(bucket) + `
+		WHERE ts >= ? AND ts < ? AND (? = 0 OR user_id = ?) GROUP BY t ORDER BY t`
 	rows, err := q.QueryContext(ctx, query, bucket, from, to, userID, userID)
 	if err != nil {
 		return nil, err
@@ -93,18 +96,18 @@ func MetricsSeries(ctx context.Context, q DBTX, from, to, bucket int64) ([]Metri
 	return out, rows.Err()
 }
 
-// ActiveUsers counts users with any traffic in [from, to) at daily granularity.
-func ActiveUsers(ctx context.Context, q DBTX, from, to int64) (int, error) {
+// ActiveUsers counts users with any traffic in the same buckets as the traffic series.
+func ActiveUsers(ctx context.Context, q DBTX, from, to, bucket int64) (int, error) {
 	var n int
-	err := q.QueryRowContext(ctx, `SELECT count(DISTINCT user_id) FROM user_traffic_daily WHERE day >= ? AND day < ? AND up + down > 0`,
-		Day(from), to).Scan(&n)
+	err := q.QueryRowContext(ctx, `SELECT count(DISTINCT user_id) FROM `+userTrafficBuckets(bucket)+` WHERE ts >= ? AND ts < ? AND up + down > 0`,
+		from, to).Scan(&n)
 	return n, err
 }
 
 // TopUsersBetween returns users with the most traffic in [from, to).
-func TopUsersBetween(ctx context.Context, q DBTX, from, to int64, limit int) ([]UserTotal, error) {
-	rows, err := q.QueryContext(ctx, `SELECT d.user_id, u.username, sum(d.up + d.down) AS b FROM user_traffic_daily d JOIN users u ON u.id = d.user_id
-		WHERE d.day >= ? AND d.day < ? GROUP BY d.user_id HAVING b > 0 ORDER BY b DESC LIMIT ?`, Day(from), to, limit)
+func TopUsersBetween(ctx context.Context, q DBTX, from, to, bucket int64, limit int) ([]UserTotal, error) {
+	rows, err := q.QueryContext(ctx, `SELECT d.user_id, u.username, sum(d.up + d.down) AS b FROM `+userTrafficBuckets(bucket)+` d JOIN users u ON u.id = d.user_id
+		WHERE d.ts >= ? AND d.ts < ? GROUP BY d.user_id HAVING b > 0 ORDER BY b DESC LIMIT ?`, from, to, limit)
 	if err != nil {
 		return nil, err
 	}

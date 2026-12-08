@@ -44,6 +44,8 @@ func (a *API) Close() error { return a.conn.Close() }
 
 // WaitReady polls the API until it answers or ctx ends.
 func (a *API) WaitReady(ctx context.Context) error {
+	// A new local process can be ready long before the old connection's backoff expires.
+	a.conn.ResetConnectBackoff()
 	for {
 		_, err := a.stats.GetSysStats(ctx, &stats.SysStatsRequest{})
 		if err == nil {

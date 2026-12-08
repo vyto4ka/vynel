@@ -294,7 +294,7 @@ func (m *commandMenu) action(cmd *cobra.Command) error {
 	case "admin user enable", "admin user disable":
 		return m.userAccessPage(cmd)
 	}
-	if commandKey(cmd) == "restore" && m.panelDir == DefaultPanelDataDir {
+	if commandKey(cmd) == "restore" && isDefaultPanelDir(m.panelDir) {
 		if state, err := m.unitState("vynel.service"); err == nil && (state.active == "active" || state.active == "activating") {
 			return m.note("Панель работает", "Перед восстановлением остановите её в «Служба панели». Восстановление в работающую базу не запускается.")
 		}

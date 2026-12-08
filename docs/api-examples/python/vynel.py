@@ -45,13 +45,18 @@ class Vynel:
                 time.sleep(min(2 ** attempt, 20))
                 continue
             if r.status_code == 429 and attempt < self.retries:
-                time.sleep(int(r.headers.get("Retry-After", "1")))
+                delay = r.headers.get("Retry-After", "")
+                time.sleep(int(delay) if delay.isascii() and delay.isdigit() else min(2 ** attempt, 20))
                 continue
             if r.status_code >= 500 and attempt < self.retries:
                 time.sleep(min(2 ** attempt, 20))
                 continue
             if r.status_code >= 400:
-                e = (r.json() or {}).get("error", {}) if r.content else {}
+                try:
+                    payload = r.json()
+                except ValueError:  # An upstream proxy can return plain text.
+                    payload = {}
+                e = payload.get("error", {}) if isinstance(payload, dict) else {}
                 raise VynelError(r.status_code, e.get("code", "unknown"), e.get("message", r.text), e.get("field"), e.get("request_id"))
             return r.json() if r.content else None
 
@@ -92,8 +97,8 @@ class Vynel:
     def disable(self, user_id):
         return self.request("POST", f"/users/{user_id}/disable")
 
-    def enable(self, user_id):
-        return self.request("POST", f"/users/{user_id}/enable")
+    def enable(self, user_id, key=None):
+        return self.request("POST", f"/users/{user_id}/enable", key=key)
 
     def reset_traffic(self, user_id):
         return self.request("POST", f"/users/{user_id}/reset-traffic")

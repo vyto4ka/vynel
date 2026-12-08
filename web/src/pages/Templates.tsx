@@ -1,8 +1,8 @@
 import { FormEvent, useState } from 'react'
 import { del, get, Group, post, put, Template, TemplateGrant } from '../api'
 import { TemplateExtras } from '../extras'
-import { clientTypes, GiB, resetLabels } from '../format'
-import { Badge, Empty, Field, Icon, Loading, Modal, Select, useAction, useConfirm, useLoad } from '../ui'
+import { clientTypes, GiB, resetLabels, toGiBInput } from '../format'
+import { Badge, Empty, Field, Icon, Loading, Modal, Select, TrafficLimitInput, useAction, useConfirm, useLoad } from '../ui'
 import { templateSummary } from './Users'
 import { t as tr, Trans } from '../i18n'
 
@@ -52,7 +52,7 @@ function TemplateForm({ t, groups, onClose, onSaved }: { t: Template | null; gro
   const [name, setName] = useState(t?.name || '')
   const [months, setMonths] = useState(String(t?.expireMonths ?? 1))
   const [days, setDays] = useState(String(t?.expireDays ?? 0))
-  const [limitGB, setLimitGB] = useState(t?.trafficLimit ? String(Math.round((t.trafficLimit / GiB) * 100) / 100) : '')
+  const [limitGB, setLimitGB] = useState(toGiBInput(t?.trafficLimit))
   const [reset, setReset] = useState(t?.resetStrategy || 'month')
   const [hwid, setHwid] = useState(t?.hwidLimit == null ? '' : String(t.hwidLimit))
   const [clientType, setClientType] = useState(t?.clientType || 'auto')
@@ -81,7 +81,7 @@ function TemplateForm({ t, groups, onClose, onSaved }: { t: Template | null; gro
         <div className="grid2 keep2">
           <Field label={tr('templates.term_months')}><input className="input" inputMode="numeric" value={months} onChange={(e) => setMonths(e.target.value.replace(/\D/g, ''))} /></Field>
           <Field label={tr('templates.and_days')} help={tr('templates.n0_and_0_no_expiry')}><input className="input" inputMode="numeric" value={days} onChange={(e) => setDays(e.target.value.replace(/\D/g, ''))} /></Field>
-          <Field label={tr('common.traffic_limit_gb')} help={tr('common.empty_no_limit')}><input className="input" inputMode="decimal" value={limitGB} onChange={(e) => setLimitGB(e.target.value.replace(',', '.'))} placeholder="∞" /></Field>
+          <Field label={tr('common.traffic_limit_gb')} help={tr('common.empty_no_limit')}><TrafficLimitInput value={limitGB} onChange={setLimitGB} /></Field>
           <Field label={tr('common.traffic_reset')}>
             <Select className="input" value={reset} onChange={(e) => setReset(e.target.value)}>
               {Object.entries(resetLabels).map(([k, v]) => <option key={k} value={k}>{v}</option>)}

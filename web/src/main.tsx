@@ -190,7 +190,7 @@ function UsersHub({ initialTab, onSubChange }: { initialTab?: string; onSubChang
   const pick = (next: string) => {
     setUIState('hub.users', next)
     const sub = next === 'list' ? undefined : next
-    history.replaceState(null, '', sub ? `#/users/${sub}` : '#/users')
+    location.replace(sub ? `#/users/${sub}` : '#/users')
     onSubChange?.(sub)
     setTabState(next)
   }
@@ -246,7 +246,7 @@ function NodesHub({ initialTab, onSubChange }: { initialTab?: string; onSubChang
   const pick = (next: string) => {
     setUIState('hub.nodes', next)
     const sub = next === 'servers' ? undefined : next
-    history.replaceState(null, '', sub ? `#/nodes/${sub}` : '#/nodes')
+    location.replace(sub ? `#/nodes/${sub}` : '#/nodes')
     onSubChange?.(sub)
     setTabState(next)
   }
@@ -289,6 +289,7 @@ function ProtocolsHub({ initialTab, onSubChange }: { initialTab?: string; onSubC
   useSyncSavedTab('protocols', initialTab, tab, 'templates', onSubChange)
   const prevInitial = useRef(initialTab)
   const pick = (next: string) => {
+    if (next === tab || !confirmPageLeave()) return
     setUIState('hub.protocols', next)
     const sub = next === 'templates' ? undefined : next
     history.replaceState(null, '', sub ? `#/protocols/${sub}` : '#/protocols')
@@ -485,7 +486,8 @@ function Shell({ login, version, onLogout, inTelegram }: { login: string; versio
     const h = (event: HashChangeEvent) => {
       const next = parseRoute()
       if (next.page === route.page && next.sub === route.sub) return
-      if (next.page !== route.page && !confirmPageLeave()) {
+      const leavingEditor = next.page !== route.page || (next.page === 'protocols' && next.sub !== 'xray')
+      if (leavingEditor && !confirmPageLeave()) {
         history.replaceState(null, '', event.oldURL)
         return
       }

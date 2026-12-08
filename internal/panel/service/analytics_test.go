@@ -8,6 +8,30 @@ import (
 	"github.com/vyto4ka/vynel/internal/panel/store"
 )
 
+func TestStatistics24hUsesHourlyBoundaries(t *testing.T) {
+	f := newFixture(t)
+	node, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl"}))
+	from := store.Hour(f.now.Unix()) + 3600 - 86400
+	for _, sample := range []struct {
+		name        string
+		ts, traffic int64
+	}{
+		{"current", from, 5},
+		{"previous", from - 1, 11},
+		{"older", from - 86400 - 1, 200},
+	} {
+		u := must(f.s.CreateUser(f.ctx, ActorCLI, CreateUserInput{Username: sample.name}))
+		must(store.AddUserTraffic(f.ctx, f.s.st.DB, u.ID, node.ID, sample.ts, 0, sample.traffic))
+	}
+	got := must(f.s.Statistics(f.ctx, "24h"))
+	if got.Total != 5 || got.PrevTotal != 11 || got.ActiveUsers != 1 || got.PrevActive != 1 {
+		t.Fatalf("traffic %d/%d, users %d/%d", got.Total, got.PrevTotal, got.ActiveUsers, got.PrevActive)
+	}
+	if len(got.TopUsers) != 1 || got.TopUsers[0].Username != "current" {
+		t.Fatalf("top users for the current period: %+v", got.TopUsers)
+	}
+}
+
 func TestStatistics(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(ctx, ":memory:")

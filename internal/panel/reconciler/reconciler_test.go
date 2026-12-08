@@ -1,6 +1,8 @@
 package reconciler
 
 import (
+	"context"
+	"io"
 	"strconv"
 	"testing"
 
@@ -36,6 +38,52 @@ func TestDelta(t *testing.T) {
 		if got[k] != v {
 			t.Fatalf("op for %s: got %v want %v", k, got[k], v)
 		}
+	}
+}
+
+func TestAckTimeoutAfterDesiredStateReverts(t *testing.T) {
+	r := New(nil, nil)
+	r.AckTimeout = 0
+	original, change := bigDesired(1, "original"), bigDesired(2, "change")
+	s := &session{r: r, nodeID: 1, applied: original, appliedH: original.Hash, hello: &nodev1.Hello{}}
+	r.desired[1] = change
+	if msgs := s.next(); len(msgs) != 1 || msgs[0].GetDelta().GetHash() != change.Hash {
+		t.Fatal("expected a delta for the change")
+	}
+
+	r.desired[1] = original
+	if msgs := s.next(); len(msgs) != 1 || msgs[0].GetSnapshot().GetHash() != original.Hash {
+		t.Fatal("did not resend the original config after the missing acknowledgement")
+	}
+}
+
+func TestFlowChangeSendsSnapshot(t *testing.T) {
+	r := New(nil, nil)
+	from, to := bigDesired(1, "from"), bigDesired(1, "to")
+	to.Inbounds[0].Flow = "xtls-rprx-vision"
+	s := &session{r: r, nodeID: 1, applied: from, appliedH: from.Hash, hello: &nodev1.Hello{}}
+	r.desired[1] = to
+	msgs := s.next()
+	if len(msgs) != 1 || msgs[0].GetSnapshot() == nil {
+		t.Fatal("inbound flow change requires a snapshot for existing users")
+	}
+	if got := msgs[0].GetSnapshot().GetInbounds()[0].GetFlow(); got != to.Inbounds[0].Flow {
+		t.Fatalf("snapshot flow = %q", got)
+	}
+}
+
+type failedSendStream struct{ Stream }
+
+func (failedSendStream) Send(*nodev1.PanelMessage) error { return io.ErrClosedPipe }
+
+func TestSendFailureCancelsSession(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s := &session{r: New(nil, nil), stream: failedSendStream{}, cancel: cancel, out: make(chan *nodev1.PanelMessage, 1)}
+	s.out <- &nodev1.PanelMessage{}
+	s.pushLoop(ctx)
+	if ctx.Err() == nil {
+		t.Fatal("session still active after the sender exited")
 	}
 }
 

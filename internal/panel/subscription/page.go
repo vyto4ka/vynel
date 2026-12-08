@@ -933,7 +933,7 @@ func (h *Handler) handleDeviceDelete(ctx context.Context, w http.ResponseWriter,
 
 // trustedFallbackURL builds a subscription link from r.Host only when it matches the panel's
 // configured web.domain, refusing unvalidated Host headers when sub.domain is not set.
-func (h *Handler) trustedFallbackURL(ctx context.Context, r *http.Request) string {
+func (h *Handler) trustedFallbackURL(ctx context.Context, r *http.Request, subPath string) string {
 	webDom, _ := h.svc.Setting(ctx, service.SettingWebDomain, "")
 	webDom = strings.ToLower(strings.TrimSpace(webDom))
 	if webDom == "" || r.Host == "" {
@@ -954,13 +954,14 @@ func (h *Handler) trustedFallbackURL(ctx context.Context, r *http.Request) strin
 			webDom = net.JoinHostPort(webDom, port)
 		}
 	}
-	return "https://" + webDom + r.URL.Path
+	return "https://" + webDom + subPath
 }
 
 func (h *Handler) page(ctx context.Context, w http.ResponseWriter, r *http.Request, u *store.User) {
+	subPath := h.svc.SubPrefix(ctx) + u.SubToken
 	subURL, err := h.svc.SubscriptionURL(ctx, u)
 	if err != nil {
-		subURL = h.trustedFallbackURL(ctx, r)
+		subURL = h.trustedFallbackURL(ctx, r, subPath)
 	}
 	p, err := h.svc.SubPage(ctx)
 	if err != nil {
@@ -982,11 +983,10 @@ func (h *Handler) page(ctx context.Context, w http.ResponseWriter, r *http.Reque
 	} else if v, _ := h.svc.Setting(ctx, service.SettingHWIDLimit, "0"); v != "" {
 		limit, _ = strconv.Atoi(v)
 	}
-	prefix := h.svc.SubPrefix(ctx)
-	PopulatePageExtras(&d, devs, limit, hwidOff, daily, prefix+u.SubToken+"/devices/", now)
+	PopulatePageExtras(&d, devs, limit, hwidOff, daily, subPath+"/devices/", now)
 	ApplyPageLang(&d, i18n.FromRequest(r))
 	ApplyDetectedOS(&d, DetectClientOS(r))
-	d.ScriptURL = prefix + u.SubToken + "/page.js"
+	d.ScriptURL = subPath + "/page.js"
 
 	hdr := w.Header()
 	hdr.Set("Content-Type", "text/html; charset=utf-8")

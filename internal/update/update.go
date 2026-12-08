@@ -291,6 +291,9 @@ func LocalStatus() *Status {
 		return nil
 	}
 	st := &Status{Running: r.Running, OK: r.OK, StartedAt: r.StartedAt, FinishedAt: r.At, Version: r.Version, Log: tail(LogFile, logLines)}
+	if r.Error != "" && !strings.Contains(st.Log, r.Error) {
+		st.Log = strings.TrimSpace(st.Log + "\n" + r.Error)
+	}
 	if r.Running && time.Since(time.Unix(r.StartedAt, 0)) > staleAfter {
 		st.Running, st.OK, st.FinishedAt = false, false, r.StartedAt+int64(staleAfter/time.Second)
 		st.Log = strings.TrimSpace(st.Log + "\nthe update stopped without a result (killed or the server rebooted)")
@@ -423,6 +426,7 @@ func run(ctx context.Context, w io.Writer, s Source, allowUnsigned bool) error {
 	}
 	logfFile, err := os.OpenFile(LogFile, flags, 0o644)
 	if err != nil {
+		saveResult(Result{StartedAt: started, At: time.Now().Unix(), Error: err.Error()})
 		return err
 	}
 	defer logfFile.Close()

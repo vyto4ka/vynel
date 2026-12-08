@@ -175,15 +175,19 @@ func TestPageHostInjectionAndSafeURL(t *testing.T) {
 		t.Fatalf("missing security headers: %v", w.Header())
 	}
 
-	// Trusted web.domain is accepted as fallback.
-	okReq := httptest.NewRequest(http.MethodGet, "https://panel.example.com"+prefix+e.user.SubToken, nil)
+	// Opening the explicit HTML view must still give apps the canonical subscription link.
+	baseURL := "https://panel.example.com" + prefix + e.user.SubToken
+	okReq := httptest.NewRequest(http.MethodGet, baseURL+"/html", nil)
 	okReq.Host = "panel.example.com"
 	okReq.Header.Set("Accept", "text/html")
 	okReq.Header.Set("User-Agent", "Mozilla/5.0")
 	okW := httptest.NewRecorder()
 	e.h.ServeHTTP(okW, okReq)
-	if okW.Code != http.StatusOK || !strings.Contains(okW.Body.String(), "https://panel.example.com"+prefix+e.user.SubToken) {
+	if okW.Code != http.StatusOK || !strings.Contains(okW.Body.String(), baseURL) {
 		t.Fatalf("trusted web.domain fallback failed: %d", okW.Code)
+	}
+	if strings.Contains(okW.Body.String(), baseURL+"/html") {
+		t.Fatal("the subscription link points clients back to the HTML view")
 	}
 
 	// WHATWG control-character scheme bypasses are rejected by safeURL.

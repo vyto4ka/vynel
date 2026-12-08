@@ -57,6 +57,17 @@ func TestBackupRestore(t *testing.T) {
 		if i == 1 {
 			st.Close()
 		}
+		lock, err := lockRestoreDir(dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, busy := Restore(archive, dst, "")
+		if err := lock.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if !errors.Is(busy, errRestoreBusy) {
+			t.Fatalf("concurrent restore returned %v", busy)
+		}
 		m, aside, err := Restore(archive, dst, "")
 		if err != nil {
 			t.Fatal(err)
@@ -102,11 +113,102 @@ func TestRestoreRejectsBadArchives(t *testing.T) {
 	if _, _, err := Restore(write(map[string]string{"meta.json": `{"format":1}`}), dir, ""); err == nil {
 		t.Fatal("archive without panel.db accepted")
 	}
-	if _, _, err := Restore(write(map[string]string{"meta.json": `{"format":1}`, "panel.db": "x", "ca/../../evil": "x"}), dir, ""); err != nil {
+	src := filepath.Join(t.TempDir(), "panel.db")
+	st, err := store.Open(t.Context(), src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	validDB, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Restore(write(map[string]string{"meta.json": `{"format":1}`, "panel.db": string(validDB), "ca/../../evil": "x"}), dir, ""); err != nil {
 		t.Fatal(err) // the odd entry is ignored, nothing escapes
 	}
 	if _, err := os.Stat(filepath.Join(filepath.Dir(dir), "evil")); err == nil {
 		t.Fatal("wrote outside the data directory")
+	}
+	prevDB, err := os.ReadFile(filepath.Join(dir, "panel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, invalidDB := range []string{"", "incomplete database"} {
+		if _, _, err := Restore(write(map[string]string{"meta.json": `{"format":1}`, "panel.db": invalidDB}), dir, ""); err == nil {
+			t.Fatal("replaced a working panel with an invalid database")
+		}
+	}
+	archive := write(map[string]string{"meta.json": `{"format":1}`, "panel.db": "replacement"})
+	body, err := os.ReadFile(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body[len(body)-8] ^= 1 // corrupt the gzip CRC after the tar end marker
+	if err := os.WriteFile(archive, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Restore(archive, dir, ""); !errors.Is(err, gzip.ErrChecksum) {
+		t.Fatalf("restore with corrupt checksum: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "panel.db")); err != nil || !bytes.Equal(b, prevDB) {
+		t.Fatalf("previous database changed after corrupt backup: %v", err)
+	}
+}
+
+func TestInstallSnapshotPreservesEachPreviousDatabase(t *testing.T) {
+	dir := t.TempDir()
+	putDB := func(dir, contents string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, "panel.db"), []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	putDB(dir, "before")
+	prevDirs := []string{}
+	for _, contents := range []string{"first", "second"} {
+		stage := t.TempDir()
+		putDB(stage, contents)
+		aside, err := installSnapshot(stage, dir)
+		if err != nil || aside == "" {
+			t.Fatalf("restore %s: recovery dir %q, err %v", contents, aside, err)
+		}
+		prevDirs = append(prevDirs, aside)
+	}
+	for i, want := range []string{"before", "first"} {
+		got, err := os.ReadFile(filepath.Join(prevDirs[i], "panel.db"))
+		if err != nil || string(got) != want {
+			t.Fatalf("previous database %d: %q, %v", i, got, err)
+		}
+	}
+}
+
+func TestInstallSnapshotRollsBackOnRenameFailure(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"panel.db", "panel.db-wal", "panel.db-shm", "panel.db-journal"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(name), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(dir, "ca"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := installSnapshot(t.TempDir(), dir); err == nil {
+		t.Fatal("expected rename of absent staged database to fail")
+	}
+	names, err := os.ReadDir(dir)
+	if err != nil || len(names) != 5 {
+		t.Fatalf("files after failed restore: %v, %v", names, err)
+	}
+	for _, entry := range names {
+		if entry.IsDir() && entry.Name() == "ca" {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if err != nil || string(b) != entry.Name() {
+			t.Fatalf("restored %s: %q, %v", entry.Name(), b, err)
+		}
 	}
 }
 

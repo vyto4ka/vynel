@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +20,37 @@ import (
 )
 
 const token = "123456789:AAtesttokentesttokentesttokentest"
+
+func TestPruneBackupsKeepsNewestAcrossDomainsAndEncryption(t *testing.T) {
+	dir := t.TempDir()
+	files := []struct {
+		name string
+		keep bool
+	}{
+		{"vynel-backup-old.example-2026-01-01-0300.tar.gz.age", false},
+		{"vynel-backup-old.example-2026-01-02-0300.tar.gz", false},
+		{"vynel-backup-new.example-2026-01-03-0300.tar.gz.age", true},
+		{"vynel-backup-new.example-2026-01-04-0300.tar.gz", true},
+		{"pre-update-20260101-180000.tar.gz", true},
+	}
+	for i, file := range files {
+		p := filepath.Join(dir, file.name)
+		if err := os.WriteFile(p, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		at := time.Unix(int64(i), 0)
+		if err := os.Chtimes(p, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pruneBackups(dir, 2)
+	for _, file := range files {
+		_, err := os.Stat(filepath.Join(dir, file.name))
+		if file.keep && err != nil || !file.keep && !os.IsNotExist(err) {
+			t.Errorf("%s: keep=%t, stat: %v", file.name, file.keep, err)
+		}
+	}
+}
 
 // fakeTG is a Telegram Bot API stand-in: it hands out queued updates and records what the
 // bot sends.
@@ -395,6 +428,16 @@ func TestBot(t *testing.T) {
 	n = fake.n()
 	fake.text(42, "/summary")
 	fake.waitCall(t, n, "summary", textHas("sendMessage", "Сводка за сутки"))
+
+	// Once the token session stops, a backup requested from the panel cannot use its client.
+	cancel()
+	<-done
+	if b.Status().Running {
+		t.Error("stopped bot still reports running")
+	}
+	if err := b.SendBackup(t.Context()); err == nil {
+		t.Error("stopped bot sent a backup")
+	}
 }
 
 func itoa(i int64) string { b, _ := json.Marshal(i); return string(b) }

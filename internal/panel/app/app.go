@@ -298,8 +298,6 @@ func Run(ctx context.Context, cfg Config) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	go p.Service.EnsureGeoFiles(ctx)
-
 	var wg sync.WaitGroup
 	errs := make(chan error, 16) // one slot per runner: a failing runner never blocks
 	run := func(name string, fn func() error) {
@@ -311,20 +309,14 @@ func Run(ctx context.Context, cfg Config) error {
 			}
 		}()
 	}
-	run("reconciler", func() error { return p.Reconciler.Run(ctx) })
-	run("webhooks", func() error { return p.Service.RunWebhooks(ctx) })
-	run("gateway", func() error { return p.Gateway.Serve(ctx, cfg.GatewayListen) })
 	subListen, err := p.Service.Setting(ctx, service.SettingSubListen, service.DefaultSubListen)
 	if err != nil {
 		return err
 	}
-	run("subscriptions", func() error { return p.Subscriptions.Serve(ctx, subListen) })
 	webListen, err := p.Service.Setting(ctx, service.SettingWebListen, service.DefaultWebListen)
 	if err != nil {
 		return err
 	}
-	run("web", func() error { return p.Web.Serve(ctx, webListen) })
-	run("bot", func() error { return p.Bot.Run(ctx) })
 	var fw *firewall.Manager
 	var trustedVPN func() []string // set once the local node exists
 	if cfg.Firewall {
@@ -400,6 +392,15 @@ func Run(ctx context.Context, cfg Config) error {
 			})
 		}
 	}
+	// Requests can read the certificate callbacks as soon as the listeners start.
+	// Initialize the local node or web server above before exposing the service.
+	run("geo files", func() error { p.Service.EnsureGeoFiles(ctx); return nil })
+	run("reconciler", func() error { return p.Reconciler.Run(ctx) })
+	run("webhooks", func() error { return p.Service.RunWebhooks(ctx) })
+	run("gateway", func() error { return p.Gateway.Serve(ctx, cfg.GatewayListen) })
+	run("subscriptions", func() error { return p.Subscriptions.Serve(ctx, subListen) })
+	run("web", func() error { return p.Web.Serve(ctx, webListen) })
+	run("bot", func() error { return p.Bot.Run(ctx) })
 	run("web sessions", func() error { p.Service.WebSessionsLoop(ctx, 5*time.Second); return nil })
 	cfg.Log.Info("panel started", "data", cfg.DataDir, "gateway", cfg.GatewayListen)
 	select {

@@ -1,8 +1,8 @@
 import { FormEvent, ReactNode, useState } from 'react'
 import { Billing as BillingT, BillingExpense, BillingNode, CostPeriod, del, get, patch, post, Provider, put } from '../api'
-import { addMonths, bytes, date, fromDateInput, GiB, toDateInput } from '../format'
+import { addMonths, bytes, date, fromDateInput, GiB, toDateInput, toGiBInput } from '../format'
 import { scrubDemoText, useDemo } from '../mode'
-import { Bar, DatePicker, Empty, Field, Icon, Info, Loading, Menu, Modal, Select, useAction, useConfirm, useLoad } from '../ui'
+import { Bar, DatePicker, Empty, Field, Icon, Info, Loading, Menu, Modal, Select, TrafficLimitInput, useAction, useConfirm, useLoad } from '../ui'
 import { t, Trans } from '../i18n'
 
 // Биллинг — где арендованы серверы и сопутствующая инфраструктура, сколько стоят, до когда оплачены
@@ -537,7 +537,7 @@ function NodeBillingForm({ n, providers, margin, remindDays, onClose, onSaved, o
   const [every, setEvery] = useState(String(initEvery))
   const [customPeriod, setCustomPeriod] = useState(() => presetKeyOf(initEvery, initPeriod) === null)
   const [paid, setPaid] = useState(toDateInput(n.paidUntil))
-  const [limit, setLimit] = useState(n.trafficLimit ? String(Math.round((n.trafficLimit / GiB) * 100) / 100) : '')
+  const [limit, setLimit] = useState(toGiBInput(n.trafficLimit))
   const [resetDay, setResetDay] = useState(String(n.resetDay || 1))
   const [count, setCount] = useState<BillingNode['trafficCount']>(n.trafficCount || 'both')
   const act = useAction()
@@ -556,8 +556,8 @@ function NodeBillingForm({ n, providers, margin, remindDays, onClose, onSaved, o
       currency: currency.trim() || '₽',
       costPeriod: period,
       costEvery: everyNum,
-      paidUntil: fromDateInput(paid) || 0,
-      trafficLimit: Math.round((Number(limit.replace(',', '.')) || 0) * GiB),
+      paidUntil: fromDateInput(paid, n.paidUntil) || 0,
+      trafficLimit: Math.round(Number(limit) * GiB),
       resetDay: Math.min(31, Math.max(1, Number(resetDay) || 1)),
       trafficCount: count,
     }
@@ -604,7 +604,7 @@ function NodeBillingForm({ n, providers, margin, remindDays, onClose, onSaved, o
         <div className="label" style={{ margin: '6px 0 8px' }}>{t('billing.provider_traffic')}<Info><Trans k="billing.counted_on_the_server_s" v={{ v: bytes(margin) }} /></Info>
         </div>
         <div className="grid3">
-          <Field label={t('billing.limit_gb')} help={t('common.empty_no_limit')}><input className="input num" inputMode="decimal" value={limit} onChange={(e) => setLimit(e.target.value)} placeholder="∞" /></Field>
+          <Field label={t('billing.limit_gb')} help={t('common.empty_no_limit')}><TrafficLimitInput className="input num" value={limit} onChange={setLimit} /></Field>
           <Field label={t('billing.reset_day')} help={t('billing.every_month')}><input className="input num" inputMode="numeric" value={resetDay} onChange={(e) => setResetDay(e.target.value.replace(/\D/g, ''))} /></Field>
           <Field label={t('billing.count')}>
             <Select className="input" value={count} onChange={(e) => setCount(e.target.value as BillingNode['trafficCount'])}>
@@ -667,7 +667,7 @@ function ExpenseForm({
       currency: currency.trim() || '₽',
       costPeriod: period,
       costEvery: everyNum,
-      paidUntil: fromDateInput(paid) || 0,
+      paidUntil: fromDateInput(paid, item?.paidUntil) || 0,
       note: note.trim(),
     }
     const r = await act(

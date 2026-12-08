@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLoadSource(t *testing.T) {
@@ -217,6 +218,24 @@ func TestResultAndTail(t *testing.T) {
 	r := LastResult()
 	if r == nil || r.OK || r.Error != "✗ boom\nb\nc" {
 		t.Fatalf("result %+v", r)
+	}
+}
+
+func TestRunReportsLogOpenFailure(t *testing.T) {
+	dir := t.TempDir()
+	oldResult, oldLog := ResultFile, LogFile
+	t.Cleanup(func() { ResultFile, LogFile = oldResult, oldLog })
+	ResultFile, LogFile = filepath.Join(dir, "last.json"), dir
+	started := time.Now().Add(-time.Second).Unix()
+	saveResult(Result{Running: true, StartedAt: started})
+
+	err := run(context.Background(), nil, Source{}, false)
+	if err == nil {
+		t.Fatal("expected an error opening the log")
+	}
+	st := LocalStatus()
+	if st == nil || st.Running || st.OK || st.StartedAt != started || st.FinishedAt < started || !strings.Contains(st.Log, err.Error()) {
+		t.Fatalf("log open error was not reported: %+v", st)
 	}
 }
 

@@ -133,9 +133,12 @@ func (b *Bot) Run(ctx context.Context) error {
 // runWith runs one bot session with a token until ctx ends, retrying on errors.
 func (b *Bot) runWith(ctx context.Context, token string) {
 	api := newClient(b.cfg.API, token)
-	b.mu.Lock()
-	b.api = api
-	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		b.api = nil
+		b.status = Status{}
+		b.mu.Unlock()
+	}()
 	var me *User
 	for {
 		var err error
@@ -148,7 +151,10 @@ func (b *Bot) runWith(ctx context.Context, token string) {
 			return
 		}
 	}
-	b.setStatus(Status{Running: true, Username: me.Username})
+	b.mu.Lock()
+	b.api = api
+	b.status = Status{Running: true, Username: me.Username}
+	b.mu.Unlock()
 	b.log.Info("telegram bot started", "username", me.Username)
 	_ = api.setCommands(ctx, [][2]string{
 		{"menu", "Главное меню"}, {"users", "Пользователи"}, {"new", "Новый пользователь: /new имя"},
