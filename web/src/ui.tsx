@@ -1,4 +1,4 @@
-import { Children, createContext, CSSProperties, Fragment, InputHTMLAttributes, isValidElement, ReactNode, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { Children, Component, createContext, CSSProperties, Fragment, InputHTMLAttributes, isValidElement, ReactNode, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Day } from './api'
 import { fmtBytes, TimeChart } from './charts'
@@ -265,9 +265,59 @@ export function useLoad<T>(
   return { data: effectiveData, error, loading, reload, setData }
 }
 
-export function Loading({ error }: { error?: string | null }) {
-  if (error) return <div className="alert pink">{error}</div>
+export function Loading({ error, onRetry }: { error?: string | null; onRetry?: () => void }) {
+  if (error) {
+    return (
+      <div className="alert pink alert-row">
+        <span className="grow">{error}</span>
+        {onRetry && (
+          <button type="button" className="btn sm" onClick={onRetry}>
+            <Icon name="refresh" size={14} />{' '}{t('ui.retry')}
+          </button>
+        )}
+      </div>
+    )
+  }
   return <div className="empty">{t('common.loading')}</div>
+}
+
+export class PageErrorBoundary extends Component<
+  { resetKey?: string; children: ReactNode },
+  { error: Error | null }
+> {
+  state: { error: Error | null } = { error: null }
+
+  static getDerivedStateFromError(error: Error) {
+    return { error }
+  }
+
+  componentDidUpdate(prevProps: { resetKey?: string }) {
+    if (this.state.error && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ error: null })
+    }
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="card card-pad">
+          <div className="alert pink" style={{ marginBottom: 12 }}>
+            <div><b>{t('ui.page_error_title')}</b></div>
+            {this.state.error.message && <div className="small muted" style={{ marginTop: 4 }}>{this.state.error.message}</div>}
+          </div>
+          <div className="row" style={{ gap: 8 }}>
+            <button type="button" className="btn primary sm" onClick={() => this.setState({ error: null })}>
+              <Icon name="refresh" size={14} />{' '}{t('ui.retry')}
+            </button>
+            <button type="button" className="btn sm" onClick={() => location.reload()}>
+              {t('ui.reload_page')}
+            </button>
+          </div>
+        </div>
+      )
+    }
+    return this.props.children
+  }
 }
 
 // ---------- оверлеи и горячие клавиши ----------

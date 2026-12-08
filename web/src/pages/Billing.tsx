@@ -76,7 +76,7 @@ export function ProviderIcon({ p, size = 18 }: { p: Provider | null | undefined;
   if (!p) return null
   return p.icon
     ? <img className="provider-icon" src={p.icon} width={size} height={size} alt="" />
-    : <span className="provider-icon letter" style={{ width: size, height: size, fontSize: size * 0.6 }}>{p.name.slice(0, 1).toUpperCase()}</span>
+    : <span className="provider-icon letter" style={{ width: size, height: size, fontSize: size * 0.6 }}>{(p.name || '?').slice(0, 1).toUpperCase()}</span>
 }
 
 export function Billing() {
@@ -87,13 +87,15 @@ export function Billing() {
   const [editExpense, setEditExpense] = useState<BillingExpense | 'new' | null>(null)
   const act = useAction()
   const confirm = useConfirm()
-  if (!data) return <Loading error={error} />
-  const expenses = data.expenses || []
-  const byId = new Map(data.providers.map((p) => [p.id, p]))
+  if (!data) return <Loading error={error} onRetry={reload} />
+  const providers = Array.isArray(data.providers) ? data.providers : []
+  const nodes = Array.isArray(data.nodes) ? data.nodes : []
+  const expenses = Array.isArray(data.expenses) ? data.expenses : []
+  const byId = new Map(providers.map((p) => [p.id, p]))
 
   // Итоги: в месяц по валютам (ноды + свои расходы), ближайшая оплата.
   const monthly = new Map<string, number>()
-  for (const n of data.nodes) {
+  for (const n of nodes) {
     if (n.monthlyCost > 0) monthly.set(n.currency, (monthly.get(n.currency) || 0) + n.monthlyCost)
   }
   for (const e of expenses) {
@@ -101,7 +103,7 @@ export function Billing() {
   }
 
   const dueItems: { paidUntil: number; label: ReactNode }[] = []
-  for (const n of data.nodes) {
+  for (const n of nodes) {
     if (n.paidUntil) dueItems.push({ paidUntil: n.paidUntil, label: <>{n.flag} {n.name}</> })
   }
   for (const e of expenses) {
@@ -110,9 +112,9 @@ export function Billing() {
   dueItems.sort((a, b) => a.paidUntil - b.paidUntil)
   const due = dueItems[0]
 
-  const limited = data.nodes.filter((n) => n.trafficLimit > 0)
+  const limited = nodes.filter((n) => n.trafficLimit > 0)
   const fullest = [...limited].sort((a, b) => b.used / b.trafficLimit - a.used / a.trafficLimit)[0]
-  const pricedNodes = data.nodes.filter((n) => n.cost > 0).length
+  const pricedNodes = nodes.filter((n) => n.cost > 0).length
 
   const removeExpense = async (e: BillingExpense) => {
     const title = demo ? scrubDemoText(e.name) : e.name
@@ -149,9 +151,9 @@ export function Billing() {
           <div className="v num">{monthly.size === 0 ? '—' : [...monthly].map(([c, v]) => `${money(Math.round(v * 100) / 100)} ${c}`).join(' + ')}</div>
           <div className="s">
             {expenses.length > 0 ? (
-              <Trans k="billing.of_nodes_and_expenses" v={{ length: pricedNodes, length2: data.nodes.length, expenses: expenses.length }} />
+              <Trans k="billing.of_nodes_and_expenses" v={{ length: pricedNodes, length2: nodes.length, expenses: expenses.length }} />
             ) : (
-              <Trans k="billing.of_nodes_have_a_price" v={{ length: pricedNodes, length2: data.nodes.length }} />
+              <Trans k="billing.of_nodes_have_a_price" v={{ length: pricedNodes, length2: nodes.length }} />
             )}
           </div>
         </div>
@@ -170,12 +172,12 @@ export function Billing() {
       {!demo && (
         <div className="card section-gap">
           <div className="card-head"><div><h3>{t('billing.providers')}</h3><div className="card-sub">{t('billing.icon_and_name_come_from')}</div></div></div>
-          {data.providers.length === 0 ? (
+          {providers.length === 0 ? (
             <Empty icon="wallet">{t('billing.no_providers_yet_press_provider')}</Empty>
           ) : (
             <div className="provider-grid card-pad">
-              {data.providers.map((p) => {
-                const nodes = data.nodes.filter((n) => n.providerId === p.id)
+              {providers.map((p) => {
+                const provNodes = nodes.filter((n) => n.providerId === p.id)
                 const siteUrl = safeHttpUrl(p.url)
                 const loginUrl = safeHttpUrl(p.loginUrl)
                 return (
@@ -184,7 +186,7 @@ export function Billing() {
                       <ProviderIcon p={p} size={28} />
                       <div className="grow" style={{ minWidth: 0 }}>
                         <div className="ellipsis"><b>{p.name}</b></div>
-                        <div className="muted small ellipsis">{siteUrl ? siteUrl.hostname.replace(/^www\./, '') : t('billing.no_site')} · {t('common.nodes_count', { n: nodes.length })}</div>
+                        <div className="muted small ellipsis">{siteUrl ? siteUrl.hostname.replace(/^www\./, '') : t('billing.no_site')} · {t('common.nodes_count', { n: provNodes.length })}</div>
                       </div>
                       <Menu title={t('common.actions')} items={[
                         { label: t('common.edit'), icon: 'edit', onClick: () => setEditProvider(p) },
@@ -211,7 +213,7 @@ export function Billing() {
 
       <div className="card section-gap">
         <div className="card-head"><div><h3>{t('common.nodes')}</h3><div className="card-sub">{t('billing.click_a_row_to_set')}</div></div></div>
-        {data.nodes.length === 0 ? <Empty>{t('common.no_nodes_yet')}</Empty> : (
+        {nodes.length === 0 ? <Empty>{t('common.no_nodes_yet')}</Empty> : (
           <div className="table-wrap">
             <table className="table">
               <thead>
@@ -224,7 +226,7 @@ export function Billing() {
                 </tr>
               </thead>
               <tbody>
-                {data.nodes.map((n) => {
+                {nodes.map((n) => {
                   const p = n.providerId ? byId.get(n.providerId) : null
                   const every = n.costEvery || 1
                   const showMonthly = n.cost > 0 && (n.costPeriod !== 'month' || every !== 1)
@@ -345,7 +347,7 @@ export function Billing() {
       {editNode && (
         <NodeBillingForm
           n={editNode}
-          providers={data.providers}
+          providers={providers}
           margin={data.margin}
           remindDays={data.remindDays}
           onClose={() => setEditNode(null)}
@@ -356,7 +358,7 @@ export function Billing() {
       {editExpense && (
         <ExpenseForm
           item={editExpense === 'new' ? null : editExpense}
-          providers={data.providers}
+          providers={providers}
           remindDays={data.remindDays}
           onClose={() => setEditExpense(null)}
           onSaved={() => { setEditExpense(null); reload() }}
@@ -537,7 +539,7 @@ function NodeBillingForm({ n, providers, margin, remindDays, onClose, onSaved, o
   const [paid, setPaid] = useState(toDateInput(n.paidUntil))
   const [limit, setLimit] = useState(n.trafficLimit ? String(Math.round((n.trafficLimit / GiB) * 100) / 100) : '')
   const [resetDay, setResetDay] = useState(String(n.resetDay || 1))
-  const [count, setCount] = useState(n.trafficCount)
+  const [count, setCount] = useState<BillingNode['trafficCount']>(n.trafficCount || 'both')
   const act = useAction()
   const countLabels: Record<BillingNode['trafficCount'], string> = {
     both: t('billing.incoming_outgoing'),

@@ -7,8 +7,15 @@ type CacheEntry<T = unknown> = {
   updatedAt: number
 }
 
+type InFlightEntry = {
+  promise: Promise<unknown>
+  startedAt: number
+}
+
+const IN_FLIGHT_MAX_MS = 30000
+
 const entries = new Map<string, CacheEntry>()
-const inFlight = new Map<string, Promise<unknown>>()
+const inFlight = new Map<string, InFlightEntry>()
 const listeners = new Map<string, Set<() => void>>()
 const uiStates = new Map<string, unknown>()
 let epoch = 0
@@ -59,27 +66,32 @@ export function subscribeCache(key: string | undefined, listener: () => void): (
 // fetchCached дедуплицирует одновременные запросы с одним cacheKey и записывает ответ в кэш.
 export function fetchCached<T>(key: string, fn: () => Promise<T>, force = false): Promise<T> {
   if (!force) {
-    const existing = inFlight.get(key) as Promise<T> | undefined
-    if (existing) return existing
+    const existing = inFlight.get(key)
+    if (existing && Date.now() - existing.startedAt < IN_FLIGHT_MAX_MS) {
+      return existing.promise as Promise<T>
+    }
   }
   const reqEpoch = epoch
+  const entry: InFlightEntry = { promise: null as unknown as Promise<T>, startedAt: Date.now() }
   const p = fn()
     .then((res) => {
-      if (reqEpoch === epoch && inFlight.get(key) === p) {
+      if (reqEpoch === epoch && inFlight.get(key) === entry) {
         setCacheEntry(key, res)
       }
       return res
     })
     .finally(() => {
-      if (inFlight.get(key) === p) inFlight.delete(key)
+      if (inFlight.get(key) === entry) inFlight.delete(key)
     })
-  inFlight.set(key, p)
+  entry.promise = p
+  inFlight.set(key, entry)
   return p
 }
 
 // prefetch прогревает кэш в фоне (например, при наведении курсора на вкладку), если данных нет или они устарели.
 export function prefetch<T>(key: string, fn: () => Promise<T>, staleTimeMs = 15000) {
-  if (isCacheFresh(key, staleTimeMs) || inFlight.has(key)) return
+  const existing = inFlight.get(key)
+  if (isCacheFresh(key, staleTimeMs) || (existing && Date.now() - existing.startedAt < IN_FLIGHT_MAX_MS)) return
   fetchCached(key, fn).catch(() => {})
 }
 

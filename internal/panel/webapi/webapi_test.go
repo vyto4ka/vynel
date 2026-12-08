@@ -574,3 +574,85 @@ func TestBillingExpensesAPI(t *testing.T) {
 		t.Fatalf("delete expense: %d %s", w.Code, w.Body.String())
 	}
 }
+
+// TestCleanInstallNodesAndBillingJSON guards the clean-install JSON contract for the «Ноды» and
+// «Оплата хостинга» pages: slice fields must always encode as [] (never null), both before any
+// domains/nodes exist and right after a local node is created without billing settings or metrics.
+func TestCleanInstallNodesAndBillingJSON(t *testing.T) {
+	c, svc, pw := newServer(t)
+	if w := c.do("POST", "/api/login", `{"login":"boss","password":"`+pw+`"}`, true); w.Code != 200 {
+		t.Fatalf("login: %d", w.Code)
+	}
+
+	// Clean install with no domains and no nodes.
+	wHost := c.do("GET", "/api/self-host", "", false)
+	if wHost.Code != 200 {
+		t.Fatalf("self-host: %d %s", wHost.Code, wHost.Body.String())
+	}
+	var rawHost map[string]json.RawMessage
+	if err := json.Unmarshal(wHost.Body.Bytes(), &rawHost); err != nil {
+		t.Fatalf("decode self-host: %v", err)
+	}
+	for _, field := range []string{"domains", "certs"} {
+		if got := strings.TrimSpace(string(rawHost[field])); got != "[]" {
+			t.Fatalf("self-host.%s = %q, want []", field, got)
+		}
+	}
+
+	wNodes := c.do("GET", "/api/nodes", "", false)
+	if wNodes.Code != 200 || strings.TrimSpace(wNodes.Body.String()) != "[]" {
+		t.Fatalf("nodes on clean install: %d %q", wNodes.Code, wNodes.Body.String())
+	}
+
+	wBill := c.do("GET", "/api/billing", "", false)
+	if wBill.Code != 200 {
+		t.Fatalf("billing on clean install: %d %s", wBill.Code, wBill.Body.String())
+	}
+	var rawBill map[string]json.RawMessage
+	if err := json.Unmarshal(wBill.Body.Bytes(), &rawBill); err != nil {
+		t.Fatalf("decode billing: %v", err)
+	}
+	for _, field := range []string{"providers", "nodes", "expenses"} {
+		if got := strings.TrimSpace(string(rawBill[field])); got != "[]" {
+			t.Fatalf("billing.%s = %q, want []", field, got)
+		}
+	}
+
+	// Clean install with a local node that has no billing record or interface traffic yet.
+	if _, err := svc.EnsureLocalNode(context.Background(), service.NodeInput{Name: "Local", Country: "de"}); err != nil {
+		t.Fatal(err)
+	}
+	wBill2 := c.do("GET", "/api/billing", "", false)
+	if wBill2.Code != 200 {
+		t.Fatalf("billing with clean local node: %d %s", wBill2.Code, wBill2.Body.String())
+	}
+	var parsed struct {
+		Providers []Provider   `json:"providers"`
+		Expenses  []expenseDTO `json:"expenses"`
+		Margin    int64        `json:"margin"`
+		Remind    int          `json:"remindDays"`
+		Nodes     []struct {
+			Code         string `json:"code"`
+			Currency     string `json:"currency"`
+			CostPeriod   string `json:"costPeriod"`
+			CostEvery    int    `json:"costEvery"`
+			TrafficCount string `json:"trafficCount"`
+			Used         int64  `json:"used"`
+			PeriodFrom   int64  `json:"periodFrom"`
+			PeriodTo     int64  `json:"periodTo"`
+		} `json:"nodes"`
+	}
+	if err := json.Unmarshal(wBill2.Body.Bytes(), &parsed); err != nil {
+		t.Fatalf("decode billing with local node: %v", err)
+	}
+	if parsed.Providers == nil || parsed.Expenses == nil || len(parsed.Nodes) != 1 {
+		t.Fatalf("unexpected billing payload: %+v", parsed)
+	}
+	n := parsed.Nodes[0]
+	if n.Currency != "₽" || n.CostPeriod != "month" || n.CostEvery != 1 || n.TrafficCount != "both" || n.Used != 0 || n.PeriodFrom <= 0 || n.PeriodTo <= n.PeriodFrom {
+		t.Fatalf("unexpected default node billing on clean install: %+v", n)
+	}
+	if parsed.Margin <= 0 || parsed.Remind <= 0 {
+		t.Fatalf("unexpected billing metadata: margin=%d remindDays=%d", parsed.Margin, parsed.Remind)
+	}
+}

@@ -130,9 +130,13 @@ export function Nodes() {
       {adding && (
         <AddNode
           templates={templates.data || []}
-          onClose={() => setAdding(false)}
+          onClose={() => {
+            setAdding(false)
+            if (location.hash.startsWith('#/nodes/new')) history.replaceState(null, '', '#/nodes')
+          }}
           onAdded={(j) => {
             setAdding(false)
+            if (location.hash.startsWith('#/nodes/new')) history.replaceState(null, '', '#/nodes')
             setJoin(j)
             reload()
           }}
@@ -267,7 +271,7 @@ export function Nodes() {
       )}
 
       {!nodes.data ? (
-        <Loading error={nodes.error} />
+        <Loading error={nodes.error} onRetry={reload} />
       ) : nodes.data.length === 0 ? (
         <div className="card">
           <Empty
