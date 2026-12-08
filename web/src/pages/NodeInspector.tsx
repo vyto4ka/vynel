@@ -1,16 +1,18 @@
 import { FormEvent, useEffect, useMemo, useState } from 'react'
-import { AnalyzedConfig, CertInfo, del, get, Inbound, Node, NodeInventoryView, NodeNetInterface, NodeXrayConfigDetail, patch, PortRule, post, Provider } from '../api'
+import { AnalyzedConfig, AvailabilityReport, Billing as BillingT, CertInfo, del, get, Inbound, Node, NodeInventoryView, NodeNetInterface, NodeXrayConfigDetail, patch, PortRule, post } from '../api'
 import { CodeEditor, parseObject, pretty } from '../code'
+import { NodeAccessTab } from '../components/NodeAccessTab'
 import { InboundPickerModal, mergeInboundIntoConfig, NodeConfigApplyModal } from '../components/NodeConfigApplyModal'
 import { NodeWarpPanel } from '../components/NodeWarpModal'
 import { extractInboundTagsFromJson, NodeNeedsSummary, PortRulesEditor, TokenBar } from '../components/PortRulesEditor'
 import { ago, bps, bytes, date, dateTime, fmtVersion, nodeStateInfo, uptime } from '../format'
 import { t, Trans } from '../i18n'
 import { scrubDemoText, useDemo } from '../mode'
-import { ProviderIcon } from './Billing'
+import { fmtPeriodShort, money, NodeBillingEditor, PaidLeft, ProviderForm, ProviderIcon } from './Billing'
+import { LoadT, NodeLoadCharts } from './ServerLoad'
 import { Badge, Bar, CopyField, copyText, Field, Icon, Loading, Menu, MenuItem, Select, Switch, Tabs, useAction, useConfirm, useEscape, useLoad, useToast } from '../ui'
 
-export type NodeDetailTab = 'system' | 'interfaces' | 'warp' | 'settings' | 'certs' | 'xray' | 'inbounds' | 'base' | 'compiled'
+export type NodeDetailTab = 'system' | 'access' | 'interfaces' | 'warp' | 'settings' | 'certs' | 'xray' | 'inbounds' | 'base' | 'compiled'
 
 export function certRoleLabel(role: string): string {
   if (role === 'panel') return t('nodes.cert_role_panel')
@@ -138,8 +140,10 @@ export function NodeInspector({
   }
 
   const [tab, setTab] = useState<NodeDetailTab>(() => normalizeTab(initialTab))
+  const [accessCount, setAccessCount] = useState<number | undefined>(undefined)
   useEffect(() => {
     setTab(normalizeTab(initialTab))
+    setAccessCount(undefined)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialTab, node.id])
 
@@ -165,6 +169,34 @@ export function NodeInspector({
     onReload()
   }
 
+  // 7-day load & availability for the System tab
+  const load7d = useLoad<LoadT>(
+    () => get<LoadT>(`stats/load?range=7d&node=${node.id}`),
+    [node.id, tab === 'system'],
+    5 * 60 * 1000,
+    { cacheKey: `stats/load:7d:${node.id}`, staleTimeMs: 60000, enabled: tab === 'system' },
+  )
+  const avail7d = useLoad<AvailabilityReport>(
+    () => get<AvailabilityReport>(`stats/availability?range=7d&node=${node.id}`),
+    [node.id, tab === 'system'],
+    60 * 1000,
+    { cacheKey: `stats/availability:7d:${node.id}`, staleTimeMs: 30000, enabled: tab === 'system' },
+  )
+
+  // Billing data (shared by System summary and Settings inline billing editor)
+  const needBilling = tab === 'settings' || tab === 'system'
+  const billing = useLoad<BillingT>(
+    () => get<BillingT>('billing'),
+    [needBilling],
+    0,
+    { cacheKey: 'billing', staleTimeMs: 20000, enabled: needBilling },
+  )
+  const billingNode = useMemo(
+    () => billing.data?.nodes.find((x) => x.id === node.id) || null,
+    [billing.data, node.id],
+  )
+  const [newProviderOpen, setNewProviderOpen] = useState(false)
+
   const snap = inv.data?.snapshot
   const os = snap?.os
   const hw = snap?.hardware
@@ -175,14 +207,12 @@ export function NodeInspector({
   const [showVirtual, setShowVirtual] = useState(true)
   const visibleIfaces = showVirtual ? allIfaces : allIfaces.filter((x) => x.kind === 'physical' || x.primary)
 
-  // Node settings form state
+  // Node general settings form state
   const [name, setName] = useState(node.name)
   const [country, setCountry] = useState(node.country)
   const [domain, setDomain] = useState(node.domain)
   const [decoyPath, setDecoyPath] = useState(node.decoyPath || '')
   const [enabled, setEnabled] = useState(node.enabled)
-  const [providerId, setProviderId] = useState(node.provider?.id || 0)
-  const providers = useLoad(() => get<{ providers: Provider[] }>('billing'), [tab === 'settings'], 0, { cacheKey: 'billing', staleTimeMs: 20000, enabled: tab === 'settings' })
 
   useEffect(() => {
     setName(node.name)
@@ -190,8 +220,7 @@ export function NodeInspector({
     setDomain(node.domain)
     setDecoyPath(node.decoyPath || '')
     setEnabled(node.enabled)
-    setProviderId(node.provider?.id || 0)
-  }, [node.id, node.name, node.country, node.domain, node.decoyPath, node.enabled, node.provider?.id])
+  }, [node.id, node.name, node.country, node.domain, node.decoyPath, node.enabled])
 
   const saveSettings = async (e: FormEvent) => {
     e.preventDefault()
@@ -203,9 +232,6 @@ export function NodeInspector({
         enabled,
         ...(!node.manual ? { decoyPath } : {}),
       })
-      if (providerId !== (node.provider?.id || 0)) {
-        await patch(`nodes/${node.id}/billing`, { providerId })
-      }
       return true
     }, t('common.saved'))
     if (r !== undefined) onReload()
@@ -234,13 +260,15 @@ export function NodeInspector({
   const memUsed = m?.memUsed ?? hw?.memUsed ?? 0
   const uptimeSec = inv.data?.live && os?.uptime ? os.uptime : m?.uptime || os?.uptime || 0
   const ifaceCount = allIfaces.length || (demo ? undefined : node.addresses.length) || undefined
+  const loadNode = load7d.data?.nodes.find((x) => x.id === node.id) || load7d.data?.nodes[0]
+  const availNode = avail7d.data?.nodes.find((x) => x.id === node.id) || avail7d.data?.nodes[0]
 
   return (
     <div>
       <div className="inspector-head">
         <div className="inspector-title">
           <button type="button" className="btn sm ghost" onClick={onBack}>← {t('common.nodes')}</button>
-          <span className="flag">{node.flag || '🌐'}</span>
+          <span className="flag">{node.flag || <Icon name="globe" size={20} />}</span>
           <div style={{ minWidth: 0 }}>
             <div className="row" style={{ gap: 8 }}>
               <h2>{node.name}</h2>
@@ -258,11 +286,24 @@ export function NodeInspector({
                 </Badge>
               )}
             </div>
-            <div className="muted small">
-              {demo
-                ? t('nodes.contact', { v: ago(node.lastSeenAt) }).replace(/^·\s*/, '')
-                : <>{node.domain || t('nodes.no_domain')}{' · '}<Trans k="nodes.contact" v={{ v: ago(node.lastSeenAt) }} /></>}
-              {uptimeSec > 0 ? ` · ${t('nodes.uptime').toLowerCase()} ${uptime(uptimeSec)}` : ''}
+            <div className="row muted small" style={{ gap: 8, marginTop: 4 }}>
+              {!demo && node.primaryIp && (
+                <button
+                  type="button"
+                  className="ip-pill mono"
+                  title={t('nodes.copy_ip')}
+                  onClick={() => copyText(node.primaryIp!).then(() => toast(t('ui.copied')))}
+                >
+                  <span>{node.primaryIp}</span>
+                  <Icon name="copy" size={12} />
+                </button>
+              )}
+              <span>
+                {demo
+                  ? t('nodes.contact', { v: ago(node.lastSeenAt) }).replace(/^·\s*/, '')
+                  : <>{node.domain || t('nodes.no_domain')}{' '}<Trans k="nodes.contact" v={{ v: ago(node.lastSeenAt) }} /></>}
+                {uptimeSec > 0 ? ` · ${t('nodes.uptime').toLowerCase()} ${uptime(uptimeSec)}` : ''}
+              </span>
             </div>
           </div>
         </div>
@@ -292,6 +333,7 @@ export function NodeInspector({
         items={[
           { id: 'xray', label: t('nodes.tab_xray_config'), count: node.inbounds.length || undefined },
           { id: 'system', label: t('nodes.tab_system') },
+          { id: 'access', label: t('nodes.tab_access'), count: accessCount },
           { id: 'interfaces', label: t('nodes.tab_interfaces'), count: ifaceCount },
           { id: 'warp', label: t('nodes.tab_warp') },
           { id: 'settings', label: t('nodes.tab_settings') },
@@ -301,51 +343,82 @@ export function NodeInspector({
 
       {tab === 'system' && (
         <div className="cards">
-          <div className="stats">
-            <div className="card stat">
-              <div className="k">{t('nodes.inv_cpu')}</div>
-              <div className="v">{m ? `${m.cpu.toFixed(1)}%` : hw ? t('nodes.inv_cpu_cores', { n: hw.cpuCores }) : '—'}</div>
-              {m && <div style={{ marginTop: 8 }}><Bar value={m.cpu} max={100} /></div>}
-              <div className="s ellipsis" title={hw?.cpuModel || ''}>
-                {hw ? `${t('nodes.inv_cpu_cores', { n: hw.cpuCores })} · ${hw.cpuModel}` : (m ? `load ${m.load1.toFixed(2)}` : '—')}
+          {/* Compact live resource strip */}
+          <div className="card node-live-strip">
+            <div className="node-live-cell">
+              <div className="row between">
+                <span className="k">{t('nodes.inv_cpu')}</span>
+                <b className="num">{m ? `${m.cpu.toFixed(1)}%` : hw ? t('nodes.inv_cpu_cores', { n: hw.cpuCores }) : '—'}</b>
+              </div>
+              {m && <Bar value={m.cpu} max={100} />}
+              <div className="muted small ellipsis num" title={hw?.cpuModel || ''}>
+                {hw ? `${t('nodes.inv_cpu_cores', { n: hw.cpuCores })}${m ? ` · load ${m.load1.toFixed(2)}` : ''}` : (m ? `load ${m.load1.toFixed(2)}` : '—')}
               </div>
             </div>
 
-            <div className="card stat">
-              <div className="k">{t('nodes.inv_ram')}</div>
-              <div className="v">{memTotal ? `${Math.round((memUsed / memTotal) * 100)}%` : '—'}</div>
-              {memTotal > 0 && <div style={{ marginTop: 8 }}><Bar value={memUsed} max={memTotal} /></div>}
-              <div className="s">
+            <div className="node-live-cell">
+              <div className="row between">
+                <span className="k">{t('nodes.inv_ram')}</span>
+                <b className="num">{memTotal ? `${Math.round((memUsed / memTotal) * 100)}%` : '—'}</b>
+              </div>
+              {memTotal > 0 && <Bar value={memUsed} max={memTotal} />}
+              <div className="muted small num">
                 {memTotal ? `${bytes(memUsed)} / ${bytes(memTotal)}` : '—'}
-                {hw && hw.swapTotal > 0 ? ` · Swap ${bytes(hw.swapUsed)}/${bytes(hw.swapTotal)}` : ''}
               </div>
             </div>
 
-            <div className="card stat">
-              <div className="k">{t('nodes.inv_disk_root', { mount: rootDisk?.mount || '/' })}</div>
-              <div className="v">
-                {rootDisk && rootDisk.totalBytes > 0 ? `${Math.round((rootDisk.usedBytes / rootDisk.totalBytes) * 100)}%` : '—'}
+            <div className="node-live-cell">
+              <div className="row between">
+                <span className="k">{t('nodes.inv_disk_root', { mount: rootDisk?.mount || '/' })}</span>
+                <b className="num">
+                  {rootDisk && rootDisk.totalBytes > 0 ? `${Math.round((rootDisk.usedBytes / rootDisk.totalBytes) * 100)}%` : '—'}
+                </b>
               </div>
-              {rootDisk && rootDisk.totalBytes > 0 && (
-                <div style={{ marginTop: 8 }}><Bar value={rootDisk.usedBytes} max={rootDisk.totalBytes} /></div>
-              )}
-              <div className="s">
-                {rootDisk
-                  ? `${bytes(rootDisk.usedBytes)} / ${bytes(rootDisk.totalBytes)} · ${t('nodes.inv_disk_free', { v: bytes(rootDisk.freeBytes) })}`
-                  : '—'}
+              {rootDisk && rootDisk.totalBytes > 0 && <Bar value={rootDisk.usedBytes} max={rootDisk.totalBytes} />}
+              <div className="muted small num">
+                {rootDisk ? `${bytes(rootDisk.usedBytes)} / ${bytes(rootDisk.totalBytes)}` : '—'}
               </div>
             </div>
 
-            <div className="card stat">
-              <div className="k">{t('nodes.inv_os_age')}</div>
-              <div className="v">{fmtOSAge(os?.installedAt)}</div>
-              <div className="s ellipsis" title={os?.distro || ''}>
-                {os?.installedAt ? `${t('nodes.inv_os_installed', { v: date(os.installedAt) })}` : (os?.distro || '—')}
+            <div className="node-live-cell">
+              <div className="row between">
+                <span className="k">{t('nodes.network')}</span>
+                <b className="num">{m ? `${t('common.online').toLowerCase()}: ${m.online}` : '—'}</b>
               </div>
-              {os?.distro && os?.installedAt ? (
-                <div className="muted small ellipsis" style={{ marginTop: 2 }}>{os.distro}</div>
-              ) : null}
+              <div className="num small" style={{ color: 'var(--on-surface)' }}>
+                {m ? `↓ ${bps(m.rxBps)} · ↑ ${bps(m.txBps)}` : '—'}
+              </div>
+              <div className="muted small num">
+                {t('nodes.today')}: {bytes(node.todayBytes)}
+              </div>
             </div>
+          </div>
+
+          {/* Compact 7-day load statistics */}
+          <div className="card">
+            <div className="card-head nowrap">
+              <div className="row" style={{ gap: 8 }}>
+                <h3>{t('nodes.stats_7d_title')}</h3>
+                {availNode && (
+                  <a href="#/overview/servers/availability" className="badge-btn">
+                    <Badge color={availNode.uptimePct >= 99.5 ? 'green' : availNode.uptimePct >= 98 ? 'amber' : 'pink'} dot>
+                      {t('nodes.stats_7d_uptime', { v: availNode.uptimePct >= 100 ? '100' : availNode.uptimePct.toFixed(availNode.uptimePct >= 99 ? 2 : 1) })}
+                      {availNode.totalOutages > 0 ? ` · ${t('nodes.stats_7d_outages', { n: availNode.totalOutages })}` : ''}
+                    </Badge>
+                  </a>
+                )}
+              </div>
+              <a href="#/overview/servers/load" className="btn sm ghost nowrap">
+                {t('nodes.stats_7d_open_servers')} <Icon name="expand" size={14} />
+              </a>
+            </div>
+            {!load7d.data ? (
+              <div className="card-pad"><Loading error={load7d.error} /></div>
+            ) : !loadNode || loadNode.points.length === 0 ? (
+              <div className="card-pad muted small">{t('serverload.no_data_for_the_period')}</div>
+            ) : (
+              <NodeLoadCharts n={loadNode} d={load7d.data} compact />
+            )}
           </div>
 
           {inv.loading && !snap ? (
@@ -366,6 +439,28 @@ export function NodeInspector({
               </div>
               <div className="card-pad">
                 <div className="kv inv-kv">
+                  {!demo && node.primaryIp && (
+                    <>
+                      <div className="k">{t('nodes.ip_address')}</div>
+                      <div className="row" style={{ gap: 6 }}>
+                        <button
+                          type="button"
+                          className="ip-pill mono"
+                          title={t('nodes.copy_ip')}
+                          onClick={() => copyText(node.primaryIp!).then(() => toast(t('ui.copied')))}
+                        >
+                          <span>{node.primaryIp}</span>
+                          <Icon name="copy" size={12} />
+                        </button>
+                        {node.addresses.length > 1 && (
+                          <button type="button" className="chip" onClick={() => setTab('interfaces')}>
+                            {t('nodes.more_ips', { n: node.addresses.length - 1 })}
+                          </button>
+                        )}
+                      </div>
+                    </>
+                  )}
+
                   <div className="k">{t('nodes.inv_os_distro')}</div>
                   <div><b>{os?.distro || '—'}</b></div>
 
@@ -427,9 +522,11 @@ export function NodeInspector({
             </div>
 
             <div className="card">
-              <div className="card-head">
+              <div className="card-head nowrap">
                 <h3>{t('nodes.inv_hw_card')}</h3>
-                {m && <span className="muted small num">↓ {bps(m.rxBps)} · ↑ {bps(m.txBps)}</span>}
+                <button type="button" className="btn sm ghost nowrap" onClick={() => setTab('settings')}>
+                  <Icon name="wallet" size={14} /> {t('nodes.billing_configure_btn')}
+                </button>
               </div>
               <div className="card-pad">
                 <div className="kv inv-kv">
@@ -460,48 +557,51 @@ export function NodeInspector({
                     {hw ? `${hw.load1.toFixed(2)} · ${hw.load5.toFixed(2)} · ${hw.load15.toFixed(2)}` : (m ? m.load1.toFixed(2) : '—')}
                   </div>
 
-                  <div className="k">{t('nodes.inv_ram')}</div>
-                  <div className="num">
-                    {memTotal ? `${bytes(memUsed)} / ${bytes(memTotal)}` : '—'}
-                  </div>
-
                   <div className="k">{t('nodes.inv_swap')}</div>
                   <div className="num">
                     {hw ? (hw.swapTotal > 0 ? `${bytes(hw.swapUsed)} / ${bytes(hw.swapTotal)}` : <span className="muted">{t('nodes.inv_swap_off')}</span>) : '—'}
                   </div>
 
-                  {!demo && (hw?.vendor || hw?.product || node.provider) && (
+                  {!demo && (hw?.vendor || hw?.product) && (
                     <>
                       <div className="k">{t('nodes.inv_platform')}</div>
-                      <div className="row" style={{ gap: 8 }}>
-                        {(hw?.vendor || hw?.product) && (
-                          <span>{[hw?.vendor, hw?.product].filter(Boolean).join(' · ')}</span>
-                        )}
-                        {node.provider && (
-                          <a
-                            className="provider-chip small"
-                            href={node.provider.loginUrl || node.provider.url || '#/billing'}
-                            target={node.provider.loginUrl || node.provider.url ? '_blank' : undefined}
-                            rel="noreferrer"
-                          >
-                            <ProviderIcon p={node.provider} size={15} />
-                            {node.provider.name}
-                          </a>
-                        )}
-                      </div>
+                      <div>{[hw?.vendor, hw?.product].filter(Boolean).join(' · ')}</div>
                     </>
                   )}
+
+                  <div className="k">{t('nodes.settings_billing_title')}</div>
+                  <div className="row small" style={{ gap: 8 }}>
+                    {!demo && node.provider && (
+                      <a
+                        className="provider-chip small"
+                        href={node.provider.loginUrl || node.provider.url || '#/billing'}
+                        target={node.provider.loginUrl || node.provider.url ? '_blank' : undefined}
+                        rel="noreferrer"
+                      >
+                        <ProviderIcon p={node.provider} size={15} />
+                        {node.provider.name}
+                      </a>
+                    )}
+                    {billingNode && billingNode.cost > 0 && (
+                      <span className="num">
+                        {money(billingNode.cost)} {billingNode.currency}
+                        <span className="muted"> / {fmtPeriodShort(billingNode.costEvery || 1, billingNode.costPeriod)}</span>
+                      </span>
+                    )}
+                    {billingNode?.paidUntil ? (
+                      <span className="num">
+                        {date(billingNode.paidUntil)} · <PaidLeft ts={billingNode.paidUntil} />
+                      </span>
+                    ) : null}
+                    {(!billingNode || (billingNode.cost <= 0 && !billingNode.paidUntil)) && (demo || !node.provider) && (
+                      <span className="muted">{t('nodes.billing_not_configured')}</span>
+                    )}
+                  </div>
 
                   <div className="k">{t('nodes.inv_services')}</div>
                   <div className="mono small">
                     vynel {fmtVersion(node.agentVersion)} · Xray {node.xrayVersion || '—'}
                     {!node.manual && node.nginxVersion ? ` · nginx ${node.nginxVersion}` : !node.manual && node.caddyVersion ? ` · Caddy ${node.caddyVersion}` : ''}
-                  </div>
-
-                  <div className="k">{t('nodes.today')}</div>
-                  <div className="num">
-                    {bytes(node.todayBytes)}
-                    {m ? <span className="muted small"> · {t('common.online').toLowerCase()}: {m.online}</span> : null}
                   </div>
                 </div>
               </div>
@@ -519,7 +619,7 @@ export function NodeInspector({
                     <tr>
                       <th>Mount</th>
                       <th>Device / FS</th>
-                      <th style={{ minWidth: 180 }}>{t('common.traffic')} / {t('nodes.inv_disks_card')}</th>
+                      <th style={{ minWidth: 180 }}>{t('nodes.disk_usage_col')}</th>
                       <th style={{ textAlign: 'right' }}>{t('nodes.inv_disk_free', { v: '' }).trim()}</th>
                     </tr>
                   </thead>
@@ -553,6 +653,10 @@ export function NodeInspector({
             </div>
           )}
         </div>
+      )}
+
+      {tab === 'access' && (
+        <NodeAccessTab nodeId={node.id} onCountChange={setAccessCount} />
       )}
 
       {tab === 'interfaces' && (
@@ -702,59 +806,103 @@ export function NodeInspector({
       )}
 
       {tab === 'settings' && (
-        <div className="card card-pad">
-          <form onSubmit={saveSettings}>
-            <div className="row" style={{ justifyContent: 'space-between', padding: '12px 14px', marginBottom: 16, borderRadius: 'var(--shape-md)', background: 'var(--container-low)', border: '1px solid var(--outline-variant)' }}>
-              <label className="row" style={{ gap: 10, cursor: 'pointer', fontWeight: 500 }}>
-                <Switch checked={enabled} onChange={setEnabled} />
-                <span>{t('nodes.settings_enabled_label')}</span>
-              </label>
-              <Badge color={enabled ? 'green' : 'amber'}>{enabled ? t('nodes.node_turned_on') : t('nodes.node_turned_off')}</Badge>
+        <div className="settings-grid">
+          <div className="card">
+            <div className="card-head">
+              <h3>{t('nodes.settings_general_title')}</h3>
             </div>
+            <div className="card-pad">
+              <form onSubmit={saveSettings}>
+                <div className="row" style={{ justifyContent: 'space-between', padding: '12px 14px', marginBottom: 16, borderRadius: 'var(--shape-md)', background: 'var(--container-low)', border: '1px solid var(--outline-variant)' }}>
+                  <label className="row" style={{ gap: 10, cursor: 'pointer', fontWeight: 500 }}>
+                    <Switch checked={enabled} onChange={setEnabled} />
+                    <span>{t('nodes.settings_enabled_label')}</span>
+                  </label>
+                  <Badge color={enabled ? 'green' : 'amber'}>{enabled ? t('nodes.node_turned_on') : t('nodes.node_turned_off')}</Badge>
+                </div>
 
-            <div className="grid2">
-              <Field label={t('common.name')}>
-                <input className="input" value={name} onChange={(e) => setName(e.target.value)} />
-              </Field>
-              <Field label={t('nodes.country_code')}>
-                <input className="input" maxLength={2} value={country} onChange={(e) => setCountry(e.target.value.toUpperCase())} />
-              </Field>
+                <div className="grid2">
+                  <Field label={t('common.name')}>
+                    <input className="input" value={name} onChange={(e) => setName(e.target.value)} />
+                  </Field>
+                  <Field label={t('nodes.country_code')}>
+                    <input className="input" maxLength={2} value={country} onChange={(e) => setCountry(e.target.value.toUpperCase())} />
+                  </Field>
+                </div>
+
+                {!demo && (
+                  <Field label={t('nodes.domain')} info={t('nodes.changing_the_domain_changes')}>
+                    <input className="input" value={domain} onChange={(e) => setDomain(e.target.value)} />
+                  </Field>
+                )}
+
+                {!node.manual && (
+                  <Field
+                    label={t('nodes.decoy_path')}
+                    info={node.local ? t('nodes.decoy_path_local_info') : t('nodes.decoy_path_info')}
+                    help={t('nodes.decoy_path_help')}
+                  >
+                    <input className="input mono" value={decoyPath} onChange={(e) => setDecoyPath(e.target.value)} placeholder="/var/www/site" />
+                  </Field>
+                )}
+
+                <div className="row" style={{ justifyContent: 'flex-end', paddingTop: 4 }}>
+                  <button type="submit" className="btn primary">
+                    <Icon name="check" /> {t('common.save')}
+                  </button>
+                </div>
+              </form>
             </div>
+          </div>
 
-            {!demo && (
-              <Field label={t('nodes.domain')} info={t('nodes.changing_the_domain_changes')}>
-                <input className="input" value={domain} onChange={(e) => setDomain(e.target.value)} />
-              </Field>
-            )}
-
-            {!node.manual && (
-              <Field
-                label={t('nodes.decoy_path')}
-                info={node.local ? t('nodes.decoy_path_local_info') : t('nodes.decoy_path_info')}
-                help={t('nodes.decoy_path_help')}
-              >
-                <input className="input mono" value={decoyPath} onChange={(e) => setDecoyPath(e.target.value)} placeholder="/var/www/site" />
-              </Field>
-            )}
-
-            {!demo && (
-              <Field
-                label={t('common.provider')}
-                help={<><Trans k="nodes.price_payment_and_traffic_limit" v={{ v: <a href="#/billing">{t('nodes.billing')}</a> }} /></>}
-              >
-                <Select className="input" value={providerId} onChange={(e) => setProviderId(Number(e.target.value))}>
-                  <option value={0}>{t('common.not_set')}</option>
-                  {(providers.data?.providers || []).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-                </Select>
-              </Field>
-            )}
-
-            <div className="row" style={{ justifyContent: 'flex-end', paddingTop: 4 }}>
-              <button type="submit" className="btn primary">
-                <Icon name="check" /> {t('common.save')}
-              </button>
+          <div className="card">
+            <div className="card-head nowrap">
+              <div>
+                <h3>{t('nodes.settings_billing_title')}</h3>
+                <div className="card-sub">{t('nodes.settings_billing_sub')}</div>
+              </div>
+              <a href="#/nodes/billing" className="btn sm ghost nowrap">
+                {t('nodes.settings_billing_open_all')} <Icon name="expand" size={14} />
+              </a>
             </div>
-          </form>
+            <div className="card-pad">
+              {!billing.data ? (
+                <Loading error={billing.error} onRetry={billing.reload} />
+              ) : billingNode ? (
+                <NodeBillingEditor
+                  key={`${billingNode.id}:${billingNode.providerId || 0}:${billingNode.cost}:${billingNode.paidUntil || 0}:${billingNode.trafficLimit}:${billing.data.providers.length}`}
+                  n={billingNode}
+                  providers={billing.data.providers || []}
+                  margin={billing.data.margin}
+                  remindDays={billing.data.remindDays}
+                  formId={`node-billing-inline-${node.id}`}
+                  inlineSubmit
+                  onSaved={() => {
+                    billing.reload()
+                    onReload()
+                  }}
+                  onNewProvider={() => setNewProviderOpen(true)}
+                />
+              ) : (
+                <div className="muted small">{t('nodes.billing_not_configured')}</div>
+              )}
+            </div>
+          </div>
+
+          {newProviderOpen && (
+            <ProviderForm
+              p={null}
+              onClose={() => setNewProviderOpen(false)}
+              onSaved={async (created) => {
+                setNewProviderOpen(false)
+                if (created?.id) {
+                  await act(() => patch(`nodes/${node.id}/billing`, { providerId: created.id }))
+                }
+                await billing.reload()
+                onReload()
+              }}
+            />
+          )}
         </div>
       )}
 

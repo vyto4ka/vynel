@@ -24,11 +24,23 @@ const minValidInstallUnix = 946684800
 
 // Snapshot is a point-in-time inventory of a node's OS, hardware, storage and network interfaces.
 type Snapshot struct {
-	CollectedAt int64          `json:"collectedAt"`
-	OS          OSInfo         `json:"os"`
-	Hardware    HardwareInfo   `json:"hardware"`
-	Disks       []DiskInfo     `json:"disks"`
-	Interfaces  []NetInterface `json:"interfaces"`
+	CollectedAt int64             `json:"collectedAt"`
+	OS          OSInfo            `json:"os"`
+	Hardware    HardwareInfo      `json:"hardware"`
+	Disks       []DiskInfo        `json:"disks"`
+	Interfaces  []NetInterface    `json:"interfaces"`
+	Agent       *AgentRuntimeInfo `json:"agent,omitempty"`
+}
+
+// AgentRuntimeInfo reports agent process continuity on reconnect so the panel can tell
+// network outages (agent stayed alive while the panel was unreachable) from full node outages.
+type AgentRuntimeInfo struct {
+	InstanceID        string `json:"instanceId,omitempty"`
+	StartedAt         int64  `json:"startedAt,omitempty"`
+	UptimeSec         int64  `json:"uptimeSec,omitempty"`
+	PanelLostAt       int64  `json:"panelLostAt,omitempty"`
+	PanelLostSec      int64  `json:"panelLostSec,omitempty"`
+	AliveDuringOutage bool   `json:"aliveDuringOutage,omitempty"`
 }
 
 // OSInfo describes the operating system, kernel, virtualization and OS age.

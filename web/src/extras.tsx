@@ -476,6 +476,7 @@ export function UserExtras({ userId, grants, groups, onChanged }: { userId: numb
   const [adding, setAdding] = useState<number | ''>('')
   const [until, setUntil] = useState('')
   const act = useAction()
+  const extraGrants = grants.filter((g) => g.kind === 'cascade' || g.kind === 'external')
   const add = async () => {
     const o = options[Number(adding)]
     if (!o) return
@@ -488,10 +489,10 @@ export function UserExtras({ userId, grants, groups, onChanged }: { userId: numb
         <div><h3>{t('common.cascades_and_subscriptions')}</h3><div className="card-sub">{t('extras.own_ones_have_their_own')}</div></div>
       </div>
       <div className="card-pad">
-        {grants.length === 0 ? <div className="muted small">{t('extras.none')}</div> : grants.map((g) => (
+        {extraGrants.length === 0 ? <div className="muted small">{t('extras.none')}</div> : extraGrants.map((g) => (
           <div key={g.kind + g.refId} className="row between" style={{ marginBottom: 8 }}>
             <div>
-              <span className="muted small">{kindText[g.kind]}</span> {name(g.kind, g.refId)}{' '}
+              <span className="muted small">{kindText[g.kind as 'cascade' | 'external']}</span> {name(g.kind, g.refId)}{' '}
               {g.problem && <div className="pink-text small">⚠ {g.problem}</div>}
               {!g.active ? <Badge color="pink"><Trans k="extras.ended" v={{ v: date(g.expireAt) }} /></Badge> : g.expireAt ? <Badge><Trans k="extras.until" v={{ v: date(g.expireAt) }} /></Badge> : null}
               {g.groups.length > 0 && <span className="muted small">{' '}<Trans k="extras.via" v={{ join: g.groups.map((id) => groups.find((x) => x.id === id)?.name || id).join(', ') }} /></span>}

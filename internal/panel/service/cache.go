@@ -254,10 +254,23 @@ func (s *Service) rememberDevice(userID int64, hwid string, count int) {
 
 func deviceKey(userID int64, hwid string) string { return UserEmail(userID) + "|" + hwid }
 
-// userInbounds are the inbounds the groups give, in node and inbound order.
-func (snap *configSnapshot) userInbounds(groups []int64) []*store.NodeInbound {
+// userInbounds are the inbounds the groups and direct node grants give, in node and inbound order.
+func (snap *configSnapshot) userInbounds(userID int64, groups []int64, now int64) []*store.NodeInbound {
+	var directNodes map[int64]bool
+	for _, g := range snap.userGrants[userID] {
+		if g.Kind == store.GrantNode && (g.ExpireAt == nil || *g.ExpireAt > now) {
+			if directNodes == nil {
+				directNodes = map[int64]bool{}
+			}
+			directNodes[g.RefID] = true
+		}
+	}
 	var out []*store.NodeInbound
 	for _, ni := range snap.inbounds {
+		if directNodes[ni.NodeID] {
+			out = append(out, ni)
+			continue
+		}
 		for _, g := range groups {
 			if snap.access[g][ni.ID] {
 				out = append(out, ni)
@@ -269,8 +282,8 @@ func (snap *configSnapshot) userInbounds(groups []int64) []*store.NodeInbound {
 }
 
 // userHosts are the connection points of those inbounds (failed ones skipped).
-func (snap *configSnapshot) userHosts(groups []int64) []Host {
-	inbounds := snap.userInbounds(groups)
+func (snap *configSnapshot) userHosts(userID int64, groups []int64, now int64) []Host {
+	inbounds := snap.userInbounds(userID, groups, now)
 	out := make([]Host, 0, len(inbounds))
 	for _, ni := range inbounds {
 		if h, ok := snap.hosts[ni.ID]; ok {

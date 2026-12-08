@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -105,6 +107,9 @@ type Agent struct {
 	caddy        *caddy.Manager
 	nginx        *nginx.Manager
 
+	instanceID string
+	startedAt  time.Time
+
 	mu           sync.Mutex
 	cur          *state.State
 	api          *xray.API
@@ -113,7 +118,8 @@ type Agent struct {
 	caddyVer     string
 	nginxVer     string
 	warnings     []string
-	invJSON      []byte
+	invSnap      *inventory.Snapshot
+	lostAt       time.Time // non-zero after an established panel session drops while this agent stays alive
 	metrics      metrics.Collector
 	statsCh      chan struct{} // a batch was queued
 	certKick     chan struct{} // a new web config may need certificates: issue now, not at the next tick
@@ -193,10 +199,13 @@ func New(cfg Config) (*Agent, error) {
 	if www == "" {
 		www = filepath.Join(web, "www")
 	}
+	var instBytes [8]byte
+	_, _ = rand.Read(instBytes[:])
 	a := &Agent{cfg: cfg, baseAssetDir: baseAssetDir, log: cfg.Log, st: st, proc: xray.NewProcess(cfg.Xray, filepath.Join(cfg.DataDir, "xray.json"), cfg.Log),
 		caddy: &caddy.Manager{Bin: cfg.CaddyBin, DataDir: web, DecoySeed: cfg.DecoySeed, Log: cfg.Log.With("component", "caddy")},
 		nginx: &nginx.Manager{Bin: cfg.NginxBin, DataDir: web, WWWDir: www, User: cfg.NginxUser, DecoySeed: cfg.DecoySeed, Log: cfg.Log.With("component", "nginx"),
 			CaddyStorage: filepath.Join(web, "caddy", "caddy")},
+		instanceID: hex.EncodeToString(instBytes[:]), startedAt: time.Now(),
 		statsCh: make(chan struct{}, 1), certKick: make(chan struct{}, 1), certReportCh: make(chan struct{}, 1)}
 	a.proc.RestartAfterCrash = a.recoverXray
 	if err := a.ensureGeoDir(); err != nil {
@@ -294,19 +303,43 @@ func (a *Agent) refreshFacts(ctx context.Context) bool {
 	return true
 }
 
+func (a *Agent) agentRuntimeInfoLocked(refresh bool) *inventory.AgentRuntimeInfo {
+	up := int64(time.Since(a.startedAt).Seconds())
+	if up < 0 {
+		up = 0
+	}
+	info := &inventory.AgentRuntimeInfo{
+		InstanceID: a.instanceID,
+		StartedAt:  a.startedAt.Unix(),
+		UptimeSec:  up,
+	}
+	if !refresh && !a.lostAt.IsZero() {
+		lostSec := int64(time.Since(a.lostAt).Seconds())
+		if lostSec < 1 {
+			lostSec = 1
+		}
+		info.PanelLostAt = a.lostAt.Unix()
+		info.PanelLostSec = lostSec
+		info.AliveDuringOutage = true
+	}
+	return info
+}
+
 func (a *Agent) collectInventoryJSON(ctx context.Context) ([]byte, error) {
 	snap := a.cfg.Inventory(ctx)
-	b, err := json.Marshal(snap)
-	if err != nil {
-		return nil, err
-	}
 	a.mu.Lock()
-	a.invJSON = b
+	a.invSnap = &snap
+	snapCopy := snap
+	snapCopy.Agent = a.agentRuntimeInfoLocked(true)
 	a.mu.Unlock()
-	return b, nil
+	return json.Marshal(snapCopy)
 }
 
 func (a *Agent) buildHello() *nodev1.Hello {
+	return a.buildHelloWith(false)
+}
+
+func (a *Agent) buildHelloWith(refresh bool) *nodev1.Hello {
 	addrs := a.cfg.Addresses()
 	a.mu.Lock()
 	applied := ""
@@ -315,20 +348,28 @@ func (a *Agent) buildHello() *nodev1.Hello {
 	}
 	warnings := slices.Clone(a.warnings)
 	nginxVer := a.nginxVer
-	invJSON := a.invJSON
+	hasInv := a.invSnap != nil
 	a.mu.Unlock()
-	if invJSON == nil {
+	if !hasInv {
 		cctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		invJSON, _ = a.collectInventoryJSON(cctx)
+		_, _ = a.collectInventoryJSON(cctx)
 		cancel()
 	}
+	a.mu.Lock()
+	var invJSON []byte
+	if a.invSnap != nil {
+		snapCopy := *a.invSnap
+		snapCopy.Agent = a.agentRuntimeInfoLocked(refresh)
+		invJSON, _ = json.Marshal(snapCopy)
+	}
+	a.mu.Unlock()
 	hello := &nodev1.Hello{
 		AgentVersion: a.cfg.Version, XrayVersion: a.xrayVer, AppliedHash: applied,
 		Os: runtime.GOOS, Arch: runtime.GOARCH, Addresses: addrs,
 		CaddyVersion: a.caddyVer, Warnings: warnings, NginxVersion: nginxVer,
 		InventoryJson: invJSON,
 	}
-	hello.Capabilities = append(hello.Capabilities, CapChunks, CapIPLimit, CapGeo, CapWarp, CapInventory)
+	hello.Capabilities = append(hello.Capabilities, CapChunks, CapIPLimit, CapGeo, CapWarp, CapInventory, CapOutageReport)
 	if !a.cfg.Manual && nginxVer != "" {
 		hello.Capabilities = append(hello.Capabilities, CapNginx, CapCerts)
 	}
@@ -340,6 +381,9 @@ const CapInventory = "inventory"
 
 // CapCerts is the capability of agents that report certificate statuses and accept ACTION_RENEW_CERTS.
 const CapCerts = "certs"
+
+// CapOutageReport is the capability of agents that report whether the agent stayed alive during panel disconnects.
+const CapOutageReport = "outage-report"
 
 func (a *Agent) notifyCerts() {
 	select {
@@ -477,19 +521,40 @@ func (a *Agent) Run(ctx context.Context) error {
 	return ctx.Err()
 }
 
-func (a *Agent) session(ctx context.Context) error {
-	ctx, cancel := context.WithCancel(ctx)
+func (a *Agent) session(parentCtx context.Context) error {
+	ctx, cancel := context.WithCancel(parentCtx)
 	defer cancel()
 	conn, err := a.cfg.Dial(ctx)
 	if err != nil {
 		return err
 	}
 	a.refreshFacts(ctx)
-	hello := a.buildHello()
+	hello := a.buildHelloWith(false)
 	if err := conn.Send(&nodev1.NodeMessage{Msg: &nodev1.NodeMessage_Hello{Hello: hello}}); err != nil {
 		return err
 	}
 	a.log.Info("connected to panel", "applied", short(hello.AppliedHash))
+	// Record when an established panel session drops unexpectedly so the next Hello proves the
+	// agent process stayed alive during the outage (network outage vs full server/agent outage).
+	defer func() {
+		if parentCtx.Err() == nil {
+			a.mu.Lock()
+			if a.lostAt.IsZero() {
+				a.lostAt = time.Now()
+			}
+			a.mu.Unlock()
+		}
+	}()
+	var clearLostOnce sync.Once
+	clearLost := func() {
+		clearLostOnce.Do(func() {
+			a.mu.Lock()
+			a.lostAt = time.Time{}
+			a.mu.Unlock()
+		})
+	}
+	confirmLost := time.NewTimer(3 * time.Second)
+	defer confirmLost.Stop()
 
 	msgs := make(chan *nodev1.PanelMessage)
 	errs := make(chan error, 1)
@@ -581,9 +646,11 @@ func (a *Agent) session(ctx context.Context) error {
 				_ = sendUpdate()
 			}
 			return ctx.Err()
+		case <-confirmLost.C:
+			clearLost()
 		case <-factsTick.C:
 			if a.refreshFacts(ctx) {
-				if err := conn.Send(&nodev1.NodeMessage{Msg: &nodev1.NodeMessage_Hello{Hello: a.buildHello()}}); err != nil {
+				if err := conn.Send(&nodev1.NodeMessage{Msg: &nodev1.NodeMessage_Hello{Hello: a.buildHelloWith(true)}}); err != nil {
 					return err
 				}
 			}
@@ -627,6 +694,7 @@ func (a *Agent) session(ctx context.Context) error {
 				return err
 			}
 		case m := <-msgs:
+			clearLost()
 			if c, ok := m.Msg.(*nodev1.PanelMessage_Command); ok {
 				res, after := a.command(ctx, c.Command)
 				if err := conn.Send(&nodev1.NodeMessage{Msg: &nodev1.NodeMessage_Result{Result: res}}); err != nil {

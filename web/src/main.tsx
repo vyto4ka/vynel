@@ -160,6 +160,8 @@ function OverviewHub({ initialTab, onSubChange }: { initialTab?: string; onSubCh
           if (id === 'servers') {
             const r = load('vynel.load.range', '24h')
             prefetch(`stats/load:${r}`, () => get(`stats/load?range=${r}`), 60000)
+            const ar = load('vynel.avail.range', '7d')
+            prefetch(`stats/availability:${ar}`, () => get(`stats/availability?range=${ar}`), 30000)
           }
           if (id === 'analytics') {
             const r = load('vynel.insights.range', '30d')

@@ -2,6 +2,7 @@
 // layer on every plot. Colors are role tokens from styles.css (--s1…--s6, validated for the dark
 // surface: adjacent pairs pass the CVD and normal-vision checks); text always uses text tokens.
 import { ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { bytes, fmtAxisBytes } from './format'
 import { locale, t, Trans } from './i18n'
 
@@ -76,6 +77,7 @@ interface TimeChartProps {
   kind: 'area' | 'line' | 'bars'
   stacked?: boolean
   height?: number
+  compact?: boolean
   format?: (v: number) => string
   axisFormat?: (v: number) => string
   unit?: 'bytes' | 'plain'
@@ -84,16 +86,15 @@ interface TimeChartProps {
 }
 
 /** A time series chart with a crosshair tooltip. Stacked areas/bars sum series bottom-up. */
-export function TimeChart({ times, bucket, series, kind, stacked, height = 220, format = String, axisFormat, unit = 'plain', max: fixedMax, empty }: TimeChartProps) {
+export function TimeChart({ times, bucket, series, kind, stacked, height = 220, compact = false, format = String, axisFormat, unit = 'plain', max: fixedMax, empty }: TimeChartProps) {
   const [ref, width] = useWidth<HTMLDivElement>()
+  const tipRef = useRef<HTMLDivElement>(null)
   const [hover, setHover] = useState<number | null>(null)
+  const [tipPos, setTipPos] = useState<{ left: number; top: number } | null>(null)
   const n = times.length
   const any = series.some((s) => s.values.some((v) => v != null && v > 0))
-  const pad = { l: 64, r: 18, t: 16, b: 26 }
   const W = Math.max(width, 160)
   const H = height
-  const iw = W - pad.l - pad.r
-  const ih = H - pad.t - pad.b
   const fmtTick = axisFormat ?? (unit === 'bytes' && format === fmtBytes ? fmtAxisBytes : format)
 
   // Stack tops per index.
@@ -109,21 +110,63 @@ export function TimeChart({ times, bucket, series, kind, stacked, height = 220, 
     })
   }
   const dataMax = Math.max(0, ...tops.flat())
-  const ticks = niceTicks(fixedMax ?? dataMax, 4, unit)
+  const ticks = niceTicks(fixedMax ?? dataMax, compact ? 3 : 4, unit)
   const yMax = fixedMax ?? ticks[ticks.length - 1]
+  const maxTickChars = Math.max(0, ...ticks.map((v) => fmtTick(v).length))
+  const leftPad = Math.max(compact ? 48 : 56, Math.ceil(maxTickChars * 7.1) + 16)
+  const pad = compact ? { l: leftPad, r: 12, t: 10, b: 22 } : { l: leftPad, r: 18, t: 16, b: 26 }
+  const iw = Math.max(20, W - pad.l - pad.r)
+  const ih = H - pad.t - pad.b
   const x = (i: number) => pad.l + (n <= 1 ? iw / 2 : kind === 'bars' ? (iw / n) * (i + 0.5) : (iw * i) / (n - 1))
   const y = (v: number) => pad.t + ih * (1 - v / (yMax || 1))
   // Hourly data over several days is labelled by date at local midnights; otherwise evenly.
   const multiDay = bucket < 86400 && n > 1 && times[n - 1] - times[0] > 2 * 86400
-  const labelEvery = Math.max(1, Math.ceil(n / Math.max(2, Math.floor(iw / 64))))
+  const minLabelGap = compact ? 54 : 64
+  const labelEvery = Math.max(1, Math.ceil(n / Math.max(2, Math.floor(iw / minLabelGap))))
   let labelAt: number[] = []
   if (multiDay) {
     const midnights = times.map((t, i) => (new Date(t * 1000).getHours() === 0 ? i : -1)).filter((i) => i >= 0)
-    const every = Math.max(1, Math.ceil(midnights.length / Math.max(2, Math.floor(iw / 64))))
+    const every = Math.max(1, Math.ceil(midnights.length / Math.max(2, Math.floor(iw / minLabelGap))))
     labelAt = midnights.filter((_, k) => k % every === 0)
   } else {
     labelAt = times.map((_, i) => i).filter((i) => i % labelEvery === 0 && (kind === 'bars' || i < n - labelEvery / 2))
   }
+
+  useEffect(() => {
+    if (hover == null) return
+    const dismiss = () => setHover(null)
+    window.addEventListener('scroll', dismiss, true)
+    window.addEventListener('resize', dismiss)
+    return () => {
+      window.removeEventListener('scroll', dismiss, true)
+      window.removeEventListener('resize', dismiss)
+    }
+  }, [hover != null])
+
+  useLayoutEffect(() => {
+    if (hover == null || !any || !ref.current) {
+      setTipPos(null)
+      return
+    }
+    const rect = ref.current.getBoundingClientRect()
+    const tipEl = tipRef.current
+    const tw = tipEl ? tipEl.offsetWidth : 210
+    const th = tipEl ? tipEl.offsetHeight : 84
+    const localX = x(hover)
+    const crossX = rect.left + localX
+    const gap = 14
+    const vw = window.innerWidth
+    const vh = window.innerHeight
+    const preferLeft = localX > pad.l + iw * 0.55 || crossX + gap + tw > vw - 10
+    let left = preferLeft ? crossX - gap - tw : crossX + gap
+    if (left < 8 && crossX + gap + tw <= vw - 8) {
+      left = crossX + gap
+    }
+    left = Math.max(8, Math.min(left, Math.max(8, vw - tw - 8)))
+    const top = Math.max(8, Math.min(rect.top + 6, Math.max(8, vh - th - 8)))
+    setTipPos({ left, top })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hover, any, width, n, series.length, stacked])
 
   const onMove = (e: React.MouseEvent<SVGRectElement>) => {
     const r = (e.currentTarget as SVGRectElement).getBoundingClientRect()
@@ -147,17 +190,17 @@ export function TimeChart({ times, bucket, series, kind, stacked, height = 220, 
   }
 
   return (
-    <div ref={ref} className="tchart" style={{ height: H }}>
+    <div ref={ref} className="tchart" style={{ height: H }} onMouseLeave={() => setHover(null)}>
       {width > 0 && (
         <svg width={W} height={H} role="img">
           {ticks.map((t) => (
             <g key={t}>
               <line className="grid" x1={pad.l} x2={W - pad.r} y1={y(t)} y2={y(t)} />
-              <text className="lbl" x={pad.l - 10} y={y(t) + 4} textAnchor="end">{fmtTick(t)}</text>
+              <text className="lbl" x={pad.l - 8} y={y(t) + 4} textAnchor="end">{fmtTick(t)}</text>
             </g>
           ))}
           {labelAt.map((i) => (
-            <text key={times[i]} className="lbl" x={x(i)} y={H - 8} textAnchor="middle">{timeLabel(times[i], bucket, false, multiDay)}</text>
+            <text key={times[i]} className="lbl" x={x(i)} y={H - (compact ? 6 : 8)} textAnchor="middle">{timeLabel(times[i], bucket, false, multiDay)}</text>
           ))}
 
           {kind === 'bars' && series.map((s, k) => {
@@ -194,7 +237,7 @@ export function TimeChart({ times, bucket, series, kind, stacked, height = 220, 
             return (
               <g key={s.key}>
                 {area && <path d={area} fill={s.color} opacity={0.16} />}
-                <path d={top} fill="none" stroke={s.color} strokeWidth={2} strokeLinejoin="round" strokeLinecap="round" />
+                <path d={top} fill="none" stroke={s.color} strokeWidth={compact ? 1.75 : 2} strokeLinejoin="round" strokeLinecap="round" />
               </g>
             )
           })}
@@ -203,7 +246,7 @@ export function TimeChart({ times, bucket, series, kind, stacked, height = 220, 
             <g>
               <line className="cross" x1={x(hover)} x2={x(hover)} y1={pad.t} y2={pad.t + ih} />
               {series.map((s, k) => s.values[hover] == null ? null : (
-                <circle key={s.key} cx={x(hover)} cy={y(tops[k][hover])} r={4.5} fill={s.color} stroke="var(--surface)" strokeWidth={2} />
+                <circle key={s.key} cx={x(hover)} cy={y(tops[k][hover])} r={compact ? 3.5 : 4.5} fill={s.color} stroke="var(--surface)" strokeWidth={2} />
               ))}
             </g>
           )}
@@ -211,14 +254,23 @@ export function TimeChart({ times, bucket, series, kind, stacked, height = 220, 
         </svg>
       )}
       {!any && width > 0 && <div className="tchart-empty">{empty ?? t('charts.no_data_for_this_period')}</div>}
-      {hover != null && any && (
-        <div className="tip" style={{ left: Math.max(0, Math.min(x(hover) + 12, W - 180)), top: 8 }}>
+      {hover != null && any && createPortal(
+        <div
+          ref={tipRef}
+          className="tip"
+          style={tipPos ? { left: tipPos.left, top: tipPos.top, opacity: 1 } : { left: -9999, top: -9999, opacity: 0 }}
+        >
           <div className="tip-h">{timeLabel(times[hover], bucket, true)}</div>
           {series.slice().reverse().map((s) => (
-            <div key={s.key} className="tip-r"><i style={{ background: s.color }} />{s.label}<b>{s.values[hover] == null ? '—' : format(s.values[hover]!)}</b></div>
+            <div key={s.key} className="tip-r">
+              <i style={{ background: s.color }} />
+              <span className="tip-lbl">{s.label}</span>
+              <b>{s.values[hover] == null ? '—' : format(s.values[hover]!)}</b>
+            </div>
           ))}
           {stacked && series.length > 1 && <div className="tip-r tip-sum"><Trans k="charts.total" v={{ v: format(series.reduce((a, s) => a + (s.values[hover] ?? 0), 0)) }} /></div>}
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   )

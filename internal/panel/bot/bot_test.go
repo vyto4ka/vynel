@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vyto4ka/vynel/internal/node/inventory"
 	"github.com/vyto4ka/vynel/internal/panel/service"
 	"github.com/vyto4ka/vynel/internal/panel/store"
 )
@@ -342,9 +343,33 @@ func TestBot(t *testing.T) {
 	}
 	n = fake.n()
 	connected.Store(true)
-	fake.waitCall(t, n, "up edit", textHas("editMessageText", "снова в строю"))
-	fake.waitCall(t, n, "up reply", textHas("sendMessage", "снова работает"))
-	_ = node
+	fake.waitCall(t, n, "up edit full", textHas("editMessageText", "снова в строю"))
+	fake.waitCall(t, n, "up edit full kind", textHas("editMessageText", "полное падение"))
+	fake.waitCall(t, n, "up reply full", textHas("sendMessage", "снова работает"))
+	fake.waitCall(t, n, "up reply full kind", textHas("sendMessage", "полное падение"))
+
+	// Network outage: agent stayed alive and reported disconnect -> Telegram notice says «падение по сети».
+	n = fake.n()
+	connected.Store(false)
+	mustErr := svc.RecordNodeDisconnect(ctx, node.ID)
+	if mustErr != nil {
+		t.Fatal(mustErr)
+	}
+	fake.waitCall(t, n, "down alert 2", textHas("sendMessage", "недоступна"))
+	n = fake.n()
+	connected.Store(true)
+	if err := svc.RecordNodeReconnect(ctx, node.ID, &inventory.AgentRuntimeInfo{
+		InstanceID:        "inst-test-1",
+		StartedAt:         time.Now().Add(-time.Hour).Unix(),
+		UptimeSec:         3600,
+		PanelLostAt:       time.Now().Add(-30 * time.Second).Unix(),
+		PanelLostSec:      30,
+		AliveDuringOutage: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fake.waitCall(t, n, "up edit network", textHas("editMessageText", "падение по сети"))
+	fake.waitCall(t, n, "up reply network", textHas("sendMessage", "падение по сети"))
 
 	// Backup on demand.
 	n = fake.n()

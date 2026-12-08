@@ -38,6 +38,7 @@ func (s *Server) routes() {
 	s.handle("GET /api/overview", s.overview)
 	s.handle("GET /api/stats", s.stats)
 	s.handle("GET /api/stats/load", s.serverLoad)
+	s.handle("GET /api/stats/availability", s.serverAvailability)
 	s.handle("GET /api/qr", s.qr)
 	s.handle("GET /api/audit", s.audit)
 
@@ -78,6 +79,7 @@ func (s *Server) routes() {
 	s.handle("POST /api/nodes/{id}/action", s.nodeAction)
 	s.handle("POST /api/nodes/{id}/certs/renew", s.renewNodeCerts)
 	s.handle("GET /api/nodes/{id}/inventory", s.nodeInventory)
+	s.handle("GET /api/nodes/{id}/access", s.nodeAccess)
 	s.handle("GET /api/updates", s.getUpdates)
 	s.handle("POST /api/updates/check", s.checkUpdates)
 	s.handle("POST /api/updates/channel", s.setUpdateChannel)
@@ -159,6 +161,7 @@ type Node struct {
 	Country      string    `json:"country"`
 	Flag         string    `json:"flag"`
 	Domain       string    `json:"domain"`
+	PrimaryIP    string    `json:"primaryIp,omitempty"`
 	DecoyPath    string    `json:"decoyPath"`
 	Local        bool      `json:"local"`
 	Manual       bool      `json:"manual"`
@@ -980,6 +983,59 @@ func (s *Server) nodeInventory(r *http.Request) (any, error) {
 	return s.svc.NodeInventory(r.Context(), id, live)
 }
 
+func (s *Server) nodeAccess(r *http.Request) (any, error) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return nil, err
+	}
+	q := r.URL.Query().Get("q")
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	view, err := s.svc.NodeAccess(r.Context(), id, q, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	lang := i18n.FromRequest(r)
+	for i := range view.Groups {
+		for j := range view.Groups[i].Inherited {
+			if view.Groups[i].Inherited[j].Kind == store.AccessXrayTemplate {
+				view.Groups[i].Inherited[j].Label = i18n.T(lang, view.Groups[i].Inherited[j].Label)
+			}
+		}
+	}
+	return view, nil
+}
+
+func pickPrimaryIP(addrs []*store.Address, peers []string) string {
+	for _, a := range addrs {
+		if a.IsPrimary && a.OnInterface && a.Family == "v4" {
+			return a.IP
+		}
+	}
+	for _, a := range addrs {
+		if a.IsPrimary && a.OnInterface {
+			return a.IP
+		}
+	}
+	for _, a := range addrs {
+		if a.OnInterface && a.Family == "v4" {
+			return a.IP
+		}
+	}
+	for _, a := range addrs {
+		if a.OnInterface {
+			return a.IP
+		}
+	}
+	if len(addrs) > 0 {
+		return addrs[0].IP
+	}
+	if len(peers) > 0 {
+		return peers[0]
+	}
+	return ""
+}
+
 func (s *Server) nodeList(r *http.Request, details bool) ([]Node, error) {
 	ctx := r.Context()
 	sts, err := s.svc.NodeStatuses(ctx, s.cfg.Connected)
@@ -1066,6 +1122,7 @@ func (s *Server) nodeList(r *http.Request, details bool) ([]Node, error) {
 			for _, a := range addrs {
 				d.Addresses = append(d.Addresses, Address{ID: a.ID, IP: a.IP, Interface: a.Interface, OnInterface: a.OnInterface, Primary: a.IsPrimary})
 			}
+			d.PrimaryIP = pickPrimaryIP(addrs, n.PeerIPs)
 			if !n.Manual {
 				var reported []*nodev1.CertInfo
 				if s.cfg.CertStatus != nil {
@@ -1074,6 +1131,8 @@ func (s *Server) nodeList(r *http.Request, details bool) ([]Node, error) {
 				d.Certs = s.svc.NodeCerts(ctx, n, reported)
 				d.CertsSupported = (n.Local && s.svc.SelfCertRenew != nil) || (n.NginxVersion != "" && slices.Contains(n.Capabilities, "certs"))
 			}
+		} else if len(n.PeerIPs) > 0 {
+			d.PrimaryIP = n.PeerIPs[0]
 		}
 		out = append(out, d)
 	}

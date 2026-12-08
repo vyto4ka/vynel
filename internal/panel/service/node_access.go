@@ -1,0 +1,346 @@
+package service
+
+import (
+	"context"
+	"slices"
+	"sort"
+	"strings"
+
+	"github.com/vyto4ka/vynel/internal/panel/store"
+)
+
+// NodeAccessRuleRef describes a non-direct group access rule that covers a node.
+type NodeAccessRuleRef struct {
+	Kind  string `json:"kind"`  // xray_template | template_inbound | profile | node_inbound
+	Label string `json:"label"` // template title, profile name, or inbound tag
+}
+
+// NodeAccessGroup describes one group's access to a specific node.
+type NodeAccessGroup struct {
+	ID         int64               `json:"id"`
+	Name       string              `json:"name"`
+	UsersCount int                 `json:"usersCount"`
+	Direct     bool                `json:"direct"` // explicit AccessNode rule for this node
+	ViaAll     bool                `json:"viaAll"` // AccessAll rule
+	Inherited  []NodeAccessRuleRef `json:"inherited,omitempty"`
+	HasAccess  bool                `json:"hasAccess"`
+}
+
+// NodeDirectUser is a direct personal grant (kind="node") attached to a node.
+type NodeDirectUser struct {
+	GrantID  int64  `json:"grantId"`
+	UserID   int64  `json:"userId"`
+	Username string `json:"username"`
+	Status   string `json:"status"`
+	ExpireAt *int64 `json:"expireAt"`
+	Active   bool   `json:"active"`
+}
+
+// NodeAccessUser is an effective user who has access to the node (via groups or direct grant).
+type NodeAccessUser struct {
+	ID             int64   `json:"id"`
+	Username       string  `json:"username"`
+	Status         string  `json:"status"`
+	OnlineAt       *int64  `json:"onlineAt"`
+	Groups         []int64 `json:"groups"`         // accessing groups this user belongs to
+	DirectGrantID  int64   `json:"directGrantId"`  // 0 if no direct grant
+	DirectExpireAt *int64  `json:"directExpireAt"` // nil if permanent or no direct grant
+	DirectActive   bool    `json:"directActive"`
+}
+
+// NodeAccessView aggregates group access, direct user grants and effective users for a node.
+type NodeAccessView struct {
+	NodeID        int64             `json:"nodeId"`
+	Groups        []NodeAccessGroup `json:"groups"`
+	DirectUsers   []NodeDirectUser  `json:"directUsers"`
+	Users         []NodeAccessUser  `json:"users"`
+	TotalUsers    int               `json:"totalUsers"`
+	FilteredUsers int               `json:"filteredUsers"`
+	ActiveUsers   int               `json:"activeUsers"`
+}
+
+// NodeAccess returns who has access to nodeID (groups, direct user grants, and effective users).
+func (s *Service) NodeAccess(ctx context.Context, nodeID int64, search string, limit, offset int) (*NodeAccessView, error) {
+	q := s.st.DB
+	if _, err := store.GetNode(ctx, q, nodeID); err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	if offset < 0 {
+		offset = 0
+	}
+
+	nis, err := store.ListNodeInbounds(ctx, q, nodeID, 0)
+	if err != nil {
+		return nil, err
+	}
+	groups, err := store.ListGroups(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	rules, err := store.ListAccessRules(ctx, q, 0)
+	if err != nil {
+		return nil, err
+	}
+	memberCounts, err := store.GroupMemberCounts(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	profiles, err := store.ListProfiles(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	cfgSummaries, err := s.NodeConfigSummaries(ctx)
+	if err != nil {
+		return nil, err
+	}
+	grants, err := store.ListGrants(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+
+	profileName := make(map[int64]string, len(profiles))
+	for _, p := range profiles {
+		profileName[p.ID] = p.Name
+	}
+	niByID := make(map[int64]*store.NodeInbound, len(nis))
+	nodeProfiles := map[int64]bool{}
+	nodeTemplates := map[string]bool{}
+	nodeTplInbounds := map[string]string{} // "tplID:tag" -> tag
+	for _, ni := range nis {
+		niByID[ni.ID] = ni
+		if ni.ProfileID > 0 {
+			nodeProfiles[ni.ProfileID] = true
+		}
+		if ni.TemplateID != "" {
+			nodeTemplates[ni.TemplateID] = true
+			tTag := ni.TemplateTag
+			if tTag == "" {
+				tTag = ni.Tag
+			}
+			nodeTplInbounds[ni.TemplateID+":"+tTag] = ni.Tag
+			nodeTplInbounds[ni.TemplateID+":"+ni.Tag] = ni.Tag
+		}
+	}
+	cs := cfgSummaries[nodeID]
+	if cs.TemplateID != "" {
+		nodeTemplates[cs.TemplateID] = true
+	}
+
+	rulesByGroup := map[int64][]*store.AccessRule{}
+	for _, r := range rules {
+		rulesByGroup[r.GroupID] = append(rulesByGroup[r.GroupID], r)
+	}
+
+	accessGroupSet := map[int64]bool{}
+	var accessGroupIDs []int64
+	groupViews := make([]NodeAccessGroup, 0, len(groups))
+
+	for _, g := range groups {
+		gv := NodeAccessGroup{
+			ID:         g.ID,
+			Name:       g.Name,
+			UsersCount: memberCounts[g.ID],
+		}
+		seenInh := map[string]bool{}
+		addInh := func(kind, label string) {
+			k := kind + "|" + label
+			if seenInh[k] {
+				return
+			}
+			seenInh[k] = true
+			gv.Inherited = append(gv.Inherited, NodeAccessRuleRef{Kind: kind, Label: label})
+		}
+		for _, r := range rulesByGroup[g.ID] {
+			switch r.Kind {
+			case store.AccessAll:
+				gv.ViaAll = true
+			case store.AccessNode:
+				if r.RefID == nodeID {
+					gv.Direct = true
+				}
+			case store.AccessNodeInbound:
+				if ni := niByID[r.RefID]; ni != nil {
+					addInh(store.AccessNodeInbound, ni.Tag)
+				}
+			case store.AccessProfile:
+				if nodeProfiles[r.RefID] {
+					lbl := profileName[r.RefID]
+					if lbl == "" {
+						lbl = "profile"
+					}
+					addInh(store.AccessProfile, lbl)
+				}
+			case store.AccessXrayTemplate:
+				if nodeTemplates[r.RefKey] {
+					lbl := r.RefKey
+					if cs.TemplateID == r.RefKey && cs.TemplateTitle != "" {
+						lbl = cs.TemplateTitle
+					}
+					addInh(store.AccessXrayTemplate, lbl)
+				}
+			case store.AccessTemplateInbound:
+				if tag, ok := nodeTplInbounds[r.RefKey]; ok {
+					addInh(store.AccessTemplateInbound, tag)
+				}
+			}
+		}
+		gv.HasAccess = gv.Direct || gv.ViaAll || len(gv.Inherited) > 0
+		if gv.HasAccess {
+			accessGroupSet[g.ID] = true
+			accessGroupIDs = append(accessGroupIDs, g.ID)
+		}
+		groupViews = append(groupViews, gv)
+	}
+
+	now := s.now().Unix()
+	directByUser := map[int64]*store.Grant{}
+	var allNeededUIDs []int64
+	seenUID := map[int64]bool{}
+	addUID := func(uid int64) {
+		if !seenUID[uid] {
+			seenUID[uid] = true
+			allNeededUIDs = append(allNeededUIDs, uid)
+		}
+	}
+
+	for _, g := range grants {
+		if g.Kind == store.GrantNode && g.RefID == nodeID && g.UserID != nil {
+			directByUser[*g.UserID] = g
+			addUID(*g.UserID)
+		}
+	}
+
+	groupUIDs, err := store.GroupMemberUserIDs(ctx, q, accessGroupIDs)
+	if err != nil {
+		return nil, err
+	}
+	groupUIDSet := make(map[int64]bool, len(groupUIDs))
+	for _, uid := range groupUIDs {
+		groupUIDSet[uid] = true
+		addUID(uid)
+	}
+
+	users, err := store.ListUsersByIDs(ctx, q, allNeededUIDs)
+	if err != nil {
+		return nil, err
+	}
+	userByID := make(map[int64]*store.User, len(users))
+	for _, u := range users {
+		userByID[u.ID] = u
+	}
+	userGroups, err := store.UsersGroups(ctx, q, allNeededUIDs)
+	if err != nil {
+		return nil, err
+	}
+
+	directUsers := make([]NodeDirectUser, 0, len(directByUser))
+	for uid, g := range directByUser {
+		u := userByID[uid]
+		if u == nil {
+			continue
+		}
+		active := g.ExpireAt == nil || *g.ExpireAt > now
+		directUsers = append(directUsers, NodeDirectUser{
+			GrantID:  g.ID,
+			UserID:   uid,
+			Username: u.Username,
+			Status:   u.Status,
+			ExpireAt: g.ExpireAt,
+			Active:   active,
+		})
+	}
+	sort.Slice(directUsers, func(i, j int) bool {
+		if directUsers[i].Active != directUsers[j].Active {
+			return directUsers[i].Active
+		}
+		return strings.ToLower(directUsers[i].Username) < strings.ToLower(directUsers[j].Username)
+	})
+
+	effective := make([]NodeAccessUser, 0, len(users))
+	activeUsers := 0
+	for _, u := range users {
+		g := directByUser[u.ID]
+		directActive := g != nil && (g.ExpireAt == nil || *g.ExpireAt > now)
+		var effGroups []int64
+		if groupUIDSet[u.ID] {
+			for _, gid := range userGroups[u.ID] {
+				if accessGroupSet[gid] {
+					effGroups = append(effGroups, gid)
+				}
+			}
+		}
+		if len(effGroups) == 0 && !directActive {
+			continue
+		}
+		if effGroups == nil {
+			effGroups = []int64{}
+		}
+		if u.Status == store.StatusActive {
+			activeUsers++
+		}
+		eu := NodeAccessUser{
+			ID:       u.ID,
+			Username: u.Username,
+			Status:   u.Status,
+			OnlineAt: u.OnlineAt,
+			Groups:   effGroups,
+		}
+		if g != nil {
+			eu.DirectGrantID = g.ID
+			eu.DirectExpireAt = g.ExpireAt
+			eu.DirectActive = directActive
+		}
+		effective = append(effective, eu)
+	}
+
+	onlineCutoff := now - int64(OnlineWindow/1e9)
+	sort.Slice(effective, func(i, j int) bool {
+		a, b := effective[i], effective[j]
+		aOn := a.OnlineAt != nil && *a.OnlineAt >= onlineCutoff
+		bOn := b.OnlineAt != nil && *b.OnlineAt >= onlineCutoff
+		if aOn != bOn {
+			return aOn
+		}
+		aAct := a.Status == store.StatusActive
+		bAct := b.Status == store.StatusActive
+		if aAct != bAct {
+			return aAct
+		}
+		return strings.ToLower(a.Username) < strings.ToLower(b.Username)
+	})
+
+	totalUsers := len(effective)
+	qLower := strings.ToLower(strings.TrimSpace(search))
+	if qLower != "" {
+		filtered := effective[:0]
+		for _, u := range effective {
+			if strings.Contains(strings.ToLower(u.Username), qLower) {
+				filtered = append(filtered, u)
+			}
+		}
+		effective = filtered
+	}
+	filteredUsers := len(effective)
+	if offset >= len(effective) {
+		effective = []NodeAccessUser{}
+	} else {
+		end := min(offset+limit, len(effective))
+		effective = slices.Clone(effective[offset:end])
+	}
+
+	return &NodeAccessView{
+		NodeID:        nodeID,
+		Groups:        groupViews,
+		DirectUsers:   directUsers,
+		Users:         effective,
+		TotalUsers:    totalUsers,
+		FilteredUsers: filteredUsers,
+		ActiveUsers:   activeUsers,
+	}, nil
+}
