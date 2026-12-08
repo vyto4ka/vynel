@@ -13,6 +13,7 @@ import { CodeEditor, pretty } from '../code'
 import { t } from '../i18n'
 import { scrubDemoText, useDemo } from '../mode'
 import { Badge, CopyField, Field, Icon, Loading, Modal, useAction, useLoad } from '../ui'
+import { hasBlockRuTraffic } from '../xrayRouting'
 import { extractInboundTagsFromJson, NodeNeedsSummary, PortRulesEditor } from './PortRulesEditor'
 
 export function NodeConfigApplyModal({
@@ -256,6 +257,7 @@ export function NodeConfigApplyModal({
                         <b style={{ fontSize: 14 }}>{tpl.title}</b>
                         <div className="row" style={{ gap: 6 }}>
                           {node.templateId === tpl.id && <Badge color="green">{t('nodes.current_on_node')}</Badge>}
+                          {hasBlockRuTraffic(tpl.configJson) && <Badge color="pink">{t('profiles.block_ru_badge')}</Badge>}
                           <Badge>{tpl.builtin ? t('profiles.built_in') : t('profiles.own_2')}</Badge>
                         </div>
                       </div>

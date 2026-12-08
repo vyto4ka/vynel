@@ -14,15 +14,52 @@ export function setUnauthorizedHandler(fn: (message: string) => void) {
   onUnauthorized = fn
 }
 
+const GET_TIMEOUT_MS = 25000
+
 export async function api<T = any>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
-  const res = await fetch('api/' + path, {
-    method,
-    credentials: 'same-origin',
-    headers: { 'X-Vynel': '1', 'X-Lang': lang(), ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-    signal,
-  })
-  const text = await res.text()
+  let ac: AbortController | null = null
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let timedOut = false
+  let onOuterAbort: (() => void) | undefined
+  let fetchSignal = signal
+
+  if (method === 'GET') {
+    ac = new AbortController()
+    fetchSignal = ac.signal
+    if (signal) {
+      if (signal.aborted) {
+        ac.abort(signal.reason)
+      } else {
+        onOuterAbort = () => ac?.abort(signal.reason)
+        signal.addEventListener('abort', onOuterAbort, { once: true })
+      }
+    }
+    timer = setTimeout(() => {
+      timedOut = true
+      ac?.abort()
+    }, GET_TIMEOUT_MS)
+  }
+
+  let res: Response
+  let text: string
+  try {
+    res = await fetch('api/' + path, {
+      method,
+      credentials: 'same-origin',
+      headers: { 'X-Vynel': '1', 'X-Lang': lang(), ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: fetchSignal,
+    })
+    text = await res.text()
+  } catch (e) {
+    if (timedOut && !signal?.aborted) {
+      throw new ApiError(0, t('api.timeout'))
+    }
+    throw e
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+    if (signal && onOuterAbort) signal.removeEventListener('abort', onOuterAbort)
+  }
   let data: any = null
   let parsedJson = !text
   if (text) {

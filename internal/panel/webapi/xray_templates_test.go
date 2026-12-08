@@ -16,15 +16,16 @@ func TestXrayTemplatesAndNodeConfigAPI(t *testing.T) {
 		t.Fatalf("login: %d %s", w.Code, w.Body.String())
 	}
 
-	// 1. Built-in templates list + English localization.
+	// 1. Built-in templates list (exact 4 presets) + English localization.
 	w := c.do("GET", "/api/xray/templates", "", false)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `"vless-reality-selfsteal"`) {
+	var tpls []service.XrayTemplateInfo
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &tpls) != nil || len(tpls) != 4 {
 		t.Fatalf("templates list: %d %s", w.Code, w.Body.String())
 	}
 	c.lang = "en"
 	wEn := c.do("GET", "/api/xray/templates", "", false)
 	c.lang = ""
-	if wEn.Code != 200 || !strings.Contains(wEn.Body.String(), "VLESS XHTTP behind nginx / CDN") {
+	if wEn.Code != 200 || !strings.Contains(wEn.Body.String(), "VLESS XHTTP Legacy (TLS, node certificate)") {
 		t.Fatalf("templates en: %d %s", wEn.Code, wEn.Body.String())
 	}
 
@@ -79,7 +80,7 @@ func TestXrayTemplatesAndNodeConfigAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	applyBody := `{"templateId":"vless-xhttp-nginx"}`
+	applyBody := `{"templateId":"vless-xhttp-tls"}`
 	w = c.do("POST", "/api/nodes/"+itoa(n1.ID)+"/xray-config/preview", applyBody, true)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"compiledNginx"`) || !strings.Contains(w.Body.String(), `"sampleLink":"vless://`) {
 		t.Fatalf("preview: %d %s", w.Code, w.Body.String())
@@ -117,7 +118,7 @@ func TestXrayTemplatesAndNodeConfigAPI(t *testing.T) {
 
 	// Edit template path from /api/stream to /api/stream-v2.
 	var tpl service.XrayTemplateInfo
-	if err := json.Unmarshal(c.do("GET", "/api/xray/templates/vless-xhttp-nginx", "", false).Body.Bytes(), &tpl); err != nil {
+	if err := json.Unmarshal(c.do("GET", "/api/xray/templates/vless-xhttp-tls", "", false).Body.Bytes(), &tpl); err != nil {
 		t.Fatal(err)
 	}
 	saveTpl, _ := json.Marshal(map[string]any{
@@ -126,19 +127,19 @@ func TestXrayTemplatesAndNodeConfigAPI(t *testing.T) {
 		"configJson": strings.ReplaceAll(tpl.ConfigJSON, `"/api/stream"`, `"/api/stream-v2"`),
 		"ports":      tpl.Ports,
 	})
-	if w := c.do("PUT", "/api/xray/templates/vless-xhttp-nginx", string(saveTpl), true); w.Code != 200 {
+	if w := c.do("PUT", "/api/xray/templates/vless-xhttp-tls", string(saveTpl), true); w.Code != 200 {
 		t.Fatalf("save template: %d %s", w.Code, w.Body.String())
 	}
 
 	// Fleet preview shows 1 clean node (n1) and 1 modified node (n2).
-	w = c.do("GET", "/api/xray/templates/vless-xhttp-nginx/update-nodes", "", false)
+	w = c.do("GET", "/api/xray/templates/vless-xhttp-tls/update-nodes", "", false)
 	var fp service.FleetUpdatePreview
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &fp) != nil || fp.LatestVersion != 2 || len(fp.Nodes) != 2 || fp.Nodes[0].Modified || !fp.Nodes[1].Modified {
 		t.Fatalf("fleet preview: %d %s", w.Code, w.Body.String())
 	}
 
 	// Fleet update without overwrite updates n1 and leaves n2 untouched.
-	w = c.do("POST", "/api/xray/templates/vless-xhttp-nginx/update-nodes", `{}`, true)
+	w = c.do("POST", "/api/xray/templates/vless-xhttp-tls/update-nodes", `{}`, true)
 	var fr service.FleetUpdateResult
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &fr) != nil || len(fr.Updated) != 1 || len(fr.Skipped) != 1 {
 		t.Fatalf("fleet update: %d %s", w.Code, w.Body.String())
@@ -173,6 +174,24 @@ func TestXrayTemplateCheckWithRealXrayPlaceholders(t *testing.T) {
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"ok":true`) || !strings.Contains(w.Body.String(), `"tested":true`) {
 		t.Fatalf("template check with real xray: %d %s", w.Code, w.Body.String())
 	}
+
+	// Also verify RU-block routing rules pass real Xray validation with geosite.dat/geoip.dat.
+	ruCfg := strings.Replace(
+		tpl.ConfigJSON,
+		`"rules": [`,
+		`"domainStrategy": "IPIfNonMatch", "rules": [ { "domain": ["geosite:category-ru", "domain:ru", "domain:su", "domain:xn--p1ai"], "outboundTag": "BLOCK" }, { "ip": ["geoip:ru"], "outboundTag": "BLOCK" },`,
+		1,
+	)
+	reqRu, _ := json.Marshal(map[string]any{
+		"title":      tpl.Title,
+		"summary":    tpl.Summary,
+		"configJson": ruCfg,
+		"ports":      tpl.Ports,
+	})
+	wRu := c.do("POST", "/api/xray/templates/check", string(reqRu), true)
+	if wRu.Code != 200 || !strings.Contains(wRu.Body.String(), `"ok":true`) || !strings.Contains(wRu.Body.String(), `"tested":true`) {
+		t.Fatalf("template check with RU block rules: %d %s", wRu.Code, wRu.Body.String())
+	}
 }
 
 func TestWebAPIDisabledInboundAndDeleteInbound(t *testing.T) {
@@ -185,7 +204,21 @@ func TestWebAPIDisabledInboundAndDeleteInbound(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if w := c.do("POST", "/api/nodes/"+itoa(ee.ID)+"/xray-config/apply", `{"templateId":"reality-and-hysteria2"}`, true); w.Code != 200 {
+	comboReq := `{
+		"id": "combo-test",
+		"title": "Combo Test",
+		"configJson": "{\"inbounds\":[{\"tag\":\"vless-reality\",\"port\":443,\"listen\":\"0.0.0.0\",\"protocol\":\"vless\",\"settings\":{\"clients\":[],\"decryption\":\"none\"},\"streamSettings\":{\"network\":\"raw\",\"security\":\"reality\",\"realitySettings\":{\"target\":\"127.0.0.1:8443\",\"shortIds\":[\"$REALITY_SHORT_ID\"],\"privateKey\":\"$REALITY_PRIVATE_KEY\",\"serverNames\":[\"$NODE_DOMAIN\"]}}},{\"tag\":\"hysteria2\",\"port\":443,\"listen\":\"0.0.0.0\",\"protocol\":\"hysteria\",\"settings\":{\"version\":2,\"clients\":[]},\"streamSettings\":{\"network\":\"hysteria\",\"security\":\"tls\",\"tlsSettings\":{\"alpn\":[\"h3\"],\"certificates\":[{\"certificateFile\":\"vynel:cert:$NODE_DOMAIN\",\"keyFile\":\"vynel:key:$NODE_DOMAIN\"}]},\"hysteriaSettings\":{\"version\":2,\"masquerade\":{\"type\":\"file\",\"dir\":\"vynel:decoy:cloud\"}}}}]}",
+		"ports": [
+			{"kind":"direct","inboundTag":"vless-reality"},
+			{"kind":"reality_fallback","inboundTag":"vless-reality"},
+			{"kind":"direct","inboundTag":"hysteria2"},
+			{"kind":"cert","domain":"$NODE_DOMAIN"}
+		]
+	}`
+	if w := c.do("POST", "/api/xray/templates", comboReq, true); w.Code != 200 {
+		t.Fatalf("create combo template: %d %s", w.Code, w.Body.String())
+	}
+	if w := c.do("POST", "/api/nodes/"+itoa(ee.ID)+"/xray-config/apply", `{"templateId":"combo-test"}`, true); w.Code != 200 {
 		t.Fatalf("apply combo template: %d %s", w.Code, w.Body.String())
 	}
 

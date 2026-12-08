@@ -70,4 +70,7 @@ export default {
   diff_current_on_node: 'Сейчас на ноде',
   diff_new_from_template: 'Новое из шаблона',
   fleet_updated_toast: 'Обновлено нод: {ok}, пропущено: {skip}',
+  block_ru_title: 'Блокировать RU-трафик',
+  block_ru_desc: 'Российские сайты (geosite:category-ru, .ru, .su, .рф) и адреса (geoip:ru) сбрасываются в BLOCK. Действует только в этом шаблоне.',
+  block_ru_badge: 'Блок RU',
 }

@@ -313,7 +313,7 @@ func adminNodeCmd() *cobra.Command {
 			return nil
 		}),
 	}
-	apply.Flags().StringVar(&applyTpl, "template", "", "Xray template ID (e.g. vless-reality-selfsteal, reality-and-hysteria2)")
+	apply.Flags().StringVar(&applyTpl, "template", "", "Xray template ID (e.g. vless-reality-selfsteal, vless-xhttp-reality-std, hysteria2, vless-xhttp-tls)")
 	apply.Flags().StringVar(&applyFile, "file", "", "path to a ready Xray config.json")
 	apply.Flags().StringVar(&applyDomain, "domain", "", "set node domain before applying")
 	apply.Flags().BoolVar(&importClients, "import-clients", false, "import settings.clients into panel users with preserved UUIDs")
