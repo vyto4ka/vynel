@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -148,28 +149,33 @@ func TestLoginBlockedPerAddress(t *testing.T) {
 // Garbage one-time tokens from many addresses do not hold up a real sign-in (they used to
 // sleep under a shared lock, about 0.7 s each, in a queue).
 func TestLoginFloodDoesNotDelay(t *testing.T) {
-	c, _, pw := newServer(t)
-	var wg sync.WaitGroup
-	for i := 0; i < 30; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			r := httptest.NewRequest("POST", c.base+"/api/login/magic", strings.NewReader(`{"token":"garbage"}`))
-			r.Header.Set(csrfHeader, "1")
-			r.RemoteAddr = "198.51.100." + itoa(int64(i)) + ":40000"
-			c.srv.ServeHTTP(httptest.NewRecorder(), r)
-		}(i)
-	}
-	time.Sleep(50 * time.Millisecond) // the flood is in its delays now
-	start := time.Now()
-	r := httptest.NewRequest("POST", c.base+"/api/login", strings.NewReader(`{"login":"boss","password":"`+pw+`"}`))
-	r.Header.Set(csrfHeader, "1")
-	w := httptest.NewRecorder()
-	c.srv.ServeHTTP(w, r)
-	if w.Code != 200 || time.Since(start) > 2*time.Second {
-		t.Fatalf("sign-in during a flood: %d after %v", w.Code, time.Since(start))
-	}
-	wg.Wait()
+	synctest.Test(t, func(t *testing.T) {
+		c, _, pw := newServer(t)
+		var failures sync.WaitGroup
+		for i := range 30 {
+			failures.Go(func() {
+				r := httptest.NewRequest("POST", c.base+"/api/login/magic", strings.NewReader(`{"token":"garbage"}`))
+				r.Header.Set(csrfHeader, "1")
+				r.RemoteAddr = "198.51.100." + itoa(int64(i)) + ":40000"
+				w := httptest.NewRecorder()
+				c.srv.ServeHTTP(w, r)
+				if w.Code != 401 {
+					t.Errorf("invalid token: status %d", w.Code)
+				}
+			})
+		}
+		// Let the requests reach their failure delays before the fake clock advances.
+		synctest.Wait()
+		start := time.Now()
+		r := httptest.NewRequest("POST", c.base+"/api/login", strings.NewReader(`{"login":"boss","password":"`+pw+`"}`))
+		r.Header.Set(csrfHeader, "1")
+		w := httptest.NewRecorder()
+		c.srv.ServeHTTP(w, r)
+		if elapsed := time.Since(start); w.Code != 200 || elapsed > 2*time.Second {
+			t.Errorf("sign-in during a flood: %d after %v", w.Code, elapsed)
+		}
+		failures.Wait()
+	})
 }
 
 func TestLoginGuardEvictsOldestWithoutForgettingBans(t *testing.T) {
