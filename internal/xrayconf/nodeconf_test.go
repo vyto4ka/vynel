@@ -168,8 +168,22 @@ func TestAnalyzeConfigPastedRealWorldJSONC(t *testing.T) {
 
 func TestBuiltinPresetsValidateAndRenderWithXray(t *testing.T) {
 	presets := BuiltinPresets()
-	if len(presets) < 5 {
-		t.Fatalf("expected at least 5 presets, got %d", len(presets))
+	wantIDs := []string{
+		"vless-reality-selfsteal",
+		"vless-xhttp-reality-std",
+		"hysteria2",
+		"vless-xhttp-tls",
+	}
+	if len(presets) != len(wantIDs) {
+		t.Fatalf("expected %d built-in presets, got %d", len(wantIDs), len(presets))
+	}
+	for i, want := range wantIDs {
+		if presets[i].ID != want {
+			t.Fatalf("preset[%d].ID = %q, want %q", i, presets[i].ID, want)
+		}
+		if want == "vless-xhttp-tls" && !strings.Contains(presets[i].Title, "Legacy") {
+			t.Fatalf("vless-xhttp-tls title %q must be marked as Legacy", presets[i].Title)
+		}
 	}
 	nctx := NodeContext{
 		Code:     "NL",
@@ -239,5 +253,104 @@ func TestBuiltinPresetsValidateAndRenderWithXray(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestTemplateBlockRuTrafficRouting(t *testing.T) {
+	preset, ok := GetBuiltinPreset("vless-reality-selfsteal")
+	if !ok {
+		t.Fatal("vless-reality-selfsteal preset missing")
+	}
+	if strings.Contains(preset.ConfigJSON, "geoip:ru") || strings.Contains(preset.ConfigJSON, "geosite:category-ru") {
+		t.Fatal("default preset must not block RU traffic until toggled")
+	}
+
+	doc, err := ParseConfigJSON(preset.ConfigJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc["routing"] = map[string]any{
+		"domainStrategy": "IPIfNonMatch",
+		"rules": []any{
+			map[string]any{"ip": []any{"geoip:private"}, "outboundTag": "BLOCK"},
+			map[string]any{"domain": []any{"geosite:private"}, "outboundTag": "BLOCK"},
+			map[string]any{"protocol": []any{"bittorrent"}, "outboundTag": "BLOCK"},
+			map[string]any{"domain": []any{"geosite:category-ru", "domain:ru", "domain:su", "domain:xn--p1ai"}, "outboundTag": "BLOCK"},
+			map[string]any{"ip": []any{"geoip:ru"}, "outboundTag": "BLOCK"},
+			map[string]any{"ip": []any{"0.0.0.0/0", "::/0"}, "outboundTag": "DIRECT"},
+		},
+	}
+	cfgBytes, err := MarshalIndent(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nctx := NodeContext{Code: "NL", Name: "Нидерланды", Country: "NL", Domain: "nl.example.com", ListenIP: "203.0.113.10"}
+	fallback, err := ParseBase(DefaultBaseJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bindings := map[string]InboundNodeBinding{}
+	for tag, in := range InboundByTagMap(doc) {
+		vals, _, err := EnsureInboundSecrets(in, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bindings[tag] = InboundNodeBinding{Enabled: true, EgressIP: "203.0.113.20", Values: vals}
+	}
+	compiled, err := RenderNodeDocument(string(cfgBytes), preset.Ports, fallback, nctx, bindings)
+	if err != nil {
+		t.Fatalf("RenderNodeDocument: %v", err)
+	}
+	priv, _, err := NewX25519()
+	if err != nil {
+		t.Fatal(err)
+	}
+	uuid, _ := NewUUID()
+	cfg, err := BuildConfig(NodeConfig{
+		Base:     compiled.Base,
+		Inbounds: compiled.Inbounds,
+		Clients:  map[string][]Client{"vless-reality": {{Email: "1.i1", ID: uuid}}},
+		APIAddr:  "127.0.0.1:10085",
+		Warp: &WarpConfig{
+			Transport: "wireguard",
+			SecretKey: priv,
+			Addresses: []string{"172.16.0.2/32"},
+			Endpoint:  "162.159.192.1:2408",
+			Domains:   []string{"geosite:openai"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildConfig: %v", err)
+	}
+
+	routing := cfg["routing"].(map[string]any)
+	if routing["domainStrategy"] != "IPIfNonMatch" {
+		t.Fatalf("domainStrategy = %v, want IPIfNonMatch", routing["domainStrategy"])
+	}
+	rules := routing["rules"].([]any)
+	var tags []string
+	for _, r := range rules {
+		tags = append(tags, r.(map[string]any)["outboundTag"].(string))
+	}
+	// Expected order: 3 base BLOCK + 2 RU BLOCK -> WARP_PROBE + WARP_DOM -> DIRECT@egress -> catch-all DIRECT.
+	want := []string{"BLOCK", "BLOCK", "BLOCK", "BLOCK", "BLOCK", WarpTag, WarpTag, "DIRECT@203.0.113.20", "DIRECT"}
+	if strings.Join(tags, ",") != strings.Join(want, ",") {
+		t.Fatalf("routing rule order = %v, want %v", tags, want)
+	}
+
+	if xrayBin := os.Getenv("XRAY_BIN"); xrayBin != "" {
+		raw, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(xrayBin, "run", "-test", "-config", "stdin:")
+		if asset := os.Getenv("XRAY_LOCATION_ASSET"); asset != "" {
+			cmd.Env = append(os.Environ(), "XRAY_LOCATION_ASSET="+asset)
+		}
+		cmd.Stdin = bytes.NewReader(raw)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("xray -test with RU block rules failed: %v\n%s", err, out)
+		}
 	}
 }

@@ -21,6 +21,7 @@ import { extractInboundTagsFromJson, NodeNeedsSummary, PortRulesEditor, TokenBar
 import { t, Trans } from '../i18n'
 import { RoutingForm } from '../routing'
 import { DEFAULT_STARTER_JSON, DEFAULT_STARTER_PORTS } from '../templateStarter'
+import { hasBlockRuTraffic, setBlockRuTraffic } from '../xrayRouting'
 import { Badge, Empty, Field, Icon, Loading, Menu, Modal, Switch, useAction, useConfirm, useLoad } from '../ui'
 
 export function XrayTemplatesPage() {
@@ -48,7 +49,7 @@ export function XrayTemplatesPage() {
     nodes.reload()
   }
 
-  if (!templates.data) return <Loading error={templates.error} />
+  if (!templates.data) return <Loading error={templates.error} onRetry={reloadAll} />
 
   return (
     <>
@@ -108,6 +109,7 @@ export function XrayTemplatesPage() {
                     <h3>{tpl.title}</h3>
                     <Badge>{tpl.builtin ? t('profiles.built_in') : t('profiles.own_2')}</Badge>
                     {tpl.overridden && <Badge color="amber">{t('nodes.config_modified_badge')}</Badge>}
+                    {hasBlockRuTraffic(tpl.configJson) && <Badge color="pink">{t('profiles.block_ru_badge')}</Badge>}
                     <span className="muted mono small">v{tpl.version}</span>
                   </div>
                   <div className="card-sub mono small">{tpl.id}</div>
@@ -404,6 +406,12 @@ function XrayTemplateEditorModal({
   const act = useAction()
 
   const inboundTags = useMemo(() => extractInboundTagsFromJson(configText), [configText])
+  const blockRu = useMemo(() => hasBlockRuTraffic(configText), [configText])
+
+  const toggleBlockRu = (on: boolean) => {
+    const next = setBlockRuTraffic(configText, on)
+    if (next !== null) setConfigText(next)
+  }
 
   // Live debounced check via POST /api/xray/templates/check
   useEffect(() => {
@@ -602,8 +610,32 @@ function XrayTemplateEditorModal({
           </div>
         </div>
 
-        {/* Right: sidecar PortRules + NodeNeeds + optional client profile */}
+        {/* Right: template routing toggles + sidecar PortRules + NodeNeeds + optional client profile */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div className="card">
+            <div
+              className="card-pad row between"
+              style={{
+                padding: '12px 14px',
+                gap: 12,
+                alignItems: 'center',
+                flexWrap: 'nowrap',
+                cursor: syntaxErr ? 'not-allowed' : 'pointer',
+              }}
+              onClick={(e) => {
+                if (!syntaxErr && !(e.target as HTMLElement).closest('.switch')) {
+                  toggleBlockRu(!blockRu)
+                }
+              }}
+            >
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontWeight: 500, fontSize: 13.5 }}>{t('profiles.block_ru_title')}</div>
+                <div className="muted small" style={{ marginTop: 2 }}>{t('profiles.block_ru_desc')}</div>
+              </div>
+              <Switch checked={blockRu} disabled={!!syntaxErr} onChange={toggleBlockRu} />
+            </div>
+          </div>
+
           <PortRulesEditor
             rules={ports}
             onChange={setPorts}

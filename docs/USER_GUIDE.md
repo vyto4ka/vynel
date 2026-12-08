@@ -586,7 +586,7 @@ vynel admin inbound attach --node NL --profile XHTTP --set NODE_DOMAIN=xhttp.exa
 
 ### XHTTP + TLS (сертификат ноды)
 
-Встроенный шаблон `vless-xhttp-tls` («VLESS XHTTP + TLS (сертификат ноды)»). Работает поверх обычного TLS на Let's Encrypt-сертификате ноды и совместим со всеми клиентами, включая **Karing 1.2.26+** на свежем Xray 26.9.8+ (где REALITY требует `X25519MLKEM768` в ClientHello). Подробно — [PROFILES.md §11](PROFILES.md).
+Встроенный шаблон `vless-xhttp-tls` («VLESS XHTTP Legacy (TLS, сертификат ноды)»). Работает поверх обычного TLS на Let's Encrypt-сертификате ноды и совместим со старыми клиентами, включая **Karing 1.2.26+** на свежем Xray 26.9.8+ (где REALITY требует `X25519MLKEM768` в ClientHello). Подробно — [PROFILES.md §11](PROFILES.md).
 
 ```bash
 vynel admin profile add --name XHTTP-TLS --template vless-xhttp-tls

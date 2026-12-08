@@ -35,8 +35,8 @@ const defaultRoutingTail = `,
 var builtinPresets = []XrayPreset{
 	{
 		ID:      "vless-reality-selfsteal",
-		Title:   "VLESS Reality (self-steal)",
-		Summary: "Основной профиль для совместимости со старыми клиентами. Нода маскируется под собственный сайт на своём домене.",
+		Title:   "VLESS TCP + Reality (self-steal)",
+		Summary: "Основной профиль. Нода маскируется под собственный сайт на своём домене.",
 		ConfigJSON: `{
   "log": { "loglevel": "warning" },
   "inbounds": [
@@ -81,7 +81,7 @@ var builtinPresets = []XrayPreset{
 	},
 	{
 		ID:      "vless-xhttp-reality-std",
-		Title:   "VLESS XHTTP + REALITY",
+		Title:   "VLESS XHTTP + Reality (self-steal)",
 		Summary: "XHTTP поверх REALITY на 443, маскировка под собственный сайт. Простой и совместимый. Без Vision.",
 		ConfigJSON: `{
   "log": { "loglevel": "warning" },
@@ -129,98 +129,6 @@ var builtinPresets = []XrayPreset{
 		Ports: []PortRule{
 			{Kind: RuleDirect, InboundTag: "vless-xhttp-reality"},
 			{Kind: RuleRealityFallback, InboundTag: "vless-xhttp-reality"},
-		},
-	},
-	{
-		ID:      "vless-xhttp-tls",
-		Title:   "VLESS XHTTP + TLS (сертификат ноды)",
-		Summary: "XHTTP поверх обычного TLS на сертификате ноды. Работает в Karing 1.2.26+, Mihomo 1.19+ и Xray-клиентах на любом Xray 26+.",
-		ConfigJSON: `{
-  "log": { "loglevel": "warning" },
-  "inbounds": [
-    {
-      "tag": "vless-xhttp-tls",
-      "port": 443,
-      "listen": "0.0.0.0",
-      "protocol": "vless",
-      "settings": {
-        "clients": [],
-        "decryption": "none"
-      },
-      "sniffing": {
-        "enabled": true,
-        "routeOnly": true,
-        "destOverride": ["http", "tls", "quic"]
-      },
-      "streamSettings": {
-        "network": "xhttp",
-        "security": "tls",
-        "sockopt": {
-          "tcpFastOpen": true,
-          "tcpcongestion": "bbr"
-        },
-        "tlsSettings": {
-          "alpn": ["h2", "http/1.1"],
-          "certificates": [
-            {
-              "certificateFile": "vynel:cert:$NODE_DOMAIN",
-              "keyFile": "vynel:key:$NODE_DOMAIN"
-            }
-          ]
-        },
-        "xhttpSettings": {
-          "path": "/api/stream",
-          "mode": "auto",
-          "extra": {
-            "mode": "auto",
-            "xPaddingBytes": "100-1342"
-          }
-        }
-      }
-    }
-  ]` + defaultRoutingTail,
-		Ports: []PortRule{
-			{Kind: RuleDirect, InboundTag: "vless-xhttp-tls"},
-			{Kind: RuleCert, Domain: "$NODE_DOMAIN"},
-		},
-	},
-	{
-		ID:      "vless-xhttp-nginx",
-		Title:   "VLESS XHTTP за nginx / CDN",
-		Summary: "XHTTP на локальном порту за TLS-прокси nginx. Подходит для CDN и совместной работы с сайтами на 443.",
-		ConfigJSON: `{
-  "log": { "loglevel": "warning" },
-  "inbounds": [
-    {
-      "tag": "vless-xhttp",
-      "port": 8085,
-      "listen": "127.0.0.1",
-      "protocol": "vless",
-      "settings": {
-        "clients": [],
-        "decryption": "none"
-      },
-      "sniffing": {
-        "enabled": true,
-        "routeOnly": true,
-        "destOverride": ["http", "tls", "quic"]
-      },
-      "streamSettings": {
-        "network": "xhttp",
-        "sockopt": { "tcpNoDelay": true },
-        "xhttpSettings": {
-          "path": "/api/stream",
-          "mode": "auto",
-          "extra": {
-            "mode": "auto",
-            "xPaddingBytes": "100-1342"
-          }
-        }
-      }
-    }
-  ]` + defaultRoutingTail,
-		Ports: []PortRule{
-			{Kind: RuleNginxTLS, InboundTag: "vless-xhttp", Port: 443, Domain: "$NODE_DOMAIN"},
 		},
 	},
 	{
@@ -273,14 +181,14 @@ var builtinPresets = []XrayPreset{
 		},
 	},
 	{
-		ID:      "reality-and-hysteria2",
-		Title:   "VLESS Reality + Hysteria2 (443 TCP/UDP)",
-		Summary: "Два протокола в одном конфиге: VLESS Reality на TCP 443 и Hysteria2 QUIC на UDP 443 с общим доменом и сертификатом.",
+		ID:      "vless-xhttp-tls",
+		Title:   "VLESS XHTTP Legacy (TLS, сертификат ноды)",
+		Summary: "XHTTP поверх обычного TLS на сертификате ноды для совместимости со старыми клиентами, Karing 1.2.26+ и Mihomo 1.19+.",
 		ConfigJSON: `{
   "log": { "loglevel": "warning" },
   "inbounds": [
     {
-      "tag": "vless-reality",
+      "tag": "vless-xhttp-tls",
       "port": 443,
       "listen": "0.0.0.0",
       "protocol": "vless",
@@ -294,43 +202,14 @@ var builtinPresets = []XrayPreset{
         "destOverride": ["http", "tls", "quic"]
       },
       "streamSettings": {
-        "network": "raw",
+        "network": "xhttp",
+        "security": "tls",
         "sockopt": {
           "tcpFastOpen": true,
-          "tcpcongestion": "bbr",
-          "tcpKeepAliveIdle": 45,
-          "tcpKeepAliveInterval": 45
+          "tcpcongestion": "bbr"
         },
-        "security": "reality",
-        "realitySettings": {
-          "xver": 0,
-          "target": "127.0.0.1:8443",
-          "shortIds": ["$REALITY_SHORT_ID"],
-          "privateKey": "$REALITY_PRIVATE_KEY",
-          "serverNames": ["$NODE_DOMAIN"],
-          "minClientVer": "1.0.0"
-        }
-      }
-    },
-    {
-      "tag": "hysteria2",
-      "port": 443,
-      "listen": "0.0.0.0",
-      "protocol": "hysteria",
-      "settings": {
-        "version": 2,
-        "clients": []
-      },
-      "sniffing": {
-        "enabled": true,
-        "routeOnly": true,
-        "destOverride": ["http", "tls", "quic"]
-      },
-      "streamSettings": {
-        "network": "hysteria",
-        "security": "tls",
         "tlsSettings": {
-          "alpn": ["h3"],
+          "alpn": ["h2", "http/1.1"],
           "certificates": [
             {
               "certificateFile": "vynel:cert:$NODE_DOMAIN",
@@ -338,21 +217,19 @@ var builtinPresets = []XrayPreset{
             }
           ]
         },
-        "hysteriaSettings": {
-          "version": 2,
-          "udpIdleTimeout": 60,
-          "masquerade": {
-            "type": "file",
-            "dir": "vynel:decoy:cloud"
+        "xhttpSettings": {
+          "path": "/api/stream",
+          "mode": "auto",
+          "extra": {
+            "mode": "auto",
+            "xPaddingBytes": "100-1342"
           }
         }
       }
     }
   ]` + defaultRoutingTail,
 		Ports: []PortRule{
-			{Kind: RuleDirect, InboundTag: "vless-reality"},
-			{Kind: RuleRealityFallback, InboundTag: "vless-reality"},
-			{Kind: RuleDirect, InboundTag: "hysteria2"},
+			{Kind: RuleDirect, InboundTag: "vless-xhttp-tls"},
 			{Kind: RuleCert, Domain: "$NODE_DOMAIN"},
 		},
 	},
