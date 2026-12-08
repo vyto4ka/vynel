@@ -7,6 +7,7 @@
 том же сервере, что и панель, включите у вебхука «Разрешить локальные адреса».
 За реальным приёмником поставьте HTTPS (nginx/Caddy), здесь его нет ради краткости.
 """
+
 import hashlib
 import hmac
 import json
@@ -25,15 +26,19 @@ seen = set()  # id уже обработанных событий; в насто
 def verify(headers, raw: bytes) -> bool:
     ts = headers.get("X-Vynel-Timestamp", "")
     got = headers.get("X-Vynel-Signature", "")
-    if not ts.isdigit() or abs(time.time() - int(ts)) > TOLERANCE:
+    if not ts.isdecimal() or abs(time.time() - int(ts)) > TOLERANCE:
         return False
-    mac = hmac.new(SECRET.encode(), ts.encode() + b"." + raw, hashlib.sha256).hexdigest()
+    mac = hmac.new(
+        SECRET.encode(), ts.encode() + b"." + raw, hashlib.sha256
+    ).hexdigest()
     return hmac.compare_digest("sha256=" + mac, got)
 
 
 def handle(event: dict):
     """Ваша логика. Событие может прийти дважды, поэтому действие должно быть безвредным при повторе."""
-    kind, who = event["type"], event["entity"].get("username") or event["entity"].get("code")
+    kind, who = event["type"], event["entity"].get("username") or event["entity"].get(
+        "code"
+    )
     if kind == "user.extended":
         print(f"{who}: продлён на {event['data']}")
     elif kind == "user.status_changed":
@@ -53,8 +58,8 @@ class Hook(BaseHTTPRequestHandler):
             return
         event = json.loads(raw)
         if event["type"] != "ping" and event["id"] not in seen:
-            seen.add(event["id"])
             handle(event)
+            seen.add(event["id"])
         self.send_response(204)  # быстро и 2xx, иначе панель повторит позже
         self.end_headers()
 

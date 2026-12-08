@@ -9,6 +9,7 @@
 Оплату здесь не разобрать: /renew продлевает сразу, в настоящем боте это делается после оплаты
 (см. billing_flow.py). Клиент API синхронный, поэтому вызовы идут через asyncio.to_thread.
 """
+
 import asyncio
 import os
 from datetime import datetime
@@ -37,11 +38,19 @@ async def start(m: Message):
     if user is None:
         name = f"tg{m.from_user.id}"
         try:
-            user = await call(api.create_user, name, telegram_id=m.from_user.id, note=f"@{m.from_user.username or ''}", key=f"start-{m.from_user.id}")
+            user = await call(
+                api.create_user,
+                name,
+                telegram_id=m.from_user.id,
+                note=f"@{m.from_user.username or ''}",
+                key=f"start-{m.from_user.id}",
+            )
         except VynelError as e:
             return await m.answer(f"Не получилось создать подписку: {e.message}")
     sub = await call(api.subscription, user["id"])
-    await m.answer(f"Ваша подписка: {sub['url'] or 'ссылка появится, когда администратор настроит домен'}")
+    await m.answer(
+        f"Ваша подписка: {sub['url'] or 'ссылка появится, когда администратор настроит домен'}"
+    )
 
 
 @dp.message(Command("status"))
@@ -49,10 +58,15 @@ async def status(m: Message):
     user = await my_user(m)
     if user is None:
         return await m.answer("Подписки нет, нажмите /start")
-    until = user["expire_at"] and datetime.fromisoformat(user["expire_at"].replace("Z", "+00:00")).strftime("%d.%m.%Y")
+    until = user["expire_at"] and datetime.fromisoformat(
+        user["expire_at"].replace("Z", "+00:00")
+    ).strftime("%d.%m.%Y")
     limit = user["traffic_limit_bytes"]
     used = user["traffic_used_bytes"] / 1024**3
-    await m.answer(f"Статус: {user['status']}\nДо: {until or 'без срока'}\nТрафик: {used:.1f} ГБ" + (f" из {limit / 1024**3:.0f} ГБ" if limit else ""))
+    await m.answer(
+        f"Статус: {user['status']}\nДо: {until or 'без срока'}\nТрафик: {used:.1f} ГБ"
+        + (f" из {limit / 1024**3:.0f} ГБ" if limit else "")
+    )
 
 
 @dp.message(Command("renew"))
@@ -61,7 +75,9 @@ async def renew(m: Message):
     if user is None:
         return await m.answer("Подписки нет, нажмите /start")
     # В настоящем боте — после успешной оплаты; ключ из номера платежа защитит от двойного продления.
-    user = await call(api.extend, user["id"], months=1)
+    await call(
+        api.extend, user["id"], months=1, key=f"renew-{m.chat.id}-{m.message_id}"
+    )
     await m.answer("Продлено ещё на месяц.")
 
 
@@ -71,7 +87,9 @@ async def newlink(m: Message):
     if user is None:
         return await m.answer("Подписки нет, нажмите /start")
     user = await call(api.reissue, user["id"])
-    await m.answer(f"Новая ссылка: {user['subscription_url']}\nСтарая больше не работает.")
+    await m.answer(
+        f"Новая ссылка: {user['subscription_url']}\nСтарая больше не работает."
+    )
 
 
 async def main():
