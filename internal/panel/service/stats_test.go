@@ -129,6 +129,33 @@ func TestBufferedStatsPreserveLatestOnlineTime(t *testing.T) {
 	}
 }
 
+func TestOnlineTimeIsBoundedByPanelClock(t *testing.T) {
+	f := newFixture(t)
+	node, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl"}))
+	u := must(f.s.CreateUser(f.ctx, ActorCLI, CreateUserInput{Username: "alice"}))
+	report := func(seq uint64, reported, expected time.Time) {
+		t.Helper()
+		must0(t, f.s.IngestStats(f.ctx, node.ID, &nodev1.StatsBatch{Epoch: "e", Seq: seq, Ts: reported.Unix(),
+			Online: []*nodev1.OnlineUser{{Email: UserEmail(u.ID)}}}))
+		last := must(f.s.User(f.ctx, u.ID)).OnlineAt
+		if last == nil || *last != expected.Unix() {
+			t.Fatalf("report %d: last online %v, want %d", seq, last, expected.Unix())
+		}
+	}
+	future := f.now.Add(6 * time.Hour)
+	report(1, future, f.now)
+	// Older panels could already have stored the future value.
+	must(f.s.st.DB.ExecContext(f.ctx, "UPDATE users SET online_at=? WHERE id=?", future.Unix(), u.ID))
+	queued := f.now.Add(-time.Hour)
+	report(2, queued, queued)
+	report(3, f.now, f.now)
+	report(4, queued, f.now)
+	f.now = f.now.Add(OnlineWindow + time.Second)
+	if count := must(f.s.Overview(f.ctx)).OnlineNow; count != 0 {
+		t.Fatalf("%d users still online after the window expired", count)
+	}
+}
+
 func TestRefreshStatusesPreservesRenewalDuringScan(t *testing.T) {
 	f := newFixture(t)
 	expires := f.now.Add(time.Hour)

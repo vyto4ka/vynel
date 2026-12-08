@@ -74,7 +74,7 @@ func (s *Service) IngestStats(ctx context.Context, nodeID int64, b *nodev1.Stats
 		for _, o := range b.Online {
 			if id := EmailUser(o.Email); id > 0 && !online[id] {
 				online[id] = true
-				if err := tw.Online(ctx, id, ts); err != nil {
+				if err := tw.Online(ctx, id, ts, now.Unix()); err != nil {
 					return err
 				}
 			}

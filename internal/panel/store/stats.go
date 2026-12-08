@@ -131,8 +131,8 @@ func (w *TrafficWriter) Ref(ctx context.Context, userID int64, ref string, ts, u
 }
 
 // Online is MarkOnline with the prepared statement.
-func (w *TrafficWriter) Online(ctx context.Context, userID, ts int64) error {
-	_, err := w.online.ExecContext(ctx, ts, userID)
+func (w *TrafficWriter) Online(ctx context.Context, userID, ts, received int64) error {
+	_, err := w.online.ExecContext(ctx, ts, userID, received)
 	return err
 }
 
@@ -162,11 +162,14 @@ func AddNodeTraffic(ctx context.Context, q DBTX, nodeID, ts, up, down int64) err
 	return err
 }
 
-const markOnlineSQL = `UPDATE users SET online_at=?1 WHERE id=?2 AND (online_at IS NULL OR online_at < ?1)`
+// A queued report cannot replace a newer valid sighting. The panel's receipt
+// time also bounds sightings from fast node clocks and repairs old future values.
+const markOnlineSQL = `UPDATE users SET online_at=min(?1, ?3) WHERE id=?2
+	AND (online_at IS NULL OR online_at < ?1 OR online_at > ?3)`
 
 // MarkOnline records the latest sighting, including when nodes replay queued reports.
 func MarkOnline(ctx context.Context, q DBTX, userID, ts int64) error {
-	_, err := q.ExecContext(ctx, markOnlineSQL, ts, userID)
+	_, err := q.ExecContext(ctx, markOnlineSQL, ts, userID, unix())
 	return err
 }
 
