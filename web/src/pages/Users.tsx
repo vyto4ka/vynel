@@ -1,8 +1,8 @@
 import { FormEvent, useEffect, useMemo, useRef, useState } from 'react'
 import { del, get, Group, patch, post, Template, User, UserDetails } from '../api'
 import { UserExtras } from '../extras'
-import { addMonths, ago, bytes, clientTypes, date, dateTime, fromDateInput, GiB, isOnline, left, resetLabels, statusInfo, toDateInput } from '../format'
-import { Badge, Bar, ChartLegend, CopyField, copyText, DatePicker, Drawer, Empty, Field, Icon, Info, isEditable, Loading, Menu, Modal, Select, SplitButton, Switch, Tabs, TrafficChart, useAction, useConfirm, useEscape, useLoad, useRangeSelection, useToast } from '../ui'
+import { addMonths, ago, bytes, clientTypes, date, dateTime, fromDateInput, GiB, isOnline, left, resetLabels, statusInfo, toDateInput, toGiBInput } from '../format'
+import { Badge, Bar, ChartLegend, CopyField, copyText, DatePicker, Drawer, Empty, Field, Icon, Info, isEditable, Loading, Menu, Modal, Select, SplitButton, Switch, Tabs, TrafficChart, TrafficLimitInput, useAction, useConfirm, useEscape, useLoad, useRangeSelection, useToast } from '../ui'
 import { t as tr, Trans } from '../i18n'
 import { useEngineer } from '../mode'
 
@@ -50,6 +50,7 @@ export function Users() {
   const selectAllRef = useRef<HTMLInputElement>(null)
   const act = useAction()
   const confirm = useConfirm()
+  const toast = useToast()
   const standard = true
   useEffect(() => {
     const timer = setTimeout(() => setDebouncedSearch(search), 220)
@@ -64,6 +65,11 @@ export function Users() {
   const list = useLoad(() => get<{ users: User[]; total: number }>(usersPath), [sort, debouncedSearch, statusFilter, groupFilter, page], 20000, { cacheKey: usersPath, staleTimeMs: 8000 })
   const users = { ...list, data: list.data?.users }
   const total = list.data?.total ?? 0
+  useEffect(() => {
+    if (list.data && page > 0 && page * pageSize >= total) {
+      setPage(Math.max(0, Math.ceil(total / pageSize) - 1))
+    }
+  }, [page, total, list.data])
   const groups = useLoad(() => get<Group[]>('groups'), [], 0, { cacheKey: 'groups', staleTimeMs: 20000 })
   const groupName = useMemo(() => new Map((groups.data || []).map((g) => [g.id, g.name])), [groups.data])
 
@@ -105,8 +111,9 @@ export function Users() {
   const runBulk = async (body: Record<string, unknown>, confirmText?: string) => {
     if (selected.length === 0) return
     if (confirmText && !(await confirm(confirmText, tr('common.delete')))) return
-    const r = await act(() => post<{ done: number; failed: number }>('users/bulk', { ids: selected, ...body }), tr('users.bulk_done', { done: selected.length }))
+    const r = await act(() => post<{ done: number; failed: number }>('users/bulk', { ids: selected, ...body }))
     if (r) {
+      toast(r.failed ? tr('users.bulk_failed', r) : tr('users.bulk_done', r), r.failed > 0)
       setSelected([])
       users.reload()
       groups.reload()
@@ -289,7 +296,7 @@ export function Users() {
 
       {creating && <CreateUser groups={groups.data || []} onClose={() => setCreating(false)} onCreated={(u) => { setCreating(false); users.reload(); show(u.id) }} />}
       {transfer && <TransferUsers onClose={() => setTransfer(false)} onImported={() => { users.reload(); groups.reload() }} />}
-      {open && <UserDrawer id={open} groups={groups.data || []} onClose={() => show(null)} onChanged={users.reload} />}
+      {open && <UserDrawer key={open} id={open} groups={groups.data || []} onClose={() => show(null)} onChanged={users.reload} />}
     </>
   )
 }
@@ -540,8 +547,7 @@ function CreateUser({ groups, onClose, onCreated }: { groups: Group[]; onClose: 
           <div className="form-section-body">
             <div className="grid2 keep2">
               <Field label={<><Trans k="users.traffic_gb" v={{ v: traffic === '' && fromTpl }} /></>} help={tr('users.n0_no_limit')}>
-                <input className="input" inputMode="decimal" value={traffic} onChange={(e) => setTraffic(e.target.value.replace(/[^\d.,]/g, ''))}
-                  placeholder={tpl?.trafficLimit ? String(+(tpl.trafficLimit / GiB).toFixed(2)) : tr('users.no_limit')} />
+                <TrafficLimitInput value={traffic} onChange={setTraffic} placeholder={toGiBInput(tpl?.trafficLimit) || tr('users.no_limit')} />
               </Field>
               <Field label={<><Trans k="users.traffic_reset" v={{ v: reset === '' && fromTpl }} /></>}>
                 <Select className={'input' + (reset === '' ? ' placeholder' : '')} value={reset} onChange={(e) => setReset(e.target.value)}>
@@ -842,8 +848,10 @@ function UserDrawer({ id, groups, onClose, onChanged }: { id: number; groups: Gr
 }
 
 function EditUser({ u, hwidDefault, ipDefault, groups, onClose, onSaved }: { u: User; hwidDefault: number; ipDefault: number; groups: Group[]; onClose: () => void; onSaved: () => void }) {
+  const original = useRef(u).current
   const [expire, setExpire] = useState(toDateInput(u.expireAt))
-  const [limitGB, setLimitGB] = useState(u.trafficLimit ? String(Math.round((u.trafficLimit / GiB) * 100) / 100) : '')
+  const originalLimit = toGiBInput(original.trafficLimit)
+  const [limitGB, setLimitGB] = useState(originalLimit)
   const [hwid, setHwid] = useState(u.hwidLimit == null ? '' : String(u.hwidLimit))
   const [ipLimit, setIPLimit] = useState(u.ipLimit == null ? '' : String(u.ipLimit))
   const [reset, setReset] = useState(u.resetStrategy)
@@ -854,15 +862,21 @@ function EditUser({ u, hwidDefault, ipDefault, groups, onClose, onSaved }: { u: 
 
   const save = async (e: FormEvent) => {
     e.preventDefault()
-    const exp = fromDateInput(expire)
-    const body: any = {
-      note, clientType, resetStrategy: reset, groupIds,
-      hwidLimit: hwid === '' ? -1 : Number(hwid),
-      ipLimit: ipLimit === '' ? -1 : Number(ipLimit),
-      setTrafficLimit: true, trafficLimit: limitGB ? Math.round(Number(limitGB) * GiB) : 0,
+    const body: Record<string, unknown> = {}
+    if (note !== original.note) body.note = note
+    if (clientType !== original.clientType) body.clientType = clientType
+    if (reset !== original.resetStrategy) body.resetStrategy = reset
+    if (groupIds !== original.groupIds) body.groupIds = groupIds
+    if (hwid !== String(original.hwidLimit ?? '')) body.hwidLimit = hwid === '' ? -1 : Number(hwid)
+    if (ipLimit !== String(original.ipLimit ?? '')) body.ipLimit = ipLimit === '' ? -1 : Number(ipLimit)
+    if (limitGB !== originalLimit) {
+      body.setTrafficLimit = true
+      body.trafficLimit = Math.round(Number(limitGB) * GiB)
     }
-    if (exp) body.expireAt = exp
-    else body.neverExpires = true
+    if (expire !== toDateInput(original.expireAt)) {
+      if (expire) body.expireAt = fromDateInput(expire)
+      else body.neverExpires = true
+    }
     const r = await act(() => patch(`users/${u.id}`, body), tr('common.saved'))
     if (r !== undefined) onSaved()
   }
@@ -876,7 +890,7 @@ function EditUser({ u, hwidDefault, ipDefault, groups, onClose, onSaved }: { u: 
             <DatePicker className="input" value={expire} onChange={(e) => setExpire(e.target.value)} />
           </Field>
           <Field label={tr('common.traffic_limit_gb')} help={tr('common.empty_no_limit')}>
-            <input className="input" inputMode="decimal" value={limitGB} onChange={(e) => setLimitGB(e.target.value.replace(',', '.'))} placeholder="∞" />
+            <TrafficLimitInput value={limitGB} onChange={setLimitGB} />
           </Field>
           <Field label={tr('common.traffic_reset')}>
             <Select className="input" value={reset} onChange={(e) => setReset(e.target.value)}>

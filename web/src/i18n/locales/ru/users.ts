@@ -141,4 +141,5 @@ export default {
   bulk_delete: 'Удалить',
   bulk_delete_confirm: 'Удалить выбранных пользователей ({n})?',
   bulk_done: 'Выполнено для {done} пользователей',
+  bulk_failed: 'Успешно обработано {done}, не удалось обработать {failed}',
 }

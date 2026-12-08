@@ -221,7 +221,8 @@ export function useLoad<T>(
         ? await fetchCached<T>(key, () => fnRef.current(), force)
         : await fnRef.current(ac.signal)
       if (id !== requestId.current) return
-      setDataState(result)
+      // The subscription publishes cached reads only if a newer request or write hasn't superseded them.
+      if (!key) setDataState(result)
       setError(null)
     } catch (e: any) {
       if (id !== requestId.current || ac.signal.aborted) return
@@ -630,6 +631,13 @@ export function Field({ label, help, info, link, children }: { label: ReactNode;
       {help && <div className="help">{help}</div>}
     </div>
   )
+}
+
+export function TrafficLimitInput({ value, onChange, placeholder = '∞', className = 'input' }: {
+  value: string; onChange: (value: string) => void; placeholder?: string; className?: string
+}) {
+  return <input className={className} inputMode="decimal" pattern="[0-9]+([.][0-9]*)?|[.][0-9]+" value={value}
+    onChange={(e) => onChange(e.target.value.replace(',', '.'))} placeholder={placeholder} />
 }
 
 export function Switch({ checked, onChange, disabled }: { checked: boolean; onChange: (v: boolean) => void; disabled?: boolean }) {

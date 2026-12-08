@@ -52,7 +52,7 @@ export function Subscription({ initialTab }: { initialTab?: string } = {}) {
   const prevInitial = useRef(initialTab)
   const setTab = (next: string) => {
     setUIState('sub.tab', next)
-    history.replaceState(null, '', next === 'basics' ? '#/subscription' : `#/subscription/${next}`)
+    location.replace(next === 'basics' ? '#/subscription' : `#/subscription/${next}`)
     setTabState(next)
   }
   useEffect(() => {
@@ -68,7 +68,7 @@ export function Subscription({ initialTab }: { initialTab?: string } = {}) {
       setUIState('sub.tab', 'basics')
       setTabState('basics')
     }
-  }, [initialTab, tab, eng])
+  }, [initialTab, eng])
   const [basics, setBasics] = useState<SubBasics | null>(() => cfg.data?.basics ?? null)
   const [page, setPage] = useState<SubPage | null>(() => cfg.data?.page ?? null)
   const [headers, setHeaders] = useState<SubHeader[] | null>(() => cfg.data?.headers ?? null)

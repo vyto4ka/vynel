@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "test": "node --experimental-strip-types --test scripts/*.test.mjs",
     "preview": "vite preview",
     "i18n:check": "node scripts/i18n-check.mjs"
   },

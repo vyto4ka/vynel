@@ -141,4 +141,5 @@ export default {
   bulk_delete: 'Delete',
   bulk_delete_confirm: 'Delete selected users ({n})?',
   bulk_done: 'Applied to {done} users',
+  bulk_failed: 'Applied to {done} users. Failed for {failed}.',
 }

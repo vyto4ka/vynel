@@ -38,6 +38,12 @@ export function bps(b: number): string {
 
 export const GiB = 1024 ** 3
 
+// Ten decimal places distinguish individual bytes even for sub-MiB limits.
+const inputGiB = new Intl.NumberFormat('en-US', { useGrouping: false, maximumFractionDigits: 10 })
+export function toGiBInput(limit?: number | null): string {
+  return limit ? inputGiB.format(limit / GiB) : ''
+}
+
 export function date(ts: number | null | undefined): string {
   if (!ts) return '—'
   return fmtDate(new Date(ts * 1000), { day: '2-digit', month: '2-digit', year: 'numeric' })
@@ -120,8 +126,9 @@ export function toDateInput(ts: number | null): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
 }
 
-export function fromDateInput(v: string): number | null {
+export function fromDateInput(v: string, original?: number | null): number | null {
   if (!v) return null
+  if (original != null && v === toDateInput(original)) return original
   const [y, m, d] = v.split('-').map(Number)
   return Math.floor(new Date(y, m - 1, d, 23, 59, 0).getTime() / 1000)
 }

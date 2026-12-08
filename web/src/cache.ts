@@ -25,6 +25,8 @@ export function getCacheEntry<T>(key?: string): CacheEntry<T> | undefined {
 }
 
 export function setCacheEntry<T>(key: string, data: T | null) {
+  // A mutation may finish while a read of the previous value is in flight.
+  inFlight.delete(key)
   if (data === null) {
     entries.delete(key)
   } else {

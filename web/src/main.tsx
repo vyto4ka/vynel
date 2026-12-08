@@ -128,10 +128,10 @@ function OverviewHub({ initialTab }: { initialTab?: string }) {
       setUIState('hub.overview', 'summary')
       setTab('summary')
     }
-  }, [initialTab, eng, tab])
+  }, [initialTab, eng])
   const pick = (next: string) => {
     setUIState('hub.overview', next)
-    history.replaceState(null, '', next === 'summary' ? '#/overview' : `#/overview/${next}`)
+    location.replace(next === 'summary' ? '#/overview' : `#/overview/${next}`)
     setTab(next)
   }
   return (
@@ -176,7 +176,7 @@ function UsersHub({ initialTab }: { initialTab?: string }) {
   const prevInitial = useRef(initialTab)
   const pick = (next: string) => {
     setUIState('hub.users', next)
-    history.replaceState(null, '', next === 'list' ? '#/users' : `#/users/${next}`)
+    location.replace(next === 'list' ? '#/users' : `#/users/${next}`)
     setTabState(next)
   }
   useEffect(() => {
@@ -232,7 +232,7 @@ function NodesHub({ initialTab }: { initialTab?: string }) {
     if (next === 'servers') {
       if (location.hash !== '#/nodes') location.hash = '#/nodes'
     } else {
-      history.replaceState(null, '', `#/nodes/${next}`)
+      location.replace(`#/nodes/${next}`)
     }
     setTabState(next)
   }
@@ -274,8 +274,15 @@ function ProtocolsHub({ initialTab }: { initialTab?: string }) {
   const [tab, setTabState] = useState(init && valid.has(init) ? init : valid.has(saved) ? saved : 'templates')
   const prevInitial = useRef(initialTab)
   const pick = (next: string) => {
+    if (next === tab) return
+    const hash = next === 'templates' ? '#/protocols' : `#/protocols/${next}`
+    if (location.hash !== hash) {
+      location.replace(hash)
+      return
+    }
+    // At the section URL the remembered tab can still be the Xray editor.
+    if (!confirmPageLeave()) return
     setUIState('hub.protocols', next)
-    history.replaceState(null, '', next === 'templates' ? '#/protocols' : `#/protocols/${next}`)
     setTabState(next)
   }
   useEffect(() => {
@@ -324,7 +331,7 @@ function SystemHub({ initialTab }: { initialTab?: string }) {
   const prevInitial = useRef(initialTab)
   const pick = (next: string) => {
     setUIState('hub.system', next)
-    history.replaceState(null, '', next === 'settings' ? '#/system' : `#/system/${next}`)
+    location.replace(next === 'settings' ? '#/system' : `#/system/${next}`)
     setTabState(next)
   }
   useEffect(() => {
@@ -340,7 +347,7 @@ function SystemHub({ initialTab }: { initialTab?: string }) {
       setUIState('hub.system', 'settings')
       setTabState('settings')
     }
-  }, [initialTab, eng, tab])
+  }, [initialTab, eng])
   const items = [
     { id: 'settings', label: t('common.settings') },
     { id: 'resources', label: t('main.resources') },
@@ -465,7 +472,8 @@ function Shell({ login, version, onLogout, inTelegram }: { login: string; versio
     const h = (event: HashChangeEvent) => {
       const next = parseRoute()
       if (next.page === route.page && next.sub === route.sub) return
-      if (next.page !== route.page && !confirmPageLeave()) {
+      const leavingEditor = next.page !== route.page || (next.page === 'protocols' && next.sub !== 'xray')
+      if (leavingEditor && !confirmPageLeave()) {
         history.replaceState(null, '', event.oldURL)
         return
       }
@@ -682,6 +690,7 @@ function App() {
   }, [session?.method, session?.miniAppFullscreen])
   useEffect(() => {
     setUnauthorizedHandler((message) => {
+      clearLoadCache()
       if (message.startsWith(t('main.session'))) setMagicError(message)
       setSession(null)
     })
