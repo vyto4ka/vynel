@@ -3,181 +3,576 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>vynel — гайд</title>
-<meta name="description" content="Установка панели vynel на один сервер, первое подключение и администрирование.">
+<title>vynel: руководство по установке и работе</title>
+<meta name="description" content="Установка панели vynel на сервер, первое подключение пользователей, настройка Xray, WARP, подписок, мониторинга и защиты.">
 <link rel="icon" type="image/svg+xml" href="images/logo.svg">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;650&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
-  /* The panel's v0.3.x palette: neutral charcoal-graphite layers with Miku teal and pastel pink accents. */
   :root {
     color-scheme: dark;
-    --crust: #141619; --mantle: #191c20; --base: #1e2125;
-    --c-low: #22262b; --c: #262a30; --c-high: #2d3239; --c-highest: #353b43;
-    --text: #e3e6eb; --subtext: #b7bec8; --muted: #8a929e; --outline: #343a42; --overlay: #67707d;
-    --miku: #62dcd2; --on-miku: #063330; --miku-deep: #0f4f4a; --miku-soft: rgba(98, 220, 210, .12);
-    --pink: #ff8fb8; --pink-deep: #5c273b; --pink-soft: rgba(255, 143, 184, .12);
-    --amber: #f5c572; --amber-soft: rgba(245, 197, 114, .12);
-    --red: #fb8276; --red-soft: rgba(251, 130, 118, .12);
-    --ok: #8fd99a;
-    --sans: Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    --crust: #131518;
+    --mantle: #191c20;
+    --base: #1e2125;
+    --surface-low: #23272c;
+    --surface: #272b30;
+    --surface-high: #2f343a;
+    --surface-top: #373b3e;
+    --border: rgba(230, 236, 240, 0.09);
+    --border-strong: rgba(230, 236, 240, 0.16);
+    --text: #e6ecf0;
+    --text-2: #bec8d1;
+    --muted: #8b96a2;
+    --accent: #48d1c7;
+    --on-accent: #072224;
+    --accent-soft: rgba(72, 209, 199, 0.12);
+    --accent-border: rgba(72, 209, 199, 0.28);
+    --sig: #f04a9d;
+    --ok: #5dc47a;
+    --ok-soft: rgba(93, 196, 122, 0.12);
+    --warn: #f5c572;
+    --warn-soft: rgba(245, 197, 114, 0.12);
+    --warn-border: rgba(245, 197, 114, 0.3);
+    --err: #f26d7d;
+    --err-soft: rgba(242, 109, 125, 0.12);
+    --err-border: rgba(242, 109, 125, 0.3);
+    --sans: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
     --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    --ease: cubic-bezier(.2, 0, 0, 1);
+    --ease: cubic-bezier(0.2, 0, 0, 1);
   }
+
   * { box-sizing: border-box; }
-  html { scroll-padding-top: 76px; }
+  html { scroll-padding-top: 80px; }
   body {
-    margin: 0; background: var(--base); color: var(--text);
-    font: 15.5px/1.6 var(--sans); letter-spacing: .05px; -webkit-font-smoothing: antialiased;
+    margin: 0;
+    background: var(--base);
+    color: var(--text);
+    font: 400 15px/1.6 var(--sans);
+    -webkit-font-smoothing: antialiased;
   }
-  a { color: var(--miku); text-decoration: none; }
+
+  a { color: var(--accent); text-decoration: none; }
   a:hover { text-decoration: underline; }
-  ::selection { background: var(--pink-deep); color: #ffd7e4; }
-  :focus-visible { outline: 2px solid var(--miku); outline-offset: 2px; border-radius: 6px; }
-  .page { position: relative; z-index: 1; max-width: 920px; margin: 0 auto; padding: 32px 16px 96px; }
+  ::selection { background: rgba(240, 74, 157, 0.28); color: var(--text); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
+
+  .page {
+    max-width: 960px;
+    margin: 0 auto;
+    padding: 32px 24px 80px;
+  }
 
   /* Header */
-  header.top { display: flex; gap: 18px; align-items: center; margin-bottom: 22px; }
-  header.top svg { flex: none; width: 56px; height: 56px; }
-  .eyebrow { margin: 0 0 2px; font: 600 12px/1.4 var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--pink); }
-  h1 { margin: 0; font-size: clamp(24px, 4.6vw, 34px); line-height: 1.15; font-weight: 650; letter-spacing: -.3px; }
-  .lead { color: var(--subtext); margin: 6px 0 0; max-width: 680px; }
+  header.top {
+    display: flex;
+    gap: 16px;
+    align-items: center;
+    margin-bottom: 24px;
+  }
+  header.top .brand-mark {
+    flex: none;
+    width: 48px;
+    height: 48px;
+  }
+  .kicker {
+    margin: 0 0 4px;
+    font: 500 13px/1.3 var(--mono);
+    color: var(--muted);
+  }
+  .kicker .dot {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--sig);
+    margin: 0 8px 1px;
+    vertical-align: middle;
+  }
+  h1 {
+    margin: 0;
+    font-size: clamp(24px, 4vw, 32px);
+    line-height: 1.2;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    color: var(--text);
+  }
+  .lead {
+    color: var(--text-2);
+    margin: 8px 0 0;
+    max-width: 680px;
+    font-size: 15px;
+    line-height: 1.55;
+  }
 
   /* Tabs */
   .tabs-bar {
-    position: sticky; top: 0; z-index: 5; margin: 0 -16px 22px; padding: 10px 16px;
-    background: color-mix(in srgb, var(--base) 90%, transparent); backdrop-filter: blur(10px);
-    border-bottom: 1px solid var(--outline);
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    margin: 0 -24px 24px;
+    padding: 12px 24px;
+    background: rgba(30, 33, 37, 0.92);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
   }
-  .tabs { display: flex; gap: 4px; padding: 4px; background: var(--c-low); border: 1px solid var(--outline); border-radius: 10px; width: max-content; max-width: 100%; }
+  .tabs {
+    display: inline-flex;
+    gap: 4px;
+    padding: 4px;
+    background: var(--surface-low);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    max-width: 100%;
+  }
   .tabs button {
-    appearance: none; border: 0; cursor: pointer; font: 500 14.5px/1 var(--sans); color: var(--subtext);
-    padding: 9px 16px; border-radius: 7px; background: transparent; display: flex; gap: 8px; align-items: center;
-    transition: background .16s var(--ease), color .16s var(--ease);
+    appearance: none;
+    border: 0;
+    cursor: pointer;
+    height: 36px;
+    padding: 0 16px;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text-2);
+    font: 500 14px/1 var(--sans);
+    display: inline-flex;
+    gap: 8px;
+    align-items: center;
+    white-space: nowrap;
+    transition: background-color 140ms var(--ease), color 140ms var(--ease);
   }
-  .tabs button:hover { background: var(--c-high); color: var(--text); }
-  .tabs button[aria-selected="true"] { background: var(--miku); color: var(--on-miku); }
-  .tabs .n { font: 600 12px/1 var(--mono); opacity: .8; }
-  .tabs button { white-space: nowrap; }
+  .tabs button:hover {
+    background: var(--surface-high);
+    color: var(--text);
+  }
+  .tabs button[aria-selected="true"] {
+    background: var(--accent);
+    color: var(--on-accent);
+  }
+  .tabs .n {
+    font: 500 12px/1 var(--mono);
+    font-variant-numeric: tabular-nums;
+    opacity: 0.78;
+  }
   .tabs .short { display: none; }
 
-  /* Cards */
-  .card { background: var(--c); border: 1px solid var(--outline); border-radius: 12px; padding: 18px 20px; }
-  section { margin: 34px 0 0; }
-  h2 { font-size: 21px; line-height: 1.3; margin: 0 0 12px; font-weight: 650; display: flex; gap: 10px; align-items: baseline; }
-  h2 .sn { font: 600 13px/1 var(--mono); color: var(--pink); }
-  h3 { font-size: 16.5px; margin: 22px 0 8px; font-weight: 600; }
-  p { margin: 8px 0; }
-  ul, ol { margin: 8px 0; padding-left: 22px; }
-  li { margin: 3px 0; }
-  li::marker { color: var(--miku); }
-  b, strong { font-weight: 600; color: #f0f3f7; }
-  code { font: 13px/1.5 var(--mono); background: var(--c-high); border: 1px solid var(--outline); border-radius: 6px; padding: 1px 5px; color: #d6eef0; word-break: break-word; }
-  kbd { font: 600 12px/1 var(--mono); background: var(--c-highest); border: 1px solid var(--overlay); border-bottom-width: 2px; border-radius: 6px; padding: 3px 6px; }
+  /* Sections & typography */
+  section { margin: 40px 0 0; }
+  .panel > section:first-of-type { margin-top: 24px; }
+  h2 {
+    font-size: 20px;
+    line-height: 1.3;
+    margin: 0 0 12px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    display: flex;
+    gap: 12px;
+    align-items: baseline;
+    color: var(--text);
+  }
+  h2 .sn {
+    font: 500 13px/1 var(--mono);
+    font-variant-numeric: tabular-nums;
+    color: var(--sig);
+    min-width: 20px;
+  }
+  h3 {
+    font-size: 16px;
+    line-height: 1.35;
+    margin: 24px 0 8px;
+    font-weight: 500;
+    color: var(--text);
+  }
+  p { margin: 8px 0; color: var(--text-2); }
+  p strong, li strong, td strong { font-weight: 500; color: var(--text); }
+  ul, ol { margin: 8px 0; padding-left: 20px; color: var(--text-2); }
+  li { margin: 4px 0; }
+  li::marker { color: var(--accent); }
 
-  /* Contents */
-  .toc { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 0; padding: 0; list-style: none; }
-  .toc a { display: inline-block; font-size: 13px; padding: 5px 11px; border-radius: 8px; background: var(--c-low); border: 1px solid var(--outline); color: var(--subtext); }
-  .toc a:hover { color: var(--text); border-color: var(--overlay); text-decoration: none; }
+  code {
+    font: 400 13px/1.45 var(--mono);
+    background: var(--surface-high);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 1px 6px;
+    color: var(--text);
+    word-break: break-word;
+  }
+  kbd {
+    font: 500 12px/1 var(--mono);
+    background: var(--surface-top);
+    border: 1px solid var(--border-strong);
+    border-bottom-width: 2px;
+    border-radius: 6px;
+    padding: 3px 6px;
+    color: var(--text);
+  }
+
+  /* Table of contents */
+  .toc {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .toc a {
+    display: inline-flex;
+    align-items: center;
+    height: 32px;
+    padding: 0 12px;
+    border-radius: 8px;
+    background: var(--surface-low);
+    border: 1px solid var(--border);
+    color: var(--text-2);
+    font-size: 13px;
+    white-space: nowrap;
+    transition: background-color 140ms var(--ease), border-color 140ms var(--ease), color 140ms var(--ease);
+  }
+  .toc a:hover {
+    background: var(--surface);
+    border-color: var(--border-strong);
+    color: var(--text);
+    text-decoration: none;
+  }
 
   /* Steps */
-  .step { display: grid; grid-template-columns: 34px 1fr; gap: 12px; margin: 14px 0; }
+  .step {
+    display: grid;
+    grid-template-columns: 32px 1fr;
+    gap: 12px;
+    margin: 16px 0;
+  }
   .step .num {
-    width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center;
-    background: var(--miku-soft); color: var(--miku); border: 1px solid rgba(98, 220, 210, .35); font: 600 13px/1 var(--mono);
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
+    display: grid;
+    place-items: center;
+    background: var(--accent-soft);
+    color: var(--accent);
+    border: 1px solid var(--accent-border);
+    font: 500 13px/1 var(--mono);
+    font-variant-numeric: tabular-nums;
   }
   .step-body { min-width: 0; }
-  .step-body > p:first-child { margin-top: 3px; }
+  .step-body > p:first-child { margin-top: 4px; }
 
-  /* Code */
-  .code { margin: 10px 0; border: 1px solid var(--outline); border-radius: 10px; overflow: hidden; background: var(--crust); }
-  .code-bar { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 8px 6px 12px; background: var(--c-low); border-bottom: 1px solid var(--outline); }
-  .code-name { font: 12px/1 var(--mono); color: var(--muted); }
-  .copy {
-    appearance: none; cursor: pointer; font: 500 12.5px/1 var(--sans); color: var(--miku);
-    background: var(--miku-soft); border: 1px solid rgba(98, 220, 210, .3); border-radius: 7px; padding: 6px 12px;
+  /* Code blocks */
+  .code {
+    margin: 12px 0;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+    background: var(--crust);
   }
-  .copy:hover { background: rgba(117, 224, 215, .2); }
-  .copy.done { color: var(--on-miku); background: var(--miku); }
-  pre { margin: 0; padding: 12px 14px; overflow-x: auto; font: 13px/1.6 var(--mono); color: #d6eef0; white-space: pre; }
-  pre code { background: none; border: 0; padding: 0; font: inherit; color: inherit; }
-  pre .c { color: var(--overlay); }
-  .out { border-top: 1px dashed var(--outline); background: var(--mantle); }
-  .out pre { color: var(--subtext); }
-  .out .tag { display: block; padding: 6px 14px 0; font: 600 11px/1 var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--ok); }
+  .code-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 12px 8px 16px;
+    background: var(--surface-low);
+    border-bottom: 1px solid var(--border);
+  }
+  .code-name {
+    font: 400 12px/1 var(--mono);
+    color: var(--muted);
+  }
+  .copy {
+    appearance: none;
+    cursor: pointer;
+    height: 28px;
+    padding: 0 12px;
+    border-radius: 8px;
+    border: 1px solid var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font: 500 12px/1 var(--sans);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: background-color 140ms var(--ease), color 140ms var(--ease), border-color 140ms var(--ease);
+  }
+  .copy svg {
+    width: 14px;
+    height: 14px;
+    flex: none;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.6;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .copy:hover { background: rgba(72, 209, 199, 0.2); }
+  .copy.done {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--on-accent);
+  }
+  pre {
+    margin: 0;
+    padding: 16px;
+    overflow-x: auto;
+    font: 400 13px/1.6 var(--mono);
+    color: #d8ecf0;
+    white-space: pre;
+    font-variant-numeric: tabular-nums;
+  }
+  pre code {
+    background: none;
+    border: 0;
+    padding: 0;
+    font: inherit;
+    color: inherit;
+    word-break: normal;
+  }
+  pre .c { color: var(--muted); }
 
   /* Callouts */
-  .note { border-radius: 12px; padding: 10px 14px; margin: 12px 0; border: 1px solid; font-size: 14.5px; }
-  .note b:first-child { margin-right: 4px; }
-  .tip { background: var(--miku-soft); border-color: rgba(117, 224, 215, .3); }
-  .warn { background: var(--amber-soft); border-color: rgba(245, 197, 114, .35); }
-  .warn b:first-child { color: var(--amber); }
-  .danger { background: var(--red-soft); border-color: rgba(251, 130, 118, .35); }
-  .danger b:first-child { color: var(--red); }
-  .tip b:first-child { color: var(--miku); }
+  .note {
+    border-radius: 12px;
+    padding: 12px 16px;
+    margin: 16px 0;
+    border: 1px solid var(--border);
+    font-size: 14px;
+    line-height: 1.55;
+    color: var(--text-2);
+  }
+  .note strong:first-child { margin-right: 4px; }
+  .tip {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+  }
+  .tip strong:first-child { color: var(--accent); }
+  .warn {
+    background: var(--warn-soft);
+    border-color: var(--warn-border);
+  }
+  .warn strong:first-child { color: var(--warn); }
+  .danger {
+    background: var(--err-soft);
+    border-color: var(--err-border);
+  }
+  .danger strong:first-child { color: var(--err); }
 
   /* Tables */
-  .table-scroll { overflow-x: auto; margin: 10px 0; border: 1px solid var(--outline); border-radius: 12px; }
-  table { border-collapse: collapse; width: 100%; font-size: 14px; }
-  th, td { text-align: left; vertical-align: top; padding: 9px 12px; border-bottom: 1px solid var(--outline); }
-  th { font: 600 12px/1.3 var(--mono); text-transform: uppercase; letter-spacing: .05em; color: var(--muted); background: var(--c-low); }
+  .table-scroll {
+    overflow-x: auto;
+    margin: 12px 0;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: var(--surface-low);
+  }
+  table {
+    border-collapse: collapse;
+    width: 100%;
+    font-size: 14px;
+    font-variant-numeric: tabular-nums;
+  }
+  th, td {
+    text-align: left;
+    vertical-align: top;
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--border);
+  }
+  th {
+    font: 500 12px/1.3 var(--sans);
+    color: var(--muted);
+    background: var(--mantle);
+  }
+  td { color: var(--text-2); }
   tr:last-child td { border-bottom: 0; }
-  td:first-child { white-space: nowrap; }
+  td:first-child { color: var(--text); white-space: nowrap; }
   td.wrap, th.wrap { white-space: normal; }
 
-  /* Diagram */
-  .diagram { font: 12.5px/1.55 var(--mono); color: var(--subtext); background: var(--crust); border: 1px solid var(--outline); border-radius: 12px; padding: 14px; overflow-x: auto; white-space: pre; margin: 10px 0; }
-  .diagram .h { color: var(--miku); }
-  .diagram .p { color: var(--pink); }
+  /* Architecture flow diagram (responsive, never clips on mobile) */
+  .flow {
+    margin: 16px 0;
+    padding: 20px;
+    background: var(--crust);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+  }
+  .flow-node {
+    background: var(--surface-low);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .flow-node.highlight {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+  }
+  .flow-step {
+    font: 500 11px/1.2 var(--mono);
+    font-variant-numeric: tabular-nums;
+    color: var(--sig);
+  }
+  .flow-title {
+    font: 500 14px/1.3 var(--sans);
+    color: var(--text);
+  }
+  .flow-sub {
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--muted);
+  }
 
-  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 12px; margin: 12px 0; }
-  .mini { background: var(--c-low); border: 1px solid var(--outline); border-radius: 14px; padding: 14px 16px; }
-  .mini h4 { margin: 0 0 4px; font-size: 15px; font-weight: 600; }
-  .mini p { margin: 0; font-size: 14px; color: var(--subtext); }
-  .pill { display: inline-block; font: 600 11.5px/1 var(--mono); padding: 4px 8px; border-radius: 999px; background: var(--pink-soft); color: var(--pink); vertical-align: 1px; }
-  .pill.t { background: var(--miku-soft); color: var(--miku); }
+  /* Grid cards */
+  .grid2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    margin: 12px 0;
+  }
+  .mini {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 20px;
+  }
+  .mini h4 {
+    margin: 0 0 6px;
+    font-size: 15px;
+    line-height: 1.35;
+    font-weight: 500;
+    color: var(--text);
+  }
+  .mini p {
+    margin: 0;
+    font-size: 14px;
+    line-height: 1.55;
+    color: var(--text-2);
+  }
 
-  details.more { margin: 12px 0; border: 1px solid var(--outline); border-radius: 12px; background: var(--c-low); }
-  details.more > summary { cursor: pointer; padding: 10px 14px; font-weight: 500; color: var(--subtext); }
+  /* Status chips (semantic, rectangular 6px radius) */
+  .status-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 12px 0;
+  }
+  .status-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 12px;
+    border-radius: 8px;
+    background: var(--surface-low);
+    border: 1px solid var(--border);
+    font-size: 13px;
+    color: var(--text-2);
+  }
+  .badge {
+    display: inline-block;
+    font: 500 12px/1 var(--mono);
+    padding: 4px 6px;
+    border-radius: 6px;
+  }
+  .badge.ok { background: var(--ok-soft); color: var(--ok); }
+  .badge.warn { background: var(--warn-soft); color: var(--warn); }
+  .badge.err { background: var(--err-soft); color: var(--err); }
+  .badge.off { background: var(--surface-high); color: var(--muted); }
+
+  /* Collapsible details */
+  details.more {
+    margin: 16px 0;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: var(--surface-low);
+  }
+  details.more > summary {
+    cursor: pointer;
+    padding: 12px 16px;
+    font-size: 14px;
+    font-weight: 500;
+    color: var(--text-2);
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  details.more > summary::-webkit-details-marker { display: none; }
+  details.more > summary::after {
+    content: "+";
+    font: 500 16px/1 var(--mono);
+    color: var(--muted);
+  }
+  details.more[open] > summary::after { content: "−"; }
   details.more > summary:hover { color: var(--text); }
-  details.more > div { padding: 0 14px 12px; }
+  details.more > div { padding: 0 16px 16px; }
 
   .panel[hidden] { display: none; }
-  footer { margin-top: 56px; padding-top: 18px; border-top: 1px solid var(--outline); color: var(--muted); font-size: 13px; display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 
-  @media (max-width: 560px) {
-    body { font-size: 15px; }
-    .card { padding: 14px; }
-    .tabs button { padding: 9px 11px; font-size: 14px; gap: 6px; }
+  footer {
+    margin-top: 64px;
+    padding-top: 20px;
+    border-top: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 13px;
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  @media (max-width: 760px) {
+    .flow { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid2 { grid-template-columns: 1fr; }
+  }
+
+  @media (max-width: 600px) {
+    .page { padding: 20px 16px 64px; }
+    .tabs-bar { margin: 0 -16px 20px; padding: 10px 16px; }
+    .tabs { display: flex; width: 100%; }
+    .tabs button { flex: 1; justify-content: center; padding: 0 8px; font-size: 13px; gap: 4px; }
     .tabs .full { display: none; }
     .tabs .short { display: inline; }
     .tabs .n { display: none; }
-    .step { grid-template-columns: 28px 1fr; gap: 10px; }
-    .step .num { width: 26px; height: 26px; font-size: 12px; }
+    .toc {
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      padding-bottom: 4px;
+      scrollbar-width: none;
+    }
+    .toc::-webkit-scrollbar { display: none; }
+    .flow { grid-template-columns: 1fr; padding: 16px; }
+    .mini { padding: 16px; }
+    th, td { padding: 10px 12px; }
     td:first-child { white-space: normal; }
   }
-  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { transition: none !important; scroll-behavior: auto !important; }
+  }
 </style>
 </head>
 <body>
 <div class="page">
 
 <header class="top">
-  <svg viewBox="0 0 96 96" role="img" aria-label="vynel">
+  <svg class="brand-mark" viewBox="0 0 96 96" role="img" aria-label="vynel">
     <defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#39c5bb"/><stop offset="1" stop-color="#ff5fa2"/></linearGradient></defs>
     <rect x="4" y="4" width="88" height="88" rx="24" fill="url(#lg)"/>
     <path d="M30 34 L48 66 L66 34" fill="none" stroke="#0d1013" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
   </svg>
   <div>
-    <p class="eyebrow">vynel · гайд</p>
+    <p class="kicker">vynel<span class="dot" aria-hidden="true"></span>руководство</p>
     <h1>Установка и работа с панелью</h1>
-    <p class="lead">Три шага: поставить панель на сервер, подключить первого пользователя со стандартными настройками, потом — разобраться в остальном.</p>
+    <p class="lead">Поставить панель на сервер одной командой, подключить первого пользователя со стандартными настройками и настроить ноды, WARP, бэкапы и защиту.</p>
   </div>
 </header>
 
 <div class="tabs-bar">
-  <div class="tabs" role="tablist" aria-label="Разделы гайда">
+  <div class="tabs" role="tablist" aria-label="Разделы руководства">
     <button role="tab" id="tab-install" aria-controls="install" aria-selected="true"><span class="n">1</span> Установка</button>
     <button role="tab" id="tab-first" aria-controls="first" aria-selected="false"><span class="n">2</span> <span class="full">Первое подключение</span><span class="short">Подключение</span></button>
     <button role="tab" id="tab-admin" aria-controls="admin" aria-selected="false"><span class="n">3</span> <span class="full">Администрирование</span><span class="short">Управление</span></button>
@@ -186,184 +581,193 @@
 
 <main id="guide">
 
-<!-- ═══════════════════════════════ 1. УСТАНОВКА ═══════════════════════════════ -->
+<!-- 1. УСТАНОВКА -->
 <div class="panel" id="install" role="tabpanel" aria-labelledby="tab-install">
 
-<ul class="toc">
-  <li><a href="#i-zero">Шаг 0: что нужно</a></li>
+<ul class="toc" aria-label="Навигация по разделу Установка">
+  <li><a href="#i-zero">Что нужно</a></li>
   <li><a href="#i-ip">Проверка IP</a></li>
   <li><a href="#i-dns">Домен</a></li>
-  <li><a href="#i-run">Установка</a></li>
-  <li><a href="#i-params">Параметры</a></li>
+  <li><a href="#i-run">Запуск</a></li>
+  <li><a href="#i-params">Вопросы формы</a></li>
   <li><a href="#i-after">После установки</a></li>
-  <li><a href="#i-fix">Если не так</a></li>
+  <li><a href="#i-fix">Проблемы</a></li>
 </ul>
 
 <section id="i-zero">
-  <h2><span class="sn">00</span> Шаг ноль: что нужно заранее</h2>
+  <h2><span class="sn">00</span> Что нужно заранее</h2>
   <div class="grid2">
-    <div class="mini"><h4>Сервер (VPS)</h4><p>Ubuntu 22.04+ или Debian 11+, от 1 ГБ RAM, доступ root по SSH. Лучше чистый: без другого веб-сервера, 3x-ui, Remnawave. У хостера должны быть открыты TCP 80, 443 и UDP 443.</p></div>
-    <div class="mini"><h4>Домен</h4><p>Любой, можно поддомен вроде <code>nl.example.com</code>. Без домена не будет сертификата, а без него — ни маскировки, ни HTTPS для подписок.</p></div>
+    <div class="mini">
+      <h4>Сервер (VPS)</h4>
+      <p>Ubuntu 22.04+ или Debian 11+ (amd64 или arm64), от 1 ГБ RAM и доступ root по SSH. Лучше чистая система без стороннего веб-сервера, 3x-ui или Remnawave. У хостера должны быть открыты TCP 80, 443 и UDP 443.</p>
+    </div>
+    <div class="mini">
+      <h4>Домен</h4>
+      <p>Любой домен или поддомен вроде <code>nl.example.com</code>. Без домена не выпустится TLS-сертификат Let's Encrypt, а без него не работают маскировка Reality и HTTPS для подписок.</p>
+    </div>
   </div>
-  <p>Получится так: на одном сервере с одним доменом работают веб-панель, подписки, сайт-заглушка и вход для клиентов (VLESS Reality, по желанию Hysteria2). Снаружи сервер выглядит как обычный сайт.</p>
+  <p>На одном сервере с одним доменом размещаются веб-панель, подписки, многостраничный сайт-заглушка и вход для клиентов (VLESS Reality, XHTTP, Hysteria2). Снаружи сервер отвечает как обычный сайт.</p>
 </section>
 
 <section id="i-ip">
-  <h2><span class="sn">01</span> Проверьте, что IP сервера не заблокирован</h2>
-  <p>Подключитесь к серверу по SSH <b>с выключенным VPN</b>, из той сети, где будут пользоваться (домашний интернет, мобильный):</p>
+  <h2><span class="sn">01</span> Проверка доступности IP</h2>
+  <p>Подключитесь к серверу по SSH <strong>с выключенным VPN</strong> из той сети, где им будут пользоваться (домашний интернет или мобильная связь):</p>
   <div class="code"><div class="code-bar"><span class="code-name">свой компьютер</span><button class="copy" type="button">Копировать</button></div>
 <pre><code>ssh root@203.0.113.10</code></pre></div>
   <ul>
-    <li><b>Пустил или спросил пароль</b> — IP доступен, можно ставить.</li>
-    <li><b>Долго висит и падает по таймауту</b> (а через VPN подключается) — IP заблокирован у провайдера. Попросите у хостера другой IP или возьмите другой сервер: настройки тут не помогут.</li>
+    <li><strong>Пустил или запросил пароль:</strong> IP доступен напрямую, можно ставить.</li>
+    <li><strong>Висит и падает по таймауту</strong> (при этом через VPN открывается): адрес заблокирован у провайдера. Запросите другой IP у хостера или возьмите другой сервер.</li>
   </ul>
 </section>
 
 <section id="i-dns">
-  <h2><span class="sn">02</span> Направьте домен на сервер</h2>
-  <p>Там, где у домена DNS (регистратор или Cloudflare), добавьте одну запись: тип <code>A</code>, имя — поддомен (например <code>nl</code>), значение — IP сервера.</p>
-  <div class="note warn"><b>Cloudflare:</b> облако у записи — серое (DNS only). С оранжевым Reality не работает и сертификат не выпускается.</div>
-  <p>Запись расходится от минуты до часа. Ждать с проверками не нужно: установщик сам покажет под полем домена, куда он сейчас указывает.</p>
+  <h2><span class="sn">02</span> Направление домена на сервер</h2>
+  <p>В панели DNS у регистратора или в Cloudflare добавьте одну запись типа A: имя (например, <code>nl</code>) и IPv4-адрес сервера.</p>
+  <div class="note warn"><strong>Cloudflare:</strong> облако у записи должно быть серым (DNS only). Через оранжевое облако Reality не работает и сертификат HTTP-01 не выпускается.</div>
+  <p>Обновление DNS занимает от минуты до часа. Вручную ждать не обязательно: установщик сам проверит, куда сейчас указывает домен, и покажет результат под полем ввода.</p>
 </section>
 
 <section id="i-run">
-  <h2><span class="sn">03</span> Запустите установщик</h2>
-  <p>На сервере под root:</p>
+  <h2><span class="sn">03</span> Запуск установщика</h2>
+  <p>На сервере под root выполните:</p>
   <div class="code"><div class="code-bar"><span class="code-name">на сервере</span><button class="copy" type="button">Копировать</button></div>
 <pre><code>bash &lt;(curl -fsSL https://github.com/vyto4ka/vynel/releases/latest/download/install.sh)</code></pre></div>
-  <p>Откроется форма в терминале. Первым пунктом выберите <b>«Всё на этом сервере»</b>. Дальше в большинстве полей уже стоит подходящее значение (серым) — его оставляет <kbd>Enter</kbd>.</p>
+  <p>Откроется интерактивная форма в терминале. Для начала выберите <strong>«Всё на этом сервере»</strong>. В большинстве полей уже подставлено рабочее значение, его подтверждает <kbd>Enter</kbd>.</p>
+  <p>Также в меню доступны варианты: «Только панель», «Восстановить из бэкапа» (переезд 1 в 1), «Только VPN-нода», «Нода (ручная)» и «Удалить». Если vynel уже установлен, меню предлагает «Обновить», «Защитить сервер», «Перенастроить» и «Удалить».</p>
   <div class="table-scroll"><table>
-    <thead><tr><th>Клавиши</th><th class="wrap">Что делают</th></tr></thead>
+    <thead><tr><th>Клавиши</th><th class="wrap">Действие</th></tr></thead>
     <tbody>
-      <tr><td><kbd>Enter</kbd> / <kbd>Tab</kbd></td><td class="wrap">дальше; <kbd>Shift+Tab</kbd> — назад</td></tr>
-      <tr><td><kbd>Пробел</kbd></td><td class="wrap">поставить или снять галочку</td></tr>
-      <tr><td><kbd>Esc</kbd></td><td class="wrap">выйти, ничего не установив; ответы запомнятся до следующего запуска</td></tr>
+      <tr><td><kbd>Enter</kbd> / <kbd>Tab</kbd></td><td class="wrap">Далее, <kbd>Shift+Tab</kbd> возвращает назад</td></tr>
+      <tr><td><kbd>Пробел</kbd></td><td class="wrap">Поставить или снять галочку</td></tr>
+      <tr><td><kbd>Esc</kbd></td><td class="wrap">Выйти без установки, ответы сохранятся до следующего запуска</td></tr>
     </tbody>
   </table></div>
 </section>
 
 <section id="i-params">
-  <h2><span class="sn">04</span> Что спрашивает установщик</h2>
+  <h2><span class="sn">04</span> Параметры установщика</h2>
   <h3>Сервер и домены</h3>
   <div class="table-scroll"><table>
-    <thead><tr><th>Поле</th><th class="wrap">Что это и что вписать</th></tr></thead>
+    <thead><tr><th>Поле</th><th class="wrap">Назначение</th></tr></thead>
     <tbody>
-      <tr><td>Публичный IP</td><td class="wrap">Определяется сам. Если у сервера несколько адресов, форма спросит, какой отдать клиентам, а какой — панели и подпискам: так блокировка одного не заденет другой</td></tr>
-      <tr><td>Домен сервера</td><td class="wrap">Домен из шага 02. Под полем видно, куда он указывает: <code>✓ → 203.0.113.10</code> или что не так</td></tr>
-      <tr><td>Отдельный домен подписок</td><td class="wrap">Обычно пусто. Если вписать второй домен на этот же сервер, ссылки подписок будут на нём, а не на домене, к которому подключаются клиенты. Панель остаётся на домене сервера (в его секретном пути)</td></tr>
-      <tr><td>Email для Let's Encrypt</td><td class="wrap">Почта для сертификата: на неё придёт письмо, если продление сломается. Можно оставить предложенную</td></tr>
+      <tr><td>Публичный IP</td><td class="wrap">Определяется сам. При нескольких адресах на сервере форма спросит, какой отдать клиентам, а какой панели и подпискам</td></tr>
+      <tr><td>Домен сервера</td><td class="wrap">Домен из шага 02. Под полем показывается текущий IP из DNS</td></tr>
+      <tr><td>Отдельный домен подписок</td><td class="wrap">Обычно пусто. Второй домен на тот же сервер выносит ссылки подписок отдельно от домена подключений</td></tr>
+      <tr><td>Email для Let's Encrypt</td><td class="wrap">Адрес для писем о продлении сертификатов, можно оставить предложенный</td></tr>
     </tbody>
   </table></div>
-  <h3>Панель</h3>
+
+  <h3>Панель и перенос данных</h3>
   <div class="table-scroll"><table>
-    <thead><tr><th>Поле</th><th class="wrap">Что это и что вписать</th></tr></thead>
+    <thead><tr><th>Поле</th><th class="wrap">Назначение</th></tr></thead>
     <tbody>
-      <tr><td>Код страны, название</td><td class="wrap">Флаг и имя сервера в приложениях. Определяются по IP — можно не трогать</td></tr>
-      <tr><td>Подключать другие серверы?</td><td class="wrap">«Да» откроет порт 9443 для будущих нод (только их адресам). Если сервер будет один — «Нет», включить можно позже</td></tr>
-      <tr><td>Путь ссылок подписки</td><td class="wrap">Начало ссылки: <code>https://домен/s/…</code>. Оставьте <code>/s/</code></td></tr>
-      <tr><td>Секретный путь панели</td><td class="wrap">Адрес панели. По умолчанию случайный: на любом другом пути открывается сайт-заглушка, поэтому путь — такой же секрет, как пароль</td></tr>
-      <tr><td>Вход в панель</td><td class="wrap"><b>Логин и пароль</b> (проще всего), <b>только по одноразовой ссылке</b> из бота или с сервера, или <b>только через Telegram</b>. Меняется потом в «Система → Аккаунт»</td></tr>
-      <tr><td>Логин</td><td class="wrap">Имя для входа, по умолчанию <code>admin</code>. Пароль генерируется сам и показывается в конце</td></tr>
-      <tr><td>Токен Telegram-бота</td><td class="wrap">По желанию: от <a href="https://t.me/BotFather">@BotFather</a>. Бот присылает бэкапы, уведомления и пускает в панель без пароля. Можно добавить позже в панели</td></tr>
-      <tr><td>Восстановить из бэкапа</td><td class="wrap">Обычно пусто. Путь к файлу бэкапа, если переезжаете со старого сервера</td></tr>
+      <tr><td>Код страны, название</td><td class="wrap">Флаг и имя сервера в клиентах, определяются по IP автоматически</td></tr>
+      <tr><td>Подключать другие серверы</td><td class="wrap">«Да» откроет порт 9443 для будущих нод (только для их IP). Если сервер один, выберите «Нет»</td></tr>
+      <tr><td>Вход в панель</td><td class="wrap">Логин и пароль, только одноразовые ссылки или только Telegram Mini App. Поле логина появляется при выборе входа по паролю</td></tr>
+      <tr><td>Токен Telegram-бота</td><td class="wrap">По желанию, токен от <a href="https://t.me/BotFather">@BotFather</a>. Можно добавить позже в панели</td></tr>
+      <tr><td>Дополнительные настройки</td><td class="wrap">Под этим переключателем лежат путь подписок (по умолчанию <code>/s/</code>), секретный путь панели, восстановление из бэкапа и импорт файла <code>users-export.json</code></td></tr>
     </tbody>
   </table></div>
+
   <h3>Безопасность</h3>
   <div class="table-scroll"><table>
-    <thead><tr><th>Галочка</th><th class="wrap">Что делает</th></tr></thead>
+    <thead><tr><th>Опция</th><th class="wrap">Что делает</th></tr></thead>
     <tbody>
-      <tr><td>Файрвол</td><td class="wrap">Открыты только SSH и порты vynel, сканеры портов блокируются. Рекомендуется</td></tr>
-      <tr><td>SSH только по ключу</td><td class="wrap">Выключает вход по паролю. Предлагается, только если ключи на сервере уже есть</td></tr>
-      <tr><td>SSH на случайный порт</td><td class="wrap">Убирает SSH с 22-го. Старый порт закроется только после того, как вы проверите вход по новому из другого окна</td></tr>
+      <tr><td>Файрвол</td><td class="wrap">Включает nftables: открыты только SSH и рабочие порты vynel, фильтруются стелс-сканы и флуд, сканеры закрытых портов банятся на 30 минут</td></tr>
+      <tr><td>SSH только по ключу</td><td class="wrap">Отключает вход по паролю. Показывается, только если на сервере уже есть SSH-ключи</td></tr>
+      <tr><td>Перенести SSH на другой порт</td><td class="wrap">Убирает SSH с 22 порта на случайный или указанный вручную (1024–65535). Старый порт закроется только после проверки нового входа из второго окна</td></tr>
     </tbody>
   </table></div>
-  <p>Последний экран показывает, что будет сделано. «Установить» — и 1–3 минуты: пакеты, Xray, nginx, сертификат, запуск.</p>
-  <details class="more"><summary>Установка без вопросов (для скриптов)</summary><div>
+
+  <p>На последнем экране показана сводка. После подтверждения установка занимает 1–3 минуты: синхронизация времени, установка Xray и nginx (из официального репозитория nginx.org, если системный пакет уязвим), выпуск сертификата и запуск службы.</p>
+
+  <details class="more"><summary>Установка без вопросов (флаги для скриптов)</summary><div>
     <div class="code"><div class="code-bar"><span class="code-name">на сервере</span><button class="copy" type="button">Копировать</button></div>
 <pre><code>bash &lt;(curl -fsSL https://github.com/vyto4ka/vynel/releases/latest/download/install.sh) \
   --mode aio --domain nl.example.com --admin-login admin --yes</code></pre></div>
-    <p>Ещё флаги: <code>--email</code>, <code>--sub-domain</code>, <code>--name</code>, <code>--country</code>, <code>--bot-token</code>, <code>--login-mode link</code>, <code>--firewall off</code>, <code>--ssh-keys-only</code>, <code>--ssh-port random</code>, <code>--restore файл</code>, <code>--no-tui</code>.</p>
+    <p>Дополнительные флаги: <code>--email</code>, <code>--sub-domain</code>, <code>--vpn-ip</code>, <code>--sub-ip</code>, <code>--name</code>, <code>--country</code>, <code>--bot-token</code>, <code>--login-mode link</code>, <code>--firewall off</code>, <code>--no-ddos</code>, <code>--ssh-keys-only</code>, <code>--ssh-port random</code>, <code>--restore файл</code> (работает и без <code>--mode</code>/<code>--domain</code>), <code>--backup-password</code>, <code>--users файл</code>, <code>--mode node-manual</code>, <code>--channel dev --ref main</code>, <code>--no-tui</code>.</p>
   </div></details>
 </section>
 
 <section id="i-after">
   <h2><span class="sn">05</span> После установки</h2>
-  <p>В конце установщик печатает адрес панели, логин и пароль. <b>Сохраните их</b>: пароль показывается один раз.</p>
+  <p>В конце установщик печатает адрес панели, логин и пароль. <strong>Сохраните их сразу:</strong> пароль выводится один раз.</p>
   <div class="code"><div class="code-bar"><span class="code-name">итог установки</span></div>
 <pre>  Веб-панель
     адрес    https://nl.example.com/k9Qm2xT7aB3c/
     логин    admin
     пароль   dzU3LxPNfCNR3F9s</pre></div>
-  <p>Откройте адрес в браузере и войдите. В разделе «Ноды» сервер должен быть зелёным, без проблем. Если хочется проверить из терминала — одной командой:</p>
+  <p>Откройте адрес в браузере и войдите. В разделе «Ноды» сервер должен быть в статусе «работает» без ошибок. Проверка из терминала:</p>
   <div class="code"><div class="code-bar"><span class="code-name">на сервере</span><button class="copy" type="button">Копировать</button></div>
 <pre><code>vynel admin node list   <span class="c"># STATE: in sync, PROBLEMS пусто</span></code></pre></div>
-  <p>Забыли адрес — <code>vynel admin web</code>, пароль — <code>vynel admin web password</code> выдаст новый. Дальше — вкладка <a href="#first">«Первое подключение»</a>.</p>
+  <p>Напомнить адрес: <code>vynel admin web</code>. Выдать новый пароль: <code>vynel admin web password</code>. Дальше переходите во вкладку <a href="#first">«Первое подключение»</a>.</p>
 </section>
 
 <section id="i-fix">
-  <h2><span class="sn">06</span> Если что-то не так</h2>
+  <h2><span class="sn">06</span> Частые проблемы при установке</h2>
   <div class="table-scroll"><table>
-    <thead><tr><th>Симптом</th><th class="wrap">Что делать</th></tr></thead>
+    <thead><tr><th>Симптом</th><th class="wrap">Решение</th></tr></thead>
     <tbody>
-      <tr><td>ports 80/443 are in use</td><td class="wrap">На сервере уже есть веб-сервер. Остановите его (<code>systemctl disable --now nginx</code> или apache2) и запустите установщик снова</td></tr>
-      <tr><td>Домен → ничего / чужой IP</td><td class="wrap">A-запись ещё не разошлась или с опечаткой — шаг 02</td></tr>
-      <tr><td>Сертификат не выпускается</td><td class="wrap">Порт 80 закрыт у хостера или оранжевое облако Cloudflare. После исправления нода повторит сама за пару минут</td></tr>
-      <tr><td>Нода с ошибкой</td><td class="wrap">Текст ошибки — в карточке ноды. Журнал: <code>journalctl -u vynel -e</code></td></tr>
-      <tr><td>Закрыл себе SSH файрволом</td><td class="wrap">Консоль хостера: <code>vynel firewall off</code>. Или бот: «🧱 Файрвол» → «Разблокировать всех»</td></tr>
-      <tr><td>Начать заново</td><td class="wrap">Установщик → «Удалить», затем установить снова</td></tr>
+      <tr><td>Порты 80/443 заняты</td><td class="wrap">Остановите существующий веб-сервер (<code>systemctl disable --now nginx</code> или apache2) и запустите установщик повторно</td></tr>
+      <tr><td>Домен не указывает на IP</td><td class="wrap">A-запись ещё не обновилась или указан неверный адрес (шаг 02)</td></tr>
+      <tr><td>Сертификат не выпускается</td><td class="wrap">Закрыт порт 80 у хостера или включено оранжевое облако Cloudflare. После исправления нода повторит выпуск сама</td></tr>
+      <tr><td>Ошибка на ноде</td><td class="wrap">Причина видна в карточке ноды. Полный журнал: <code>journalctl -u vynel -e</code></td></tr>
+      <tr><td>Закрыт доступ по SSH</td><td class="wrap">В консоли хостера выполните <code>vynel firewall off</code> или откройте команду <code>/firewall</code> в Telegram-боте и нажмите «Разблокировать всех»</td></tr>
+      <tr><td>Начать с нуля</td><td class="wrap">Запустите установщик, выберите «Удалить», затем установите заново</td></tr>
     </tbody>
   </table></div>
-  <p>Отдельная панель и ноды на других серверах, несколько IP, обновление — <a href="https://github.com/vyto4ka/vynel/blob/main/docs/INSTALL_GUIDE.md">INSTALL_GUIDE.md</a>.</p>
+  <p>Отдельная панель, дополнительные ноды, ручной режим и несколько IP описаны в <a href="https://github.com/vyto4ka/vynel/blob/main/docs/INSTALL_GUIDE.md">INSTALL_GUIDE.md</a>.</p>
 </section>
 </div>
 
-<!-- ═══════════════════════════════ 2. ПЕРВОЕ ПОДКЛЮЧЕНИЕ ═══════════════════════════════ -->
+<!-- 2. ПЕРВОЕ ПОДКЛЮЧЕНИЕ -->
 <div class="panel" id="first" role="tabpanel" aria-labelledby="tab-first" hidden>
 
-<p class="lead" style="margin-top:0">Минимум, чтобы подключиться: всё со стандартными значениями. Подробнее о каждом разделе — во вкладке <a href="#admin">«Администрирование»</a>.</p>
+<p class="lead" style="margin-top:0">Минимум действий для первого подключения со стандартными настройками. Подробности по каждому разделу собраны во вкладке <a href="#admin">«Администрирование»</a>.</p>
 
 <section id="f-inbound">
-  <h2><span class="sn">01</span> Шаблон Xray или свой конфиг</h2>
-  <p>Установщик уже применил на сервер шаблон <b>VLESS Reality</b> — можно сразу переходить к шагу 02. Если хотите переключить протокол (например на связку <b>VLESS Reality + Hysteria2</b>) или вставить свой готовый <code>config.json</code>:</p>
-  <div class="step"><span class="num">1</span><div class="step-body"><p>Откройте «Ноды» и на карточке сервера нажмите <b>«Применить шаблон»</b> (или <b>«Вставить JSON»</b>, если у вас уже готов свой <code>config.json</code> Xray).</p></div></div>
-  <div class="step"><span class="num">2</span><div class="step-body"><p>Выберите пресет (например <b>«VLESS Reality + Hysteria2»</b>), проверьте превью итогового конфига и ссылок справа и нажмите <b>«Применить на ноду»</b>. Ключи Reality, сертификат и порты настроятся сами.</p></div></div>
-  <div class="note tip"><b>Кто его получит:</b> группа «Основная» (в неё попадают все новые пользователи) по умолчанию имеет доступ ко всем серверам, поэтому входы ноды появятся у пользователей автоматически.</div>
+  <h2><span class="sn">01</span> Шаблон Xray на сервере</h2>
+  <p>Установщик уже применил на сервер пресет <strong>VLESS TCP + Reality (self-steal)</strong>, поэтому можно сразу переходить к шагу 02. Если нужен другой протокол (например, VLESS XHTTP + Reality, Hysteria2 или VLESS XHTTP + TLS) либо готовый <code>config.json</code>:</p>
+  <div class="step"><span class="num">1</span><div class="step-body"><p>Откройте «Ноды» и в меню сервера нажмите <strong>«Применить шаблон»</strong> (или <strong>«Вставить config.json»</strong>, если переносите свой конфиг Xray).</p></div></div>
+  <div class="step"><span class="num">2</span><div class="step-body"><p>Выберите один из 4 встроенных пресетов, при желании включите в редакторе шаблона переключатель <strong>«Блокировать RU-трафик»</strong>, проверьте превью конфига и ссылок справа и нажмите <strong>«Применить на ноду»</strong>. Ключи Reality, сертификат и порты настроятся автоматически.</p></div></div>
+  <div class="note tip"><strong>Доступ к серверу:</strong> группа «Основная» (в неё попадают новые пользователи по умолчанию) имеет доступ ко всем серверам, поэтому входы ноды сразу появятся в подписках.</div>
 </section>
 
 <section id="f-user">
-  <h2><span class="sn">02</span> Пользователь</h2>
-  <p>«Пользователи» → <b>«+ Пользователь»</b> → имя (например <code>vasya</code>) → «Создать». Достаточно имени: срок (3 месяца), группа и лимиты берутся из шаблона пользователя (тарифа) по умолчанию — они показаны серым.</p>
-  <p>Откроется карточка пользователя со ссылкой подписки, QR-кодом и кнопкой «Копировать». Продлить потом — кнопки «+1 / 3 / 6 / 12 мес» в той же карточке.</p>
+  <h2><span class="sn">02</span> Создание пользователя</h2>
+  <p>Откройте «Пользователи», нажмите <strong>«+ Пользователь»</strong>, введите имя (например, <code>vasya</code>) и нажмите «Создать». Срок действия, группа и лимиты подставятся из тарифа по умолчанию.</p>
+  <p>Откроется карточка пользователя со ссылкой подписки, QR-кодом и кнопкой «Копировать». Для продления в той же карточке есть кнопки «+1 / 3 / 6 / 12 мес».</p>
 </section>
 
 <section id="f-sub">
-  <h2><span class="sn">03</span> Подписка</h2>
-  <p>Отправьте ссылку пользователю. В браузере на телефоне или ПК она открывает адаптивную страницу: автоматически определяет ОС (<code>Windows</code>, <code>Android</code>, <code>iOS</code>, <code>macOS</code>, <code>Linux</code>), показывает подходящие приложения (рекомендуемое — <a href="https://github.com/Lemonochka/keqdroid/releases/latest">KeqDroid</a>, кнопка «Добавить в KeqDroid» стоит первой), инструкцию, QR-код, график трафика и привязанные устройства. В любом другом приложении — «Добавить подписку» и вставить ссылку.</p>
-  <p>Что стоит поправить один раз — «Подписка» → «Основное»:</p>
+  <h2><span class="sn">03</span> Подключение на устройстве</h2>
+  <p>Отправьте ссылку подписки пользователю. Она работает со всеми популярными клиентами на ядрах Xray, Mihomo, sing-box и Karing под Android, iOS, Windows, macOS и Linux.</p>
+  <p>При открытии ссылки в браузере загружается адаптивная страница подписки: она определяет ОС устройства, показывает подходящие приложения с инструкцией, QR-код, 14-дневный график трафика и список привязанных устройств. Рекомендуемый клиент на Android, Windows и Linux: <a href="https://github.com/Lemonochka/keqdroid/releases/latest">KeqDroid</a> (добавляет подписку одной кнопкой, поддерживает маршруты, HWID и объявления). На iOS и macOS первым предлагается Happ, также работают v2RayTun, Hiddify, Streisand, Karing, Clash / Mihomo, FlClashX, v2rayNG, v2rayN и sing-box.</p>
+  <p>Что стоит заполнить один раз в «Подписка → Основное»:</p>
   <ul>
-    <li><b>Название подписки</b> — так она называется в приложениях.</li>
-    <li><b>Поддержка</b> — ссылка на ваш Telegram: кнопка в приложениях и на странице.</li>
+    <li><strong>Название подписки:</strong> отображается в списке профилей внутри клиента.</li>
+    <li><strong>Поддержка:</strong> ссылка на Telegram или сайт для кнопки поддержки на странице и в приложениях.</li>
   </ul>
-  <p>Остальное (маршруты, форматы для разных приложений, вид страницы) уже настроено: российские сайты идут напрямую, остальное — через сервер.</p>
-  <div class="note tip"><b>Не подключается?</b> В карточке пользователя видны его устройства и адреса. По умолчанию одновременно можно подключаться с 3 IP-адресов. Остальное — <a href="#u-diag">«Если не подключается»</a>.</div>
+  <p>Маршрутизация уже настроена: российские домены и IP идут напрямую через DNS Яндекса, остальной трафик через туннель.</p>
+  <div class="note tip"><strong>Не подключается?</strong> Проверьте устройства и IP в карточке пользователя: по умолчанию разрешено до 3 одновременных IP-адресов. Разбор остальных причин в разделе <a href="#u-diag">«Диагностика»</a>.</div>
 </section>
 </div>
 
+<!-- 3. АДМИНИСТРИРОВАНИЕ -->
 <div class="panel" id="admin" role="tabpanel" aria-labelledby="tab-admin" hidden>
 
-<ul class="toc">
-  <li><a href="#u-map">Как устроено</a></li>
+<ul class="toc" aria-label="Навигация по разделу Администрирование">
+  <li><a href="#u-map">Схема</a></li>
   <li><a href="#u-panel">Панель</a></li>
   <li><a href="#u-users">Пользователи</a></li>
-  <li><a href="#u-groups">Группы и шаблоны</a></li>
+  <li><a href="#u-groups">Группы</a></li>
   <li><a href="#u-sub">Подписка</a></li>
-  <li><a href="#u-extras">Каскады и внешние</a></li>
-  <li><a href="#u-insights">Аналитика</a></li>
-  <li><a href="#u-profiles">Конфиги Xray и порты</a></li>
-  <li><a href="#u-templates">Шаблоны Xray</a></li>
-  <li><a href="#u-nodes">Ещё сервер</a></li>
+  <li><a href="#u-extras">Каскады</a></li>
+  <li><a href="#u-monitoring">Мониторинг</a></li>
+  <li><a href="#u-xray">Xray и WARP</a></li>
+  <li><a href="#u-nodes">Ноды</a></li>
   <li><a href="#u-update">Обновление</a></li>
-  <li><a href="#u-bot">Telegram-бот</a></li>
+  <li><a href="#u-bot">Telegram</a></li>
   <li><a href="#u-backup">Бэкапы</a></li>
   <li><a href="#u-fw">Файрвол</a></li>
   <li><a href="#u-cli">Команды</a></li>
@@ -371,326 +775,381 @@
 </ul>
 
 <section id="u-map">
-  <h2><span class="sn">00</span> Как устроено</h2>
-  <div class="diagram">Шаблон Xray (config.json + порты) ──► Конфиг ноды (своя копия и ключи Reality)
-                                                    ▲
-Пользователь ──► Группы ──── правила доступа ───────┘
-       │
-       └─► Подписка: одна ссылка → все серверы, доступные через группы</div>
+  <h2><span class="sn">00</span> Как устроена система</h2>
+  <div class="flow" role="group" aria-label="Схема связей в vynel">
+    <div class="flow-node">
+      <span class="flow-step">01 · Шаблон</span>
+      <span class="flow-title">Шаблон Xray</span>
+      <span class="flow-sub">Чистый config.json, токены ноды и правила портов</span>
+    </div>
+    <div class="flow-node">
+      <span class="flow-step">02 · Сервер</span>
+      <span class="flow-title">Конфиг ноды</span>
+      <span class="flow-sub">Свои ключи Reality, домен, сертификаты и WARP</span>
+    </div>
+    <div class="flow-node">
+      <span class="flow-step">03 · Доступ</span>
+      <span class="flow-title">Группы и выдачи</span>
+      <span class="flow-sub">Права на все серверы, шаблон, ноду или вход</span>
+    </div>
+    <div class="flow-node highlight">
+      <span class="flow-step">04 · Клиент</span>
+      <span class="flow-title">Одна ссылка</span>
+      <span class="flow-sub">Подбирает формат и маршруты под приложение</span>
+    </div>
+  </div>
+
   <div class="table-scroll"><table>
-    <thead><tr><th>Понятие</th><th class="wrap">Что это</th></tr></thead>
+    <thead><tr><th>Понятие</th><th class="wrap">Что означает</th></tr></thead>
     <tbody>
-      <tr><td>Нода</td><td class="wrap">Сервер, к которому подключаются клиенты (Xray + nginx). В all-in-one живёт на сервере панели, код — <code>NL</code></td></tr>
-      <tr><td>Шаблон Xray</td><td class="wrap">Чистый <code>config.json</code> Xray + отдельные правила портов рядом: VLESS Reality, XHTTP, Hysteria2 или свой конфиг</td></tr>
-      <tr><td>Конфиг ноды</td><td class="wrap">Собственная копия <code>config.json</code> и правил портов на сервере со своими ключами Reality и доменом</td></tr>
-      <tr><td>Группа</td><td class="wrap">К чему есть доступ: всё сразу, шаблон Xray целиком, нода или отдельный вход ноды</td></tr>
-      <tr><td>Шаблон пользователя</td><td class="wrap">Тариф для нового пользователя: срок, лимиты, группы</td></tr>
-      <tr><td>Точка подключения</td><td class="wrap">Как вход ноды выглядит в приложении: «🇳🇱 Нидерланды»</td></tr>
+      <tr><td>Нода</td><td class="wrap">Сервер с Xray, nginx и агентом <code>vynel node</code>. В all-in-one работает на сервере панели</td></tr>
+      <tr><td>Шаблон Xray</td><td class="wrap">Обычный <code>config.json</code> Xray с токенами ноды и отдельный список правил портов рядом</td></tr>
+      <tr><td>Конфиг ноды</td><td class="wrap">Рабочая копия <code>config.json</code> и портов на конкретной ноде со своими ключами Reality и доменом</td></tr>
+      <tr><td>Группа</td><td class="wrap">Набор правил доступа: ко всему, к шаблону Xray, к ноде, к отдельному входу, к каскадам и внешним подпискам</td></tr>
+      <tr><td>Тариф</td><td class="wrap">Шаблон нового пользователя: срок, лимит трафика, группы и лимиты устройств</td></tr>
+      <tr><td>Точка подключения</td><td class="wrap">Адрес и подпись сервера, которую клиент получает в подписке</td></tr>
     </tbody>
   </table></div>
-  <div class="note tip"><b>Если вы с Remnawave или 3x-ui:</b> готовый <code>config.json</code> можно вставить на ноду как есть кнопкой «Вставить JSON» (вместе с импортом клиентов и их UUID).</div>
-  <p>Всё, что есть в панели, есть и в терминале: <code>vynel admin …</code> на сервере панели. Справка у любой команды: <code>vynel admin user --help</code>.</p>
+  <div class="note tip"><strong>Переход с Remnawave или 3x-ui:</strong> готовый <code>config.json</code> можно вставить на ноду кнопкой «Вставить config.json», а пользователей перенести через «Пользователи → Перенос» (для Remnawave сохраняются существующие токены подписок <code>shortUuid</code>, доступен прямой импорт по API).</div>
+  <p>Все действия панели продублированы в CLI командой <code>vynel admin …</code> на сервере панели. Справка по любой подкоманде: <code>vynel admin user --help</code>.</p>
 </section>
 
 <section id="u-panel">
-  <h2><span class="sn">01</span> Веб-панель</h2>
-  <p>Меню слева состоит из шести разделов; внизу переключаются режимы <b>«Обычный / Инженерный»</b> и язык <b>RU / EN</b>, а в «Система → Настройки» выбирается одна из пяти тем (Miku и палитры Catppuccin).</p>
+  <h2><span class="sn">01</span> Веб-панель и режимы</h2>
+  <p>Боковое меню состоит из шести разделов. Внизу переключаются режимы <strong>«Обычный»</strong> / <strong>«Инженерный»</strong> и язык RU / EN. В «Система → Настройки» выбирается одна из пяти тем (графитовая Miku и палитры Catppuccin: Mocha, Macchiato, Frappé, Latte).</p>
   <div class="grid2">
-    <div class="mini"><h4>Обзор</h4><p>«Сводка», «Подключения» и «Серверы» (графики за 24 ч – 90 дней: трафик, онлайн, CPU, steal, RAM, канал), в инж. режиме — «Аналитика».</p></div>
-    <div class="mini"><h4>Пользователи</h4><p>Список пользователей, «Группы» и «Тарифы» (шаблоны пользователей); карточка с QR, продлением +1/3/6/12 мес и переносом.</p></div>
-    <div class="mini"><h4>Ноды</h4><p>Серверы, применение шаблона и вставка <code>config.json</code> в два клика, вкладка «Конфиг Xray и порты» с итоговым Xray/nginx, сертификаты, WARP и оплата хостинга.</p></div>
-    <div class="mini"><h4>Протоколы и Xray</h4><p>«Шаблоны Xray» (чистый <code>config.json</code> + правила портов рядом и обновление парка нод), «Каскады» и «Маршрутизация по умолчанию».</p></div>
-    <div class="mini"><h4>Подписка</h4><p>Название, объявление, страница с живым превью, приложения, маршруты, внешние подписки, клиенты, заголовки и проверка.</p></div>
-    <div class="mini"><h4>Система</h4><p>«Настройки» (тема, домены, IP, скрытие), «Telegram» (бот, бэкапы, Mini App), «API», «Журнал» и «Аккаунт».</p></div>
+    <div class="mini">
+      <h4>Обзор</h4>
+      <p>«Сводка», «Подключения», «Серверы» (переключатель «Нагрузка» / «Доступность» за 24 ч – 90 дней). В инженерном режиме добавляется «Аналитика».</p>
+    </div>
+    <div class="mini">
+      <h4>Пользователи</h4>
+      <p>Список пользователей с массовыми действиями, «Группы» и «Тарифы». Карточка с QR-кодом, продлением, устройствами и переносом из других панелей.</p>
+    </div>
+    <div class="mini">
+      <h4>Ноды</h4>
+      <p>Серверы, «Режим демонстрации», карточка ноды (конфиг Xray и порты, железо и графики за 7 дней, доступы, интерфейсы, WARP, настройки, сертификаты) и «Оплата хостинга».</p>
+    </div>
+    <div class="mini">
+      <h4>Протоколы и Xray</h4>
+      <p>Доступен в обоих режимах: «Шаблоны Xray» (чистый <code>config.json</code> + порты + обновление парка нод), «Каскады» и «Маршрутизация по умолчанию».</p>
+    </div>
+    <div class="mini">
+      <h4>Подписка</h4>
+      <p>«Основное», «Страница» с живым превью, «Приложения», «Маршруты», «Внешние». В инженерном режиме добавляются «Клиенты», «Заголовки» и «Проверка».</p>
+    </div>
+    <div class="mini">
+      <h4>Система</h4>
+      <p>«Настройки» (оформление, скрытие, бэкап и переезд, адреса, «О панели»), «Ресурсы» (GeoIP/GeoSite), «Telegram», «Аккаунт». В инженерном режиме: «API» и «Журнал».</p>
+    </div>
   </div>
   <div class="code"><div class="code-bar"><span class="code-name">на сервере</span><button class="copy" type="button">Копировать</button></div>
-<pre><code>vynel admin web                       <span class="c"># адрес панели и логин</span>
-vynel admin web password              <span class="c"># новый пароль (сессии разлогинятся)</span>
+<pre><code>vynel admin web                             <span class="c"># адрес панели и логин</span>
+vynel admin web password                    <span class="c"># новый пароль (текущие сессии закроются)</span>
 vynel admin setting web.path /новый-путь/   <span class="c"># сменить секретный путь</span></code></pre></div>
-  <p>Безопасность входа: сессия закрывается после 5 минут бездействия и привязана к IP; о каждом входе бот присылает сообщение с кнопкой «Завершить эту сессию». Открытые сессии — «Система → Аккаунт» или <code>/sessions</code> в боте.</p>
+  <p>Сессия закрывается после 5 минут бездействия, при смене IP и при закрытии вкладки. О каждом входе бот отправляет уведомление с кнопкой завершения сессии. Список активных сессий находится в «Система → Аккаунт» и по команде <code>/sessions</code> в боте.</p>
 </section>
 
 <section id="u-users">
   <h2><span class="sn">02</span> Пользователи</h2>
-  <p>В панели — «Пользователи». Статусы: <span class="pill t">active</span> работает, <span class="pill">expired</span> истёк срок, <span class="pill">limited</span> кончился трафик, <span class="pill">disabled</span> отключён. Неактивный пропадает со всех нод за секунды, а в приложении вместо серверов видит причину «⛔ …».</p>
+  <p>Неактивный пользователь пропадает со всех нод за несколько секунд, а клиент вместо серверов получает понятную причину ограничения.</p>
+  <div class="status-list" aria-label="Статусы пользователя">
+    <div class="status-item"><span class="badge ok">active</span><span>работает</span></div>
+    <div class="status-item"><span class="badge warn">expired</span><span>истёк срок</span></div>
+    <div class="status-item"><span class="badge err">limited</span><span>исчерпан трафик</span></div>
+    <div class="status-item"><span class="badge off">disabled</span><span>отключён</span></div>
+  </div>
+  <p>В веб-панели работают массовые операции: выделение диапазона через <kbd>Shift</kbd>, выбор всех <kbd>Ctrl+A</kbd>, удаление <kbd>Delete</kbd>, продление, сброс трафика, смена статуса и добавление в группу.</p>
   <div class="code"><div class="code-bar"><span class="code-name">на сервере</span><button class="copy" type="button">Копировать</button></div>
-<pre><code>vynel admin user add vasya                    <span class="c"># срок и группы — из шаблона по умолчанию</span>
+<pre><code>vynel admin user add vasya                    <span class="c"># срок и группы из тарифа по умолчанию</span>
 vynel admin user add vasya --template Пробный
 vynel admin user list --status active
 vynel admin user show vasya                   <span class="c"># статус, трафик, ссылка подписки</span>
 vynel admin user extend vasya --months 1      <span class="c"># или --days 7</span>
-vynel admin user disable vasya                <span class="c"># enable — включить обратно</span>
+vynel admin user disable vasya                <span class="c"># enable включает обратно</span>
 vynel admin user reset vasya                  <span class="c"># обнулить трафик</span>
-vynel admin user reissue vasya                <span class="c"># новая ссылка, старая перестанет работать</span>
-vynel admin user devices vasya                <span class="c"># устройства; --rm ID — отвязать</span>
+vynel admin user reissue vasya                <span class="c"># новая ссылка, старая отключается</span>
+vynel admin user devices vasya                <span class="c"># устройства; --rm ID отвязывает</span>
+vynel admin user link vasya vasya-phone-01    <span class="c"># свой токен (8–64 символа: A-Z, 0-9, _, -)</span>
 vynel admin user rm vasya</code></pre></div>
-  <p><b>Своя ссылка подписки</b> вместо случайной: поле «Ссылка подписки» при создании или <code>vynel admin user link vasya vasya-phone-01</code> (8–64 символа: латиница, цифры, <code>_</code>, <code>-</code>).</p>
 </section>
 
 <section id="u-groups">
-  <h2><span class="sn">03</span> Группы и шаблоны пользователей</h2>
-  <p><b>Группа</b> («Пользователи → Группы») решает, какие серверы видит пользователь. Установка создаёт «Основную» с доступом ко всему (<code>all</code>): любая новая нода, шаблон или каскад сразу появляются у всех в группе. Групп у пользователя может быть несколько — доступы складываются.</p>
+  <h2><span class="sn">03</span> Группы и тарифы</h2>
+  <p><strong>Группа</strong> («Пользователи → Группы») определяет, какие серверы попадают в подписку. После установки существует группа «Основная» с доступом ко всему (<code>all</code>): новые ноды, шаблоны и каскады сразу становятся доступны её участникам. В карточке группы также выводятся все внешние подписки панели с тумблерами выдачи в один клик.</p>
+  <p>Отдельному пользователю можно выдать доступ к конкретной ноде со своим сроком прямо на вкладке «Доступы» внутри карточки ноды.</p>
   <div class="code"><div class="code-bar"><span class="code-name">на сервере</span><button class="copy" type="button">Копировать</button></div>
 <pre><code>vynel admin group add Тест
 vynel admin group grant Тест template vless-reality-selfsteal   <span class="c"># шаблон на всех нодах</span>
 vynel admin group grant Тест node NL                            <span class="c"># все входы ноды</span>
 vynel admin group grant Тест inbound NL/vless-reality           <span class="c"># один вход</span>
 vynel admin user groups vasya --group Основная --group Тест</code></pre></div>
-  <p><b>Шаблон пользователя</b> («Пользователи → Тарифы») — что получает новый пользователь, если указать только имя. Изменение шаблона не трогает уже созданных.</p>
+  <p><strong>Тариф</strong> («Пользователи → Тарифы») задаёт начальные параметры для нового пользователя. Изменение тарифа не влияет на уже созданные аккаунты.</p>
   <div class="code"><div class="code-bar"><span class="code-name">на сервере</span><button class="copy" type="button">Копировать</button></div>
 <pre><code>vynel admin template add Пробный --days 3 --limit-gb 5 --reset no --group Основная
 vynel admin template add Год --months 12 --group Основная --default</code></pre></div>
 </section>
 
 <section id="u-sub">
-  <h2><span class="sn">04</span> Подписка и приложения</h2>
-  <p>Ссылка вида <code>https://nl.example.com/s/&lt;токен&gt;</code>. Формат ответа выбирается по приложению:</p>
+  <h2><span class="sn">04</span> Подписка и клиенты</h2>
+  <p>Пользователь получает одну ссылку вида <code>https://nl.example.com/s/&lt;токен&gt;</code>. Панель сама определяет формат по User-Agent приложения:</p>
   <div class="table-scroll"><table>
-    <thead><tr><th>Кто запрашивает</th><th class="wrap">Что получает</th></tr></thead>
+    <thead><tr><th>Клиент</th><th class="wrap">Что отдаёт панель по умолчанию</th></tr></thead>
     <tbody>
-      <tr><td>KeqDroid, Happ, v2RayTun</td><td class="wrap">Xray JSON: у каждого сервера свой конфиг с маршрутами</td></tr>
-      <tr><td>Остальные приложения на Xray</td><td class="wrap">Список ссылок <code>vless://</code>, <code>hysteria2://</code></td></tr>
-      <tr><td>Mihomo (Clash Meta)</td><td class="wrap">Профиль YAML</td></tr>
-      <tr><td>Karing</td><td class="wrap">Профиль импорта sing-box с удалёнными наборами правил (в Karing 1.2.26+ поддерживается и XHTTP)</td></tr>
-      <tr><td>sing-box</td><td class="wrap">Профиль JSON</td></tr>
-      <tr><td>Браузер (телефон или ПК)</td><td class="wrap">Адаптивная страница: срок, трафик и график за 14 дней, QR-код, автоопределение ОС с вкладками платформ, кнопки «Добавить в …», удаление старых устройств</td></tr>
+      <tr><td>KeqDroid / KeqDis</td><td class="wrap">Ссылки <code>vless://</code> и <code>hysteria2://</code> (base64) и автоматический заголовок <code>Routing</code> с маршрутами</td></tr>
+      <tr><td>Happ, INCY, v2RayTun</td><td class="wrap">Ссылки (base64), автоматический заголовок <code>Routing</code> и параметры фрагментации ClientHello</td></tr>
+      <tr><td>Остальные Xray-клиенты</td><td class="wrap">Ссылки <code>vless://</code> и <code>hysteria2://</code> в base64 (v2rayNG, v2rayN, Hiddify, Streisand, Shadowrocket)</td></tr>
+      <tr><td>Clash / Mihomo, FlClashX</td><td class="wrap">Профиль YAML с группами, правилами маршрутизации и поддержкой XHTTP</td></tr>
+      <tr><td>Karing</td><td class="wrap">Профиль импорта sing-box с удалёнными наборами правил (в Karing 1.2.26+ работает и XHTTP)</td></tr>
+      <tr><td>sing-box</td><td class="wrap">Профиль JSON с маршрутами и DNS</td></tr>
+      <tr><td>Браузер (ПК или телефон)</td><td class="wrap">Адаптивная страница на языке браузера (<code>Accept-Language</code>): срок, трафик и график за 14 дней, QR-код, автоопределение ОС, кнопки приложений и управление устройствами HWID</td></tr>
     </tbody>
   </table></div>
-  <p>Явно: <code>…/s/&lt;токен&gt;/clash</code>, <code>/karing</code>, <code>/singbox</code>, <code>/json</code>, <code>/base64</code>. Неверный токен открывает 404 сайта-заглушки, а IP, который перебирает токены, банится на час.</p>
-  <p>Раздел <b>«Подписка»</b> в панели: название и объявление в приложениях, страница (тема, цвет, язык, тексты с переменными <code>{username}</code>, <code>{days_left}</code>…), кнопки приложений (первая — KeqDroid), «Маршруты» — что идёт напрямую, что через сервер, что блокируется (домены, IP, <code>geosite:</code>, процессы <code>process:</code>), «Внешние», а в инженерном режиме — «Клиенты» (какой формат какому приложению и свои шаблоны конфигов), «Заголовки» и «Проверка». Правки сразу видны в интерактивном предпросмотре до сохранения.</p>
-  <div class="note tip"><b>Устройства и адреса.</b> По умолчанию число устройств (HWID) не ограничено, а подключаться одновременно можно с 3 IP-адресов: <code>vynel admin setting ip.default_limit 5</code>. Лимит устройств — <code>vynel admin setting hwid.default_limit 3</code>; освободить слот пользователь может сам на странице подписки. Клиенты без HWID — выключить проверку пользователю в карточке или <code>vynel admin setting hwid.allow_missing true</code>.</div>
+  <p>Явный выбор формата суффиксом: <code>/base64</code>, <code>/clash</code>, <code>/karing</code>, <code>/singbox</code>, <code>/json</code> (полный Xray JSON). Неверный токен отдаёт страницу 404 сайта-заглушки, а IP при переборе коротких токенов блокируется на час.</p>
+  <p>В разделе «Подписка» настраиваются название, объявление, оформление страницы (тема, акцентный цвет, тексты с переменными вроде <code>{username}</code> и <code>{days_left}</code>), список приложений, маршруты и внешние подписки. В инженерном режиме открываются вкладки «Клиенты» (форматы и свои шаблоны конфигов), «Заголовки» и «Проверка» с диагностикой и полным телом ответа.</p>
+  <div class="note tip"><strong>Лимиты устройств и IP:</strong> по умолчанию лимит HWID выключен (0), поэтому клиенты без HWID пускаются и сохраняют свой нативный формат. Одновременных IP разрешено 3 (<code>vynel admin setting ip.default_limit 5</code>). Лимит устройств включается командой <code>vynel admin setting hwid.default_limit 3</code>, а лишние устройства пользователь может удалить сам на странице подписки.</div>
 </section>
 
 <section id="u-extras">
   <h2><span class="sn">05</span> Каскады и внешние подписки</h2>
-  <p><b>Каскад</b> («Протоколы и Xray → Каскады»): приложение подключается к одной ноде, а в интернет выходит через другую. Для пользователя это отдельный сервер в подписке, например «🇳🇱 Нидерланды → 🇩🇪 Германия». Новых портов не нужно. Группа «Основная» получает каждый каскад сразу; другим — в «Пользователи → Группы» или в карточке пользователя со своим сроком.</p>
-  <p><b>Внешняя подписка</b> («Подписка → Внешние») — чужие серверы в вашей подписке: ссылка на подписку друга или другой панели, или сами ссылки <code>vless://</code>, <code>hysteria2://</code>. Выдаётся группе, шаблону пользователя или одному пользователю; обновляется, когда приложение обновляет подписку.</p>
+  <p><strong>Каскад</strong> («Протоколы и Xray → Каскады») направляет подключение через входную ноду на выходную без открытия лишних портов. В списке серверов у клиента каскад отображается отдельной точкой. Группа «Основная» получает его автоматически, остальным доступ выдаётся в группах или персонально в карточке пользователя.</p>
+  <p><strong>Внешняя подписка</strong> («Подписка → Внешние») добавляет в вашу подписку серверы со сторонней ссылки или из набора ссылок <code>vless://</code> / <code>hysteria2://</code>. Для каждой внешней подписки можно задать свой User-Agent, HWID, ОС и модель устройства, а выдачу группам включать тумблером прямо в карточках групп.</p>
 </section>
 
-<section id="u-insights">
-  <h2><span class="sn">06</span> Аналитика и оплата серверов</h2>
-  <p>Вкладка <b>«Обзор → Аналитика»</b> (инженерный режим) — подробности сверх сводных графиков:</p>
+<section id="u-monitoring">
+  <h2><span class="sn">06</span> Мониторинг, аналитика и оплата хостинга</h2>
+  <p>В «Обзор → Серверы» работает переключатель <strong>«Нагрузка» / «Доступность»</strong>:</p>
   <ul>
-    <li><b>По профилям</b> — сколько трафика ушло через каждый вход и каскад, всего и у каждого пользователя, графиком по дням.</li>
-    <li><b>Устройства</b> — все HWID всех пользователей: модель, приложение, последний IP, поиск.</li>
-    <li><b>IP-адреса</b> — с каких адресов подключались за 90 дней и на какой ноде.</li>
+    <li><strong>Нагрузка:</strong> графики CPU, steal, памяти и канала каждой ноды и суммарно за период до 90 дней.</li>
+    <li><strong>Доступность:</strong> общий аптайм, график простоя по времени, рейтинг проблемных нод и журнал инцидентов с разделением на сетевые сбои (агент оставался в работе) и полные падения (перезапуск агента или сервера).</li>
   </ul>
-  <p>Нагрузка серверов (процессор, steal, память, канал) — в «Обзор → Серверы».</p>
-  <h3>Оплата хостинга</h3>
-  <p>Вкладка <b>«Ноды → Оплата хостинга»</b>: провайдеры (ссылка на сайт и на вход в кабинет — название и иконка подтянутся сами), у каждой ноды — провайдер,
-  цена и дата оплаты. За 5 дней до оплаты бот напомнит. Лимит трафика провайдера в гигабайтах и число месяца сброса (по умолчанию 1-е):
-  за пару гигабайт до лимита нода выключится и включится сама в новый период.</p>
+  <p>Вкладка <strong>«Обзор → Аналитика»</strong> (инженерный режим) показывает расход трафика по профилям и каскадам, все привязанные устройства HWID и историю IP-адресов за 90 дней с поиском.</p>
+  <h3>Оплата хостинга и режим демонстрации</h3>
+  <p>Во вкладке <strong>«Ноды → Оплата хостинга»</strong> ведутся провайдеры (с автоподгрузкой названия и иконки по ссылке), стоимость каждой ноды, произвольные статьи расходов (домены, резервные серверы, сервисы), гибкие периоды оплаты (день, неделя, месяц, квартал, полгода, год или свой шаг) и любая валюта. За 5 дней до даты оплаты бот присылает напоминание. При заданном лимите трафика хостера нода выключается за пару гигабайт до порога и включается сама в день сброса.</p>
+  <p>Переключатель <strong>«Режим демонстрации»</strong> в шапке «Нод» скрывает IP-адреса, домены, ссылки и названия провайдеров, если нужно показать экран или сделать скриншот.</p>
 </section>
 
-<section id="u-profiles">
-  <h2><span class="sn">07</span> Конфиги Xray и порты на нодах</h2>
-  <p>На каждой карточке сервера доступны кнопки <b>«Применить шаблон»</b>, <b>«Вставить JSON»</b> и <b>«Конфиг Xray»</b> (в том числе в обычном режиме интерфейса):</p>
-  <div class="table-scroll"><table>
-    <thead><tr><th>Раздел</th><th class="wrap">Что делает</th><th>Где</th></tr></thead>
-    <tbody>
-      <tr><td>Применить шаблон / Вставить JSON</td><td class="wrap">Выбор готового шаблона или вставка своего <code>config.json</code> с живым превью, ссылками подписки и проверкой Xray/nginx</td><td>Ноды → карточка сервера</td></tr>
-      <tr><td>Конфиг Xray и порты</td><td class="wrap">Полный <code>config.json</code> ноды, правила портов рядом, реальный скомпилированный конфиг Xray (с клиентами) и <code>nginx.conf</code></td><td>Ноды → сервер → «Конфиг Xray и порты»</td></tr>
-      <tr><td>Шаблоны Xray</td><td class="wrap">Пресеты и свои шаблоны (<code>config.json</code> + порты) с кнопкой «Обновить ноды (N)» после правки</td><td>Протоколы и Xray → Шаблоны Xray</td></tr>
-    </tbody>
-  </table></div>
-  <h3>Встроенные шаблоны</h3>
+<section id="u-xray">
+  <h2><span class="sn">07</span> Шаблоны Xray, WARP и Geo-ресурсы</h2>
+  <p>Шаблон Xray в «Протоколы и Xray → Шаблоны Xray» состоит из обычного <code>config.json</code> Xray (с токенами <code>$NODE_DOMAIN</code>, <code>$NODE_IP</code>, <code>$NODE_CODE</code>, <code>$REALITY_PRIVATE_KEY</code>, <code>$REALITY_SHORT_ID</code>, <code>vynel:key:$NODE_DOMAIN</code>) и отдельного списка правил портов рядом. После правки шаблона кнопка <strong>«Обновить ноды»</strong> обновляет привязанные серверы с сохранением ключей Reality и статистики, а для нод с ручными правками показывает сравнение JSON.</p>
   <div class="grid2">
-    <div class="mini"><h4>VLESS + Reality (self-steal)</h4><p>TCP 443 с маскировкой под сайт-заглушку (<code>vless-reality-selfsteal</code>) и XHTTP поверх Reality на 443 (<code>vless-xhttp-reality-std</code>).</p></div>
-    <div class="mini"><h4>Hysteria2 и XHTTP Legacy</h4><p>QUIC на UDP 443 на сертификате ноды (<code>hysteria2</code>) и XHTTP Legacy поверх обычного TLS для старых клиентов, Karing и Mihomo (<code>vless-xhttp-tls</code>).</p></div>
+    <div class="mini">
+      <h4>Reality и XHTTP поверх Reality</h4>
+      <p>Пресеты <code>vless-reality-selfsteal</code> (TCP 443 с маскировкой под заглушку) и <code>vless-xhttp-reality-std</code> (XHTTP поверх Reality на 443).</p>
+    </div>
+    <div class="mini">
+      <h4>Hysteria2 и XHTTP + TLS</h4>
+      <p>Пресеты <code>hysteria2</code> (QUIC на UDP 443 на сертификате ноды) и <code>vless-xhttp-tls</code> (XHTTP поверх TLS для старых клиентов, Karing и Mihomo).</p>
+    </div>
   </div>
+  <p>В редакторе шаблона есть переключатель <strong>«Блокировать RU-трафик»</strong>, который добавляет правила блокировки российских доменов и IP на сервере. Любой собственный конфиг (включая XHTTP через CDN, Trojan или VMess) можно собрать из готового <code>config.json</code> в «Шаблонах Xray» или вставить напрямую на ноду.</p>
+
+  <h3>Cloudflare WARP на нодах</h3>
+  <p>Во вкладке <strong>«WARP»</strong> карточки ноды подключается выход трафика через Cloudflare WARP поверх MASQUE (HTTP/3 и HTTP/2 с автопереключением при сбое) или WireGuard. Доступны авторегистрация аккаунта, привязка лицензии WARP+, импорт своего WireGuard <code>.conf</code>, готовые пресеты маршрутизации (AI, Google/YouTube, Meta, стриминг) или режим «весь трафик», а также живая проверка туннеля через работающий Xray без конфликта ключей.</p>
+
+  <h3>Файлы GeoIP и GeoSite</h3>
+  <p>Раздел <strong>«Система → Ресурсы»</strong> управляет базами <code>geosite.dat</code>, <code>geoip.dat</code> и пользовательскими файлами <code>.dat</code> по URL. Панель проверяет protobuf-структуру, защищает от пропажи используемых категорий при обновлении, обновляет базы раз в 24 часа, даёт поиск по категориям и доставляет файлы на ноды по gRPC.</p>
+
   <div class="code"><div class="code-bar"><span class="code-name">на сервере</span><button class="copy" type="button">Копировать</button></div>
 <pre><code>vynel admin node apply NL --template vless-reality-selfsteal
 vynel admin node apply NL --file ./config.json --import-clients
-vynel admin inbound list                                  <span class="c"># входы: адрес, ключи pbk/sid</span>
+vynel admin inbound list                                  <span class="c"># входы: адреса, ключи pbk/sid</span>
 vynel admin inbound set NL/vless-reality --regenerate-keys
-vynel admin inbound host NL/vless-reality --set remark="🇳🇱 Амстердам"</code></pre></div>
-</section>
-
-<section id="u-templates">
-  <h2><span class="sn">08</span> Свои шаблоны Xray</h2>
-  <p>Шаблон — это обычный <code>config.json</code> Xray (с токенами <code>$NODE_DOMAIN</code>, <code>$NODE_IP</code>, <code>$NODE_CODE</code>, <code>$REALITY_PRIVATE_KEY</code>, <code>$REALITY_SHORT_ID</code>) и отдельная карточка <b>«Порты и проброс»</b> рядом, без выдуманных полей внутри JSON. Кнопка «Из готового config.json» позволяет собрать шаблон прямо из любого рабочего конфига Xray.</p>
-  <p>После правки шаблона кнопка <b>«Обновить ноды»</b> обновляет чистые ноды автоматически с сохранением ключей Reality и статистики, а для нод с ручными правками показывает сравнение JSON. Подробнее — <a href="https://github.com/vyto4ka/vynel/blob/main/docs/PROFILES.md">PROFILES.md</a>.</p>
+vynel admin inbound host NL/vless-reality --set remark="Нидерланды"</code></pre></div>
 </section>
 
 <section id="u-nodes">
-  <h2><span class="sn">09</span> Ещё один сервер</h2>
-  <div class="step"><span class="num">1</span><div class="step-body"><p>A-запись домена новой ноды → IP <b>нового</b> сервера (в Cloudflare — серое облако).</p></div></div>
-  <div class="step"><span class="num">2</span><div class="step-body"><p>В панели: «Ноды» → «Добавить сервер» → выберите шаблон Xray и укажите домен. Страну и название можно не заполнять — их определит установщик ноды по IP.</p></div></div>
+  <h2><span class="sn">08</span> Ноды, инвентаризация и заглушки</h2>
+  <div class="step"><span class="num">1</span><div class="step-body"><p>Добавьте A-запись домена новой ноды на IP нового сервера (в Cloudflare серое облако).</p></div></div>
+  <div class="step"><span class="num">2</span><div class="step-body"><p>В панели откройте «Ноды → Добавить сервер», выберите шаблон Xray (при необходимости отметьте «Ручная нода») и введите домен. Страну и имя установщик определит по IP.</p></div></div>
   <div class="step"><span class="num">3</span><div class="step-body">
-    <p>Панель покажет команду с токеном (одноразовый, 24 часа). Выполните её на новом сервере:</p>
+    <p>Выполните на новом сервере команду с одноразовым токеном (действует 24 часа):</p>
     <div class="code"><div class="code-bar"><span class="code-name">на новом сервере</span></div>
 <pre>bash &lt;(curl -fsSL https://github.com/vyto4ka/vynel/releases/latest/download/install.sh) --mode node --token vyn1.…</pre></div>
-    <p>Через минуту нода станет «работает», и пользователи групп с доступом к серверу получат его в подписке автоматически.</p>
+    <p>Через минуту нода перейдёт в статус «работает» и появится у пользователей групп с доступом к ней.</p>
   </div></div>
-  <div class="note warn"><b>Порт 9443</b> на панели открыт только адресам нод. Нода сменила IP и не подключается — на панели <code>vynel firewall gateway open</code>, после подключения <code>vynel firewall gateway nodes</code>.</div>
+  <p>Клик по ноде открывает её карточку со вкладками: «Конфиг Xray и порты», «Система и железо» (ОС, ядро, CPU/AES-NI, диски, NTP, sysctl, графики за 7 дней), «Доступы», «Интерфейсы», «WARP», «Настройки» и «Сертификаты» (принудительный перевыпуск по доменам).</p>
+  <p>Во вкладке «Настройки» карточки ноды можно указать путь к собственной HTML-заглушке (каталог с <code>index.html</code> или отдельный <code>.html</code>-файл, системные каталоги запрещены). Встроенные 5 сайтов-заглушек автоматически уникализируются на каждой установке (бренд, палитра, favicon, комментарии и даты изменения) для защиты от фингерпринтинга.</p>
+  <div class="note warn"><strong>Порт 9443 и отзыв ноды:</strong> шлюз панели открыт только известным IP нод. Если нода сменила IP, выполните на панели <code>vynel firewall gateway open</code>, а после подключения <code>vynel firewall gateway nodes</code>. Если сервер скомпрометирован или утерян, отзовите его сертификат командой <code>vynel admin node revoke КОД</code>.</div>
 </section>
 
 <section id="u-update">
-  <h2><span class="sn">10</span> Обновление</h2>
-  <p><b>Из панели.</b> Раз в полчаса панель сверяет версии. Если есть новая — баннер в «Обзоре» и значок у «Нод». «Обновить всё» обновляет все ноды разом, панель — последней; около минуты подключения не работают. Ход обновления и живой лог со вкладками по серверам открываются прямо из плашки обновления или меню ноды «⋮» → «Лог обновления» и сохраняются в базе после перезапуска панели. Одна нода — меню «⋮» → «Обновить».</p>
-  <p><b>На сервере:</b></p>
+  <h2><span class="sn">09</span> Обновления и каналы</h2>
+  <p><strong>Из панели:</strong> каждые полчаса панель проверяет новые версии (ручная кнопка «Проверить обновления» есть в «Нодах» и в карточке «О панели»). Перед установкой обязательно проверяется цифровая подпись Ed25519 файла <code>SHA256SUMS.signed</code> со вшитыми публичными ключами. «Обновить всё» обновляет ноды параллельно, а панель последней. Живой журнал по каждому серверу сохраняется в SQLite даже на время перезапуска панели.</p>
+  <p>В «Система → Настройки → О панели» показываются текущая версия, ссылка на коммит и переключатель канала обновлений (Релизы, ветка <code>main</code> или произвольная ветка).</p>
   <div class="code"><div class="code-bar"><span class="code-name">на сервере</span><button class="copy" type="button">Копировать</button></div>
-<pre><code>vynel update --check          <span class="c"># только сравнить версии</span>
-vynel update                  <span class="c"># в фоне; следить: journalctl -u vynel-update -f</span>
-vynel update --foreground     <span class="c"># здесь и сейчас</span></code></pre></div>
+<pre><code>vynel update --check                          <span class="c"># только сравнить версии</span>
+vynel update                                  <span class="c"># в фоне; лог: journalctl -u vynel-update -f</span>
+vynel update --foreground                     <span class="c"># в текущем терминале</span>
+vynel update --channel dev --ref main         <span class="c"># тестовая сборка с ветки</span></code></pre></div>
   <ul>
-    <li>Обновляются vynel, Xray и nginx; пользователи, ключи, настройки, логин и пароль сохраняются.</li>
-    <li>Перед обновлением панели — бэкап базы в <code>/var/lib/vynel/backups/pre-update-&lt;дата&gt;.tar.gz</code>.</li>
-    <li>Новая версия не запустилась — возвращается прежняя сама. Лог: <code>/var/log/vynel-update.log</code>.</li>
-    <li>GitHub с сервера тормозит — зеркало: <code>bash &lt;(curl …/install.sh) --mode update --gh-proxy https://ghfast.top/</code>.</li>
+    <li>Обновляются vynel, Xray и nginx с сохранением базы, ключей, логина и пароля.</li>
+    <li>Перед обновлением панели делается бэкап в <code>/var/lib/vynel/backups/pre-update-&lt;дата&gt;.tar.gz</code>.</li>
+    <li>При неудачном запуске новой версии установщик откатывается на предыдущую. Лог лежит в <code>/var/log/vynel-update.log</code>.</li>
+    <li>Если GitHub недоступен напрямую, используйте зеркало по HTTPS: <code>bash &lt;(curl …/install.sh) --mode update --gh-proxy https://ghfast.top/</code>.</li>
   </ul>
-  <div class="note tip"><b>Переход с Caddy на nginx</b> идёт при обычном обновлении, база не теряется — <a href="https://github.com/vyto4ka/vynel/blob/main/docs/MIGRATION_NGINX.md">MIGRATION_NGINX.md</a>.</div>
+  <p>Переход старых инсталляций с Caddy на nginx описан в <a href="https://github.com/vyto4ka/vynel/blob/main/docs/MIGRATION_NGINX.md">MIGRATION_NGINX.md</a>.</p>
 </section>
 
 <section id="u-bot">
-  <h2><span class="sn">11</span> Telegram-бот</h2>
-  <p>Встроен в панель и отвечает только админам; чужим не отвечает вовсе. Входящие порты не нужны.</p>
-  <div class="step"><span class="num">1</span><div class="step-body"><p><a href="https://t.me/BotFather">@BotFather</a> → <code>/newbot</code> → имя и username → скопировать токен <code>123456789:AA…</code>.</p></div></div>
+  <h2><span class="sn">10</span> Telegram-бот</h2>
+  <p>Бот встроен в панель, работает по исходящему соединению без входящих портов и отвечает только привязанным администраторам в личных сообщениях (группы и каналы игнорируются).</p>
+  <div class="step"><span class="num">1</span><div class="step-body"><p>В <a href="https://t.me/BotFather">@BotFather</a> создайте бота командой <code>/newbot</code> и скопируйте токен.</p></div></div>
   <div class="step"><span class="num">2</span><div class="step-body">
-    <p>Токен — в панели «Система → Telegram» → «Сохранить», или:</p>
+    <p>Сохраните токен в «Система → Telegram» (кнопка «Привязать аккаунт» откроет бота сразу с кодом) или через терминал:</p>
     <div class="code"><div class="code-bar"><span class="code-name">на сервере</span><button class="copy" type="button">Копировать</button></div>
 <pre><code>vynel admin bot token 123456789:AA…
-vynel admin bot code           <span class="c"># код привязки: боту /start КОД (15 минут)</span></code></pre></div>
-    <p>Или в панели «Привязать аккаунт» → «Открыть бота» → «Start». Админов может быть несколько.</p>
+vynel admin bot code           <span class="c"># код привязки на 15 минут: /start КОД</span></code></pre></div>
   </div></div>
   <div class="table-scroll"><table>
-    <thead><tr><th>Команда</th><th class="wrap">Что делает</th></tr></thead>
+    <thead><tr><th>Команда</th><th class="wrap">Назначение</th></tr></thead>
     <tbody>
       <tr><td><code>/menu</code></td><td class="wrap">Сводка и кнопки разделов</td></tr>
-      <tr><td><code>/users</code></td><td class="wrap">Пользователи. Любой текст боту — поиск; карточка с продлением, лимитами, QR, новой ссылкой</td></tr>
-      <tr><td><code>/new имя</code></td><td class="wrap">Новый пользователь и сразу ссылка для отправки</td></tr>
-      <tr><td><code>/nodes</code></td><td class="wrap">Ноды: связь, онлайн, CPU, RAM, трафик</td></tr>
-      <tr><td><code>/login</code></td><td class="wrap">Ссылка входа в панель без пароля (60 секунд, один раз)</td></tr>
-      <tr><td>Кнопка «Панель»</td><td class="wrap">Панель прямо в Telegram (Mini App, по желанию — на весь экран)</td></tr>
-      <tr><td><code>/sessions</code></td><td class="wrap">Где выполнен вход; завершить</td></tr>
-      <tr><td><code>/summary</code></td><td class="wrap">Сводка за сутки (сама приходит в 10:00)</td></tr>
-      <tr><td><code>/firewall</code></td><td class="wrap">Заблокированные сканеры, «Разблокировать всех», выключить</td></tr>
-      <tr><td><code>/backup</code></td><td class="wrap">Бэкап файлом (сам приходит каждый вечер в 23:00 МСК)</td></tr>
+      <tr><td><code>/users</code>, <code>/find</code></td><td class="wrap">Список и поиск пользователей (любой текст в чате тоже ищет пользователя)</td></tr>
+      <tr><td><code>/new имя</code></td><td class="wrap">Создать пользователя и сразу получить ссылку подписки</td></tr>
+      <tr><td><code>/nodes</code></td><td class="wrap">Ноды: связь, онлайн, CPU, RAM и трафик</td></tr>
+      <tr><td><code>/login</code></td><td class="wrap">Одноразовая ссылка входа в панель на 60 секунд (токен в <code>#/magic/…</code>)</td></tr>
+      <tr><td>Кнопка «Панель»</td><td class="wrap">Открыть панель в Telegram Mini App (поддерживается полноэкранный режим Bot API 8.0+)</td></tr>
+      <tr><td><code>/sessions</code></td><td class="wrap">Активные веб-сессии и их завершение</td></tr>
+      <tr><td><code>/summary</code></td><td class="wrap">Суточная сводка (по умолчанию приходит в 10:00)</td></tr>
+      <tr><td><code>/firewall</code></td><td class="wrap">Статус защиты от DDoS, белый список, заблокированные сканеры и снятие банов</td></tr>
+      <tr><td><code>/backup</code></td><td class="wrap">Архив бэкапа файлом (автоматически приходит в 23:00 МСК)</td></tr>
+      <tr><td><code>/help</code></td><td class="wrap">Краткая справка по командам</td></tr>
     </tbody>
   </table></div>
-  <p>Сам пишет: вход в панель, нода недоступна дольше минуты (одно сообщение, обновляется, потом «🟢 снова в строю»), нода не применила конфигурацию — с текстом ошибки.</p>
-  <div class="note tip"><b>Telegram API недоступен с сервера?</b> Свой Bot API-сервер или прокси: <code>Environment=VYNEL_TELEGRAM_API=https://…</code> в <code>/etc/systemd/system/vynel.service</code>.</div>
+  <p>Уведомления от бота: каждый вход в панель, блокировка IP при подборе пароля, недоступность ноды дольше минуты (одно обновляемое сообщение, после восстановления указывается тип сбоя: сетевой или полный), ошибка применения конфига, приближение оплаты хостинга за 5 дней и пауза ноды по лимиту трафика хостера.</p>
+  <div class="note tip"><strong>Прокси для Telegram API:</strong> задайте <code>Environment=VYNEL_TELEGRAM_API=https://…</code> в <code>/etc/systemd/system/vynel.service</code>.</div>
 </section>
 
 <section id="u-backup">
-  <h2><span class="sn">12</span> Бэкапы и переезд</h2>
-  <p>Бэкап — <code>.tar.gz</code> (или зашифрованный паролем <code>.tar.gz.age</code>) со снимком базы (пользователи, ноды, профили, ключи, настройки, логин) и внутренним CA. С ним новая панель поднимается со всеми пользователями, а ноды подключаются без новых токенов. В нём приватные ключи — храните как пароль.</p>
+  <h2><span class="sn">11</span> Бэкапы и переезд 1 в 1</h2>
+  <p>Бэкап представляет собой архив <code>.tar.gz</code> (или зашифрованный паролем <code>age</code> файл <code>.tar.gz.age</code>) с базой SQLite и внутренним центром сертификации. Храните его как секретный ключ: внутри лежат приватные ключи CA и Reality.</p>
   <div class="code"><div class="code-bar"><span class="code-name">на сервере</span><button class="copy" type="button">Копировать</button></div>
-<pre><code>vynel admin backup -o /root/vynel-backup.tar.gz      <span class="c"># сейчас</span>
-ls /var/lib/vynel/backups/                           <span class="c"># последние 7 ночных и перед обновлениями</span></code></pre></div>
-  <p><b>Переезд на новый сервер:</b> направьте домен на новый IP, скопируйте бэкап и запустите установщик с ним — логин и пароль останутся прежними:</p>
+<pre><code>vynel admin backup -o /root/vynel-backup.tar.gz          <span class="c"># обычный бэкап</span>
+vynel admin backup --migration -o /root/migration.tar.gz <span class="c"># архив для переезда 1 в 1</span>
+ls /var/lib/vynel/backups/                               <span class="c"># 7 последних ночных и pre-update</span></code></pre></div>
+  <p>Для переезда панели на новый сервер скачайте архив в «Система → Настройки → Бэкап и переезд» (или снимите флагом <code>--migration</code>), направьте домен на новый IP, скопируйте файл на новый сервер и запустите установщик:</p>
   <div class="code"><div class="code-bar"><span class="code-name">на новом сервере</span><button class="copy" type="button">Копировать</button></div>
 <pre><code>bash &lt;(curl -fsSL https://github.com/vyto4ka/vynel/releases/latest/download/install.sh) \
-  --mode aio --domain nl.example.com --restore /root/vynel-backup.tar.gz</code></pre></div>
-  <p>Если сменился IP панели, на каждой отдельной ноде: <code>vynel node set-panel НОВЫЙ_IP:9443</code>.</p>
+  --restore /root/migration.tar.gz</code></pre></div>
+  <p>Установщик сам прочитает параметры из архива, развернёт панель, перевыпустит сертификат и сохранит пользователей, ссылки, логин и пароль. Если сменился IP панели, обновите его на отдельных нодах командой <code>vynel node set-panel НОВЫЙ_IP:9443</code>.</p>
 </section>
 
 <section id="u-fw">
-  <h2><span class="sn">13</span> Файрвол и защита</h2>
-  <p>Открыто только то, что сервер реально обслуживает: SSH, 80/443, порты инбаундов (vynel берёт их из конфига сам), 9443 — только адресам нод. Остальное молчит. Адрес, который за минуту стучится в 20+ закрытых портов, блокируется на сутки. Свои (вход по SSH, сессия панели, подключение своим ключом) не блокируются никогда.</p>
+  <h2><span class="sn">12</span> Файрвол и защита от сканеров и DDoS</h2>
+  <p>Управляемый файрвол nftables открывает только SSH, 80/443, порты инбаундов из конфига и 9443 для известных IP нод. На уровне raw/prerouting отбрасываются стелс-сканы (NULL, XMAS, FIN, SYN+FIN, аномальный MSS 1–535) и пакеты UDP-амплификации. Адрес, который за минуту стучится в 20 и более закрытых портов, блокируется на 30 минут.</p>
+  <p>На открытых портах действуют мягкие per-IP лимиты новых соединений без бана IP (чтобы не затрагивать пользователей за CGNAT), а в nginx включены таймауты против Slowloris и L7-лимиты. Свои адреса (SSH-сессии, сессии панели, подключённые VPN-пользователи, ноды и постоянный белый список) никогда не ограничиваются и не блокируются.</p>
   <div class="code"><div class="code-bar"><span class="code-name">на сервере</span><button class="copy" type="button">Копировать</button></div>
-<pre><code>vynel firewall status                <span class="c"># что открыто, сколько заблокировано</span>
-vynel firewall allow 8080 5000/udp   <span class="c"># свои порты; deny — закрыть</span>
-vynel firewall unblock all           <span class="c"># снять блокировки</span>
-vynel firewall off                   <span class="c"># выключить и снять правила</span></code></pre></div>
-  <p>SSH по ключу и другой порт включаются потом через установщик: пункт «Защитить сервер» (<code>--mode harden</code>).</p>
+<pre><code>vynel firewall status                      <span class="c"># порты, DDoS-лимиты, белый список, баны</span>
+vynel firewall allow 8080 5000/udp         <span class="c"># открыть свои порты; deny закрывает</span>
+vynel firewall trust 198.51.100.10/32      <span class="c"># постоянный белый список; untrust убирает</span>
+vynel firewall unblock all                 <span class="c"># снять текущие блокировки сканеров</span>
+vynel firewall on --no-ddos                <span class="c"># без мягких DDoS-лимитов на открытых портах</span>
+vynel firewall off                         <span class="c"># отключить и снять правила</span></code></pre></div>
+  <p>Перевести SSH на вход по ключу и другой порт после установки можно через установщик: пункт «Защитить сервер» (<code>--mode harden</code>).</p>
 </section>
 
 <section id="u-cli">
-  <h2><span class="sn">14</span> Справочник команд</h2>
-  <p>Запустите <code>vynel</code> без аргументов: откроется интерактивное меню в оформлении установщика. Во всех списках стрелки двигают указатель <code>&gt;</code>, Enter открывает пункт, Esc возвращает назад, Ctrl+C выходит. Параметры открываются отдельными страницами: текущее состояние переключателя отмечено зелёным, рядом действия «Включить» и «Отключить». Выберите «Продолжить», чтобы выполнить команду с настроенными параметрами. Результаты и журналы можно прокручивать. «Служба панели» и «Служба ноды» управляют установленными службами systemd и не запускают второй процесс. В «Рабочих папках» можно выбрать данные панели и ноды для текущего запуска. Явные команды и <code>vynel --help</code> работают как прежде; без терминала выводится справка.</p>
+  <h2><span class="sn">13</span> Справочник команд</h2>
+  <p>Запуск <code>vynel</code> без аргументов открывает интерактивное меню в терминале. Стрелки перемещают указатель, <kbd>Enter</kbd> открывает пункт, <kbd>Esc</kbd> возвращает назад, <kbd>Ctrl+C</kbd> выходит. Явные подкоманды и <code>vynel --help</code> работают напрямую.</p>
   <div class="code"><div class="code-bar"><span class="code-name">vynel admin</span></div>
 <pre>setup                     настройка all-in-one (повторный запуск безопасен)
 stats                     сводка
 audit [-n N]              журнал изменений
-setting KEY [VALUE]       настройки
-web [password | mode]     адрес панели и логин; новый пароль; режим входа
-login-link                одноразовая ссылка входа (1 минута)
-bot [token | code | unbind]   Telegram-бот
-backup [-o файл]          бэкап
+setting KEY [VALUE]       чтение и запись настроек
+web [password | mode]     адрес панели, новый пароль, режим входа
+login-link                одноразовая ссылка входа (60 секунд)
+bot [token | code | unbind]   управление Telegram-ботом
+backup [-o файл] [--migration]   бэкап или архив для переезда
 api-token create | list | revoke   токены публичного API
 user      add | list | show | extend | disable | enable | reset | groups | reissue | links | devices | link | rm
           transfer export | import | import-remnawave | import-3xui
 group     add | list | grant | revoke
 template  add | list
-node      add | list | addr | token | rm
-profile   templates | add | list | set
-inbound   attach | list | show | set | host | detach</pre></div>
-  <div class="code"><div class="code-bar"><span class="code-name">остальное</span></div>
-<pre>vynel update [--check | --foreground]   обновление
-vynel firewall status | on | off | allow | deny | unblock | gateway open|nodes
-vynel net list | add-ip IP | rm-ip IP     адреса сервера (add-ip с откатом)
-vynel node diag                          отчёт ноды для диагностики
-vynel node set-panel HOST:PORT           панель переехала
-vynel restore файл.tar.gz [--yes]        восстановление (при остановленной панели)
+node      add | list | apply | addr | token | revoke | rm
+inbound   list | show | set | host | attach | detach</pre></div>
+  <div class="code"><div class="code-bar"><span class="code-name">прочие команды</span></div>
+<pre>vynel update [--check | --foreground | --channel stable|dev --ref BRANCH]
+vynel firewall status | on [--no-ddos] | off | allow | deny | trust | untrust | unblock | gateway open|nodes
+vynel net list | add-ip IP | rm-ip IP | apply
+vynel node diag | join TOKEN | set-panel HOST:PORT
+vynel restore файл.tar.gz[.age] [--password PASS] [--yes]
 vynel version</pre></div>
-  <details class="more"><summary>Полезные настройки (<code>vynel admin setting</code>)</summary><div>
+  <details class="more"><summary>Часто используемые настройки (vynel admin setting)</summary><div>
     <div class="table-scroll"><table>
-      <thead><tr><th>Ключ</th><th class="wrap">Что</th></tr></thead>
+      <thead><tr><th>Ключ</th><th class="wrap">Назначение</th></tr></thead>
       <tbody>
-        <tr><td><code>web.path</code></td><td class="wrap">Секретный путь панели</td></tr>
-        <tr><td><code>sub.decoy</code></td><td class="wrap">Сайт-заглушка: cloud, studio, docs, coffee, journal</td></tr>
-        <tr><td><code>hwid.default_limit</code></td><td class="wrap">Устройств на пользователя по умолчанию</td></tr>
-        <tr><td><code>hwid.allow_missing</code></td><td class="wrap">Пускать приложения без HWID</td></tr>
-        <tr><td><code>caddy.email</code></td><td class="wrap">Почта для Let's Encrypt (имя ключа прежнее)</td></tr>
-        <tr><td><code>node.xray_log</code></td><td class="wrap">Уровень лога Xray: <code>warning</code>, <code>debug</code> (только на время поиска проблемы)</td></tr>
+        <tr><td><code>web.path</code></td><td class="wrap">Секретный путь веб-панели</td></tr>
+        <tr><td><code>sub.decoy</code></td><td class="wrap">Встроенный сайт-заглушка: cloud, studio, docs, coffee, journal</td></tr>
+        <tr><td><code>ip.default_limit</code></td><td class="wrap">Лимит одновременных IP на пользователя (по умолчанию 3)</td></tr>
+        <tr><td><code>hwid.default_limit</code></td><td class="wrap">Лимит устройств HWID по умолчанию (0 = без лимита)</td></tr>
+        <tr><td><code>hwid.allow_missing</code></td><td class="wrap">Пускать клиенты без HWID при включённом лимите</td></tr>
+        <tr><td><code>caddy.email</code></td><td class="wrap">Почта для Let's Encrypt</td></tr>
+        <tr><td><code>node.xray_log</code></td><td class="wrap">Уровень лога Xray: warning или debug (временно на диагностику)</td></tr>
       </tbody>
     </table></div>
-    <p>Все ключи — <a href="https://github.com/vyto4ka/vynel/blob/main/docs/USER_GUIDE.md">USER_GUIDE.md §11</a>.</p>
+    <p>Полный список ключей в <a href="https://github.com/vyto4ka/vynel/blob/main/docs/USER_GUIDE.md">USER_GUIDE.md (§11)</a>.</p>
   </div></details>
 </section>
 
 <section id="u-diag">
-  <h2><span class="sn">15</span> Если не подключается</h2>
-  <div class="step"><span class="num">1</span><div class="step-body"><p><code>vynel admin node list</code> — нода <code>in sync</code>, проблем нет. Ошибка применения видна и в карточке ноды; пока она есть, нода работает на прежнем конфиге.</p></div></div>
-  <div class="step"><span class="num">2</span><div class="step-body"><p>Версии панели и ноды совпадают: <code>vynel version</code> на обеих.</p></div></div>
+  <h2><span class="sn">14</span> Диагностика</h2>
+  <div class="step"><span class="num">1</span><div class="step-body"><p>Проверьте <code>vynel admin node list</code>: состояние должно быть <code>in sync</code> без ошибок. Пока конфиг не применился, нода продолжает работать на предыдущем рабочем.</p></div></div>
+  <div class="step"><span class="num">2</span><div class="step-body"><p>Сверьте версии панели и ноды командой <code>vynel version</code> и при необходимости снимите полный отчёт через <code>vynel node diag</code>.</p></div></div>
   <div class="step"><span class="num">3</span><div class="step-body">
-    <p>Подробный лог Xray на время проверки:</p>
+    <p>Для разбора конкретной ошибки подключения временно включите подробный лог Xray:</p>
     <div class="code"><div class="code-bar"><span class="code-name">на сервере</span><button class="copy" type="button">Копировать</button></div>
 <pre><code>vynel admin setting node.xray_log debug
-journalctl -u vynel -f            <span class="c"># подключитесь клиентом и смотрите (отдельная нода: -u vynel-node)</span>
+journalctl -u vynel -f            <span class="c"># на отдельной ноде: -u vynel-node</span>
 vynel admin setting node.xray_log warning</code></pre></div>
   </div></div>
   <div class="table-scroll"><table>
-    <thead><tr><th>В логе</th><th class="wrap">Причина</th></tr></thead>
+    <thead><tr><th>Сообщение в логе</th><th class="wrap">Вероятная причина</th></tr></thead>
     <tbody>
-      <tr><td><code>REALITY: processed invalid connection</code></td><td class="wrap">Подписка устарела (ключ, shortId, SNI) — обновить; или часы расходятся больше чем на минуту</td></tr>
-      <tr><td><code>failed to dial to target</code></td><td class="wrap">Сайт nginx на 127.0.0.1:8443 не отвечает: см. ошибку в карточке ноды</td></tr>
-      <tr><td>Hysteria: ошибка сертификата</td><td class="wrap">Настоящий сертификат ещё не получен (порт 80, A-запись)</td></tr>
-      <tr><td>Hysteria: таймаут</td><td class="wrap">Закрыт UDP 443 у хостера</td></tr>
+      <tr><td><code>REALITY: processed invalid connection</code></td><td class="wrap">Устарела подписка в клиенте (обновите её) или системные часы расходятся больше чем на минуту</td></tr>
+      <tr><td><code>failed to dial to target</code></td><td class="wrap">Локальный nginx на <code>127.0.0.1:8443</code> не отвечает, смотрите ошибку в карточке ноды</td></tr>
+      <tr><td>Hysteria: ошибка сертификата</td><td class="wrap">Сертификат Let's Encrypt ещё не получен (проверьте порт 80 и A-запись)</td></tr>
+      <tr><td>Hysteria: таймаут</td><td class="wrap">Закрыт порт UDP 443 на стороне хостера</td></tr>
     </tbody>
   </table></div>
-  <p>Всё подробно — <a href="https://github.com/vyto4ka/vynel/blob/main/docs/USER_GUIDE.md">USER_GUIDE.md</a>.</p>
+  <p>Подробное руководство по всем разделам панели находится в <a href="https://github.com/vyto4ka/vynel/blob/main/docs/USER_GUIDE.md">USER_GUIDE.md</a>.</p>
 </section>
 </div>
-
 
 </main>
 
 <footer>
   <span>vynel · <a href="https://github.com/vyto4ka/vynel">github.com/vyto4ka/vynel</a></span>
-  <span>Markdown-версии: <a href="https://github.com/vyto4ka/vynel/blob/main/docs/INSTALL_GUIDE.md">установка</a> · <a href="https://github.com/vyto4ka/vynel/blob/main/docs/USER_GUIDE.md">руководство</a></span>
+  <span>Markdown: <a href="https://github.com/vyto4ka/vynel/blob/main/docs/INSTALL_GUIDE.md">INSTALL_GUIDE.md</a> · <a href="https://github.com/vyto4ka/vynel/blob/main/docs/USER_GUIDE.md">USER_GUIDE.md</a> · <a href="https://github.com/vyto4ka/vynel/blob/main/docs/API.md">API.md</a></span>
 </footer>
 </div>
 
 <script>
 (function () {
-  // Copy: the command as shown, without the comments.
+  var copyIcon = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>';
+  var okIcon = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 13l4 4L19 7"/></svg>';
+
   document.querySelectorAll(".copy").forEach(function (b) {
+    b.innerHTML = copyIcon + '<span>Копировать</span>';
     b.addEventListener("click", function () {
       var pre = b.closest(".code").querySelector("pre");
       var clone = pre.cloneNode(true);
       clone.querySelectorAll(".c").forEach(function (c) { c.remove(); });
       var text = clone.textContent.split("\n").map(function (l) { return l.replace(/\s+$/, ""); }).join("\n").trim();
       var done = function () {
-        b.textContent = "Скопировано"; b.classList.add("done");
-        setTimeout(function () { b.textContent = "Копировать"; b.classList.remove("done"); }, 1400);
+        b.innerHTML = okIcon + '<span>Скопировано</span>';
+        b.classList.add("done");
+        setTimeout(function () {
+          b.innerHTML = copyIcon + '<span>Копировать</span>';
+          b.classList.remove("done");
+        }, 1400);
       };
       if (navigator.clipboard && window.isSecureContext) {
         navigator.clipboard.writeText(text).then(done, function () { fallback(text); done(); });
       } else { fallback(text); done(); }
     });
   });
+
   function fallback(text) {
     var t = document.createElement("textarea");
     t.value = text; t.style.position = "fixed"; t.style.opacity = "0";
@@ -699,10 +1158,10 @@ vynel admin setting node.xray_log warning</code></pre></div>
     t.remove();
   }
 
-  // Tabs: #install / #first / #admin, or any anchor inside a tab opens that tab.
   var names = ["install", "first", "admin"];
   var tabs = {};
   names.forEach(function (k) { tabs[k] = document.getElementById("tab-" + k); });
+
   function show(name, scroll) {
     names.forEach(function (k) {
       var on = k === name;
@@ -712,15 +1171,27 @@ vynel admin setting node.xray_log warning</code></pre></div>
     });
     if (scroll) window.scrollTo({ top: document.querySelector(".tabs-bar").offsetTop, behavior: "smooth" });
   }
+
   names.forEach(function (k, i) {
-    tabs[k].addEventListener("click", function () { show(k, true); history.replaceState(null, "", "#" + k); });
+    tabs[k].addEventListener("click", function () {
+      show(k, true);
+      history.replaceState(null, "", "#" + k);
+    });
     tabs[k].addEventListener("keydown", function (e) {
-      var d = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
-      if (!d) return;
-      var next = names[(i + d + names.length) % names.length];
-      show(next, false); tabs[next].focus(); history.replaceState(null, "", "#" + next);
+      var idx = -1;
+      if (e.key === "ArrowRight") idx = (i + 1) % names.length;
+      else if (e.key === "ArrowLeft") idx = (i - 1 + names.length) % names.length;
+      else if (e.key === "Home") idx = 0;
+      else if (e.key === "End") idx = names.length - 1;
+      if (idx < 0) return;
+      e.preventDefault();
+      var next = names[idx];
+      show(next, false);
+      tabs[next].focus();
+      history.replaceState(null, "", "#" + next);
     });
   });
+
   function route() {
     var id = decodeURIComponent(location.hash.slice(1));
     var el = id && document.getElementById(id);
@@ -730,6 +1201,7 @@ vynel admin setting node.xray_log warning</code></pre></div>
     if (el.classList.contains("panel")) return;
     requestAnimationFrame(function () { el.scrollIntoView(); });
   }
+
   window.addEventListener("hashchange", route);
   route();
 })();
