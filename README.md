@@ -34,7 +34,7 @@ bash <(curl -fsSL https://github.com/vyto4ka/vynel/releases/latest/download/inst
 
 Установщик открывает форму в терминале с вариантами на выбор: всё на одном сервере (подходит для старта), только панель, только нода (автоматическая или ручная), восстановление из бэкапа, обновление, защита сервера и удаление. Скрипт сам ставит Xray и nginx, выпускает TLS-сертификат, включает файрвол и в конце печатает адрес панели и данные для входа.
 
-После установки откройте панель, перейдите в «Пользователи» и создайте пользователя. Ссылка подписки работает со всеми популярными клиентами на ядрах Xray, Mihomo, sing-box и Karing под Android, iOS, Windows, macOS и Linux. Рекомендуемый клиент для Android, Windows и Linux — [KeqDroid](https://github.com/Lemonochka/keqdroid/releases/latest): он добавляет подписку одной кнопкой и поддерживает маршруты, HWID и объявления. Для iOS и macOS подойдут Happ, v2RayTun, Hiddify, Streisand или Karing.
+После установки откройте панель, перейдите в «Пользователи» и создайте пользователя. Ссылка подписки работает со всеми популярными клиентами на ядрах Xray, Mihomo, sing-box и Karing под Android, iOS, Windows, macOS и Linux. Рекомендуемый клиент для Android, Windows, macOS и Linux — [KeqDroid](https://github.com/Lemonochka/keqdroid/releases/latest): он добавляет подписку одной кнопкой и поддерживает маршруты, HWID и объявления. Для iOS подойдут Happ, v2RayTun, Hiddify, Streisand или Karing.
 
 Подробно об отдельной панели, нодах, переносе сервера, обновлении и частых проблемах написано в [INSTALL_GUIDE.md](docs/INSTALL_GUIDE.md).
 
@@ -107,7 +107,7 @@ bash <(curl -fsSL https://github.com/vyto4ka/vynel/releases/latest/download/inst
 - Лимит одновременных IP-адресов (по умолчанию 3) по данным всех нод. Лишний адрес блокируется на нодах за несколько секунд, а подписка с него сообщает о превышении лимита. Пинг серверов клиентом и пара IPv4/IPv6 одного устройства лимит не расходуют.
 - Встроенная маршрутизация в подписке направляет российские сайты напрямую через DNS Яндекса, а остальной трафик через туннель с DoH. По умолчанию KeqDroid/KeqDis, Happ, INCY и v2RayTun получают ссылки `vless://` и `hysteria2://` (base64) с автоматическим заголовком `Routing`, Karing получает профиль импорта sing-box с удалёнными наборами правил, Clash/Mihomo получает YAML, sing-box получает JSON, а Xray JSON доступен через `/json` или правило клиента. Для Happ и v2RayTun автоматически передаётся фрагментация ClientHello.
 - Каскады (вход на одной ноде, выход через другую) и внешние подписки по ссылке выдаются группе, тарифу или пользователю с отдельным сроком. Внешние подписки отображаются прямо в карточках групп с выдачей в один клик и поддерживают настройку User-Agent, HWID, ОС и модели устройства.
-- В браузере ссылка открывает адаптивную страницу подписки с QR-кодом, автоопределением ОС (Android, iOS, Windows, macOS, Linux), подбором приложений с инструкциями (KeqDroid выделен рекомендуемым на Android, Windows и Linux, Happ на iOS и macOS), 14-дневным графиком трафика и управлением привязанными HWID-устройствами.
+- В браузере ссылка открывает адаптивную страницу подписки с QR-кодом, автоопределением ОС (Android, iOS, Windows, macOS, Linux), подбором приложений с инструкциями (KeqDroid выделен рекомендуемым на Android, Windows, macOS и Linux, Happ на iOS), 14-дневным графиком трафика и управлением привязанными HWID-устройствами.
 - Группы задают доступ ко всем серверам, шаблону Xray, ноде или конкретному входу. Поддерживается перенос пользователей из Remnawave (с сохранением токенов подписок и прямым импортом по API), из базы `x-ui.db` (3x-ui) и между инсталляциями vynel.
 
 ### Ноды и мониторинг
@@ -166,7 +166,7 @@ bash <(curl -fsSL https://github.com/vyto4ka/vynel/releases/latest/download/inst
 | Ресурсы | от 1 vCPU и 1 ГБ RAM (см. [потребление памяти](#потребление-памяти)) |
 | Сеть | публичный IP-адрес, свободные TCP 80 и 443, для Hysteria2 также UDP 443 |
 | Домен | домен с A-записью на сервер, для подписок и панели допускаются отдельные домены |
-| Клиент | Любой клиент на Xray, Mihomo, sing-box или Karing (Android, iOS, Windows, macOS, Linux). Рекомендуемый клиент: [KeqDroid](https://github.com/Lemonochka/keqdroid/releases/latest) для Android, Windows и Linux. Для iOS и macOS подойдут Happ, v2RayTun, Hiddify, Streisand или Karing |
+| Клиент | Любой клиент на Xray, Mihomo, sing-box или Karing (Android, iOS, Windows, macOS, Linux). Рекомендуемый клиент: [KeqDroid](https://github.com/Lemonochka/keqdroid/releases/latest) для Android, Windows, macOS и Linux. Для iOS подойдут Happ, v2RayTun, Hiddify, Streisand или Karing |
 
 ## Потребление памяти
 

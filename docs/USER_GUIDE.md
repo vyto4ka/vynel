@@ -197,14 +197,14 @@ vynel admin template add Год --months 12 --group Основная --default  
 
 ### KeqDroid и приложения по умолчанию
 
-[KeqDroid](https://github.com/Lemonochka/keqdroid) работает на Android, Windows и Linux. По умолчанию правило `(?i)keqdroid|keqdis` отдаёт ему ссылки (`base64`) вместе с заголовком `Routing`, чтобы серверы отображались как обычные точки, а не кастомные JSON-конфиги. При обновлении со старых версий панели нетронутое встроенное правило KeqDroid автоматически переводится с формата `xray` на `base64` (пользовательские правки и шаблоны не затрагиваются). KeqDroid передаёт `x-hwid`, модель и ОС устройства, читает название, трафик, объявление, ссылку поддержки и веб-страницу. Если вам нужен полный Xray JSON с DNS и правилами `process:`, используйте суффикс `/json` или переключите правило KeqDroid во вкладке «Клиенты».
+[KeqDroid](https://github.com/Lemonochka/keqdroid) работает на Android (включая Android TV), Windows, macOS и Linux. По умолчанию правило `(?i)keqdroid|keqdis` отдаёт ему ссылки (`base64`) вместе с заголовком `Routing`, чтобы серверы отображались как обычные точки, а не кастомные JSON-конфиги. При обновлении со старых версий панели нетронутое встроенное правило KeqDroid автоматически переводится с формата `xray` на `base64` (пользовательские правки и шаблоны не затрагиваются). KeqDroid передаёт `x-hwid`, модель и ОС устройства, читает название, трафик, объявление, ссылку поддержки и веб-страницу. Если вам нужен полный Xray JSON с DNS и правилами `process:`, используйте суффикс `/json` или переключите правило KeqDroid во вкладке «Клиенты».
 
 В каталоге приложений по умолчанию включены следующие кнопки по ОС (первое приложение в списке платформы получает отметку «рекомендуем»):
 - **Android:** KeqDroid *(рекомендуется)*, Happ, v2RayTun, Hiddify, Clash / Mihomo, v2rayNG.
 - **Windows:** KeqDroid *(рекомендуется)*, Happ, v2RayTun, Hiddify, Clash / Mihomo.
-- **Linux:** KeqDroid *(рекомендуется, с кнопкой копирования ссылки вместо deeplink)*, Happ, Hiddify, Clash / Mihomo.
+- **macOS:** KeqDroid *(рекомендуется)*, Happ, v2RayTun, Hiddify, Streisand, Clash / Mihomo.
+- **Linux:** KeqDroid *(рекомендуется)*, Happ, Hiddify, Clash / Mihomo.
 - **iOS:** Happ *(рекомендуется)*, v2RayTun, Hiddify, Streisand.
-- **macOS:** Happ *(рекомендуется)*, v2RayTun, Hiddify, Streisand, Clash / Mihomo.
 
 В каталоге также есть v2rayN, FlClashX, Karing, sing-box и Shadowrocket: по умолчанию они выключены и при необходимости включаются в «Подписка → Приложения».
 

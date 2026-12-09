@@ -338,3 +338,77 @@ func TestSafeURLAndPublicPageSecurityHeaders(t *testing.T) {
 		}
 	}
 }
+
+func TestKeqDroidFirstOnSupportedPlatformsAndMacOSMigration(t *testing.T) {
+	e := newEnv(t)
+	now := time.Now()
+	p := service.DefaultSubPage()
+
+	cases := []struct {
+		os       string
+		wantRec  string
+		wantKeq  bool
+	}{
+		{os: "android", wantRec: "keqdroid", wantKeq: true},
+		{os: "windows", wantRec: "keqdroid", wantKeq: true},
+		{os: "macos", wantRec: "keqdroid", wantKeq: true},
+		{os: "linux", wantRec: "keqdroid", wantKeq: true},
+		{os: "ios", wantRec: "happ", wantKeq: false},
+	}
+	for _, tc := range cases {
+		d, err := BuildPage(e.user, "https://sub.example.com/s/demo", service.SubBasics{Title: "VPN"}, p, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ApplyDetectedOS(&d, tc.os)
+		var gotRec string
+		var keqVisible bool
+		for _, a := range d.Apps {
+			if a.ID == "keqdroid" {
+				keqVisible = !a.Hidden
+			}
+			if a.Recommended {
+				gotRec = a.ID
+			}
+		}
+		if gotRec != tc.wantRec || keqVisible != tc.wantKeq {
+			t.Fatalf("os=%s: rec=%q (want %q), keqVisible=%v (want %v)", tc.os, gotRec, tc.wantRec, keqVisible, tc.wantKeq)
+		}
+	}
+
+	// Verify one-time migration upgrades an untouched saved sub.page with old KeqDroid platforms.
+	oldPage := service.DefaultSubPage()
+	oldPage.Apps[0].Platforms = []string{"android", "windows", "linux"}
+	if err := e.svc.SetSubPage(e.ctx, actor, &oldPage); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.SetSetting(e.ctx, actor, service.SettingSubKeqDroidMacOS, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.EnsureDefaults(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	migrated, err := e.svc.SubPage(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(migrated.Apps[0].Platforms, ","); got != "android,windows,macos,linux" {
+		t.Fatalf("migrated KeqDroid platforms = %q, want android,windows,macos,linux", got)
+	}
+
+	// Once migrated, an admin removing macOS is preserved across restarts.
+	migrated.Apps[0].Platforms = []string{"android", "windows", "linux"}
+	if err := e.svc.SetSubPage(e.ctx, actor, &migrated); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.EnsureDefaults(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	kept, err := e.svc.SubPage(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(kept.Apps[0].Platforms, ","); got != "android,windows,linux" {
+		t.Fatalf("admin choice overwritten: %q", got)
+	}
+}
