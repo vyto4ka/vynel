@@ -26,6 +26,7 @@ const (
 	SettingSubPageURL       = "sub.page_url"          // profile-web-page-url; empty = the subscription page itself
 	SettingSubRules         = "sub.ua_rules"          // JSON []SubRule; empty = DefaultSubRules
 	SettingSubKeqDroidLinks = "sub.keqdroid_links_v1" // "1" once untouched KeqDroid xray default moved to base64
+	SettingSubKeqDroidMacOS = "sub.keqdroid_macos_v1" // "1" once untouched KeqDroid app platforms gained macos
 )
 
 // SubRule maps a User-Agent to a subscription format; the first enabled match wins.
@@ -113,6 +114,40 @@ func migrateKeqDroidRule(ctx context.Context, q store.DBTX) error {
 		return store.SetSetting(ctx, q, SettingSubKeqDroidLinks, "1")
 	}
 	return nil
+}
+
+// migrateKeqDroidMacOS adds macOS to an untouched saved KeqDroid entry in sub.page once
+// (guarded by SettingSubKeqDroidMacOS so later admin edits to platforms are preserved).
+func migrateKeqDroidMacOS(ctx context.Context, q store.DBTX) error {
+	migrated, _, err := store.GetSetting(ctx, q, SettingSubKeqDroidMacOS)
+	if err != nil || migrated == "1" {
+		return err
+	}
+	raw, ok, err := store.GetSetting(ctx, q, SettingSubPage)
+	if err != nil {
+		return err
+	}
+	if !ok || strings.TrimSpace(raw) == "" {
+		return store.SetSetting(ctx, q, SettingSubKeqDroidMacOS, "1")
+	}
+	var p SubPage
+	if json.Unmarshal([]byte(raw), &p) != nil {
+		return store.SetSetting(ctx, q, SettingSubKeqDroidMacOS, "1")
+	}
+	changed := false
+	for i := range p.Apps {
+		if p.Apps[i].ID == "keqdroid" && slices.Equal(p.Apps[i].Platforms, []string{"android", "windows", "linux"}) {
+			p.Apps[i].Platforms = []string{"android", "windows", "macos", "linux"}
+			changed = true
+		}
+	}
+	if changed {
+		b, _ := json.Marshal(p)
+		if err := store.SetSetting(ctx, q, SettingSubPage, string(b)); err != nil {
+			return err
+		}
+	}
+	return store.SetSetting(ctx, q, SettingSubKeqDroidMacOS, "1")
 }
 
 // SubRules returns the configured User-Agent rules (the defaults until changed).
@@ -358,7 +393,7 @@ func DefaultSubHeaders() []SubHeader {
 // SubAppCatalog lists known apps; the enabled ones form the default page.
 var SubAppCatalog = []SubApp{
 	{ID: "keqdroid", Name: "KeqDroid", Link: "keqdroid://install-config?url={url_enc}", Download: "https://github.com/Lemonochka/keqdroid/releases/latest",
-		Platforms: []string{"android", "windows", "linux"}, Enabled: true, Note: "Рекомендуем: маршруты, HWID, объявления"},
+		Platforms: []string{"android", "windows", "macos", "linux"}, Enabled: true, Note: "Рекомендуем: маршруты, HWID, объявления"},
 	{ID: "happ", Name: "Happ", Link: "happ://add/{url}", Download: "https://www.happ.su/",
 		Platforms: []string{"android", "ios", "windows", "macos", "linux"}, Enabled: true},
 	{ID: "v2raytun", Name: "v2RayTun", Link: "v2raytun://import/{url}", Download: "https://v2raytun.com/",

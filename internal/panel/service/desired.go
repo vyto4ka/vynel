@@ -550,6 +550,9 @@ func (s *Service) EnsureDefaults(ctx context.Context) error {
 		if err := migrateKeqDroidRule(ctx, q); err != nil {
 			return err
 		}
+		if err := migrateKeqDroidMacOS(ctx, q); err != nil {
+			return err
+		}
 		tpls, err := store.ListUserTemplates(ctx, q)
 		if err != nil {
 			return err

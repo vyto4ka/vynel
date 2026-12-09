@@ -292,8 +292,7 @@ h2{font-size:15.5px;line-height:22px;font-weight:600;margin:0}
       <div class="app-top"><b>{{.Name}}</b><span class="rec-tag"{{if not .Recommended}} style="display:none"{{end}}>{{$.T.Recommended}}</span></div>
       {{if .Note}}<span class="note">{{.Note}}</span>{{end}}
       <div class="app-actions">
-        {{if .Link}}<a class="btn sm app-add" href="{{.Link}}"{{if $.Preview}} target="_blank" rel="noopener noreferrer"{{end}}{{if .HideAdd}} style="display:none"{{end}}><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>{{$.T.Add}}</a>{{end}}
-        <button type="button" class="btn sm app-copy"{{if and .Link (not .HideAdd)}} style="display:none"{{end}}><svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg><span>{{$.T.CopyLink}}</span></button>
+        {{if .Link}}<a class="btn sm app-add" href="{{.Link}}"{{if $.Preview}} target="_blank" rel="noopener noreferrer"{{end}}><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>{{$.T.Add}}</a>{{else}}<button type="button" class="btn sm app-copy"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg><span>{{$.T.CopyLink}}</span></button>{{end}}
         {{if .Download}}<a class="btn sec sm" href="{{.Download}}" target="_blank" rel="noopener noreferrer"><svg viewBox="0 0 24 24"><path d="M12 4v11m-5-5 5 5 5-5M5 20h14"/></svg>{{$.T.DownloadBtn}}</a>{{end}}
       </div>
     </div>
@@ -449,7 +448,6 @@ type pageApp struct {
 	Download                  template.URL
 	Recommended               bool
 	Hidden                    bool
-	HideAdd                   bool
 }
 
 type pageDevice struct {
@@ -680,7 +678,6 @@ func ApplyDetectedOS(d *PageData, detected string) {
 		ok := appSupportsOS(d.Apps[i].Platforms, d.ActiveOS)
 		d.Apps[i].Hidden = !ok
 		d.Apps[i].Recommended = ok && shown == 0
-		d.Apps[i].HideAdd = d.Apps[i].ID == "keqdroid" && d.ActiveOS == "linux"
 		if ok {
 			shown++
 		}
@@ -689,7 +686,6 @@ func ApplyDetectedOS(d *PageData, detected string) {
 		for i := range d.Apps {
 			d.Apps[i].Hidden = false
 			d.Apps[i].Recommended = i == 0
-			d.Apps[i].HideAdd = false
 		}
 	}
 }

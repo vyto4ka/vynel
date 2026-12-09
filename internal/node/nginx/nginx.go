@@ -616,7 +616,7 @@ func (m *Manager) wait(cmd *exec.Cmd, done chan struct{}) {
 	m.cmd = nil
 	m.running.Store(false)
 	m.binStamp = ""
-	if m.stopping || m.closed {
+	if m.stopping || m.closed || m.current == "" {
 		return
 	}
 	m.Log.Warn("nginx exited unexpectedly, restarting in 2s", "err", err)
