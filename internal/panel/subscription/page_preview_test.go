@@ -345,9 +345,9 @@ func TestKeqDroidFirstOnSupportedPlatformsAndMacOSMigration(t *testing.T) {
 	p := service.DefaultSubPage()
 
 	cases := []struct {
-		os       string
-		wantRec  string
-		wantKeq  bool
+		os      string
+		wantRec string
+		wantKeq bool
 	}{
 		{os: "android", wantRec: "keqdroid", wantKeq: true},
 		{os: "windows", wantRec: "keqdroid", wantKeq: true},
