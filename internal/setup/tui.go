@@ -288,14 +288,14 @@ func Run(o Options) (*Answers, error) {
 		return nil, err
 	}
 
-	// Pre-flight: a fresh aio/panel/node install puts vynel's own nginx on ports 80 and 443.
-	// If a system nginx or apache already holds them, stop here with a readable error instead
-	// of failing after apt-get. Manual nodes and reinstalls are exempt.
-	if (a.Mode == "aio" || a.Mode == "panel" || a.Mode == "restore" || a.Mode == "node") && !installed && saved == nil {
-		if err := CheckPortsFree(); err != nil {
+	// Pre-flight: verify systemd, free disk space and every default TCP port required by the
+	// chosen mode before asking questions or installing packages. Reinstalls are exempt because
+	// vynel itself already holds those ports; manual nodes skip port checks.
+	if (a.Mode == "aio" || a.Mode == "panel" || a.Mode == "restore" || a.Mode == "node" || a.Mode == "node-manual") && !installed {
+		if err := CheckPreflight(a.Mode); err != nil {
 			skipSave = true
 			_ = run(huh.NewGroup(
-				huh.NewNote().Title("Порты 80 и/или 443 заняты").Next(true).Description(err.Error()),
+				huh.NewNote().Title("Сервер не готов к установке").Next(true).Description(err.Error()),
 			))
 			return nil, err
 		}
@@ -697,6 +697,15 @@ func Run(o Options) (*Answers, error) {
 			}
 			applyBackupSetup(a, info)
 			restored = info
+			if !installed && a.Mode == "aio" {
+				if err := CheckPortsForMode("aio"); err != nil {
+					skipSave = true
+					_ = run(huh.NewGroup(
+						huh.NewNote().Title("Сервер не готов к установке").Next(true).Description(err.Error()),
+					))
+					return nil, err
+				}
+			}
 		} else if p := strings.TrimSpace(a.Restore); p != "" {
 			if info, err := backup.InspectSetup(context.Background(), p, a.BackupPassword); err == nil {
 				restored = info

@@ -255,4 +255,60 @@ CADDY_SUMS="$tmp/caddy-sums" run_digest_test "$caddy_fn" 0 "$mock_sums" caddy_di
 printf 'changed' >"$tmp/payload.bin"
 CADDY_SUMS="$tmp/caddy-sums" run_digest_test "$caddy_fn" 1 "$mock_sums" caddy_digest_ok v2.11.9 caddy_2.11.9_linux_amd64.tar.gz "$tmp/payload.bin" && bad "caddy_digest_ok accepted mismatched SHA-512"
 
+# ---- mode_ports, check_busy_ports and cert_summary_text ----
+port_fns="$(sed -n '/^gateway_port_spec()/,/^# Required ports must be free/p' scripts/install.sh | sed '$d')"
+cert_summary_fn="$(sed -n '/^cert_summary_text()/,/^}/p' scripts/install.sh)"
+[[ -n "$port_fns" ]] || bad "port check functions not found in install.sh"
+[[ -n "$cert_summary_fn" ]] || bad "cert_summary_text not found in install.sh"
+
+run_port_test() { # ss_output mode gw_listen
+  SS_MOCK="$1" bash -c "
+    set -euo pipefail
+    red() { printf '%s\n' \"\$*\"; }
+    ss() { printf '%s\n' \"\$SS_MOCK\"; }
+    $port_fns
+    check_busy_ports \"\$1\" \"\$2\"
+  " _ "$2" "$3"
+}
+
+got_gw="$(bash -c "$port_fns; printf '%s|%s' \"\$(gateway_port_spec ':9443')\" \"\$(gateway_port_spec '127.0.0.1:19443')\"")"
+expect "gateway_port_spec" "9443:any|19443:loopback" "$got_gw"
+
+aio_ports="$(bash -c "$port_fns; mode_ports aio ':9443' | cut -d: -f1 | paste -sd, -")"
+panel_ports="$(bash -c "$port_fns; mode_ports panel ':9443' | cut -d: -f1 | paste -sd, -")"
+node_ports="$(bash -c "$port_fns; mode_ports node ':9443' | cut -d: -f1 | paste -sd, -")"
+manual_ports="$(bash -c "$port_fns; mode_ports node-manual ':9443'")"
+expect "aio mode_ports" "80,443,8443,2096,2097,9443,10085" "$aio_ports"
+expect "panel mode_ports" "80,443,2096,2097,9443" "$panel_ports"
+expect "node mode_ports" "80,443,8443,10085" "$node_ports"
+expect "node-manual mode_ports" "" "$manual_ports"
+
+ss_clean=$'LISTEN 0 4096 127.0.0.53%lo:53 0.0.0.0:* users:(("systemd-resolve",pid=512,fd=14))\nLISTEN 0 4096 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=600,fd=3))'
+run_port_test "$ss_clean" aio ":9443" >/dev/null || bad "check_busy_ports flagged clean server"
+
+ss_python_8443=$'LISTEN 0 128 0.0.0.0:8443 0.0.0.0:* users:(("python",pid=415781,fd=7))\nLISTEN 0 4096 0.0.0.0:22 0.0.0.0:*'
+out=""
+rc=0; out="$(run_port_test "$ss_python_8443" aio ":9443" 2>&1)" || rc=$?
+[[ "$rc" -ne 0 ]] || bad "aio did not catch 0.0.0.0:8443 held by python"
+[[ "$out" == *"127.0.0.1:8443"* && "$out" == *"python (pid 415781, 0.0.0.0:8443)"* && "$out" == *"ps -fp 415781 && systemctl status 415781"* ]] || bad "unexpected aio 8443 output: $out"
+rc=0; run_port_test "$ss_python_8443" node ":9443" >/dev/null 2>&1 || rc=$?
+[[ "$rc" -ne 0 ]] || bad "node did not catch 0.0.0.0:8443"
+run_port_test "$ss_python_8443" panel ":9443" >/dev/null || bad "panel falsely flagged 8443"
+
+ss_pub_8443='LISTEN 0 128 203.0.113.10:8443 0.0.0.0:* users:(("other",pid=900,fd=5))'
+run_port_test "$ss_pub_8443" aio ":9443" >/dev/null || bad "loopback 8443 falsely conflicted with non-loopback 203.0.113.10:8443"
+
+ss_nginx_80=$'LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:(("nginx",pid=101,fd=6))\nLISTEN 0 511 [::]:80 [::]:* users:(("nginx",pid=101,fd=7))'
+rc=0; out="$(run_port_test "$ss_nginx_80" aio ":9443" 2>&1)" || rc=$?
+[[ "$rc" -ne 0 ]] || bad "aio did not catch nginx on :80"
+[[ "$out" == *"systemctl disable --now nginx"* ]] || bad "nginx hint missing: $out"
+
+ss_gw_9443='LISTEN 0 128 0.0.0.0:9443 0.0.0.0:* users:(("custom",pid=777,fd=4))'
+rc=0; run_port_test "$ss_gw_9443" aio ":9443" >/dev/null 2>&1 || rc=$?
+[[ "$rc" -ne 0 ]] || bad "aio did not catch busy gateway port 9443"
+run_port_test "$ss_gw_9443" aio ":19443" >/dev/null || bad "aio checked 9443 even with custom --gateway-listen :19443"
+
+got_summary="$(bash -c "$cert_summary_fn; CERT_OK=1 CERT_FAIL_REASON='' ; a=\"\$(cert_summary_text)\"; CERT_OK=0 CERT_FAIL_REASON=nginx; b=\"\$(cert_summary_text)\"; CERT_OK=0 CERT_FAIL_REASON=service; c=\"\$(cert_summary_text)\"; CERT_OK=0 CERT_FAIL_REASON=''; d=\"\$(cert_summary_text)\"; printf '%s|%s|%s|%s' \"\$a\" \"\$b\" \"\$c\" \"\$d\"")"
+[[ "$got_summary" == "выпущен|не выпущен — nginx не запустился"* && "$got_summary" == *"служба vynel не запущена"* && "$got_summary" == *"проверьте DNS и порт 80" ]] || bad "cert_summary_text unexpected: $got_summary"
+
 exit $fail

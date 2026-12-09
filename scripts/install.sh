@@ -825,35 +825,201 @@ print_security_block() {
   return 0
 }
 
-# Ports 80/443 must be free (our own services are stopped first when updating).
+# preflight_system: host prerequisites (systemd and free disk space for a fresh install).
+preflight_system() {
+  if [[ ! -d /run/systemd/system ]]; then
+    die "systemd не запущен (/run/systemd/system отсутствует) — для установки vynel нужен Linux с systemd"
+  fi
+  if [[ $PANEL_INSTALLED -eq 0 && $NODE_INSTALLED -eq 0 ]]; then
+    local check_dir=/ avail_mb=""
+    [[ -d /var/lib ]] && check_dir=/var/lib
+    avail_mb="$(df -Pm "$check_dir" 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+    if [[ "$avail_mb" =~ ^[0-9]+$ ]] && (( avail_mb < 250 )); then
+      die "мало свободного места на диске ($check_dir): доступно ${avail_mb} МБ, для установки нужно минимум 250 МБ"
+    fi
+  fi
+}
+
+# gateway_port_spec ADDR -> prints "PORT:any" or "PORT:loopback" for a gateway listen address.
+gateway_port_spec() {
+  local addr="${1:-:9443}" port bind="any"
+  port="${addr##*:}"
+  [[ "$port" =~ ^[0-9]+$ ]] || port=9443
+  [[ "$addr" == 127.0.0.1:* || "$addr" == "[::1]:"* ]] && bind="loopback"
+  printf '%s:%s\n' "$port" "$bind"
+}
+
+# mode_ports MODE [GATEWAY_LISTEN] -> prints "PORT:BIND:ROLE" lines required by MODE.
+mode_ports() {
+  local mode="$1" gw="${2:-:9443}" gw_spec gw_port gw_bind
+  gw_spec="$(gateway_port_spec "$gw")"
+  gw_port="${gw_spec%%:*}"
+  gw_bind="${gw_spec#*:}"
+  case "$mode" in
+    aio)
+      printf '%s\n' \
+        "80:any:HTTP и сертификаты Let's Encrypt" \
+        "443:any:VPN и HTTPS" \
+        "8443:loopback:локальный nginx (self-steal / заглушка)" \
+        "2096:loopback:сервер подписок" \
+        "2097:loopback:веб-панель" \
+        "${gw_port}:${gw_bind}:шлюз подключения нод" \
+        "10085:loopback:Xray API"
+      ;;
+    panel)
+      printf '%s\n' \
+        "80:any:HTTP и сертификаты Let's Encrypt" \
+        "443:any:HTTPS панели и подписок" \
+        "2096:loopback:сервер подписок" \
+        "2097:loopback:веб-панель" \
+        "${gw_port}:${gw_bind}:шлюз подключения нод"
+      ;;
+    node)
+      printf '%s\n' \
+        "80:any:HTTP и сертификаты Let's Encrypt" \
+        "443:any:VPN и HTTPS" \
+        "8443:loopback:локальный nginx (self-steal / заглушка)" \
+        "10085:loopback:Xray API"
+      ;;
+    restore)
+      printf '%s\n' \
+        "80:any:HTTP и сертификаты Let's Encrypt" \
+        "443:any:VPN и HTTPS" \
+        "2096:loopback:сервер подписок" \
+        "2097:loopback:веб-панель" \
+        "${gw_port}:${gw_bind}:шлюз подключения нод"
+      ;;
+  esac
+}
+
+# check_busy_ports MODE [GATEWAY_LISTEN]: reports every busy required port with its owner process.
+check_busy_ports() {
+  local mode="$1" gw="${2:-:9443}" ss_out specs report=""
+  specs="$(mode_ports "$mode" "$gw")"
+  [[ -n "$specs" ]] || return 0
+  ss_out="$(ss -Hltnp 2>/dev/null || true)"
+  [[ -n "$ss_out" ]] || return 0
+
+  local spec port bind role matches label details
+  local -a web_svcs=()
+  local other_pid=""
+  while IFS= read -r spec; do
+    [[ -n "$spec" ]] || continue
+    port="${spec%%:*}"
+    bind="${spec#*:}"; bind="${bind%%:*}"
+    role="${spec#*:*:}"
+    matches="$(awk -v port="$port" -v bind="$bind" '
+      {
+        addr = $4
+        i = match(addr, /:[0-9]+$/)
+        if (i == 0) next
+        if (substr(addr, i + 1) != port) next
+        host = substr(addr, 1, i - 1)
+        sub(/%[^]]*/, "", host)
+        gsub(/^\[|\]$/, "", host)
+        if (bind == "loopback" && host != "127.0.0.1" && host != "0.0.0.0" && host != "*" && host != "::" && host != "::ffff:0.0.0.0" && host != "::ffff:127.0.0.1") next
+        print $0
+      }
+    ' <<<"$ss_out")"
+    [[ -n "$matches" ]] || continue
+
+    label="$port"
+    [[ "$bind" == loopback ]] && label="127.0.0.1:$port"
+    details="$(awk '
+      {
+        addr = $4
+        rest = ""
+        for (k = 6; k <= NF; k++) rest = rest (k > 6 ? " " : "") $k
+        found = 0
+        while (match(rest, /"[^"]+",pid=[0-9]+/)) {
+          tok = substr(rest, RSTART, RLENGTH)
+          rest = substr(rest, RSTART + RLENGTH)
+          split(tok, a, "\"")
+          proc = a[2]
+          pid = tok
+          sub(/.*pid=/, "", pid)
+          key = proc ":" pid
+          if (!(key in seen)) {
+            seen[key] = 1
+            out = out (out != "" ? ", " : "") proc " (pid " pid ", " addr ")"
+          }
+          found = 1
+        }
+        if (!found && !(addr in bare)) {
+          bare[addr] = 1
+          out = out (out != "" ? ", " : "") addr
+        }
+      }
+      END { print out }
+    ' <<<"$matches")"
+    report+="  • ${label} (${role}) — ${details}"$'\n'
+
+    local proc pid svc
+    while IFS=: read -r proc pid; do
+      [[ -n "$proc" ]] || continue
+      svc=""
+      case "$proc" in
+        nginx) svc=nginx ;;
+        apache2|httpd) svc=apache2 ;;
+        caddy) svc=caddy ;;
+        haproxy) svc=haproxy ;;
+      esac
+      if [[ -n "$svc" ]]; then
+        [[ " ${web_svcs[*]:-} " == *" $svc "* ]] || web_svcs+=("$svc")
+      elif [[ -n "$pid" && -z "$other_pid" ]]; then
+        other_pid="$pid"
+      fi
+    done < <(awk '
+      {
+        rest = ""
+        for (k = 6; k <= NF; k++) rest = rest (k > 6 ? " " : "") $k
+        while (match(rest, /"[^"]+",pid=[0-9]+/)) {
+          tok = substr(rest, RSTART, RLENGTH)
+          rest = substr(rest, RSTART + RLENGTH)
+          split(tok, a, "\"")
+          pid = tok
+          sub(/.*pid=/, "", pid)
+          print a[2] ":" pid
+        }
+      }
+    ' <<<"$matches")
+  done <<<"$specs"
+
+  [[ -n "$report" ]] || return 0
+  red "Нужные для установки порты уже заняты:"
+  printf '%s' "$report"
+  if [[ ${#web_svcs[@]} -gt 0 ]]; then
+    echo "  Остановить веб-сервер: systemctl disable --now ${web_svcs[*]}"
+  fi
+  if [[ -n "$other_pid" ]]; then
+    echo "  Посмотреть процесс:    ps -fp $other_pid && systemctl status $other_pid"
+  elif [[ ${#web_svcs[@]} -eq 0 ]]; then
+    echo "  Посмотреть процессы:   ss -Hltnp"
+  fi
+  return 1
+}
+
+# Required ports must be free (our own services are stopped first when updating/reconfiguring).
 check_ports() {
+  preflight_system
   [[ "$MODE" == node-manual ]] && return 0
   if [[ "$MODE" == node ]]; then
     systemctl stop vynel-node 2>/dev/null || true
   else
     systemctl stop vynel 2>/dev/null || true
   fi
-  local busy
-  busy="$(ss -Hltnp '( sport = :443 or sport = :80 )' 2>/dev/null || true)"
-  if [[ -n "$busy" ]]; then
-    red "ports 80/443 are in use:"
-    echo "$busy"
-    die "stop the web server / old VPN using them (e.g. systemctl disable --now nginx) and run again"
-  fi
+  command -v ss >/dev/null 2>&1 || return 0
+  check_busy_ports "$MODE" "$GATEWAY_LISTEN" || die "освободите занятые порты и запустите установщик заново"
 }
 
-# preflight_ports: warn and stop before the plain-text wizard asks all questions on a fresh server.
+# preflight_ports: stop early on a fresh server before questions or apt-get when prerequisites
+# fail or default ports are already held by another process.
 preflight_ports() {
+  preflight_system
   [[ "$MODE" == node-manual ]] && return 0
   [[ $PANEL_INSTALLED -eq 1 || $NODE_INSTALLED -eq 1 ]] && return 0
   command -v ss >/dev/null 2>&1 || return 0
-  local busy
-  busy="$(ss -Hltnp '( sport = :443 or sport = :80 )' 2>/dev/null || true)"
-  if [[ -n "$busy" ]]; then
-    red "Порты 80/443 уже заняты другим процессом:"
-    echo "$busy"
-    die "остановите веб-сервер (например: systemctl disable --now nginx apache2) и запустите установщик заново"
-  fi
+  check_busy_ports "$MODE" "$GATEWAY_LISTEN" || die "освободите занятые порты и запустите установщик заново"
 }
 
 # ---- binaries ----
@@ -1629,6 +1795,19 @@ start_unit() {
 
 # wait_cert DOMAIN [IP] -> sets CERT_OK and returns 0 when https://DOMAIN/ answers 200.
 CERT_OK=0
+CERT_FAIL_REASON=""
+cert_summary_text() {
+  if [[ $CERT_OK -eq 1 ]]; then
+    echo "выпущен"
+  elif [[ "$CERT_FAIL_REASON" == nginx ]]; then
+    echo "не выпущен — nginx не запустился (см. journalctl -u vynel -e)"
+  elif [[ "$CERT_FAIL_REASON" == service ]]; then
+    echo "не выпущен — служба vynel не запущена (см. journalctl -u vynel -e)"
+  else
+    echo "ещё нет — проверьте DNS и порт 80"
+  fi
+}
+
 # While waiting it shows how long it has been and the node's last step from the journal
 # ("certificate: asking Let's Encrypt", "waiting for Let's Encrypt to check http://…", errors).
 wait_cert() {
@@ -1643,7 +1822,7 @@ wait_cert() {
     fi
   fi
   info "waiting for the certificate of $1"
-  local code start now line msg err last="" beat=0
+  local code start now line msg err last="" beat=0 nginx_err=""
   start="$(date +%s)"
   while :; do
     code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 --resolve "$1:443:$target_ip" "https://$1/" || true)"
@@ -1652,6 +1831,12 @@ wait_cert() {
       green "  certificate ready in $((now - start))s"
       CERT_OK=1
       return 0
+    fi
+    if ! systemctl is-active --quiet vynel; then
+      CERT_OK=0
+      CERT_FAIL_REASON="service"
+      red "  служба vynel остановилась — выпуск сертификата прерван (см. journalctl -u vynel -e)"
+      return 1
     fi
     line="$(journalctl -u vynel --since "@$start" -o cat --no-pager 2>/dev/null | grep -F "domain=$1" | grep -F 'msg="certificate:' | tail -1 || true)"
     msg="$(sed -n 's/.*msg="certificate: \([^"]*\)".*/\1/p' <<<"$line")"
@@ -1663,6 +1848,17 @@ wait_cert() {
     elif ((now - beat >= 15)); then
       echo "  [$((now - start))s] still waiting${msg:+ ($msg)}"
       beat=$now
+    fi
+    if [[ -z "$msg" ]] && ((now - start >= 20)); then
+      nginx_err="$(journalctl -u vynel --since "@$((start - 30))" -o cat --no-pager 2>/dev/null | grep -E 'still could not bind|Address already in use|msg="panel nginx"|nginx exited:' | tail -1 || true)"
+      if [[ -n "$nginx_err" ]]; then
+        CERT_OK=0
+        CERT_FAIL_REASON="nginx"
+        red "  веб-сервер (nginx) не запустился, выпуск сертификата невозможен:"
+        echo "    $nginx_err"
+        red "  см. journalctl -u vynel -e"
+        return 1
+      fi
     fi
     if ((now - start >= 300)); then break; fi
     sleep 2
@@ -1975,6 +2171,7 @@ do_aio() {
   done
   NAME="${NAME:-$(country_name "$COUNTRY")}"
   info "server $PUBLIC_IP, country ${COUNTRY:-?}, domain $DOMAIN, subscriptions on $SUB_DOMAIN"
+  preflight_ports
   if [[ "$SUB_DOMAIN" != "$DOMAIN" ]]; then check_dns "$DOMAIN@${VPN_IP:-$PUBLIC_IP}" "$SUB_DOMAIN@${SUB_IP:-$PUBLIC_IP}"; else check_dns "$DOMAIN"; fi
   ensure_ntp
   ensure_packages "${BASE_PKGS[@]}"
@@ -2010,18 +2207,37 @@ do_aio() {
   start_unit vynel
 
   info "waiting for the node to start"
-  local ok=0
+  local ok=0 node_out="" bind_fails=0
   for _ in $(seq 1 60); do
-    if [[ "$(admin node list 2>/dev/null || true)" == *"in sync"* ]]; then ok=1; break; fi
+    node_out="$(admin node list 2>/dev/null || true)"
+    if [[ "$node_out" == *"in sync"* ]]; then ok=1; break; fi
+    if ! systemctl is-active --quiet vynel; then break; fi
+    if [[ "$node_out" == *"Address already in use"* || "$node_out" == *"still could not bind"* ]]; then
+      bind_fails=$((bind_fails + 1))
+      (( bind_fails >= 5 )) && break
+    else
+      bind_fails=0
+    fi
     sleep 2
   done
-  admin node list || true
+  if [[ -n "$node_out" ]]; then printf '%s\n' "$node_out"; else admin node list || true; fi
   [[ $ok -eq 1 ]] || red "the node is not in sync yet: journalctl -u vynel -e"
   local all_certs_ok=1
-  if [[ "$SUB_DOMAIN" != "$DOMAIN" ]]; then
-    wait_cert "$DOMAIN" "${VPN_IP:-$PUBLIC_IP}" || all_certs_ok=0
+  CERT_FAIL_REASON=""
+  if ! systemctl is-active --quiet vynel; then
+    all_certs_ok=0
+    CERT_FAIL_REASON="service"
+    red "служба vynel не запущена — ожидание сертификата пропущено (см. journalctl -u vynel -e)"
+  elif [[ $ok -eq 0 && "$node_out" == *"nginx:"* ]]; then
+    all_certs_ok=0
+    CERT_FAIL_REASON="nginx"
+    red "веб-сервер (nginx) не запустился — ожидание сертификата пропущено (см. ошибку выше и journalctl -u vynel -e)"
+  else
+    if [[ "$SUB_DOMAIN" != "$DOMAIN" ]]; then
+      wait_cert "$DOMAIN" "${VPN_IP:-$PUBLIC_IP}" || all_certs_ok=0
+    fi
+    wait_cert "$SUB_DOMAIN" "${SUB_IP:-$PUBLIC_IP}" || all_certs_ok=0
   fi
-  wait_cert "$SUB_DOMAIN" "${SUB_IP:-$PUBLIC_IP}" || all_certs_ok=0
   CERT_OK=$all_certs_ok
   apply_firewall
   apply_ssh
@@ -2034,7 +2250,7 @@ do_aio() {
   line "Версия" "$(vynel version 2>/dev/null | awk '{print $2}')"
   line "Сервер" "$PUBLIC_IP ($NAME${COUNTRY:+, $COUNTRY})"
   line "Нода (VPN)" "$DOMAIN:443 — $([[ $ok -eq 1 ]] && echo "работает" || echo "запускается — см. логи")"
-  line "Сертификат" "$([[ $CERT_OK -eq 1 ]] && echo "выпущен" || echo "ещё нет — проверьте DNS и порт 80")"
+  line "Сертификат" "$(cert_summary_text)"
   line "Сайт-заглушка" "https://$DOMAIN/"
   line "Подписки" "https://$SUB_DOMAIN${sub_prefix:-/s/}<токен>"
   line "Подключение других нод" "$([[ "$GATEWAY_LISTEN" == 127.0.0.1:* ]] && echo "закрыто (только этот сервер)" || echo "порт ${GATEWAY_LISTEN##*:} открыт")"
@@ -2098,6 +2314,7 @@ do_panel() {
   [[ "$GATEWAY_LISTEN" == 127.0.0.1:* ]] && die "a panel without its own node needs the node port open (--gateway-listen :9443)"
   SUB_DOMAIN="${SUB_DOMAIN:-$DOMAIN}"
   FIREWALL="${FIREWALL:-on}"
+  preflight_ports
   if [[ "$SUB_DOMAIN" != "$DOMAIN" ]]; then check_dns "$DOMAIN" "$SUB_DOMAIN"; else check_dns "$DOMAIN"; fi
   ensure_ntp
   ensure_packages "${BASE_PKGS[@]}"
@@ -2135,6 +2352,7 @@ do_panel() {
   start_unit vynel
   sleep 2
   local all_certs_ok=1
+  CERT_FAIL_REASON=""
   wait_cert "$DOMAIN" || all_certs_ok=0
   if [[ "$SUB_DOMAIN" != "$DOMAIN" ]]; then
     wait_cert "$SUB_DOMAIN" || all_certs_ok=0
@@ -2148,7 +2366,7 @@ do_panel() {
   echo
   line "Версия" "$(vynel version 2>/dev/null | awk '{print $2}')"
   line "Сервер" "$PUBLIC_IP"
-  line "Сертификат" "$([[ $CERT_OK -eq 1 ]] && echo "выпущен" || echo "ещё нет — проверьте DNS и порт 80")"
+  line "Сертификат" "$(cert_summary_text)"
   line "Сайт-заглушка" "https://$DOMAIN/"
   local sub_prefix
   sub_prefix="$(admin setting sub.prefix 2>/dev/null || true)"
@@ -2191,6 +2409,7 @@ do_node() {
   if [[ $joined -eq 0 ]]; then
     [[ "$TOKEN" == vyn1.* ]] || die "a join token from the panel is required (--token vyn1.…)"
   fi
+  preflight_ports
   ensure_ntp
   ensure_packages "${BASE_PKGS[@]}"
   [[ "$MODE" != node-manual ]] && check_ports
