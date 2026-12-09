@@ -5,13 +5,13 @@ import { t } from './i18n'
 export type PresetGroup = { title: string; items: string[] }
 
 export const uaPresets: PresetGroup[] = [
-  { title: t('extras.ua_android'), items: ['keqdroid/0.40.2', 'Happ/4.1.0', 'INCY/3.6.5', 'v2RayTun/5.25.82', 'v2rayNG/2.2.6', 'FlClashX/0.4.2',
+  { title: t('extras.ua_android'), items: ['keqdroid/0.43.0', 'Happ/4.1.0', 'INCY/3.6.5', 'v2RayTun/5.25.82', 'v2rayNG/2.2.6', 'FlClashX/0.4.2',
     'ClashMetaForAndroid/2.11.33', 'FlClash/0.8.97', 'Surfboard/2.34.4', 'Hiddify/4.1.1 (android)', 'husi/2.1.2', 'NekoBox/1.4.2', 'Exclave/0.17.56',
     'SFA/1.14.0 (5014; sing-box 1.14.0)', 'Karing/1.2.25.2802', 'VPN4TV/5.2.6'] },
   // у Happ и INCY на каждой платформе своя нумерация
   { title: t('extras.ua_apple'), items: ['Happ/5.5.0', 'INCY/2.6.1', 'Streisand/1.6.76', 'Shadowrocket/2.2.92', 'ClashMi/1.0.29.1503', 'RabbitHole/1.5.0',
     'V2Box/10.1.7', 'Hiddify/4.1.1 (ios)', 'SFI/1.14.0 (1; sing-box 1.14.0)', 'Quantumult%20X/1.7.0', 'Loon/3.5.0', 'Stash/3.4.1', 'Surge/5.22.0'] },
-  { title: t('extras.ua_desktop'), items: ['Happ/3.3.6', 'INCY/3.8.6', 'clash-verge/v2.5.2', 'Koala Clash/1.4.1', 'Prizrak-Box/1.0.21', 'Mihomo Party/2.0.2',
+  { title: t('extras.ua_desktop'), items: ['keqdroid/0.43.0', 'Happ/3.3.6', 'INCY/3.8.6', 'clash-verge/v2.5.2', 'Koala Clash/1.4.1', 'Prizrak-Box/1.0.21', 'Mihomo Party/2.0.2',
     'Sparkle/1.26.8', 'ClashX Meta/1.4.44', 'v2rayN/7.24.9', 'v2RayTun/3.10.15', 'Hiddify/4.1.1 (windows)', 'Throne/1.2.4', 'SFM/1.14.0 (1; sing-box 1.14.0)'] },
   { title: t('extras.ua_cores'), items: ['sing-box', 'sing-box 1.14.0', 'mihomo/1.19.30', 'Xray/26.9.9', 'v2ray/5.53.0', 'curl/8.22.0', 'Go-http-client/2.0'] },
 ]

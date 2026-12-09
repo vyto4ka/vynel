@@ -153,13 +153,6 @@
         el.classList.toggle('rec', isRec);
         var tag = el.querySelector('.rec-tag');
         if (tag) tag.style.display = isRec ? '' : 'none';
-        var add = el.querySelector('.app-add');
-        var cp = el.querySelector('.app-copy');
-        if (add && cp) {
-          var noScheme = el.dataset.id === 'keqdroid' && os === 'linux';
-          add.style.display = noScheme ? 'none' : '';
-          cp.style.display = noScheme ? '' : 'none';
-        }
         if (ok) shown++;
       });
       if (!shown) {

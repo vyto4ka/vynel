@@ -1,66 +1,43 @@
-# Архитектура: панель + нода (Xray + nginx)
+# Архитектура: панель и нода (Xray + nginx)
 
-> **Проектный документ.** Описывает систему целиком, включая отдельные будущие этапы.
-> **Реализовано:** ноды и связь с панелью, профили и инбаунды, пользователи, группы, шаблоны, статистика и аналитика, подписки во всех форматах, HWID, nginx (до этого был Caddy, см. [MIGRATION_NGINX.md](MIGRATION_NGINX.md)), интерактивный установщик `install.sh` + TUI (§16), веб-панель и `vynel admin`, Telegram-бот и Mini App (§10), бэкапы с шифрованием `age` (§11), публичное API и вебхуки (§12), обновление панели и нод из интерфейса с персистентными логами.
-> **Ещё впереди:** установка нод по SSH прямо из панели (§6.1, INSTALL.md §4), внешние проверки CDN, DNS-01 wildcard и режим «панель только через VPN».
-> Как пользоваться тем, что есть: [USER_GUIDE.md](USER_GUIDE.md). Статус по этапам: [ROADMAP.md](ROADMAP.md).
+vynel состоит из центральной панели и тонких агентов на серверах-нодах, упакованных в один бинарь на Go. Панель управляет нодами, шаблонами Xray, пользователями, группами, подписками, статистикой, расходами на хостинг, обновлениями и бэкапами. Документ описывает актуальное устройство системы (v0.3.2 с последующим усилением защиты периметра):
 
-Название: **vynel**. Аналог Remnawave: та же модель (ноды, профили Xray, группы, хосты, шаблоны подписок, HWID), но проще в установке и понятнее в настройке.
-Документ описывает логику и архитектуру. Кода пока нет.
+- Хранение в SQLite (34 миграции, 47 таблиц), кэширование конфигурации в памяти и доставка состояния на ноды по gRPC и mTLS.
+- Чистые `config.json` шаблоны Xray с правилами портов (`PortRule`), нативные WARP-выходы, управляемые файлы GeoIP и GeoSite, мониторинг доступности нод и сбор инвентаря хоста.
+- Одновременный лимит IP и HWID-учёт, каскады (цепочки серверов) и внешние подписки, перенос пользователей между установками.
+- Файрвол nftables и многослойная защита от сканеров и DDoS (sysctl, nftables, nginx, gRPC-шлюз, sshd).
+- Веб-панель на React 19, встроенный Telegram-бот администраторов (включая Mini App), публичное API с вебхуками и бэкапы с опциональным шифрованием age.
 
-Ревизия 5. Решения после обсуждения:
-
-- масштаб — до **15 нод** (SQLite хватает с запасом, Postgres не нужен);
-- **HWID-лимиты** есть с первой версии;
-- внешнего API для биллинга пока нет, но вся логика живёт в сервисном слое, к которому потом подключается API (§12);
-- **панель и подписки на разных доменах**;
-- **Telegram-бот только для админов**: создание пользователей, уведомления, ночной полный бэкап и восстановление из него при первом запуске (§10, §11);
-- **ролей нет**: все админы равноправны;
-- клиент **без `x-hwid` не пускается**, но есть галочка, которая это разрешает (§8.2);
-- профили строятся из **шаблонов**, оптимизированных под две рабочие схемы: Reality self-steal и XHTTP через VK CDN. Подробно — в [PROFILES.md](PROFILES.md);
-- **у каждой ноды свой VLESS-инбаунд** (`VLESS_NL`, `VLESS_DE`) со своими ключами и тегом. Он наследуется от общего профиля, так что конфиг нод почти одинаковый, а отличия хранятся точечно;
-- **несколько IP на одном сервере**: панель, подписки и VLESS могут стоять каждый на своём IP. Подробно о модели инбаундов и IP — в [INBOUNDS.md](INBOUNDS.md);
-- **роли IP совмещаются как угодно**: панель и подписки можно повесить на один IP;
-- **установка — интерактивный мастер** из скрипта на GitHub (домены, какой интерфейс и IP под что, скрытие, бот), плюс **установка нод по SSH прямо из панели** — [INSTALL.md](INSTALL.md);
-- **скрытие**: нестандартные порты, секретный путь панели, сайты-заглушки, строгий SNI, wildcard-сертификаты, режим «панель только через VPN»;
-- **Telegram — доверенный источник**: вход в панель кнопкой из бота, без логина и пароля — [STEALTH.md](STEALTH.md).
-
----
+Отдельные функции из плана развития ещё в работе: установка нод по SSH из панели, внешние проверки CDN, DNS-01 wildcard и режим «панель только через VPN». Подробный статус этапов ведётся в [ROADMAP.md](ROADMAP.md), руководство администратора находится в [USER_GUIDE.md](USER_GUIDE.md).
 
 ## 1. Требования
 
 | # | Требование | Решение |
 |---|------------|---------|
-| 1 | Установка одной командой | `bash <(curl …/install.sh)` → интерактивный мастер в терминале: роль сервера, IP, домены, скрытие, бот, бэкапы (INSTALL.md) |
-| 2 | Простая установка ноды | **По SSH прямо из панели** (INSTALL.md §4) или **страница-инструкция по URL** с одной командой (§6.1) |
-| 3 | Панель и нода на одном сервере | Флаг `--with-node`: агент ноды работает внутри процесса панели |
-| 4 | Ядро Xray | Профили Xray как в Remnawave, системные секции добавляются автоматически, пользователи меняются без рестарта |
-| 5 | nginx | TLS для панели и подписок, сайты-заглушки и self-steal-цель для Reality, разводка по SNI на общем порту, TLS для WS/gRPC/XHTTP |
-| 6 | Пользователи и группы | Группы = internal squads. **Шаблоны пользователей**: чтобы создать пользователя, достаточно ввести имя |
-| 7 | HWID и типы клиентов | Реестр устройств, лимит на пользователя, правила ответа по User-Agent, ручной тип клиента |
-| 8 | Статистика | По нодам, пользователям, устройствам |
-| 9 | Telegram-бот | Управление пользователями, алерты, ночной зашифрованный бэкап, восстановление |
+| 1 | Установка одной командой | `install.sh` с интерактивным мастером в терминале: роль сервера, IP, домены, скрытие, бот, бэкапы ([INSTALL.md](INSTALL.md)) |
+| 2 | Подключение внешней ноды | Одноразовый токен `vyn1.…` и команда `install.sh --mode node --token vyn1.…` (§6.1). Установка по SSH из панели запланирована в [ROADMAP.md](ROADMAP.md) |
+| 3 | Панель и нода на одном сервере | Режим `install.sh --mode aio`, внутри процесса панели работает встроенный агент (`vynel panel --with-node`, §13) |
+| 4 | Ядро Xray | Шаблоны в чистом `config.json` с автодобавлением системных секций и обновлением пользователей без перезапуска |
+| 5 | Веб-сервер nginx | TLS для панели и подписок, сайты-заглушки и self-steal для Reality, разводка по SNI на общем порту 443, TLS-терминация XHTTP/WS/gRPC |
+| 6 | Пользователи и группы | Группы доступа и шаблоны пользователей, позволяющие создать запись по одному имени |
+| 7 | Лимиты и типы клиентов | Лимит одновременных IP, реестр HWID-устройств, правила ответа по User-Agent, ручной выбор формата |
+| 8 | Статистика и доступность | Учёт трафика по нодам и пользователям, 5-минутные метрики, журнал простоев нод и расходы на хостинг |
+| 9 | Telegram-бот и публичное API | Управление пользователями, вход в панель, алерты, ночные бэкапы (§10, §11) и REST API для внешних интеграций (§12) |
 
----
+## 2. Термины (vynel и Remnawave)
 
-## 2. Термины (наши ↔ Remnawave)
-
-Модель та же, что в Remnawave, но названия и связи сделаны прозрачнее:
-
-| У нас | В Remnawave | Что это |
-|-------|-------------|---------|
-| **Нода** | Node | Сервер с агентом и Xray |
-| **Шаблон Xray** | Config Profile (общий) | Обычный `config.json` Xray + правила портов рядом (`PortRule`). Встроены готовые пресеты, можно добавлять свои (PROFILES.md) |
-| **Конфиг ноды** | Config Profile ноды | Собственная копия `config.json` + правил портов на конкретной ноде (`node_configs`) с отслеживанием версии шаблона |
-| **Вход ноды** | Inbound в Config Profile | Уникальные ключи Reality и `shortId` ноды, привязка к IP, переопределения подписки и учёт трафика (`node_inbounds`) |
-| **Адрес ноды** | нет аналога | IP сервера. На одном сервере их может быть несколько: панель, подписки, VLESS (INBOUNDS.md §2) |
-| **Группа** | Internal Squad | Правила доступа: всё сразу, шаблон Xray целиком (включая будущие ноды), вход шаблона, нода целиком или один вход ноды |
-| **Точка подключения** | Host | Строка в подписке: как клиент видит сервер (название, адрес, порт, SNI, fingerprint). Вычисляется из конфига автоматически, вручную только переопределяется |
-| **Шаблон пользователя** | нет аналога | Пресет тарифа: срок, группы, лимит трафика, лимит HWID, стратегия сброса |
-| **Правило ответа** | Response Rules | Какой формат отдать клиенту по User-Agent и заголовкам |
-| **Шаблон подписки** | Subscription Template | Тело ответа для формата (Mihomo YAML, sing-box JSON, Xray JSON и т.д.) |
-
----
+| В vynel | В Remnawave | Что это |
+|---------|-------------|---------|
+| Нода | Node | Сервер с агентом `vynel node`, Xray и nginx |
+| Шаблон Xray | Config Profile (общий) | Обычный `config.json` Xray и список правил портов (`PortRule`) рядом. Встроены готовые пресеты, можно добавлять свои ([PROFILES.md](PROFILES.md)) |
+| Конфиг ноды | Config Profile ноды | Собственная копия `config.json` и правил портов на конкретной ноде (`node_configs`) с отслеживанием версии шаблона |
+| Вход ноды | Inbound в Config Profile | Уникальные ключи Reality и `shortId` ноды, привязка к IP, переопределения подписки и учёт трафика (`node_inbounds`) |
+| Адрес ноды | Нет аналога | Сетевой IP сервера. На одной машине их может быть несколько под панель, подписки и VLESS ([INBOUNDS.md](INBOUNDS.md) §2) |
+| Группа | Internal Squad | Правила доступа: всё сразу (`all`), шаблон Xray целиком (`xray_template`), вход шаблона (`template_inbound`), нода целиком (`node`), один вход ноды (`node_inbound`) или legacy-профиль (`profile`) |
+| Точка подключения | Host | Запись в подписке (название, адрес, порт, SNI, fingerprint). Вычисляется из конфига автоматически, при необходимости переопределяется |
+| Шаблон пользователя | Нет аналога | Тарифный пресет: срок, группы, лимит трафика, лимит HWID, стратегия сброса, дополнительные выдачи |
+| Правило ответа | Response Rules | Сопоставление User-Agent и заголовков с форматом подписки |
+| Клиентский шаблон | Subscription Template | Пользовательская заготовка конфига для Mihomo YAML, sing-box JSON или Xray JSON |
 
 ## 3. Общая схема
 
@@ -79,589 +56,492 @@ flowchart LR
     end
 
     Agent ==>|gRPC stream, mTLS, исходящее| Panel
-    Client -->|VLESS Reality / XHTTP / ...| Xray
+    Client -->|VLESS Reality / XHTTP / Hysteria2| Xray
 ```
 
-Ключевые решения (не изменились с первой ревизии):
+Базовые архитектурные решения:
 
-1. **Нода сама подключается к панели.** Это исходящий gRPC-стрим с mTLS на внутреннем CA панели, порт `:9443`. На ноде не нужно открывать управляющий порт, она работает за NAT, а онлайн-статус панель видит по живому стриму.
-2. **Панель хранит желаемое состояние (desired state) с ревизиями, нода его применяет.** Без панели нода продолжает работать на последнем снапшоте и копит статистику локально.
-3. **Один бинарь `vynel`** на Go: `panel`, `node`, `backup`, `restore`, `admin`, `update`. Веб-интерфейс (React) вшит через `go:embed`.
-4. **Один процесс панели обслуживает два домена.** nginx направляет `panel.*` на внутренний листенер UI/API, а `sub.*` на листенер подписок. Листенеры разные, поэтому через домен подписок UI и API физически недоступны, а через домен панели недоступны подписки.
-
----
+1. Нода инициирует исходящий gRPC-стрим к панели на порт 9443 с mTLS на внутреннем CA панели. На ноде не требуется открывать управляющий порт, она работает за NAT, а живой стрим служит сигналом онлайн-статуса.
+2. Панель вычисляет желаемое состояние (desired state) с ревизией и хэшем, а нода его применяет. При недоступности панели нода продолжает обслуживать трафик на последнем снапшоте и копит статистику локально.
+3. Один бинарь vynel на Go включает команды верхнего уровня `version`, `panel`, `node`, `admin` (в том числе `vynel admin backup`), `restore`, `firewall`, `net`, `update`, а без аргументов открывает интерактивное терминальное меню (TUI). Веб-интерфейс вшит через `go:embed`.
+4. Один процесс панели слушает раздельные внутренние HTTP-листенеры для админки и для подписок. nginx направляет домен панели только на листенер UI/API, а домен подписок только на листенер подписок, поэтому через домен подписок админка и публичное API недоступны.
 
 ## 4. Компоненты
 
 ### 4.1 Панель (`vynel panel`)
 
-```
+Фактическая раскладка пакетов панели и общих модулей:
+
+```text
 internal/panel/
-  service/        ← ВСЯ бизнес-логика (users, groups, nodes, xray_templates, node_configs, backup)
-  events/         ← доменные события + outbox (user.created, node.offline, ...)
-  transport/
-    webapi/       ← REST для веб-интерфейса (сессия + CSRF)
-    bot/          ← Telegram-бот (тот же service)
-    publicapi/    ← внешний API для биллинга, токены со скоупами
-  subscription/   ← правила ответа, рендер форматов, HWID-проверка
-  gateway/        ← gRPC для нод
-  reconciler/     ← desired state → дельты для нод
-  scheduler/      ← истечения, сбросы, свёртка статистики, ночной бэкап
-  xrayconf/       ← рендер и валидация конфигов Xray, токенов и правил портов
-  ca/             ← внутренний CA
-  store/          ← SQLite, миграции
+  app/            сборка процесса панели, запуск всех листенеров и фоновых циклов
+  backup/         снимки БД (VACUUM INTO), архивы .tar.gz, шифрование age, восстановление
+  bot/            Telegram-бот администраторов (собственный net/http-клиент Bot API)
+  ca/             внутренний CA для mTLS между панелью и нодами
+  gateway/        gRPC-сервер для нод (Join, Connect, FetchGeoAsset)
+  reconciler/     желаемое состояние нод, рассылка снапшотов/дельт, обслуживание
+  service/        вся бизнес-логика (users, groups, nodes, xray_templates, node_configs,
+                  warp, geo, billing, outages, insights, extras, apitokens, webhooks, web)
+  store/          SQLite, 34 миграции goose, запросы и audit_log/events_outbox
+  subscription/   HTTP подписок: правила клиентов, рендер форматов, HWID/IP, HTML-страница
+  usertransfer/   экспорт и импорт пользователей (vynel, Remnawave, 3x-ui)
+  webapi/         веб-панель (/api/…), публичное API (/api/v1/…), openapi.yaml, loginGuard
+
+internal/
+  xrayconf/       пресеты Xray (presets.go), PortRule, рендер, наследование, lint
+  xray/           управление процессом Xray, xray run -test, gRPC-клиент API Xray
+  warp/           регистрация Cloudflare WARP/WARP+ и проверка туннеля
+  geostore/       хранение и автообновление пользовательских и системных .dat
+  decoy/          встроенные сайты-заглушки
+  nginxconf/      генерация и проверка nginx.conf (stream SNI, строгий SNI, L7-лимиты)
+  caddyconf/      генерация JSON Caddy (совместимость со старыми агентами)
+  certs/          самоподписанные заглушки, ACME HTTP-01 Let's Encrypt, локальный CA
+  clientip/       извлечение IP клиента с доверием X-Forwarded-For от локального прокси
+  i18n/           локализация ответов API и сообщений сервиса (RU/EN)
+  setup/          TUI-форма установщика (charmbracelet/huh)
+  termui/         общие компоненты терминального интерфейса
+  update/         самообновление, проверка Ed25519-подписи, персистентный статус
+  node/           агент ноды, nginx/caddy, firewall (nftables), inventory, metrics, state, sysctl
 ```
 
-Главное правило: **транспорты не содержат логики.** Веб, бот и внешний API вызывают одни и те же методы `service.*` (§12).
+Главное правило слоёв: транспорты не содержат бизнес-логики. CLI, веб-панель, Telegram-бот и публичное API вызывают одни и те же методы `service.*` (§12).
+
+Отдельного пакета планировщика нет, периодические задачи распределены между фоновыми циклами в `app.Run`:
+
+- `reconciler.Run` пересчитывает состояние нод после изменений с дебаунсом, раз в секунду проверяет `events_outbox` на изменения из внешних CLI-процессов, каждые 5 секунд пересчитывает блокировки по лимиту IP (`service.IPs().Evaluate`) и раз в минуту запускает `service.Maintenance` (обновление статусов пользователей, сбросы трафика, истечение `grants`, обновление внешних подписок и GeoIP/GeoSite, свёртка 5-минутных метрик, напоминания биллинга, учёт простоев нод и суточная очистка старых записей).
+- `bot.watch` запускается раз в 20 секунд и параллельно слушает мгновенный канал `service.Notices()`: проверяет падение и восстановление нод, ошибки применения конфигов, смену адреса панели, расписание ночного бэкапа и утренней сводки, отправляет уведомления о входах, блокировках перебора, превышениях IP и биллинге.
+- `service.RunWebhooks` раз в секунду разбирает очередь `webhook_deliveries` и отслеживает переходы `node.online` и `node.offline`.
+- `service.WebSessionsLoop` каждые 5 секунд закрывает истёкшие и неактивные веб-сессии.
 
 ### 4.2 Нода (`vynel node`)
 
-Тонкий агент:
+Агент на ноде отвечает за локальное исполнение состояния, вычисленного панелью:
 
-- держит стрим с панелью;
-- применяет снапшоты и дельты к Xray;
-- пишет `config.json` Xray и `nginx.conf`, которые прислала панель (рендерит панель, нода подставляет только свои пути), открывает порты из снапшота в `nftables` и получает сертификаты для доменов;
-- снимает статистику и метрики;
-- хранит в `/var/lib/vynel-node/state.db` (bbolt) последний снапшот и неотправленную статистику.
+- Держит постоянный gRPC-стрим с панелью и при необходимости скачивает управляемые `.dat` через `FetchGeoAsset`.
+- Применяет полные снапшоты и пользовательские дельты к Xray.
+- Записывает присланные `config.json` и `nginx.conf` (подставляя локальные пути), открывает порты из снапшота в nftables и получает TLS-сертификаты.
+- Собирает статистику трафика, список онлайн-IP, метрики хоста, статус сертификатов и инвентарь железа и ОС.
+- Хранит в `/var/lib/vynel-node/state.db` (bbolt) последний применённый снапшот и очередь неподтверждённой статистики.
 
 ### 4.3 Xray
 
-- Это дочерний процесс агента. Graceful-рестарт нужен только при смене конфига ноды или входов.
-- Пользователи меняются через `HandlerService.AlterInbound` без рестарта.
-- API Xray слушает только `127.0.0.1`.
+Xray запускается дочерним процессом агента. Перезапуск процесса нужен только при изменении структуры конфига, входов или маршрутизации. Добавление и удаление пользователей выполняются на лету через `HandlerService.AlterInbound`. Локальный gRPC API Xray слушает исключительно `127.0.0.1`.
 
 ### 4.4 nginx
 
-Пакет дистрибутива (`nginx` + `libnginx-mod-stream`), но свой экземпляр: агент (на панели без ноды — сама панель) запускает его дочерним процессом со своим конфигом, системный `nginx.service` выключен. До этой версии здесь был Caddy (переход описан в [MIGRATION_NGINX.md](MIGRATION_NGINX.md)).
+На нодах и панели используется системный пакет nginx с модулем `libnginx-mod-stream`, но агент (или панель без локальной ноды) запускает собственный дочерний экземпляр со своим конфигом, а системный юнит `nginx.service` отключён. Переход с Caddy описан в [MIGRATION_NGINX.md](MIGRATION_NGINX.md).
 
-- **Конфиг собирает панель** (`internal/nginxconf`), нода подставляет только свои пути (`@@CERTS@@`, `@@DECOY@@`, модуль stream, IPv6). Перед каждым применением запускается `nginx -t`, перезагрузка идёт по SIGHUP без обрыва соединений.
-- **Сертификаты получает vynel** (`internal/certs`): сначала временный самоподписанный, затем Let's Encrypt по HTTP-01 (webroot на `:80`), продление за 30 дней. Hysteria2 и Xray TLS берут те же файлы через метки `vynel:cert:<домен>`.
-- **Порт 443** (INBOUNDS.md §2.3): один Reality слушает 443 напрямую, nginx стоит за ним на `127.0.0.1:8443`. Если Reality и HTTPS-сайты делят один IP:443, порт 443 занимает `stream {}` nginx и разводит соединения по SNI.
-- **Строгий SNI.** Соединение с чужим именем или без SNI обрывается на рукопожатии (`ssl_reject_handshake`), запрос с чужим Host остаётся без ответа. Исключение составляет CDN-источник (`nginx_tls` с `serverNames`).
-- **На сервере панели:** сертификаты для `panel.*` и `sub.*`, reverse proxy в листенеры панели.
-- **На ноде:** сайты-заглушки, self-steal-цель для Reality (`reality_fallback`), TLS-терминация XHTTP/WS/gRPC (`nginx_tls`).
+Конфиг собирает панель в `internal/nginxconf`, агент подставляет локальные пути (`@@CERTS@@`, `@@DECOY@@`, модуль stream, поддержку IPv6). Перед применением выполняется `nginx -t`, затем перезагрузка по сигналу SIGHUP без обрыва активных соединений.
 
----
+TLS-сертификаты выпускает и продлевает пакет `internal/certs`: сначала создаётся временный самоподписанный сертификат, затем запрашивается Let's Encrypt по HTTP-01 через webroot на порту 80 с продлением за 30 дней до истечения. Hysteria2 и Xray TLS используют те же файлы по меткам `vynel:cert:<домен>`.
+
+Раскладка порта 443 ([INBOUNDS.md](INBOUNDS.md) §2.3): если на адресе работает только один Reality, он слушает 443 напрямую, а nginx стоит за ним на `127.0.0.1:8443` как цель self-steal. Если Reality и HTTPS-сайты делят один IP:443, порт занимает блок `stream` в nginx и маршрутизирует потоки по SNI. Соединения с неизвестным SNI или без него обрываются на рукопожатии (`ssl_reject_handshake`), исключение сделано для CDN-источников (`nginx_tls` с `serverNames`). На сервере панели nginx обслуживает домены панели и подписок, проксируя их в соответствующие листенеры. На ноде он отдаёт заглушки, принимает fallback от Reality и терминирует TLS для XHTTP, WS и gRPC.
 
 ## 5. Модель данных
 
-```
-── администрирование ───────────────────────────────────────────────
-admins              id, display_name, telegram_id, password_hash(null = вход паролем выкл), created_at
-sessions, login_tokens, admin_bind_codes, pending_confirms   -- вход через Telegram, см. STEALTH.md §4
-install_jobs, node_ssh                                        -- установка нод, см. INSTALL.md §4.3
-audit_log           id, actor(admin|bot|system|api), actor_id, action, entity, entity_id, diff_json, ts
-settings            key, value_json          -- домены, HWID-политика, бот, бэкап и т.д.
+База SQLite открывается в режиме WAL с проверкой внешних ключей. Актуальная схема состоит из 34 миграций (`internal/panel/store/migrations/00001`–`00034`) и 47 таблиц:
 
-── xray / ноды ──────────────────────────────────────────────────────
--- шаблоны Xray, конфиги нод, входы и адреса: подробно в PROFILES.md и INBOUNDS.md
-base_configs        id, name, json, is_default               -- маршрутизация и выходы по умолчанию
-xray_templates      id, title, summary, config_json, ports_json, client_json, version
-node_configs        node_id, config_json, ports_json, client_json, template_id, template_version, applied_hash
-node_addresses      id, node_id, ip, family, interface, on_interface, is_primary, label
-domains             id, name, address_id, purpose(panel|sub|inbound|cdn_origin), dns_ok
-node_inbounds       id, node_id, profile_id(nullable), template_id, template_tag, tag,
-                    listen_address_id, egress_address_id, port_override, values_json, host_json, enabled, sort
+```text
+── администрирование и сессии (5 таблиц) ─────────────────────────────
+settings                  key, value
+audit_log                 id, ts, actor(admin|bot|system|api|cli|user), actor_id, action, entity, entity_id, diff
+login_tokens              hash, issued_by, expires_at, used_at, path
+web_sessions              id, method, actor, ip, user_agent, created_at, last_seen_at, expires_at,
+                          revoked_at, last_active_at, closing_at, end_reason, path
+web_session_notices       session_id, chat_id, message_id
 
-nodes               id, name, code('NL'), country_code, base_config_id, tags[],
-                    sysctl_state_json,
-                    status(pending|installing|online|offline|error|disabled),
-                    cert_serial, agent_version, xray_version, last_seen_at,
-                    traffic_limit_bytes, traffic_used_bytes, traffic_reset_day,
-                    desired_revision, applied_revision, sort, created_at
-node_install_tokens id, node_id, token_hash, expires_at, used_at
+── Xray, ноды и сеть (14 таблиц) ─────────────────────────────────────
+base_configs              id, name, json, is_default, created_at, updated_at
+xray_templates            id, title, summary, config_json, ports_json, client_json, version, created_at, updated_at
+node_configs              node_id, config_json, ports_json, client_json, template_id, template_version, applied_hash, updated_at
+node_addresses            id, node_id, ip, family, interface, on_interface, is_primary, label
+domains                   id, name, address_id, purpose, dns_ok, dns_checked_at
+node_inbounds             id, node_id, profile_id, template_id, template_tag, tag, listen_address_id,
+                          egress_address_id, port_override, values_json, override_json, host_json, enabled, sort, created_at, updated_at
+nodes                     id, name, code, country, domain, base_config_id, tags, local, enabled, cert_serial,
+                          agent_version, xray_version, caddy_version, nginx_version, capabilities, peer_ips,
+                          last_seen_at, desired_revision, desired_hash, applied_hash, last_error, warnings,
+                          stats_epoch, stats_seq, manual, requirements_confirmed_at, decoy_path, sort, created_at, updated_at
+node_install_tokens       id, node_id, token_hash, expires_at, used_at, created_at
+node_outages              id, node_id, started_at, ended_at, kind, agent_lost_at, agent_uptime, created_at  -- 90 дней после ended_at
+node_warp                 node_id, enabled, rule_mode, cred_mode, transport, device_id, access_token, license_key,
+                          account_type, secret_key, public_key, peer_public_key, preshared_key, addr_v4, addr_v6,
+                          reserved_json, endpoint, mtu, keepalive, domain_strategy, rules_json,
+                          last_check_at, last_check_ok, last_check_ip, last_check_colo, last_check_ms, last_check_err, created_at, updated_at
+geo_files                 id, name, title, kind, is_system_override, source_url, auto_update, sha256, size_bytes,
+                          categories_count, entries_count, fetched_at, last_error, enabled, client_expose, client_alias, created_at, updated_at
+profiles                  id, name, template_id, template_version, values_json, override_json, tag_pattern, remark_pattern,
+                          inbound_json, host_json, client_json, created_at, updated_at   -- legacy
+profile_templates         id, source, rev, created_at, updated_at                       -- legacy
+profile_templates_revision revision                                                     -- legacy
 
-── пользователи ─────────────────────────────────────────────────────
-groups              id, name, description, sort
-group_access        id, group_id, kind(node_inbound|profile|node|node_tag), ref_id | ref_tag
+── пользователи, группы и доп. доступы (9 таблиц) ────────────────────
+groups                    id, name, description, sort, created_at
+group_access              id, group_id, kind(node_inbound|profile|node|all|xray_template|template_inbound), ref_id, ref_key
+user_templates            id, name, is_default, expire_months, expire_days, traffic_limit_bytes,
+                          reset_strategy, hwid_limit, client_type, group_ids, note, grants, created_at
+users                     id, username, uuid, sub_token, disabled, status(active|disabled|limited|expired),
+                          expire_at, traffic_limit_bytes, traffic_used_bytes, lifetime_used_bytes,
+                          reset_strategy, last_reset_at, hwid_limit, hwid_off, ip_limit, client_type,
+                          template_id, telegram_id, external_id, note, online_at, sub_last_at, sub_last_ua,
+                          created_by, created_at, updated_at
+user_groups               user_id, group_id
+user_devices              id, user_id, hwid, platform, os_version, model, user_agent, first_seen, last_seen, last_ip
+cascades                  id, name, entry_inbound_id, exit_inbound_id, remark, service_uuid, enabled, created_at
+external_subs             id, name, url, enabled, links, fetched_at, error, user_agent, hwid, device_os, os_version, device_model, created_at
+grants                    id, user_id, group_id, kind, ref_id, expire_at, created_at
 
-user_templates      id, name, is_default,
-                    expire_duration('3 months' | '7 days' | null),
-                    traffic_limit_bytes, reset_strategy(no|day|week|month),
-                    hwid_limit, client_type, group_ids[], note_template
+── статистика и биллинг (12 таблиц) ──────────────────────────────────
+user_traffic_hourly       user_id, hour, up, down                        -- 7 дней
+user_traffic_daily        user_id, day, up, down                         -- бессрочно
+user_node_daily           user_id, node_id, day, up, down                -- 90 дней
+user_ref_daily            user_id, ref, day, up, down                    -- 90 дней (аналитика по входам и каскадам)
+user_ips                  user_id, ip, node_id, first_at, last_at        -- 90 дней по last_at
+node_traffic_hourly       node_id, hour, up, down                        -- 90 дней (дневной таблицы нод нет)
+node_iface_hourly         node_id, hour, rx, tx                          -- 90 дней (лимит трафика провайдера)
+node_metrics              node_id, ts, cpu, mem_used, mem_total, load1, rx_bps, tx_bps, uptime, online, steal   -- 7 дней
+node_metrics_5m           node_id, ts, cpu, cpu_max, steal, mem_used, mem_total, rx_bps, tx_bps, rx_max, tx_max, online  -- 90 дней
+providers                 id, name, url, login_url, icon, created_at
+node_billing              node_id, provider_id, cost, currency, cost_period, cost_every, paid_until, reminded_for,
+                          traffic_limit, reset_day, traffic_count, off_period, override_period
+billing_expenses          id, name, provider_id, cost, currency, cost_period, cost_every, paid_until, reminded_for, note, created_at
 
-users               id, username, uuid, ss_password, trojan_password,
-                    sub_token,                -- 32 случайных байта, НЕ совпадает с uuid
-                    status(active|disabled|limited|expired),
-                    expire_at, traffic_limit_bytes, traffic_used_bytes, lifetime_used_bytes,
-                    reset_strategy, last_reset_at,
-                    hwid_limit (null = из настроек),
-                    client_type (auto | base64 | mihomo | singbox | xray-json),
-                    template_id, telegram_id, external_id,   -- external_id: для будущего биллинга
-                    note, tags[], online_at, sub_last_at, sub_last_ua,
-                    created_by(admin|bot|api), created_at, updated_at
-user_groups         user_id, group_id
-user_devices        id, user_id, hwid, platform, os_version, model, user_agent,
-                    first_seen_at, last_seen_at, last_ip
-
-── подписки ─────────────────────────────────────────────────────────
-response_rules      id, sort, name, enabled,
-                    match_json   -- {ua_regex, headers{...}, client_type}
-                    format(base64|mihomo|singbox|xray-json|html|blocked),
-                    template_id, extra_headers_json
-sub_templates       id, name, format, body, is_builtin
-
-── статистика ──────────────────────────────────────────────────────
-user_traffic_hourly user_id, hour_ts, up, down                 -- 7 дней
-user_node_daily     user_id, node_id, day, up, down            -- 90 дней
-user_ref_daily      user_id, ref(i<инбаунд>|c<каскад>), day, up, down  -- 90 дней, «Аналитика»
-user_ips            user_id, ip, node_id, first_at, last_at    -- 90 дней по last_at
-node_iface_hourly   node_id, hour, rx, tx                     -- 90 дней, трафик интерфейса для лимита провайдера
-providers           id, name, url, login_url, icon
-node_billing        node_id, provider_id, cost, currency, cost_period, cost_every, paid_until, traffic_limit, reset_day, ...
-billing_expenses    id, name, provider_id, cost, currency, cost_period, cost_every, paid_until, note
-user_traffic_daily  user_id, day, up, down                     -- бессрочно
-node_traffic_hourly node_id, hour_ts, up, down                 -- 30 дней, потом daily
-node_metrics        node_id, ts, cpu, mem, load1, rx_bps, tx_bps, online   -- 7 дней, прореживание
-stats_batches       node_id, seq                               -- идемпотентность
-
-── служебное и API ────────────────────────────────────────────────
-events_outbox       id, type, payload_json, created_at, delivered_at
-update_runs         target_id(0=панель | node_id), status_json         -- ход и живой лог обновлений
-api_tokens          id, name, token_hash, scopes, cidrs, rpm, expires_at, last_used_at, last_ip
-api_events          id, type, entity_id, data_json, created_at
-webhooks            id, url, secret, events, allow_private, enabled, fail_count
-webhook_deliveries  id, webhook_id, event_id, status, attempts, next_at, last_error
-api_idempotency     token_id, key, req_hash, status, body, created_at
-backups             id, created_at, size, sha256, sent_to_telegram, error
+── служебное и публичное API (7 таблиц) ──────────────────────────────
+events_outbox             id, ts, type, entity_id, payload, delivered_at -- 30 дней
+update_runs               node_id, from_version, to_version, state, ok, sent_at, started_at, finished_at, dismissed_at, log, updated_at
+api_tokens                id, name, prefix, hash, scopes, cidrs, rate_limit, expires_at, created_by, created_at,
+                          last_used_at, last_used_ip, uses, revoked_at
+api_events                id, ts, type, entity, entity_id, actor, data   -- 30 дней
+webhooks                  id, name, url, secret, events, enabled, allow_private, fails, off_reason, created_at, last_at, last_status
+webhook_deliveries        id, webhook_id, event_id, type, body, state, attempts, next_at, created_at, status, error, took_ms  -- завершённые 30 дней
+api_idempotency           token_id, key, fingerprint, status, response, created_at  -- 24 часа
 ```
 
-Расчёт объёма для 15 нод и ~5000 пользователей. Почасовая статистика хранится без разбивки по нодам (так строка не умножается на 15), разбивка по нодам — только по дням. Это ~1–2 млн строк. SQLite справляется, бэкап остаётся в пределах нескольких МБ после сжатия (§11).
+Отдельных таблиц под администраторов, правила ответа и шаблоны подписок нет: настройки входа, список Telegram-админов, правила User-Agent (`sub.ua_rules`), заголовки (`sub.headers`) и внешний вид HTML-страницы (`sub.page`) хранятся в таблице `settings`. Идемпотентность приёма пакетов статистики обеспечивается полями `nodes.stats_epoch` и `nodes.stats_seq`.
 
----
+Почасовая статистика пользователей хранится без разбивки по нодам, а разбивка по нодам ведётся только по дням. Благодаря этому при тысячах пользователей и десятках нод база остаётся компактной, а сжатый бэкап укладывается в единицы мегабайт (§11).
 
 ## 6. Добавление сервера: мастер из трёх шагов
 
-Это главный сценарий в UI. Шаги можно проходить, пока нода ещё ставится.
+### 6.1 Шаг 1: подключение ноды
 
-### 6.1 Шаг 1 — Нода и инструкция по URL
+Администратор задаёт в панели название, страну, домен (если нужен для Reality self-steal или TLS) и получает одноразовый токен подключения формата `vyn1.…` (действует 24 часа, содержит адрес шлюза панели, SNI, отпечаток внутреннего CA и секрет) вместе с командой установки:
 
-Есть два способа установки: **по SSH из панели** (INSTALL.md §4) — панель сама заходит на сервер, находит IP и ставит ноду, — или **командой по инструкции** (ниже). Дальше мастер одинаковый.
-
-Админ вводит:
-- **название и страну** (флаг пойдёт в название точки подключения);
-- **IP**;
-- **домен ноды** (необязательно, нужен для Reality self-steal, по умолчанию предлагается).
-
-Панель создаёт ноду в статусе `pending`, выпускает install-токен (одноразовый, живёт 24 часа) и показывает ссылку:
-
-```
-https://panel.example.com/install/9fK2...xQ
+```bash
+bash <(curl -fsSL https://github.com/vyto4ka/vynel/releases/latest/download/install.sh) \
+  --mode node --token vyn1.…
 ```
 
-Это **публичная страница-инструкция** (токен в URL — единственный ключ доступа). Её можно открыть на телефоне или отправить человеку, который ставит сервер. На странице:
+Что делает установщик на целевом сервере:
 
-1. **Требования:** ОС (Debian 11+/Ubuntu 22.04+, x86_64/arm64), минимум 512 МБ RAM.
-2. **DNS:** «создайте A-запись `de1.example.com → 203.0.113.10`». Страница сама проверяет запись и показывает ✓/✗.
-3. **Порты:** `443/tcp`, `80/tcp` (для ACME), плюс порты других инбаундов профиля. Если найден ufw или firewalld, команда откроет их сама.
-4. **Команда установки**, одна строка:
+1. Проверяет ОС (Debian 11+, Ubuntu 22.04+, x86_64/arm64), порты и системное время.
+2. Скачивает vynel и Xray с проверкой подписи Ed25519 и контрольных сумм, устанавливает nginx с модулем `libnginx-mod-stream`.
+3. Запускает `vynel node join vyn1.…`: агент генерирует приватный ключ и CSR, подключается к панели по gRPC (`NodeGateway.Join` на порт 9443 с проверкой отпечатка CA) и получает подписанный клиентский сертификат.
+4. Создаёт и запускает systemd-юнит `vynel-node`. Агент открывает постоянный mTLS-стрим `Connect`, получает снапшот и отчитывается о статусе в живом чеклисте панели.
 
-   ```bash
-   curl -fsSL https://panel.example.com/install/9fK2...xQ/node.sh | sudo bash
-   ```
+Для диагностики на сервере ноды предусмотрены команды `vynel node diag` и `journalctl -u vynel-node`. Повторно использовать токен нельзя: для переустановки ноды выпускается новый токен, при этом предыдущий сертификат отзывается. Автоматическая установка нод по SSH прямо из панели запланирована в [ROADMAP.md](ROADMAP.md).
 
-   В скрипт уже вшиты URL панели, отпечаток внутреннего CA (pinning) и токен.
-5. **Живой статус** (SSE), чеклист по мере установки:
-   `☐ скрипт запущен → ☐ Xray и nginx установлены → ☐ нода зарегистрирована → ☐ конфиг применён → ☐ сертификат получен → ☐ порт 443 доступен снаружи (проверка с панели)`.
-6. **Если что-то пошло не так:** типовые ошибки, команды `vynel node doctor` и `journalctl -u vynel-node`.
+### 6.2 Шаг 2: шаблон Xray и конфиг ноды
 
-Что делает `node.sh`:
-1. Проверяет ОС, порты и время (рассинхрон часов ломает Reality).
-2. Скачивает `vynel`, `xray`, сверяет sha256; ставит `nginx` из пакетов.
-3. Генерирует ключ и отправляет CSR с токеном в `POST /api/node/join`, получает сертификат.
-4. Создаёт systemd-юнит `vynel-node` и запускает его. Агент подключается к стриму и получает снапшот.
-5. По ходу шлёт прогресс в панель (`/install/{token}/progress`), из него строится чеклист на странице.
+Конфигурация ноды строится из шаблонов Xray (`xray_templates`), состоящих из чистого `config.json` Xray и списка правил портов (`PortRule`: `direct`, `reality_fallback`, `nginx_tls`, `cert` и др.). В дистрибутив встроены четыре готовых пресета (`internal/xrayconf/presets.go`):
 
-Повторный запуск той же команды после использования токена недопустим. Чтобы переустановить ноду, в панели нажимается «Перевыпустить инструкцию»: старый сертификат отзывается, создаётся новый токен.
+| Пресет (`id`) | Назначение | Порты и правила |
+|---------------|------------|-----------------|
+| `vless-reality-selfsteal` | VLESS TCP + Reality (self-steal), основной профиль с Vision и BBR | TCP 443 (`direct`), fallback на `127.0.0.1:8443` (`reality_fallback`) |
+| `vless-xhttp-reality-std` | VLESS XHTTP + Reality (self-steal) без Vision | TCP 443 (`direct`), fallback на `127.0.0.1:8443` (`reality_fallback`) |
+| `hysteria2` | Hysteria2 QUIC рядом с Reality на сертификате ноды и заглушке | UDP 443 (`direct`), выпуск сертификата на `$NODE_DOMAIN` (`cert`) |
+| `vless-xhttp-tls` | VLESS XHTTP поверх обычного TLS для совместимости со старыми клиентами, Karing 1.2.26+ и Mihomo 1.19+ | TCP 443 (`direct`), сертификат на `$NODE_DOMAIN` (`cert`) |
 
-### 6.2 Шаг 2 — Профиль Xray (основной конфиг)
+Как панель собирает итоговый конфиг ноды:
 
-Админ отмечает, **какие профили поставить на ноду** (существующие или новые из шаблонов), и для каждого выбирает IP. На ноде сразу создаются её собственные инбаунды (`VLESS_NL`, `CDN_NL`) со своими ключами, а внизу показывается превью раскладки портов (INBOUNDS.md §2.3, §4). Подробно все шаблоны, их технические характеристики, nginx, проверки и lint описаны в [PROFILES.md](PROFILES.md).
+- В редакторе CodeMirror редактируется чистый `config.json` с пустыми массивами `clients` (пользователей подставляет панель).
+- Системные секции (`api`, `stats`, `policy` с `statsUser*` и `statsUserOnline`, API-инбаунд на `127.0.0.1` и правило роутинга к API) добавляются автоматически.
+- При привязке к ноде подставляются её переменные (`$NODE_DOMAIN`, индивидуальные `$REALITY_PRIVATE_KEY` и `$REALITY_SHORT_ID`, метки `vynel:cert:...`, `vynel:key:...` и `vynel:decoy:...`).
+- При включении WARP (`node_warp`) в конфиг добавляется соответствующий outbound и правила маршрутизации, а управляемые файлы `geo_files` (GeoIP и GeoSite) доставляются на ноду по `FetchGeoAsset`.
+- Перед применением панель проверяет собранный конфиг через `xray run -test` и `nginx -t`, затем рассылает снапшот затронутым нодам.
 
-| Шаблон | Что вводит админ | Что внутри |
-|--------|------------------|-----------|
-| **A. VLESS Reality self-steal** (основной) | ничего: домен берётся из ноды | `raw` + Reality на `:443`, target = nginx `127.0.0.1:8443` с сайтом-заглушкой, vision, BBR. Ключи и shortId генерируются на ноду |
-| **B. VLESS XHTTP через VK CDN** | `ORIGIN_DOMAIN`, `CDN_DOMAIN` | XHTTP packet-up на `127.0.0.1:8085`, данные в куках, набивка в query, nginx-конфиг как в гайде (раздел `nginx:` шаблона), внешние шаги VK Cloud на странице-инструкции |
-| **A + B** на одной ноде | то же | Оба на одном `:443`: nginx разводит по SNI — имя Reality в Xray, остальное (включая edge VK, с любым Host/SNI) в свой HTTPS |
+### 6.3 Шаг 3: точки подключения
 
-Как устроен профиль:
-
-- Это **обычный JSON Xray**. Его можно редактировать в CodeMirror-редакторе с подсветкой и автодополнением тегов, как в Remnawave.
-- **Системные секции добавляются автоматически и в редакторе не видны**: `api`, `stats`, `policy` со `statsUser*` и `statsUserOnline`, API-инбаунд `127.0.0.1`, правило роутинга для API. Админ не может их сломать или забыть.
-- **`clients` в инбаундах пишутся пустыми**, пользователей подставляет панель.
-- **Наследование:** инбаунд ноды = профиль + переменные ноды (`${NODE_DOMAIN}`, ключи, `${TAG}`, IP) + локальные override. Общие настройки меняются в профиле один раз для всех 15 нод, при этом у каждой ноды остаётся свой вход, как `NL`/`DE` в Remnawave (INBOUNDS.md §1).
-- **Генераторы:** x25519 и shortId генерируются автоматически при подключении ноды к профилю, у каждой ноды свои (компрометация одной ноды не раскрывает остальные). Публичный ключ вычисляется и попадает в подписку сам. Перегенерировать можно кнопкой.
-- **Lint шаблонов** ловит типовые ошибки до применения: вложенный `extra` в XHTTP, рассинхрон пути или `extra` между инбаундом и точкой подключения и т.д. (PROFILES.md §4.8).
-- **Валидация перед сохранением:** панель рендерит итоговый конфиг для каждой ноды профиля и прогоняет `xray run -test` (бинарь Xray есть на сервере панели). Ошибка показывается с указанием ноды и строки.
-- **Общий роутинг:** блок приватных IP, BitTorrent (опционально), `geosite`/`geoip`. Задаётся пресетами-галочками, которые превращаются в JSON.
-
-Сохранение профиля поднимает ревизию у всех нод, где он стоит (кроме полей, переопределённых на ноде; перед сохранением показывается превью). Ноды получают `ApplyConfig` и делают graceful-рестарт Xray.
-
-### 6.3 Шаг 3 — Точки подключения (что увидит клиент)
-
-Для каждого инбаунда ноды **точка подключения создаётся автоматически**. Поля вычисляются сами:
+Для каждого входа ноды точка подключения вычисляется автоматически:
 
 | Поле | Откуда берётся |
-|------|-----------|
-| Название | `{флаг} {название ноды}`, например «🇩🇪 Германия» (шаблон настраивается) |
-| Адрес | домен, привязанный к IP этого инбаунда, иначе сам IP |
-| Порт | порт инбаунда |
-| SNI, publicKey, shortId, flow | из инбаунда и переменных ноды |
-| Fingerprint | `chrome` (глобальная настройка) |
+|------|----------------|
+| Название | Флаг и название ноды, шаблон настраивается |
+| Адрес | Домен, привязанный к IP входа, иначе сам IP |
+| Порт | Порт входа |
+| SNI, publicKey, shortId, flow | Из инбаунда и сгенерированных ключей ноды |
+| Fingerprint | Глобальная настройка (по умолчанию `chrome`) |
 
-Админ видит **итоговый результат**, а не набор полей:
-- `vless://` ссылку и QR;
-- как точка будет выглядеть в списке приложения (название, флаг, порядок);
-- кусок конфига Mihomo и sing-box.
+В интерфейсе сразу видны итоговая ссылка, QR-код и превью конфигов для клиентов. Любая ручная правка сохраняется в `override_json` с возможностью вернуться к автовычисленным значениям. Здесь же отображаются группы доступа, в которые вход попал автоматически или точечно, флаг скрытия `hidden` и порядок сортировки.
 
-Правка любого поля сохраняется в `override_json` и подсвечивается как «изменено вручную» с кнопкой «вернуть авто». Это главное отличие от Remnawave: там хост заполняется руками с нуля, и легко ошибиться в SNI или ключе.
+### 6.4 Проверка состояния ноды
 
-Здесь же видно, **в какие группы инбаунд попал автоматически** (через правило «профиль целиком»), и его можно добавить в отдельные группы точечно (INBOUNDS.md §1.5). Если инбаунд не входит ни в одну группу, показывается предупреждение.
+В карточке ноды и финале мастера отображается живой чеклист: подключение агента, статус применения конфига, актуальность TLS-сертификатов (`CertStatusReport`), предупреждения хоста из `Hello` (например, отсутствие BBR или рассинхрон часов) и состояние простоев (`node_outages`). Для нод с настроенным WARP доступна живая проверка туннеля через команду `ACTION_WARP_CHECK` и служебный тег `VYNEL_WARP_PROBE` (запрос к `cdn-cgi/trace`).
 
-Также есть `hidden` (точка есть, но в подписке не показывается) и порядок сортировки drag-n-drop.
-
-### 6.4 Финал мастера
-
-Сводка состояния:
-
-`агент онлайн ✓ · Xray запущен ✓ · 443 доступен ✓ · сертификат ✓ · самотест ✓`
-
-**Самотест**: панель создаёт скрытого служебного пользователя, поднимает локальный Xray-клиент, делает запрос через ноду (`https://www.gstatic.com/generate_204`), измеряет задержку и удаляет пользователя. Ответ на вопрос «работает ли сервер на самом деле», а не только «запущен ли процесс».
-
----
+Сквозной самотест через скрытого пользователя и локальный Xray-клиент (запрос 204 через ноду) пока не реализован и вынесен в [ROADMAP.md](ROADMAP.md).
 
 ## 7. Пользователи
 
 ### 7.1 Шаблоны: создание по одному имени
 
-- Шаблон пользователя — это пресет: `срок (+3 месяца)`, `группы [Основная]`, `трафик (безлимит / 200 ГБ)`, `сброс (ежемесячно)`, `HWID-лимит (3)`, `тип клиента (auto)`.
-- Один шаблон помечен **по умолчанию**. В форме «Новый пользователь» видно только поле «Имя», остальное взято из шаблона и свёрнуто в блок «Параметры (из шаблона «Стандарт»)», который можно развернуть и поменять.
-- Можно завести несколько шаблонов: «Стандарт 3 мес», «Пробный 3 дня», «Семья, 5 устройств». В форме они переключаются одной кнопкой.
-- Шаблон применяется **один раз при создании**: значения копируются в пользователя. Если позже изменить шаблон, существующие пользователи не меняются. `template_id` сохраняется только для информации и фильтров.
-- Продление в UI и боте делается кнопками `+1 мес`, `+3 мес`, `+1 год`. Отсчёт идёт от `max(now, expire_at)`, чтобы не терять оплаченные дни.
+Шаблон пользователя задаёт тарифный пресет: срок действия (месяцы и дни), группы доступа, лимит трафика, стратегию сброса (`no`, `day`, `week`, `month`), лимит HWID, тип клиента и дополнительные выдачи (`grants`). Один шаблон помечен как шаблон по умолчанию, поэтому в форме создания достаточно ввести имя.
+
+Шаблон копируется в пользователя один раз при создании: последующее редактирование шаблона не меняет существующие учётные записи, а `template_id` хранится для фильтрации и справочной связи. Продление в веб-панели, боте и API прибавляет срок к `max(now, expire_at)`, сохраняя уже оплаченные дни.
 
 ### 7.2 Статусы
 
-```
+```text
  active ──(трафик ≥ лимит)──► limited ──(сброс / новый лимит)──► active
    ├────(now ≥ expire_at)───► expired ──(продление)────────────► active
    └────(админ)─────────────► disabled ──(админ)───────────────► active
 ```
 
-В конфиг Xray попадают только `active`. Смена статуса вызывает reconciler, и тот рассылает `RemoveUser`/`UpsertUser` по нужным нодам.
+В конфиг Xray на нодах попадают только пользователи со статусом `active`. Любая смена статуса уведомляет reconciler, который рассылает дельты `UpsertUser` или `RemoveUser`.
 
 ### 7.3 Доступ
 
-Эффективные инбаунды пользователя = объединение правил `group_access` всех его групп, развёрнутое в набор инбаундов нод (INBOUNDS.md §1.5). Нода получает пользователя только в те свои инбаунды, которые входят в этот набор.
+Эффективный набор входов пользователя складывается из объединения правил `group_access` всех его групп (`all`, `xray_template`, `template_inbound`, `node`, `node_inbound`, legacy `profile`), плюс персональных или групповых выдач `grants` на каскады и внешние подписки. Каждая нода получает пользователя только в те свои входы, к которым у него есть доступ.
 
----
-
-## 8. Подписки, HWID, типы клиентов
+## 8. Подписки, HWID и типы клиентов
 
 ### 8.1 Обработка запроса
 
-`GET https://sub.example.com[:порт]/{префикс}/{sub_token}`, опционально `/{sub_token}/{format}`. Порт и префикс настраиваются; неизвестный токен получает ответ сайта-заглушки (STEALTH.md §2.4).
+Подписки отдаются по адресу `https://sub.example.com[:порт]{префикс}{sub_token}` (опционально с суффиксом формата, например `/mihomo` или `/json`). Неизвестный токен получает страницу 404 сайта-заглушки ([STEALTH.md](STEALTH.md) §2.4), а частые промахи по коротким токенам временно блокируют IP.
 
-```
-1. найти пользователя по sub_token                    → нет: 404
-2. определить клиента:
-     a) явный формат в URL                              (/token/clash)
-     b) user.client_type ≠ auto                         (ручной тип клиента у пользователя)
-     c) правила ответа по порядку: UA regex + заголовки
-     d) fallback: base64
-3. HWID-проверка (§8.2)                                → отказ: ответ-заглушка в формате клиента
-4. статус пользователя ≠ active                        → заглушка «подписка истекла / трафик исчерпан»
-5. собрать точки подключения: группы → инбаунды → (нода × инбаунд) → hosts (enabled, !hidden)
-                               только ноды не в статусе disabled
-6. отрендерить шаблон формата
-7. заголовки: subscription-userinfo, profile-title, profile-update-interval,
-              support-url, profile-web-page-url + extra_headers из правила (например announce)
-8. обновить sub_last_at, sub_last_ua; событие subscription.fetched
-```
+Порядок обработки запроса (`internal/panel/subscription/handler.go` и `selection.go`):
 
-Заглушка — это валидная подписка с одним фиктивным сервером, в названии которого текст ошибки («⛔ Лимит устройств: 3/3»). Так человек видит причину прямо в клиенте, а не пустой список.
+1. Найти пользователя по `sub_token`. Если токен невалидный или не найден, вернуть 404 заглушки.
+2. Определить формат ответа: явный суффикс в URL → ручной `user.client_type` → первое совпавшее правило по User-Agent → HTML для браузеров (`Accept: text/html` и `Mozilla`) → `base64`. Обновить `sub_last_at` и `sub_last_ua` (не чаще раза в минуту, отдельное событие не генерируется).
+3. Проверить статус пользователя: если он не `active` (`expired`, `limited`, `disabled`), вернуть валидную подписку-заглушку с одним фиктивным сервером, в имени которого указана причина.
+4. Проверить лимит одновременных IP (`svc.IPs().Verdict`). При превышении вернуть заглушку и заголовок `x-hwid-max-devices-reached: true`.
+5. Выполнить HWID-проверку (`svc.CheckDevice`, §8.2). При отказе вернуть заглушку с причиной и соответствующими `x-hwid-*` заголовками.
+6. Собрать доступные точки подключения (входы нод, каскады, внешние подписки), отфильтровать скрытые и несовместимые с клиентом (например, XHTTP для upstream sing-box или старого Karing), отрендерить тело и выставить заголовки (`subscription-userinfo`, `profile-title`, `profile-update-interval`, `Routing`, заголовки фрагментации и пользовательские заголовки).
 
-### 8.2 HWID (как в Remnawave)
+### 8.2 HWID
 
-Клиенты (KeqDroid и др.) присылают заголовки:
-`x-hwid`, `x-device-os`, `x-ver-os`, `x-device-model`, `User-Agent`.
+Клиенты передают заголовки `x-hwid`, `x-device-os`, `x-ver-os`, `x-device-model` и `User-Agent`. Логика проверки (`service.devicePolicy` и `CheckDevice`):
 
-Логика:
-
-```
-если HWID глобально выключен → пропустить
-limit = user.hwid_limit ?? settings.hwid_default_limit   (0 = без лимита; по умолчанию 0 — одновременные подключения ограничивает лимит IP, USER_GUIDE §6.1)
-если нет x-hwid:
-    limit = 0 → пропустить без учёта устройства; формат — ссылки (base64), если формат не задан
-               ссылкой (/s/токен/формат) или у пользователя; заголовки подписки — как обычно
-    галочка «Пускать клиентов без HWID» (settings.hwid_allow_missing) → пропустить без учёта устройства
-    иначе → отказ «клиент не поддерживает HWID»
-если устройство с этим hwid уже есть → обновить last_seen, ip, ua → ок
-иначе если count(devices) < limit → добавить устройство → событие device.added → ок
-иначе → отказ «лимит устройств» → событие device.limit_reached
+```text
+если HWID выключен глобально или у пользователя (user.hwid_off) → пропустить
+limit = user.hwid_limit ?? settings.hwid_default_limit   (по умолчанию 0 = без лимита)
+если нет заголовка x-hwid:
+    limit == 0 → пропустить без регистрации устройства, сохранив родной формат клиента
+    settings.hwid_allow_missing == true → пропустить без регистрации устройства
+    иначе → отказ «Приложение не передаёт HWID»
+если устройство с этим hwid уже зарегистрировано → обновить last_seen, ip, ua → пропустить
+иначе если limit == 0 или count(devices) < limit → добавить устройство, событие device.added → пропустить
+иначе → отказ «Лимит устройств», событие device.limit_reached
 ```
 
-- Устройства видны в карточке пользователя (модель, ОС, когда последний раз обновлялся) и в боте. Удаление устройства освобождает слот.
-- Опционально: автоудаление устройств, которые не обновляли подписку N дней.
-- **Важное ограничение:** HWID работает на уровне выдачи подписки. Xray про устройства ничего не знает, поэтому скопированную `vless://` ссылку HWID не остановит. Дополнительный сигнал — счётчик одновременных IP из статистики Xray (§9): показываем его рядом и можем алертить в бот, если IP больше лимита устройств.
+По умолчанию `hwid_default_limit` равен 0, потому что основной контроль одновременных подключений выполняет лимит IP. При нулевом лимите HWID клиенты без `x-hwid` не переводятся принудительно в `base64`, а получают свой родной формат (Mihomo, sing-box, Karing, Xray JSON).
+
+HWID действует только на этапе получения подписки и не мешает передать скопированную `vless://` ссылку. Реальное число одновременных подключений контролирует лимит IP на уровне нод (§9, §14).
 
 ### 8.3 Правила ответа и тип клиента
 
-- Встроенный набор правил (редактируемый) задаёт формат по User-Agent:
+Встроенный редактируемый набор правил (`service.DefaultSubRules`) определяет формат по User-Agent:
 
-  | Клиент | Формат |
-  |--------|--------|
-  | KeqDroid | base64 (`vless://` и внешние ссылки) + заголовок `Routing` с правилами Xray (0.34+); опционально Xray JSON (или смешанный текст JSON + ссылки) |
-  | Karing | Профиль импорта sing-box: outbounds + remote rule_set/outbound; source-наборы по /s/<token>/karing-rules/<name>, без ключей серверов |
-  | другие приложения на ядре Xray | base64 (+ заголовки приложений) |
-  | приложения на ядре Mihomo | Mihomo YAML |
-  | приложения на ядре sing-box | sing-box JSON |
-  | Xray-клиенты, которые понимают полный JSON | Xray JSON |
-  | Браузер (`Accept: text/html`) | HTML-страница |
-  | Неизвестный | base64 |
+| Клиент | Формат по умолчанию | Особенности |
+|--------|---------------------|-------------|
+| KeqDroid, KeqDis | `base64` | Ссылки `vless://` и внешние ссылки плюс заголовок `Routing` с правилами маршрутизации. При ручном выборе `xray` поддерживается смешанный текст (JSON + ссылки) |
+| Karing | `karing` | Профиль импорта sing-box (outbounds и удалённые `rule_set` по `/s/<token>/karing-rules/<name>` без ключей серверов) |
+| Clash, Mihomo, Stash, FlClash, Koala | `mihomo` | Конфиг Mihomo YAML |
+| sing-box (`SFA`, `SFI`, `SFM`, `SFT`) | `singbox` | Конфиг sing-box JSON (XHTTP-точки исключаются автоматически) |
+| Happ, v2RayTun, Hiddify, v2rayNG, v2rayN, Streisand, INCY, Shadowrocket, NekoBox, NekoRay, V2Box, FoXray | `base64` | Заголовок `Routing` для Happ, INCY и v2RayTun, заголовки фрагментации ClientHello для Happ и INCY при включённой опции |
+| Явный суффикс `/json` или `xray` | `xray` | Полный клиентский Xray JSON |
+| Браузер (`Accept: text/html` + `Mozilla`) | `html` | Адаптивная веб-страница подписки |
+| Остальные | `base64` | Стандартный список URI в base64 |
 
-- **Тип клиента у пользователя** (`client_type`) — ручной оверрайд, когда клиент не определяется по UA или человеку нужен конкретный формат. Ставится в карточке, в шаблоне или из бота.
-- **Шаблоны подписок** — тело ответа для каждого формата (Go templates). Встроенные можно склонировать и править: DNS, правила роутинга для Mihomo и sing-box и т.д. Предпросмотр рендерится под выбранного пользователя.
+Поле `user.client_type` переопределяет автоопределение для конкретного пользователя. В правилах также можно задать собственный шаблон конфига (Mihomo YAML, sing-box JSON или Xray JSON).
 
 ### 8.4 HTML-страница подписки
 
-Адаптивная страница для телефонов и ПК (двухколоночная сетка от 900 px): QR-код и копирование ссылки, серверное и клиентское автоопределение ОС (`Sec-CH-UA-Platform`, `User-Agent`, `navigator.userAgentData`) с вкладками платформ, кнопки «Добавить в приложение» (deep links) и пошаговые инструкции, остаток трафика и срок, 14-дневный график потребления по дням, список привязанных HWID-устройств с возможностью удалить устройство (`DELETE {prefix}{token}/devices/{id}`). Клиентская логика вынесена во внешний скрипт `page.js` (и `/api/subscription/preview.js` для предпросмотра), что работает со строгой политикой `Content-Security-Policy: default-src 'self'` обратного прокси без `'unsafe-inline'`.
+Адаптивная страница (двухколоночная раскладка от 900 px) показывает QR-код, кнопку копирования ссылки, автоопределение ОС (`Sec-CH-UA-Platform`, `User-Agent`, `navigator.userAgentData`) с вкладками платформ, deep links для установки приложений, остаток трафика и срока, 14-дневный график потребления и список HWID-устройств.
 
----
+Удаление устройства со страницы выполняется запросом `POST {prefix}{token}/devices/{id}/delete` с обязательным CSRF-заголовком `X-Vynel: 1` (в аудит пишется актор `user`). Вся клиентская логика вынесена во внешний скрипт `page.js` (и `/api/subscription/preview.js` для предпросмотра), что совместимо со строгой политикой `Content-Security-Policy: default-src 'self'` без `'unsafe-inline'`.
 
 ## 9. Статистика
 
-Без изменений по механике с первой ревизии.
+Каждые 10 секунд агент ноды запрашивает в Xray `QueryStats(reset=true)`, снимает список активных онлайн-IP и системные метрики (CPU, steal, RAM, load1, сеть, uptime). Пакет `StatsBatch` с парой `(epoch, seq)` сохраняется в локальной очереди bbolt и удаляется только после получения `StatsAck(epoch, seq)` от панели.
 
-- **Нода, каждые 10–15 секунд:**
-  - `QueryStats(reset=true)` даёт прирост трафика по пользователям, инбаундам и outbounds;
-  - список онлайн-IP;
-  - CPU, RAM и сеть.
+Панель принимает пакет в одной SQLite-транзакции, отсекает дубликаты по `nodes.stats_epoch` и `nodes.stats_seq`, обновляет счётчики пользователей и раскладывает данные по таблицам агрегатов (`user_traffic_hourly`, `user_traffic_daily`, `user_node_daily`, `user_ref_daily`, `node_traffic_hourly`, `node_iface_hourly`, `node_metrics`, `user_ips`). После обновления проверяются лимиты трафика. Отдельно каждые несколько секунд агенты с capability `iplimit` шлют мгновенные снимки `OnlineIPs`, по которым панель вычисляет превышения лимита одновременных адресов и рассылает `IPBlocks`.
 
-  Всё складывается в пачку `StatsBatch{seq}` в локальной очереди и удаляется только после `Ack(seq)`.
-- **Панель:** одна транзакция на пачку. Повторы отсекаются по `(node_id, seq)`. Счётчики пользователя обновляются, строки раскладываются в почасовые и дневные агрегаты, затем проверяются лимиты.
-
-Что показываем:
-- **пользователь:** трафик и лимит, график по дням, разбивка по нодам, онлайн сейчас, одновременные IP, устройства HWID, последний клиент;
-- **нода:** статус, аптайм, CPU/RAM/сеть, онлайн, трафик за период и относительно лимита хостера, версии агента и Xray, последние ошибки Xray;
-- **дашборд:** пользователи по статусам, онлайн, трафик за день/неделю/месяц, топ пользователей, истекающие в ближайшие 3 дня.
-
----
+Сроки хранения данных: сырые `node_metrics` и `user_traffic_hourly` хранятся 7 дней, `node_metrics_5m`, `node_traffic_hourly`, `node_iface_hourly`, `user_node_daily`, `user_ref_daily`, `user_ips` и завершённые `node_outages` хранятся 90 дней, `user_traffic_daily` хранится бессрочно.
 
 ## 10. Telegram-бот
 
-Встроен в процесс панели и работает через long polling: входящий вебхук не нужен, это проще за Reality и NAT. Настраивается при установке: токен бота, привязка админа кодом из терминала. Бот отвечает только привязанным админам (все с полными правами), чат для бэкапов и алертов задаётся отдельно.
+Бот встроен в процесс панели, общается с Bot API через собственный `net/http`-клиент с long polling и принимает сообщения только в личных чатах привязанных администраторов (групповые чаты и посторонние пользователи игнорируются молча). Отдельного чата для бэкапов или алертов нет: все уведомления, сводки и архивы приходят в личные сообщения привязанным администраторам. Подтверждения опасных действий реализованы через inline-кнопки без отдельной таблицы в БД.
 
-**Бот — доверенный источник и основной способ входа в панель:** кнопка «Войти» (Mini App или одноразовая ссылка), уведомления о входах, `/sessions`, подтверждение опасных действий. Логина и пароля по умолчанию нет. Подробно — STEALTH.md §3.
+Режим входа настраивается в панели и установщике (`password`, `link`, `miniapp`). Установщик инициализирует вход по паролю, при желании его можно выключить, оставив только вход по одноразовой ссылке из бота или через Telegram Mini App ([STEALTH.md](STEALTH.md) §3).
 
-### 10.1 Управление пользователями
+### 10.1 Команды и управление
 
-```
-/new                → «Имя?» → вася
-                     ✅ Создан vasya (шаблон «Стандарт»: до 06.01.2027, группа Основная, 3 устройства)
-                     [QR] [Ссылка] [Шаблон ▾] [Группы] [+1 мес]
-/new vasya          → то же одним сообщением
-/new vasya trial    → с шаблоном «Пробный»
-/find vas           → список совпадений → карточка
-```
+Бот регистрирует команды: `/menu` (также `/start`, `/stats`), `/users`, `/find`, `/new`, `/nodes`, `/login`, `/sessions`, `/firewall`, `/summary`, `/backup` и `/help`. Любой обычный текст в чате работает как быстрый поиск пользователя.
 
-Карточка пользователя (inline-кнопки):
-`[+1 мес] [+3 мес] [Сбросить трафик] [Устройства (2/3)] [Тип клиента] [Вкл/Выкл] [Новая ссылка] [QR]`
+Команда `/new <имя>` создаёт пользователя сразу, если в панели один шаблон, или показывает inline-кнопки выбора шаблона, если шаблонов несколько. Карточка пользователя содержит кнопки «+1 мес», «+3 мес», «+6 мес», «+12 мес», «Включить / Отключить», «Сбросить трафик», «Устройства» (список с отвязкой), «Лимит» (пресеты трафика), «QR-код», «Новая ссылка» (с подтверждением) и «Удалить» (с подтверждением). Все операции проходят через `service.*` и записываются в `audit_log` с актором `bot`.
 
-- «Устройства» — список с кнопкой удаления у каждого.
-- «Новая ссылка» перевыпускает `sub_token` (старая ссылка перестаёт работать).
+### 10.2 Уведомления и расписание
 
-Прочее: `/nodes` (статусы и онлайн), `/stats` (сводка), `/expiring` (истекают в ближайшие дни), `/backup` (бэкап сейчас).
+В отличие от внешнего API, бот не читает `events_outbox`. Он работает на цикле `bot.watch` (интервал 20 секунд) и канале мгновенных уведомлений `service.Notices()`:
 
-Все действия идут через `service.*` и пишутся в `audit_log` с `actor=bot`.
-
-### 10.2 Уведомления
-
-Бот подписан на `events_outbox`:
-- нода офлайн или снова онлайн, ошибка применения конфига;
-- нода близка к лимиту трафика хостера;
-- превышение одновременных IP;
-- ежедневная сводка (вместе с бэкапом): новые и истёкшие пользователи, трафик за сутки;
-- ошибка бэкапа.
-
-Набор уведомлений настраивается.
-
----
+- Доступность нод: одно редактируемое сообщение на упавшую ноду с таймером простоя. После восстановления сообщение обновляется с классификацией сбоя (сетевой разрыв при живом агенте или полный перезапуск ноды или агента).
+- Ошибки применения конфигурации на ноде и восстановление после них.
+- Переезд веб-панели (смена домена, порта или секретного пути) с обновлённой кнопкой входа.
+- Мгновенные уведомления из `service.Notices()`: каждый вход в веб-панель с кнопкой завершения сессии (сообщение удаляется, когда сессия заканчивается), блокировка IP при переборе входа, превышение лимита одновременных IP и напоминания биллинга.
+- Ежедневная сводка в 10:00 (`bot.summary_time`, часовой пояс по умолчанию `Europe/Moscow`) и ночной бэкап в 23:00 (`bot.backup_time`).
 
 ## 11. Бэкап и восстановление
 
-### 11.1 Что входит в бэкап
+### 11.1 Формат и содержимое архива
 
-Файл `vynel-backup-2026-10-06T03-00.vynbak` — это архив `tar + zstd`, **зашифрованный** (`age`, ключ из passphrase через scrypt):
+Бэкап создаётся в формате tar + gzip с именем `vynel-backup-<домен>-YYYY-MM-DD-HHMM.tar.gz` (при включённом шифровании добавляется расширение `.age`). Внутри архива лежат:
 
-```
-manifest.json      версия vynel, версия схемы БД, дата, домены панели/подписок, список нод, sha256 файлов
-db.sqlite          VACUUM INTO — консистентный снимок без остановки панели
-secrets/
-  ca.key, ca.crt   внутренний CA (с ним ноды переподключаются к восстановленной панели без переустановки)
-  app.key          ключ подписи сессий и шифрования секретов в БД
-tls/               (опц.) сертификаты, чтобы не упереться в лимиты Let's Encrypt
+```text
+meta.json    версия формата, createdAt, версия vynel, домен, число пользователей и нод, флаг migration
+panel.db     консистентный снимок SQLite через VACUUM INTO без остановки панели
+ca/          корневой ключ и сертификат внутреннего CA (позволяют внешним нодам переподключиться без переустановки)
 ```
 
-Шифрование обязательно: в бэкапе приватный ключ CA, ключи Reality и uuid всех пользователей, а файл уходит в Telegram. Passphrase задаётся в мастере первого запуска и **не хранится в бэкапе**. Её нужно записать.
+Команда `vynel admin backup --migration` собирает миграционный архив (`vynel-migration-….tar.gz`), из которого удалены внешние ноды, их телеметрия, привязки к IP старого сервера и каталог `ca/`, чтобы чисто перенести панель и локальную ноду на новый сервер.
 
-### 11.2 Ночная отправка
+Шифрование через age (пароль преобразуется через scrypt) опционально и включается настройкой `backup.password`. Пароль в архиве не хранится.
 
-- Scheduler в заданное время (по умолчанию 03:00 по времени панели) делает бэкап и отправляет его ботом документом в чат бэкапов вместе с короткой сводкой.
-- Локально хранятся последние 7 бэкапов в `/var/lib/vynel/backups`.
-- **Размер:** Bot API позволяет загрузить 50 МБ и скачать 20 МБ. Для 15 нод и тысяч пользователей сжатый бэкап укладывается в единицы МБ, потому что почасовая статистика хранится без разбивки по нодам (§5). Если бэкап всё же больше 20 МБ, из него исключается почасовая статистика (режим `compact`, дневные агрегаты остаются). Если больше 50 МБ, файл делится на части.
+### 11.2 Ночная отправка и ротация
 
-### 11.3 Восстановление при первом запуске
+Ночной бэкап запускает цикл `bot.watch` (по умолчанию в 23:00 по `Europe/Moscow`) и отправляет архив документом в личные чаты привязанных администраторов. Локально в `/var/lib/vynel/backups` сохраняются последние 7 файлов. Режимы `compact` и разрезание архивов свыше лимита Telegram Bot API (50 МБ) не реализованы.
 
-Восстановление — это вариант 4 интерактивного установщика (INSTALL.md §3). Веб-мастера первого запуска больше нет, всё делается в терминале:
-- бэкап берётся из файла на сервере **или пересылается боту** (бот скачивает через `getFile`, до 20 МБ);
-- вводится пароль бэкапа;
-- если IP нового сервера отличаются, старые роли сопоставляются с новыми адресами.
+### 11.3 Восстановление
 
-Неинтерактивно: `vynel install --restore ./vynel-backup.vynbak --passphrase-file pass.txt`.
+Восстановить панель можно локальной командой (при остановленном сервисе vynel) или прямо при установке на чистом сервере:
 
-Что происходит при восстановлении:
+```bash
+vynel restore BACKUP.tar.gz[.age]
+# или при установке на новый сервер:
+bash install.sh --mode aio --restore BACKUP.tar.gz[.age]
+```
 
-1. Расшифровка, проверка sha256 и версии схемы. Если бэкап от более старой версии, применяются миграции.
-2. Восстанавливаются БД, CA и ключи.
-3. Домены берутся из бэкапа (можно поменять в мастере), нода получает сертификаты.
-4. Если панель стояла в режиме `--with-node`, локальная нода поднимается автоматически.
-5. **Внешние ноды:** если домен панели тот же (DNS перенаправлен на новый сервер), ноды переподключаются сами — CA тот же, а их сертификаты в бэкапе валидны. Если домен другой, в панели для каждой ноды показывается команда `vynel node set-panel https://new-panel.example.com`, а бот присылает этот список.
-6. Ноды присылают свои `applied_revision`, панель отдаёт полные снапшоты, состояние сходится.
-7. Статистика, которая накопилась на нодах в локальных очередях за время простоя панели, доезжает. Трафик не теряется.
+Загрузка файла бэкапа через Telegram `getFile` не реализована, файл передаётся с диска. При восстановлении:
 
----
+1. Зашифрованный `.age` расшифровывается паролем (флаг, переменная `VYNEL_BACKUP_PASSWORD` или интерактивный ввод).
+2. Во временной директории проверяются `meta.json`, целостность базы (`PRAGMA quick_check`) и при необходимости прогоняются новые миграции.
+3. Прежние `panel.db` и `ca/` переносятся в каталог `.before-restore-<дата>`, после чего на их место атомарно ставятся восстановленные файлы.
+4. Если домен и порт gRPC-шлюза не изменились, внешние ноды переподключаются сами по сохранённому CA. Если адрес панели сменился, на ноде выполняется `vynel node set-panel HOST:PORT` и перезапускается `vynel-node`.
+5. При подключении нода присылает свой `applied_hash` в `Hello`, панель сверяет его с желаемым состоянием и при расхождении отправляет актуальный снапшот. Накопленная на ноде статистика доезжает из локальной очереди bbolt.
 
 ## 12. Публичное API
 
-Описание для пользователей — [API.md](API.md). Здесь — как оно устроено.
+Пользователям адресовано руководство [API.md](API.md), ниже описано внутреннее устройство:
 
-- **Транспорт.** `internal/panel/webapi/publicapi*.go`: JSON под секретным путём панели, `<путь>api/v1/…`. Это отдельный от UI транспорт над теми же методами `service`: логики в нём нет, только разбор запроса, права и формат ответа. Под путём отдельной сессии (`own`) API не отвечает.
-- **Токены.** Таблица `api_tokens` (миграция `00022`): хэш SHA-256 (сам токен `vyn_…` показывается один раз), права (`scopes`), сети (`cidrs`), срок, лимит запросов, время и адрес последнего использования. Проверка — `service.AuthenticateAPIToken`; «последнее использование» пишется не чаще раза в 30 секунд на токен.
-- **Права.** Каждый маршрут при регистрации называет нужное право (`s.v1(метод, путь, право, обработчик)`). Список маршрутов собирается в `v1State.routes`; тест `TestOpenAPIMatchesRoutes` сверяет его с вшитым `openapi.yaml` (пути, методы, права).
-- **Защита.** Неверные токены считаются по адресам (10 за 5 минут → блок на 15), запросы — по токенам (окно в минуту, `X-RateLimit-*`). Счётчики в памяти: перезапуск их обнуляет.
-- **Идемпотентность.** Заголовок `Idempotency-Key` на изменяющих запросах: отпечаток (метод, путь, хэш тела) и ответ хранятся в `api_idempotency` сутки; одинаковые ключи одного токена выполняются по очереди (шардированный мьютекс). Ответы `5xx` и `429` не запоминаются.
-- **Идентификаторы.** `external_id` (уникален) и `telegram_id` (уникален, частичный индекс) у пользователя; по ним фильтр `GET /users`. Занятость проверяется до записи: `IdentityTakenError` → `409 external_id_taken`.
-- **Акторы.** Изменения через API пишутся в `audit_log` с актором `api` и именем токена.
-- **События.** `store.AddAudit` — единственное место, откуда пишется журнал; он же превращает нужные действия в события `api_events` (таблица соответствий `apiEventTypes`) и **в той же транзакции** ставит доставки в очередь по подходящим вебхукам. Поэтому событие не теряется при падении и не отправляется о том, что откатили. Ленту отдаёт `GET /events` с курсором (`evt_N`).
-- **Вебхуки.** `service/webhooks.go`: очередь `webhook_deliveries`, цикл `RunWebhooks` раз в секунду берёт готовые доставки (по вебхуку последовательно, разные вебхуки параллельно), подписывает (`X-Vynel-Signature` = `sha256=` HMAC от `<метка>.<тело>`), повторяет с паузами 10 с … 12 ч до 8 попыток, после 10 проваленных подряд выключает вебхук. Адреса вебхуков проверяются как внешние подписки: по умолчанию только публичные (`publicOnly` на уровне сокета, так что перепривязка имени и редирект на внутренний адрес не проходят), локальные — по флагу `allow_private` у вебхука. Редиректы не выполняются.
-- **Состояние нод.** События `node.online` и `node.offline` не пишутся из аудита: цикл вебхуков опрашивает `Service.NodeConnected` (его задаёт `app.Open`) и публикует смену состояния, если она держится два опроса.
-- **Хранение.** События и завершённые доставки — 30 дней, записи идемпотентности — сутки (`Maintenance` раз в сутки).
-- **Страница «API»** в панели (`web/src/pages/Api*.tsx`, ручки `/api/integrations/*` под сессией администратора): токены, вебхуки, проверка запросов по тому же OpenAPI, лента событий.
-
----
+- Транспорт (`internal/panel/webapi/publicapi*.go`) работает по JSON поверх HTTPS только под постоянным секретным путём панели (`<web.path>api/v1/…`). Вызов под временным путём отдельной сессии возвращает 404 (`path_not_found`).
+- Токены хранятся в `api_tokens` в виде SHA-256 хэша (`vyn_…` показывается один раз). Аутентификация идёт через `service.AuthenticateAPIToken`, отметка последнего использования пишется не чаще раза в 30 секунд.
+- Каждый маршрут регистрируется с требуемым правом (`s.v1(method, path, scope, fn)`) и попадает в `v1State.routes`. Тест `TestOpenAPIMatchesRoutes` проверяет полное совпадение маршрутов, методов и прав со встроенным `openapi.yaml`.
+- Счётчики неверных токенов (10 за 5 минут → бан на 15 минут, fail-closed при заполнении всех 32 768 слотов) и минутные окна лимитов токена (`X-RateLimit-*`) хранятся в памяти процесса.
+- Идемпотентность: отпечаток метода, пути и тела вместе с ответом сохраняется в `api_idempotency` на 24 часа (кроме ответов 5xx и 429). Параллельные запросы с одной парой `(tokenID, Idempotency-Key)` сериализуются через поключевую карту каналов `idemLocks` с таймаутом ожидания 30 секунд, по истечении которого ожидающий запрос получает 409 (`idempotency_key_in_progress`).
+- События: `store.AddAudit` преобразует нужные действия аудита (по карте `apiEventTypes`) в записи `api_events` и в той же транзакции ставит доставки в `webhook_deliveries`. События `node.online` и `node.offline` публикует цикл `RunWebhooks`, опрашивая `Service.NodeConnected` с подтверждением за два опроса подряд.
+- Вебхуки доставляются последовательно внутри одного вебхука и параллельно между разными, с подписью `X-Vynel-Signature` (`sha256=` HMAC-SHA256 от `<метка>.<тело>`), 8 попытками (10 с … 12 ч) и автоотключением после 10 провалов подряд. По умолчанию разрешены только публичные адреса (проверка на уровне сокета, редиректы запрещены), локальные адреса включаются флагом `allow_private`.
+- События и завершённые доставки хранятся 30 дней, записи идемпотентности 24 часа, очистку выполняет `service.Maintenance`.
 
 ## 13. Совмещение панели и ноды на одном сервере
 
-`install.sh panel --with-node`. Агент работает внутри процесса панели через in-memory транспорт и в БД выглядит как обычная нода с `local = true`.
+Для установки «всё на одном сервере» используется `install.sh --mode aio`, который запускает сервис с флагом `vynel panel --with-node`. Локальный агент работает внутри процесса панели через in-memory транспорт (`reconciler.Pipe`) и хранится в БД как обычная нода с `local = 1`.
 
-Если на сервере **несколько IP** (рекомендуется), у панели, подписок и VLESS свои адреса и свой `:443`, Reality перед панелью не нужен (INBOUNDS.md §2):
+При наличии нескольких IP панель, подписки и VLESS разносятся по разным адресам, и у каждой роли свой порт 443:
 
-```
-IP1:443 → nginx → панель      IP1:9443 → gRPC для нод (только адреса нод)
+```text
+IP1:443 → nginx → панель      IP1:9443 → gRPC для внешних нод
 IP2:443 → nginx → подписки
-IP3:443 → Xray Reality → чужой трафик → nginx 127.0.0.1:8443 (заглушка)
+IP3:443 → Xray Reality → fallback → nginx 127.0.0.1:8443 (заглушка)
 ```
 
-Если IP **один**, порты раскладываются так (тот же резолвер, INBOUNDS.md §2.3):
+На сервере с одним IP порты распределяются автоматически через резолвер ([INBOUNDS.md](INBOUNDS.md) §2.3):
 
-```
+```text
 :443  → nginx stream (ssl_preread, разводка по SNI)
-          ├─ nl.example.com (имя Reality) → Xray 127.0.0.1:10443 (PROXY)
-          │                                   ├─ валидный Reality-клиент → прокси
-          │                                   └─ всё остальное → nginx 127.0.0.1:8443 (заглушка ноды)
-          └─ всё остальное и без SNI       → nginx 127.0.0.1:8443 (PROXY)
-                                               ├─ panel.example.com → листенер UI/API
-                                               ├─ sub.example.com   → листенер подписок
-                                               └─ чужое имя / без SNI → обрыв рукопожатия (строгий SNI;
-                                                  исключение — CDN-источник, он сервер по умолчанию)
-:80   → nginx (ACME HTTP-01, 301 на https)
-:9443 → gRPC для внешних нод (mTLS, только адреса нод)
+          ├─ nl.example.com (Reality) → Xray 127.0.0.1:10443 (PROXY)
+          │                               ├─ валидный клиент → прокси
+          │                               └─ остальное → nginx 127.0.0.1:8443 (заглушка)
+          └─ остальное и без SNI       → nginx 127.0.0.1:8443 (PROXY)
+                                           ├─ panel.example.com → листенер UI/API
+                                           ├─ sub.example.com   → листенер подписок
+                                           └─ чужое имя / без SNI → обрыв рукопожатия
+:80   → nginx (ACME HTTP-01, 301 на https, 444 для неизвестного Host)
+:9443 → gRPC для внешних нод (mTLS, открыт только адресам нод)
 ```
 
-Сертификаты для `panel.*` и `sub.*` выпускаются через HTTP-01 на `:80`, поэтому то, что `:443` занят роутером, не мешает. Если домен у панели и ноды один (минимальная установка), имя Reality и есть домен панели: такие соединения идут в Xray, а всё, что не Reality-клиент, Xray отдаёт в nginx.
+Сертификаты выпускаются по HTTP-01 на порту 80, поэтому занятый порт 443 не мешает ACME. В минимальной конфигурации с одним доменом имя Reality совпадает с доменом панели, и Xray передаёт обычный HTTPS-трафик на локальный nginx.
 
----
+## 14. Протокол панель ↔ нода
 
-## 14. Протокол панель ↔ нода (черновик)
+Описан в `proto/vynel/node/v1/node.proto`, лимит одного gRPC-сообщения составляет 64 МБ, крупные снапшоты режутся на части (~1 МБ) для агентов с capability `chunks`.
 
 ```proto
 service NodeGateway {
-  rpc Join(JoinRequest) returns (JoinResponse);        // install-токен + CSR → сертификат + CA
-  rpc ReportInstall(InstallProgress) returns (Empty);  // прогресс для страницы-инструкции
-  rpc Connect(stream NodeMessage) returns (stream PanelMessage);   // mTLS
+  rpc Join(JoinRequest) returns (JoinResponse);                 // install-токен + CSR (+ country) → cert + CA
+  rpc Connect(stream NodeMessage) returns (stream PanelMessage); // основной канал mTLS
+  rpc FetchGeoAsset(FetchGeoAssetRequest) returns (stream GeoAssetChunk); // загрузка .dat с панели
 }
 
-NodeMessage  = Hello{agent_ver, xray_ver, applied_revision, os, arch}
-             | Ack{revision, error?}
-             | StatsBatch{seq, ts, user_deltas[], inbound_deltas[], online_ips[]}
-             | Metrics{cpu, mem, load, rx_bps, tx_bps}
-             | LogEvent{level, source(xray|nginx|agent), msg}
-             | SelfTestResult{id, ok, latency_ms, error?}
+NodeMessage  = Hello{agent_version, xray_version, caddy_version, nginx_version, applied_hash,
+                     os, arch, addresses[], warnings[], capabilities[], inventory_json}
+             | Ack{revision, hash, error}
+             | Addresses{addresses[]}
+             | StatsBatch{epoch, seq, ts, users[], node_up, node_down, online[], metrics}
+             | CommandResult{id, error, detail}
+             | UpdateStatus{running, ok, started_at, finished_at, version, log}
+             | OnlineIPs{users[]}
+             | CertStatusReport{certs[]}
 
-PanelMessage = Snapshot{revision, xray_config, nginx_config (caddy_config — старым агентам), users_by_inbound}
-               # большой снимок агентам с capability "chunks" уходит частями (part/parts, ~1 МБ),
-               # агент собирает их и применяет целиком; лимит сообщения gRPC — 64 МБ с обеих сторон
-             | Delta{from_rev, to_rev, ops[Upsert/RemoveUser]}
-             | StatsAck{seq}
-             | Command{restart_xray | update_agent | fetch_logs | self_test}
+PanelMessage = Snapshot{revision, hash, xray_config, inbounds[], caddy_config, nginx_config,
+                        part, parts, geo_assets[], open_ports[]}
+             | Delta{revision, base_hash, hash, ops[UPSERT|REMOVE]}
+             | StatsAck{epoch, seq}
+             | Command{id, action, release, ref, domain, payload}
+               # Action: RESTART_XRAY, RESTART_CADDY, RESTART_AGENT, REBOOT, UPDATE,
+               #         RENEW_CERTS, WARP_PROVISION, WARP_CHECK, INVENTORY
+             | IPBlocks{blocks[{user_id, ips[]}]}
 ```
-
----
 
 ## 15. Безопасность
 
-- Админы: вход через Telegram (Mini App с проверкой HMAC или одноразовая ссылка на 60 с), уведомление о каждом входе, отзыв сессий из бота. Пароль выключен по умолчанию; если включён — argon2id и rate-limit. Подробно — STEALTH.md §3.
-- Скрытие: нестандартные порты, секретный путь, заглушки, строгий SNI, wildcard-сертификаты, режим «только через VPN» (STEALTH.md §2).
-- Панель и подписки на разных доменах и листенерах: утечка домена подписок не раскрывает панель. Для панели есть опциональный allowlist IP.
-- Ноды: mTLS на внутреннем CA. На каждом подключении шлюз сверяет серийный номер сертификата с `nodes.cert_serial`. Сертификат отзывается при удалении ноды, перевыпуске токена (`vynel admin node token <CODE>`) или экстренном отзыве (`vynel admin node revoke <CODE>`, который также разрывает активную сессию, удаляет неиспользованные токены и закрывает порт шлюза для прежних IP ноды). Install-токен одноразовый, живёт 24 часа и хранится хэшем.
-- Xray API доступен только с `127.0.0.1`; у nginx нет API управления (конфиг — файл, команды — сигналы).
-- `sub_token` ≠ `uuid`, и то, и другое перевыпускается.
-- Бот отвечает только telegram_id из списка админов, остальные сообщения игнорируются молча.
-- Бэкап всегда зашифрован, passphrase хранится вне бэкапа.
-- `audit_log` фиксирует все изменения, кто бы их ни сделал: веб, бот или система.
+- Аутентификация администраторов: поддерживаются режимы `password`, `link` (одноразовая ссылка из бота на 60 секунд, опционально с уникальным путём на сессию) и `miniapp` (проверка HMAC `initData`). Пароль хранится в виде хэша bcrypt (ограничение длины 72 байта проверяется явно до хэширования). Защиту от перебора обеспечивает `loginGuard` с ограничением параллельных попыток на IP, семафором на 8 одновременных проверок bcrypt, экспоненциальной блокировкой до 1 часа, переходом в fail-closed при заполнении 32 768 слотов и уведомлением в Telegram.
+- Изоляция поверхностей: панель и подписки работают на раздельных листенерах, API Xray слушает только `127.0.0.1`, `sub_token` и `uuid` независимы и перевыпускаются раздельно.
+- Аутентификация нод: mTLS на внутреннем CA со сверкой серийного номера сертификата с `nodes.cert_serial`. Сертификат отзывается при удалении ноды, перевыпуске токена (`vynel admin node token`) или экстренном отзыве (`vynel admin node revoke`, разрывает сессию и закрывает порт шлюза для старых IP ноды).
+- Многослойная защита периметра:
+  - sysctl: `tcp_rfc1337`, `tcp_synack_retries=2`, `tcp_fin_timeout=15`, мягкий `rp_filter=2` (безопасен для multi-IP и WARP), отключение redirects и настройка `nf_conntrack_max` по объёму RAM.
+  - nftables (`internal/node/firewall`): пред-conntrack фильтр стелс-сканов (NULL/XMAS/FIN/SYN+FIN с сохранением TFO) и малого MSS, отброс UDP-amplification, ограниченные динамические сеты с баном сканеров на 30 минут, мягкие per-IP лимиты на открытых портах без ложных банов CGNAT, безусловный пропуск `@trusted` (SSH, веб-сессии, VPN-клиенты, ноды) и постоянного белого списка `@allow`.
+  - nginx и Caddy: таймауты против Slowloris, L7-лимиты `limit_req`/`limit_conn` (с исключением loopback, XHTTP stream и CDN-источников), тихий обрыв 444 на неизвестный Host на порту 80 и маскировка 405 под заглушку 404.
+  - gRPC-шлюз нод (`internal/panel/gateway`): таймаут TLS-рукопожатия 10 секунд, лимит одновременных TCP-соединений и per-IP защита `Join` от перебора токенов.
+- Аудит и бэкапы: `audit_log` фиксирует все изменения с акторами `admin`, `bot`, `api`, `cli`, `system` и `user`. Бэкапы опционально шифруются через age (`backup.password`).
 
----
-
-## 16. Установка панели
+## 16. Установка и стек
 
 ```bash
 bash <(curl -fsSL https://github.com/vyto4ka/vynel/releases/latest/download/install.sh)
 ```
 
-Интерактивный мастер в терминале: что ставим → проверка системы → интерфейсы и IP под панель, подписки и VLESS → домены с проверкой DNS → режим скрытия → сертификаты → привязка Telegram-бота кодом → пароль бэкапов → профиль ноды → сводка → установка. В конце кнопка входа приходит в Telegram. Подробно — [INSTALL.md](INSTALL.md).
+Интерактивный мастер (`install.sh` и TUI `vynel setup-tui`) определяет роль сервера, проверяет сеть и DNS, настраивает IP и домены, режим скрытия, Telegram-бота, пароль бэкапов и базовый конфиг ноды ([INSTALL.md](INSTALL.md)). Повторный запуск предлагает обновить, перенастроить, усилить защиту (`--mode harden`) или удалить установку.
 
-Повторный запуск предлагает обновить, перенастроить или удалить. Есть также `vynel update`, `vynel backup`, `vynel restore`, `vynel admin login-link`, `vynel net add-ip`.
+Основные команды бинаря: `vynel` без аргументов (интерактивное меню TUI), `vynel panel`, `vynel node`, `vynel admin` (`backup`, `login-link`, `api-token`, `user transfer` и др.), `vynel restore`, `vynel firewall`, `vynel net add-ip`, `vynel update`, `vynel version`.
 
-Стек: Go, `net/http`, `grpc-go`, `goose`, `modernc.org/sqlite`, `filippo.io/age`, `go-telegram/bot`, gRPC-клиенты `xtls/xray-core`; фронтенд на React, Vite, CodeMirror.
+Технологический стек:
 
----
+- Backend на Go 1.26: стандартный `net/http`, grpc-go и protobuf, `modernc.org/sqlite` (без CGO), миграции goose, bbolt (локальное состояние ноды), `filippo.io/age` (шифрование бэкапов), `golang.org/x/crypto` (ACME, bcrypt), gRPC-клиенты `xtls/xray-core`, quic-go, cobra, TUI на bubbletea, huh и lipgloss, go-qrcode, `gopkg.in/yaml.v3`. Telegram Bot API реализован собственным клиентом поверх `net/http` без сторонней библиотеки бота.
+- Frontend: React 19, TypeScript 5.6, Vite 7, CodeMirror 6, сборка через pnpm 10 и вшивание в бинарь через `go:embed`.
 
-## 17. Этапы
+## 17. Текущее состояние и развитие
 
-1. **MVP**
-   - интерактивный установщик (IP и роли, домены, скрытие, бот), SQLite;
-   - вход через Telegram (Mini App + одноразовая ссылка), секретный путь и порт панели, заглушки, строгий SNI;
-   - установка нод по SSH из панели;
-   - мастер добавления сервера: нода с инструкцией по URL, профиль из шаблонов **A (Reality self-steal)** и **B (XHTTP через VK CDN)**, в том числе A+B на одной ноде, JSON-редактор, переменные, lint; автоматические точки подключения;
-   - системная подготовка ноды: BBR, fq, TFO, время;
-   - режим `--with-node`;
-   - группы, шаблоны пользователей, создание по имени, продление;
-   - статистика, дашборд;
-   - подписки: base64, Mihomo, sing-box, HTML; правила ответа, тип клиента; HWID;
-   - бот: `/new`, `/find`, карточка, ночной бэкап, восстановление из бэкапа.
-2. **v1**
-   - шаблоны Reality «чужой сайт», Trojan, SS-2022, WARP outbound;
-   - Xray JSON; редактор шаблонов подписок;
-   - самотест нод, алерты в бот, подтверждение опасных действий в Telegram, лимиты трафика хостера на нодах;
-   - DNS-01 Cloudflare (wildcard), режим «панель только через VPN».
-3. **Потом**
-   - публичный API и вебхуки для биллинга (§12);
-   - автообновление агентов из панели;
-   - XHTTP через другие CDN.
+Реализованы и работают в релизе v0.3.2 (включая усиление защиты периметра):
 
-## 18. Закрытые вопросы
+- Ядро панели и агента ноды (Xray, nginx с переходом с Caddy, mTLS-шлюз, локальная очередь статистики bbolt, режим `--with-node`).
+- Чистые `config.json` шаблоны Xray и пресеты (Reality self-steal, XHTTP Reality, Hysteria2, XHTTP TLS), нативный WARP, управляемые GeoIP/GeoSite `.dat`, мониторинг простоев и инвентарь нод.
+- Пользователи, группы, тарифные шаблоны, каскады, внешние подписки, перенос пользователей (`usertransfer`), лимиты одновременных IP и HWID, подписки во всех форматах и адаптивная HTML-страница.
+- Веб-панель (6 разделов, режимы «Обычный» и «Инженерный», режим демонстрации, 5 тем оформления, RU/EN), Telegram-бот с Mini App, публичное API и вебхуки.
+- Бэкапы `.tar.gz`/`.age` и миграционный экспорт, самообновление с подписью Ed25519 и живыми логами, файрвол nftables и периметровая защита от сканеров и DDoS.
 
-- Бот — только для админов. Клиентского бота нет.
-- Ролей нет.
-- Без `x-hwid` клиент не пускается; есть галочка, которая это отменяет.
+Дальнейшие задачи (установка нод по SSH из панели, внешние проверки CDN, DNS-01 Cloudflare и wildcard, режим «панель только через VPN», самотест нод через служебного клиента) отслеживаются в [ROADMAP.md](ROADMAP.md).
+
+## 18. Зафиксированные решения
+
+- Встроенный Telegram-бот предназначен только для администраторов панели. Клиентского бота в составе панели нет, для него используется публичное API ([API.md](API.md)).
+- Иерархии ролей нет: все привязанные администраторы равноправны.
+- По умолчанию лимит HWID равен 0 (`hwid_default_limit = 0`), а одновременные подключения ограничивает лимит IP. При нулевом лимите клиенты без заголовка `x-hwid` проходят без регистрации устройства и сохраняют свой родной формат подписки. Если задан положительный лимит HWID, клиенты без `x-hwid` отклоняются, пока не включена настройка `hwid_allow_missing`.
