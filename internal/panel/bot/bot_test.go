@@ -465,4 +465,146 @@ func TestBot(t *testing.T) {
 	}
 }
 
+func TestBotDeleteWebhookAndMentionBind(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	st, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	svc := service.New(st)
+	if err := svc.EnsureDefaults(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SetBotToken(ctx, service.ActorCLI, token); err != nil {
+		t.Fatal(err)
+	}
+
+	fake := &fakeTG{t: t}
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	b := New(Config{Service: svc, DataDir: t.TempDir(), Version: "test", API: srv.URL, Poll: time.Second, Tick: time.Hour})
+	done := make(chan struct{})
+	go func() { _ = b.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+
+	// Startup must clear any leftover webhook before polling.
+	fake.waitCall(t, 0, "deleteWebhook", func(c call) bool {
+		return c.Method == "deleteWebhook" && c.Params["drop_pending_updates"] == false
+	})
+
+	// /start@botname CODE must bind cleanly just like /start CODE.
+	code, err := svc.NewBindCode(ctx, service.ActorCLI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := fake.n()
+	fake.text(42, "/start@vynel_test_bot "+code)
+	fake.waitCall(t, n, "welcome via mention", textHas("sendMessage", "вы администратор"))
+	if !svc.IsBotAdmin(ctx, 42) {
+		t.Fatal("admin not bound via /start@botname CODE")
+	}
+}
+
+func TestBotWebhookConflictAndUnauthorized(t *testing.T) {
+	t.Run("401_unauthorized", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		st, err := store.Open(ctx, ":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		svc := service.New(st)
+		if err := svc.EnsureDefaults(ctx); err != nil {
+			t.Fatal(err)
+		}
+		badTok := "999999999:AAwrongtokentokentokentokentoken"
+		if err := svc.SetBotToken(ctx, service.ActorCLI, badTok); err != nil {
+			t.Fatal(err)
+		}
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(401)
+			_, _ = io.WriteString(w, `{"ok":false,"error_code":401,"description":"Unauthorized"}`)
+		}))
+		defer srv.Close()
+
+		b := New(Config{Service: svc, DataDir: t.TempDir(), Version: "test", API: srv.URL, Poll: time.Second, Tick: time.Hour})
+		done := make(chan struct{})
+		go func() { _ = b.Run(ctx); close(done) }()
+		defer func() { cancel(); <-done }()
+
+		deadline := time.Now().Add(3 * time.Second)
+		for b.Status().Error == "" && time.Now().Before(deadline) {
+			time.Sleep(20 * time.Millisecond)
+		}
+		stNow := b.Status()
+		if stNow.Running || !strings.Contains(stNow.Error, "401") {
+			t.Fatalf("unexpected status on 401: %+v", stNow)
+		}
+		time.Sleep(150 * time.Millisecond)
+		if got := hits.Load(); got != 1 {
+			t.Fatalf("expected bot to stop retrying after 401, got %d requests", got)
+		}
+	})
+
+	t.Run("409_webhook_recovery", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		st, err := store.Open(ctx, ":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		svc := service.New(st)
+		if err := svc.EnsureDefaults(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.SetBotToken(ctx, service.ActorCLI, token); err != nil {
+			t.Fatal(err)
+		}
+		var delWebhookCount atomic.Int32
+		var conflictOnce atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			parts := strings.Split(r.URL.Path, "/")
+			method := parts[len(parts)-1]
+			switch method {
+			case "getMe":
+				_, _ = io.WriteString(w, `{"ok":true,"result":{"id":1,"is_bot":true,"username":"vynel_test_bot"}}`)
+			case "deleteWebhook":
+				delWebhookCount.Add(1)
+				_, _ = io.WriteString(w, `{"ok":true,"result":true}`)
+			case "getUpdates":
+				if conflictOnce.CompareAndSwap(false, true) {
+					w.WriteHeader(409)
+					_, _ = io.WriteString(w, `{"ok":false,"error_code":409,"description":"Conflict: can't use getUpdates method while webhook is active"}`)
+					return
+				}
+				time.Sleep(50 * time.Millisecond)
+				_, _ = io.WriteString(w, `{"ok":true,"result":[]}`)
+			default:
+				_, _ = io.WriteString(w, `{"ok":true,"result":true}`)
+			}
+		}))
+		defer srv.Close()
+
+		b := New(Config{Service: svc, DataDir: t.TempDir(), Version: "test", API: srv.URL, Poll: time.Second, Tick: time.Hour})
+		done := make(chan struct{})
+		go func() { _ = b.Run(ctx); close(done) }()
+		defer func() { cancel(); <-done }()
+
+		// Startup deleteWebhook (1) + recovery deleteWebhook on 409 (2).
+		deadline := time.Now().Add(3 * time.Second)
+		for delWebhookCount.Load() < 2 && time.Now().Before(deadline) {
+			time.Sleep(20 * time.Millisecond)
+		}
+		if got := delWebhookCount.Load(); got < 2 {
+			t.Fatalf("expected deleteWebhook recovery on 409 conflict, got %d calls", got)
+		}
+	})
+}
+
 func itoa(i int64) string { b, _ := json.Marshal(i); return string(b) }

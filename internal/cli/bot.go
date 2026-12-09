@@ -56,6 +56,9 @@ func adminBotCmd() *cobra.Command {
 	code := &cobra.Command{
 		Use: "code", Short: "Create a one-time code that binds your Telegram account (send /start CODE to the bot)",
 		RunE: withService(func(ctx context.Context, s *service.Service, cmd *cobra.Command, _ []string) error {
+			if s.BotToken(ctx) == "" {
+				fmt.Fprintln(cmd.ErrOrStderr(), "warning: bot token is not set; run 'vynel admin bot token TOKEN' first")
+			}
 			c, err := s.NewBindCode(ctx, service.ActorCLI)
 			if err != nil {
 				return err

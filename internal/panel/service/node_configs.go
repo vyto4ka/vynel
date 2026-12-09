@@ -738,7 +738,7 @@ func (s *Service) PreviewNodeConfigApply(
 	}
 
 	var nginxConf string
-	if !node.Manual && node.Domain != "" || !needs.NeedsDomain {
+	if !node.Manual && (node.Domain != "" || !needs.NeedsDomain) {
 		nSpec, nProbs, nErr := s.nginxSpecWithRules(ctx, &node, compiled.Inbounds, compiled.Ports)
 		if nErr != nil {
 			problems = append(problems, "nginx: "+nErr.Error())
@@ -797,6 +797,17 @@ func (s *Service) PreviewNodeConfigApply(
 	res.CompiledNginx = nginxConf
 	res.Problems = problems
 	return res, nil
+}
+
+// isBlockingNginxProblem identifies layout conflicts that would drop a web/panel site or leave
+// an inbound unreachable, while letting non-fatal warnings (like custom decoy fallback) pass.
+func isBlockingNginxProblem(p string) bool {
+	return strings.HasPrefix(p, "nginx: ") ||
+		strings.Contains(p, "is taken by inbound") ||
+		strings.Contains(p, "the site cannot share it") ||
+		strings.Contains(p, "shares port ") ||
+		strings.Contains(p, "nginx needs 127.0.0.1:") ||
+		strings.Contains(p, "which nginx needs for certificates")
 }
 
 type resolvedApplySource struct {
@@ -869,6 +880,9 @@ func (s *Service) ApplyNodeConfig(ctx context.Context, actor Actor, nodeID int64
 	for _, p := range preview.Problems {
 		if strings.Contains(p, "$NODE_DOMAIN is empty") {
 			return nil, InField("domain", invalid("node domain is required for this template"))
+		}
+		if isBlockingNginxProblem(p) {
+			return nil, invalid("%s", p)
 		}
 	}
 	if !strings.HasPrefix(preview.CompiledNginx, "# ") {
@@ -1214,6 +1228,12 @@ func (s *Service) SetNodeInboundBinding(
 	clearAddresses bool,
 	portOverride *int,
 ) error {
+	if portOverride != nil && (*portOverride < 0 || *portOverride > 65535) {
+		return invalid("port must be 0..65535")
+	}
+	if err := s.validateNodeInboundBinding(ctx, niID, enabled, listenAddrID, egressAddrID, clearAddresses, portOverride); err != nil {
+		return err
+	}
 	return s.mutate(ctx, change{
 		actor:    actor,
 		action:   "inbound.update",
@@ -1228,27 +1248,114 @@ func (s *Service) SetNodeInboundBinding(
 		if err := s.checkAddresses(ctx, q, ni.NodeID, listenAddrID, egressAddrID); err != nil {
 			return err
 		}
-		if enabled != nil {
-			ni.Enabled = *enabled
-		}
-		if clearAddresses {
-			ni.ListenAddressID, ni.EgressAddressID = nil, nil
-		} else {
-			if listenAddrID != nil {
-				ni.ListenAddressID = listenAddrID
-			}
-			if egressAddrID != nil {
-				ni.EgressAddressID = egressAddrID
-			}
-		}
-		if portOverride != nil {
-			if *portOverride < 0 || *portOverride > 65535 {
-				return invalid("port must be 0..65535")
-			}
-			ni.PortOverride = *portOverride
-		}
+		applyInboundBindingPatch(ni, enabled, listenAddrID, egressAddrID, clearAddresses, portOverride)
 		return store.UpdateNodeInbound(ctx, q, ni)
 	})
+}
+
+func applyInboundBindingPatch(
+	ni *store.NodeInbound,
+	enabled *bool,
+	listenAddrID, egressAddrID *int64,
+	clearAddresses bool,
+	portOverride *int,
+) {
+	if enabled != nil {
+		ni.Enabled = *enabled
+	}
+	if clearAddresses {
+		ni.ListenAddressID, ni.EgressAddressID = nil, nil
+	} else {
+		if listenAddrID != nil {
+			ni.ListenAddressID = listenAddrID
+		}
+		if egressAddrID != nil {
+			ni.EgressAddressID = egressAddrID
+		}
+	}
+	if portOverride != nil {
+		ni.PortOverride = *portOverride
+	}
+}
+
+func (s *Service) validateNodeInboundBinding(
+	ctx context.Context,
+	niID int64,
+	enabled *bool,
+	listenAddrID, egressAddrID *int64,
+	clearAddresses bool,
+	portOverride *int,
+) error {
+	q := s.st.DB
+	ni, err := store.GetNodeInbound(ctx, q, niID)
+	if err != nil {
+		return err
+	}
+	if err := s.checkAddresses(ctx, q, ni.NodeID, listenAddrID, egressAddrID); err != nil {
+		return err
+	}
+	nc, err := store.GetNodeConfig(ctx, q, ni.NodeID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	node, err := store.GetNode(ctx, q, ni.NodeID)
+	if err != nil {
+		return err
+	}
+	addrs, err := store.ListAddresses(ctx, q, ni.NodeID)
+	if err != nil {
+		return err
+	}
+	allNIs, err := store.ListNodeInbounds(ctx, q, ni.NodeID, 0)
+	if err != nil {
+		return err
+	}
+	var updatedEnabled bool
+	for _, item := range allNIs {
+		if item.ID == niID {
+			applyInboundBindingPatch(item, enabled, listenAddrID, egressAddrID, clearAddresses, portOverride)
+			updatedEnabled = item.Enabled
+			break
+		}
+	}
+	// Turning an inbound off is always allowed so an admin can resolve conflicts.
+	if !updatedEnabled {
+		return nil
+	}
+	compiled, err := s.compileNodeConfigDoc(ctx, q, node, nc, addrs, allNIs, false)
+	if err != nil {
+		return invalid("%v", err)
+	}
+	if !hasNonEmptyLog(compiled.Base) {
+		logLevel, _ := s.nodeSetting(ctx, SettingXrayLog, node.Code, DefaultXrayLog)
+		compiled.Base["log"] = XrayLog(logLevel)
+	}
+	if !node.Manual {
+		nSpec, nProbs, nErr := s.nginxSpecWithRules(ctx, node, compiled.Inbounds, compiled.Ports)
+		if nErr != nil {
+			return invalid("nginx: %v", nErr)
+		}
+		for _, p := range nProbs {
+			if isBlockingNginxProblem(p) {
+				return invalid("%s", p)
+			}
+		}
+		if _, bErr := nginxconf.Build(nSpec); bErr != nil {
+			return invalid("nginx: %v", bErr)
+		}
+	}
+	apiPortStr, _ := s.Setting(ctx, SettingXrayAPIPort+"."+node.Code, strconv.Itoa(DefaultXrayAPIPort))
+	if _, err := xrayconf.BuildConfig(xrayconf.NodeConfig{
+		Base:     compiled.Base,
+		Inbounds: compiled.Inbounds,
+		APIAddr:  "127.0.0.1:" + apiPortStr,
+	}); err != nil {
+		return invalid("xray config: %v", err)
+	}
+	return nil
 }
 
 // PreviewTemplateFleetUpdate lists all nodes created from templateID, distinguishing clean nodes

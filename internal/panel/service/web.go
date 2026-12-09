@@ -59,7 +59,7 @@ func randomString(n int) (string, error) {
 
 // setSecret stores a setting without putting its value into the audit log.
 func (s *Service) setSecret(ctx context.Context, actor Actor, key, value string) error {
-	return s.mutate(ctx, change{actor: actor, action: "setting.set", entity: "setting", diff: map[string]string{key: "***"}},
+	return s.mutate(ctx, change{actor: actor, action: "setting.set", entity: "setting", event: EvSettingChanged, diff: map[string]string{key: "***"}},
 		func(q store.DBTX) error { return store.SetSetting(ctx, q, key, value) })
 }
 

@@ -689,7 +689,7 @@ vless://UUID@example.com:443?encryption=none&type=xhttp&path=%2F&mode=auto&extra
 | Правила `PortRule` | `direct` для `vless-xhttp-tls` и `cert` для `$NODE_DOMAIN` |
 | Клиенты | Xray JSON и `vless://`, Mihomo 1.19+ (`xhttp-opts`), Karing 1.2.26+ (sing-box-extended с транспортом XHTTP) |
 
-Если на том же IP и порту 443 уже работает Reality, для `vless-xhttp-tls` задайте отдельный порт или разместите его на отдельном IP, чтобы не было конфликта слушателей TCP 443.
+Когда `vless-xhttp-tls` (с непустым путём вроде `/api/stream` и сертификатом `vynel:cert:$NODE_DOMAIN`) делит TCP 443 с веб-панелью или Reality на том же или отдельном домене, панель автоматически переносит терминацию TLS в nginx (`KindStream`) и переводит XHTTP-инбаунд Xray на `127.0.0.1` без TLS. Клиентская подписка при этом по-прежнему указывает внешний порт `443` и `security=tls`. Отдельный порт или IP требуется только при корневом пути `/` или стороннем сертификате на том же домене.
 
 ## 12. Cloudflare WARP, базы GeoIP/GeoSite и другие протоколы
 

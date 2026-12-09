@@ -384,3 +384,37 @@ func TestNginx2RootPatchDetection(t *testing.T) {
 		t.Fatalf("expected modern HTTP/2 on patched 1.30.7: err=%v\n%s", err, patched)
 	}
 }
+
+func TestPublicPortsDropped(t *testing.T) {
+	pub443, err := nginxconf.Build(nginxconf.Spec{Issuer: "internal",
+		Sites: []nginxconf.Site{{Domain: "a.example.com", Port: 443,
+			Routes: []nginxconf.Route{{Kind: nginxconf.KindDecoy, Decoy: "cloud"}}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub443Updated, err := nginxconf.Build(nginxconf.Spec{Issuer: "internal",
+		Sites: []nginxconf.Site{{Domain: "a.example.com", Port: 443,
+			Routes: []nginxconf.Route{{Kind: nginxconf.KindDecoy, Decoy: "docs"}}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	loopbackOnly, err := nginxconf.Build(nginxconf.Spec{Issuer: "internal",
+		Sites: []nginxconf.Site{{Domain: "a.example.com", LocalPort: 8443, ProxyProtocol: true,
+			Routes: []nginxconf.Route{{Kind: nginxconf.KindDecoy, Decoy: "cloud"}}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if publicPortsDropped("", pub443) {
+		t.Fatal("cold start must not report dropped ports")
+	}
+	if publicPortsDropped(pub443, pub443Updated) {
+		t.Fatal("unchanged public ports must not require restart")
+	}
+	if publicPortsDropped(loopbackOnly, pub443) {
+		t.Fatal("adding :443 must not report dropped ports")
+	}
+	if !publicPortsDropped(pub443, loopbackOnly) {
+		t.Fatal("releasing :443 back to Xray must trigger restart")
+	}
+}

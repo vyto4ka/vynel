@@ -404,6 +404,17 @@ func (s *Service) desiredStatesWithOverrides(ctx context.Context, baseJSON *stri
 				return nil, err
 			}
 			ds.Inbounds, ds.Users = nil, map[string][]xrayconf.Client{}
+			// Recompute the web server config without Xray inbounds so the local panel and
+			// subscription sites keep binding :443 directly instead of waiting on a dropped Reality front.
+			if useNginx {
+				if fbSpec, fbProbs, fbErr := s.nginxSpecWithRules(ctx, n, nil, nil); fbErr == nil {
+					nginxSpec, problems = fbSpec, fbProbs
+				}
+			} else if useCaddy {
+				if fbSpec, fbProbs, fbErr := s.caddySpecWithRules(ctx, n, nil, nil); fbErr == nil {
+					caddySpec, problems = fbSpec, fbProbs
+				}
+			}
 		}
 		if ds.Config, err = json.Marshal(cfg); err != nil {
 			return nil, err

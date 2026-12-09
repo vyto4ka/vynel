@@ -16,18 +16,119 @@ import (
 // CapNginx is the agent capability to run the nginx config (Snapshot.nginx_config).
 const CapNginx = "nginx"
 
-// nginxFront is a Reality inbound with its listener, target and names.
+// nginxFront is a Reality or TLS inbound that can sit behind nginx's SNI router.
 type nginxFront struct {
 	realityFront
 	inbound map[string]any
 	names   []string
-	routed  bool // public sites share its (IP, port): nginx routes by SNI in front of it
+	routed  bool // public sites or another front share its (IP, port): nginx routes by SNI in front of it
+	isTLS   bool // security:"tls" TCP inbound (no fallback target of its own)
+	tcp     *xrayTCPListener
+}
+
+type xrayTCPListener struct {
+	listen  string // normalized: "" -> "0.0.0.0"
+	port    int
+	tag     string
+	inbound map[string]any
+}
+
+func normListen(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "0.0.0.0"
+	}
+	return s
+}
+
+func listenersOverlap(a, b string) bool {
+	a, b = normListen(a), normListen(b)
+	return a == "0.0.0.0" || b == "0.0.0.0" || a == b
+}
+
+// extractTLSDomains collects the SNI/certificate domain names of a security:"tls" inbound.
+// allVynelCerts is true only when every configured certificate uses vynel:cert:<domain>
+// (meaning nginx's certificate manager holds the exact same Let's Encrypt certificate).
+func extractTLSDomains(in map[string]any) (domains []string, allVynelCerts bool) {
+	ss, _ := in["streamSettings"].(map[string]any)
+	if ss == nil || ss["security"] != "tls" {
+		return nil, false
+	}
+	addDomain := func(d string) {
+		d = strings.ToLower(strings.TrimSpace(d))
+		if d == "" || strings.HasPrefix(d, "$") {
+			return
+		}
+		if !slices.Contains(domains, d) {
+			domains = append(domains, d)
+		}
+	}
+	vynelCertCount := 0
+	customCert := false
+	if ts, _ := ss["tlsSettings"].(map[string]any); ts != nil {
+		for _, raw := range anyList(ts["certificates"]) {
+			cm, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			cf, _ := cm["certificateFile"].(string)
+			cf = strings.TrimSpace(cf)
+			if strings.HasPrefix(cf, "vynel:cert:") {
+				addDomain(strings.TrimPrefix(cf, "vynel:cert:"))
+				vynelCertCount++
+			} else if cf != "" {
+				customCert = true
+			}
+		}
+		if sn, _ := ts["serverName"].(string); sn != "" {
+			addDomain(sn)
+		}
+	}
+	for _, key := range []string{"xhttpSettings", "splithttpSettings", "wsSettings", "httpupgradeSettings"} {
+		if m, _ := ss[key].(map[string]any); m != nil {
+			if h, _ := m["host"].(string); h != "" {
+				addDomain(h)
+			}
+		}
+	}
+	return domains, vynelCertCount > 0 && !customCert
+}
+
+// canOffloadXHTTPTLS reports whether a security:"tls" XHTTP inbound can terminate TLS in nginx/Caddy
+// and run plain HTTP on loopback (needed when sharing port 443 with the panel or Reality on the same domain).
+func canOffloadXHTTPTLS(in map[string]any) (httpPath string, domains []string, ok bool) {
+	ss, _ := in["streamSettings"].(map[string]any)
+	if ss == nil || ss["security"] != "tls" {
+		return "", nil, false
+	}
+	netw, _ := ss["network"].(string)
+	if netw != "xhttp" && netw != "splithttp" {
+		return "", nil, false
+	}
+	httpPath = xrayconf.InboundHTTPPath(in)
+	if httpPath == "" || httpPath == "/" {
+		return "", nil, false
+	}
+	domains, allVynel := extractTLSDomains(in)
+	if len(domains) == 0 || !allVynel {
+		return "", nil, false
+	}
+	return httpPath, domains, true
+}
+
+func siteNamesOverlap(site nginxconf.Site, names []string) bool {
+	for _, sn := range append([]string{site.Domain}, site.Names...) {
+		if slices.ContainsFunc(names, func(r string) bool { return strings.EqualFold(r, sn) }) {
+			return true
+		}
+	}
+	return false
 }
 
 // covers reports whether every name a site answers on is one of the Reality inbound's names.
 func (f *nginxFront) covers(site nginxconf.Site) bool {
-	if site.Default {
-		return false // a default site must also get the names nobody else has
+	if f.isTLS || site.Default {
+		return false // plain TLS has no fallback to nginx; a default site needs all unknown names too
 	}
 	for _, n := range append([]string{site.Domain}, site.Names...) {
 		if !slices.ContainsFunc(f.names, func(r string) bool { return strings.EqualFold(r, n) }) {
@@ -42,8 +143,8 @@ func (f *nginxFront) covers(site nginxconf.Site) bool {
 // site whose (IP, port) a Reality inbound holds does not hide behind Reality as it did with
 // Caddy: nginx takes the port and routes by SNI — Reality's names go to Xray, now on loopback,
 // anything else (other names, no SNI) to nginx's HTTPS listener, which is Reality's target too.
-// The rendered Reality inbounds are changed in place (listen, port, PROXY), so call this
-// before building the Xray config.
+// The rendered Reality/TLS inbounds are changed in place (listen, port, PROXY/TLS offload), so
+// call this before building the Xray config.
 func (s *Service) nginxSpec(ctx context.Context, n *store.Node, inbounds []*xrayconf.RenderedInbound) (nginxconf.Spec, []string, error) {
 	rules, problems := legacyRulesFromInbounds(inbounds)
 	spec, specProbs, err := s.nginxSpecWithRules(ctx, n, inbounds, rules)
@@ -63,38 +164,40 @@ func (s *Service) nginxSpecWithRules(ctx context.Context, n *store.Node, inbound
 		spec.HTTPPort, _ = strconv.Atoi(hp)
 	}
 
-	type listener struct{ ip, port string }
 	var fronts []*nginxFront
-	xrayListens := map[listener]string{}
+	var xrayTCP []*xrayTCPListener
+	var tlsCandidates []*xrayTCPListener
 	byTag := map[string]*xrayconf.RenderedInbound{}
 	for _, r := range inbounds {
 		byTag[r.Tag] = r
-		listen, _ := r.Inbound["listen"].(string)
-		if listen == "" {
-			listen = "0.0.0.0"
-		}
+		listen := normListen(str(r.Inbound["listen"]))
 		port, _ := r.Inbound["port"].(int)
 		if xrayconf.Transport(r.Inbound) == "udp" {
 			continue // Hysteria on UDP 443 does not compete with nginx or Reality on TCP 443
 		}
-		xrayListens[listener{listen, strconv.Itoa(port)}] = r.Tag
+		tl := &xrayTCPListener{listen: listen, port: port, tag: r.Tag, inbound: r.Inbound}
+		xrayTCP = append(xrayTCP, tl)
 		ss, _ := r.Inbound["streamSettings"].(map[string]any)
-		if ss["security"] != "reality" {
-			continue
-		}
-		rs, _ := ss["realitySettings"].(map[string]any)
-		f := &nginxFront{realityFront: realityFront{tag: r.Tag, listen: listen, port: port}, inbound: r.Inbound}
-		for _, sn := range anyList(rs["serverNames"]) {
-			if v, ok := sn.(string); ok && v != "" {
-				f.names = append(f.names, v)
+		switch ss["security"] {
+		case "reality":
+			rs, _ := ss["realitySettings"].(map[string]any)
+			f := &nginxFront{realityFront: realityFront{tag: r.Tag, listen: listen, port: port}, inbound: r.Inbound, tcp: tl}
+			for _, sn := range anyList(rs["serverNames"]) {
+				if v, ok := sn.(string); ok && v != "" {
+					f.names = append(f.names, v)
+				}
+			}
+			if lp := xrayconf.LocalTargetPort(xrayconf.RealityTarget(rs)); lp > 0 {
+				f.localPort = lp
+				// Reality hands the client's address to nginx (PROXY v2).
+				rs["xver"] = 2
+			}
+			fronts = append(fronts, f)
+		case "tls":
+			if !xrayconf.IsLoopbackHost(listen) && port > 0 {
+				tlsCandidates = append(tlsCandidates, tl)
 			}
 		}
-		if lp := xrayconf.LocalTargetPort(xrayconf.RealityTarget(rs)); lp > 0 {
-			f.localPort = lp
-			// Reality hands the client's address to nginx (PROXY v2).
-			rs["xver"] = 2
-		}
-		fronts = append(fronts, f)
 	}
 	frontOf := func(tag string) *nginxFront {
 		for _, f := range fronts {
@@ -106,6 +209,7 @@ func (s *Service) nginxSpecWithRules(ctx context.Context, n *store.Node, inbound
 	}
 
 	var sites []nginxconf.Site
+	certDecoys := map[string]nginxconf.Route{}
 	for _, rule := range rules {
 		tagLabel := rule.InboundTag
 		if tagLabel == "" {
@@ -131,6 +235,11 @@ func (s *Service) nginxSpecWithRules(ctx context.Context, n *store.Node, inbound
 			port := rule.LocalPort
 			if port == 0 {
 				port = 8443
+			}
+			if dom := strings.ToLower(strings.TrimSpace(rule.Domain)); dom != "" {
+				if _, ok := certDecoys[dom]; !ok {
+					certDecoys[dom] = decoyRoute
+				}
 			}
 			sites = append(sites, nginxconf.Site{
 				Domain: rule.Domain, Names: rule.ExtraDomains, LocalPort: port,
@@ -182,14 +291,181 @@ func (s *Service) nginxSpecWithRules(ctx context.Context, n *store.Node, inbound
 			localPorts[site.LocalPort] = true
 		}
 	}
-	for _, site := range sites {
-		if site.LocalPort > 0 {
-			if tag, ok := xrayListens[listener{"127.0.0.1", strconv.Itoa(site.LocalPort)}]; ok {
-				problems = append(problems, fmt.Sprintf("%s: nginx needs 127.0.0.1:%d but inbound %s listens there", site.Domain, site.LocalPort, tag))
+	for _, f := range fronts {
+		if f.localPort > 0 {
+			localPorts[f.localPort] = true
+		}
+	}
+	xrayPortOwner := func(listen string, port int, excludeTag string) (string, bool) {
+		for _, x := range xrayTCP {
+			if x.tag != excludeTag && x.port == port && listenersOverlap(x.listen, listen) {
+				return x.tag, true
+			}
+		}
+		return "", false
+	}
+	allocLoopback := func(basePort int) int {
+		internal := 10000 + basePort
+		for {
+			if _, busy := xrayPortOwner("127.0.0.1", internal, ""); !busy && !localPorts[internal] && internal != spec.HTTPPort {
+				return internal
+			}
+			internal++
+		}
+	}
+	httpsDefaults := map[string]int{}
+	defaultHTTPSPort := func(bind string, port int) int {
+		b := normListen(bind)
+		for _, f := range fronts {
+			if !f.isTLS && f.port == port && listenersOverlap(f.listen, b) && f.localPort > 0 {
+				return f.localPort
+			}
+		}
+		k := b + "\x00" + strconv.Itoa(port)
+		if p, ok := httpsDefaults[k]; ok {
+			return p
+		}
+		if _, busy := xrayPortOwner("127.0.0.1", 8443, ""); !busy && spec.HTTPPort != 8443 {
+			localPorts[8443] = true
+			httpsDefaults[k] = 8443
+			return 8443
+		}
+		p := 18443
+		for {
+			if _, busy := xrayPortOwner("127.0.0.1", p, ""); !busy && !localPorts[p] && p != spec.HTTPPort {
+				localPorts[p] = true
+				httpsDefaults[k] = p
+				return p
+			}
+			p++
+		}
+	}
+
+	// Public TLS TCP inbounds (such as vless-xhttp-tls) sharing an (IP, port) with a public nginx
+	// site (e.g. the local panel/subscriptions) or another TCP inbound cannot hold :443 alone:
+	//   - Pass 1: XHTTP with a non-root path and vynel:cert:<domain> terminates TLS in nginx
+	//     (KindStream) and runs plain HTTP on loopback, so it works on the exact same domain as
+	//     the panel and/or Reality fallback;
+	//   - Pass 2: any other TLS TCP inbound with its own distinct domain joins nginx's stream SNI
+	//     router (checked after Pass 1 so offloaded sites are already in sites).
+	isPortShared := func(tc *xrayTCPListener) bool {
+		for _, site := range sites {
+			if site.LocalPort > 0 {
 				continue
 			}
-			if tag, ok := xrayListens[listener{"0.0.0.0", strconv.Itoa(site.LocalPort)}]; ok {
-				problems = append(problems, fmt.Sprintf("%s: nginx needs 127.0.0.1:%d but inbound %s listens on all addresses there", site.Domain, site.LocalPort, tag))
+			sp := site.Port
+			if sp == 0 {
+				sp = 443
+			}
+			if sp == tc.port && listenersOverlap(tc.listen, site.Bind) {
+				return true
+			}
+		}
+		_, busy := xrayPortOwner(tc.listen, tc.port, tc.tag)
+		return busy
+	}
+	offloadedPaths := map[string]string{}
+	var remainingTLS []*xrayTCPListener
+	for _, tc := range tlsCandidates {
+		if !isPortShared(tc) {
+			continue
+		}
+		if httpPath, domains, ok := canOffloadXHTTPTLS(tc.inbound); ok {
+			origBind := tc.listen
+			if origBind == "0.0.0.0" {
+				origBind = ""
+			}
+			origPort := tc.port
+			internal := allocLoopback(origPort)
+			tc.inbound["listen"] = "127.0.0.1"
+			tc.inbound["port"] = internal
+			ss, _ := tc.inbound["streamSettings"].(map[string]any)
+			ss["security"] = "none"
+			delete(ss, "tlsSettings")
+			if sock, _ := ss["sockopt"].(map[string]any); sock != nil {
+				delete(sock, "acceptProxyProtocol")
+			}
+			tc.listen = "127.0.0.1"
+			tc.port = internal
+
+			normPath := strings.TrimRight(httpPath, "/")
+			for _, dom := range domains {
+				pk := dom + "\x00" + strconv.Itoa(origPort) + "\x00" + normPath
+				if prev, dup := offloadedPaths[pk]; dup && prev != tc.tag {
+					problems = append(problems, fmt.Sprintf("%s shares port %d, domain %s and path %s with %s: use different paths, domains or ports", tc.tag, origPort, dom, httpPath, prev))
+				} else {
+					offloadedPaths[pk] = tc.tag
+				}
+			}
+			decoyRoute, hasDecoy := certDecoys[domains[0]]
+			if !hasDecoy {
+				dn, dp := nodeDecoyRule(tc.tag, "", "", n.DecoyPath, &problems)
+				decoyRoute = nginxconf.Route{Kind: nginxconf.KindDecoy, Decoy: dn, DecoyPath: dp}
+			}
+			sites = append(sites, nginxconf.Site{
+				Domain: domains[0],
+				Names:  domains[1:],
+				Bind:   origBind,
+				Port:   origPort,
+				Routes: []nginxconf.Route{
+					{Kind: nginxconf.KindStream, Upstream: fmt.Sprintf("127.0.0.1:%d", internal), PathPrefix: httpPath},
+					decoyRoute,
+				},
+			})
+			continue
+		}
+		remainingTLS = append(remainingTLS, tc)
+	}
+	for _, tc := range remainingTLS {
+		if !isPortShared(tc) {
+			continue
+		}
+		domains, _ := extractTLSDomains(tc.inbound)
+		if len(domains) == 0 {
+			continue
+		}
+		overlapsPublicSite := false
+		for _, site := range sites {
+			if site.LocalPort > 0 {
+				continue
+			}
+			sp := site.Port
+			if sp == 0 {
+				sp = 443
+			}
+			if sp == tc.port && listenersOverlap(tc.listen, site.Bind) && siteNamesOverlap(site, domains) {
+				overlapsPublicSite = true
+				break
+			}
+		}
+		if overlapsPublicSite {
+			continue // same SNI as a public site and not path-offloadable: site placement below reports the conflict
+		}
+		fronts = append(fronts, &nginxFront{
+			realityFront: realityFront{tag: tc.tag, listen: tc.listen, port: tc.port},
+			inbound:      tc.inbound,
+			names:        domains,
+			routed:       true,
+			isTLS:        true,
+			tcp:          tc,
+		})
+	}
+
+	for _, site := range sites {
+		if site.LocalPort > 0 {
+			if tag, ok := xrayPortOwner("127.0.0.1", site.LocalPort, ""); ok {
+				ownerListen := "127.0.0.1"
+				for _, x := range xrayTCP {
+					if x.tag == tag && x.port == site.LocalPort {
+						ownerListen = x.listen
+						break
+					}
+				}
+				if ownerListen == "0.0.0.0" {
+					problems = append(problems, fmt.Sprintf("%s: nginx needs 127.0.0.1:%d but inbound %s listens on all addresses there", site.Domain, site.LocalPort, tag))
+				} else {
+					problems = append(problems, fmt.Sprintf("%s: nginx needs 127.0.0.1:%d but inbound %s listens there", site.Domain, site.LocalPort, tag))
+				}
 				continue
 			}
 			spec.Sites = append(spec.Sites, site)
@@ -200,13 +476,16 @@ func (s *Service) nginxSpecWithRules(ctx context.Context, n *store.Node, inbound
 			port = 443
 		}
 		var front *nginxFront
+		matchingFronts := 0
 		for _, f := range fronts {
-			if f.port == port && (f.listen == "0.0.0.0" || site.Bind == "" || f.listen == site.Bind) {
-				front = f
-				break
+			if f.port == port && listenersOverlap(f.listen, site.Bind) {
+				matchingFronts++
+				if front == nil || (front.isTLS && !f.isTLS) {
+					front = f
+				}
 			}
 		}
-		if front != nil && front.localPort != 0 && front.covers(site) {
+		if front != nil && !front.isTLS && matchingFronts == 1 && front.localPort != 0 && front.covers(site) {
 			// Every name of the site is a Reality name: Xray hands such connections to its
 			// target anyway, so the site joins the target and Reality keeps the port to itself.
 			site.Bind, site.Port, site.LocalPort, site.ProxyProtocol = "", 0, front.localPort, true
@@ -214,42 +493,48 @@ func (s *Service) nginxSpecWithRules(ctx context.Context, n *store.Node, inbound
 			continue
 		}
 		if front != nil {
-			if front.localPort == 0 {
+			if !front.isTLS && front.localPort == 0 {
 				problems = append(problems, fmt.Sprintf("%s: port %d is taken by Reality inbound %s whose target is not local, the site cannot share it", site.Domain, port, front.tag))
 				continue
 			}
+			lp := front.localPort
+			if lp == 0 {
+				lp = defaultHTTPSPort(site.Bind, port)
+			}
 			front.routed = true
-			site.Bind, site.Port, site.LocalPort, site.ProxyProtocol = "", 0, front.localPort, true
+			site.Bind, site.Port, site.LocalPort, site.ProxyProtocol = "", 0, lp, true
 			spec.Sites = append(spec.Sites, site)
 			continue
 		}
-		bind := site.Bind
-		if bind == "" {
-			bind = "0.0.0.0"
-		}
-		if tag, ok := xrayListens[listener{bind, strconv.Itoa(port)}]; ok {
+		bind := normListen(site.Bind)
+		if tag, ok := xrayPortOwner(bind, port, ""); ok {
 			problems = append(problems, fmt.Sprintf("%s: %s:%d is taken by inbound %s", site.Domain, bind, port, tag))
 			continue
 		}
 		spec.Sites = append(spec.Sites, site)
 	}
 
-	// Reality inbounds sharing one (IP, port) cannot both bind it: nginx takes the port and the
-	// SNI router splits them by their server names (Reality raw and Reality XHTTP on one 443).
-	// Every front of a shared port moves; the fallback chain still ends at a decoy, because a
-	// front hands a non-Reality connection to its own target, the HTTPS listener behind nginx.
+	// Multiple fronts sharing one (IP, port) cannot all bind it: nginx takes the port and the
+	// SNI router splits them by their server names (e.g. Reality raw and Reality XHTTP, or
+	// Reality and a TLS inbound on another domain). Every front of a shared port moves.
 	byListener := map[string][]*nginxFront{}
 	for _, f := range fronts {
 		k := f.listen + "\x00" + strconv.Itoa(f.port)
 		byListener[k] = append(byListener[k], f)
 	}
 	for _, group := range byListener {
-		if len(group) < 2 {
+		anyRouted := len(group) >= 2
+		for _, f := range group {
+			if f.routed {
+				anyRouted = true
+			}
+		}
+		if !anyRouted {
 			continue
 		}
 		sniOwner := map[string]string{}
 		for _, f := range group {
-			if f.localPort == 0 {
+			if !f.isTLS && f.localPort == 0 {
 				problems = append(problems, fmt.Sprintf("%s shares port %d with Reality inbound %s but its target is not local, the SNI router needs a local target", f.tag, f.port, group[0].tag))
 				continue
 			}
@@ -268,26 +553,17 @@ func (s *Service) nginxSpecWithRules(ctx context.Context, n *store.Node, inbound
 		}
 	}
 
-	// SNI routers: the Reality inbounds move to loopback ports and read the PROXY header nginx
-	// sends; their public (IP, port) becomes nginx's. Fronts of one (IP, port) share a single
-	// router, each with its own loopback backend.
+	// SNI routers: routed inbounds move to loopback ports and read the PROXY header nginx sends;
+	// their public (IP, port) becomes nginx's. Fronts of one (IP, port) share a single router,
+	// each with its own loopback backend.
 	routers := map[string]*nginxconf.Stream{}
 	var routerKeys []string
+	routedDefaultPorts := map[int]bool{}
 	for _, f := range fronts {
 		if !f.routed {
 			continue
 		}
-		internal := 10000 + f.port
-		for {
-			p := strconv.Itoa(internal)
-			_, a := xrayListens[listener{"127.0.0.1", p}]
-			_, b := xrayListens[listener{"0.0.0.0", p}]
-			if !a && !b && !localPorts[internal] && internal != spec.HTTPPort {
-				break
-			}
-			internal++
-		}
-		xrayListens[listener{"127.0.0.1", strconv.Itoa(internal)}] = f.tag
+		internal := allocLoopback(f.port)
 		bind := f.listen
 		if bind == "0.0.0.0" {
 			bind = ""
@@ -295,13 +571,19 @@ func (s *Service) nginxSpecWithRules(ctx context.Context, n *store.Node, inbound
 		key := bind + "\x00" + strconv.Itoa(f.port)
 		st := routers[key]
 		if st == nil {
-			st = &nginxconf.Stream{Bind: bind, Port: f.port, Default: "127.0.0.1:" + strconv.Itoa(f.localPort)}
+			dp := defaultHTTPSPort(f.listen, f.port)
+			routedDefaultPorts[dp] = true
+			st = &nginxconf.Stream{Bind: bind, Port: f.port, Default: "127.0.0.1:" + strconv.Itoa(dp)}
 			routers[key] = st
 			routerKeys = append(routerKeys, key)
 		}
 		st.Backends = append(st.Backends, nginxconf.Backend{Names: f.names, Addr: "127.0.0.1:" + strconv.Itoa(internal)})
 		f.inbound["listen"] = "127.0.0.1"
 		f.inbound["port"] = internal
+		if f.tcp != nil {
+			f.tcp.listen = "127.0.0.1"
+			f.tcp.port = internal
+		}
 		ss, _ := f.inbound["streamSettings"].(map[string]any)
 		sock, _ := ss["sockopt"].(map[string]any)
 		if sock == nil {
@@ -310,12 +592,25 @@ func (s *Service) nginxSpecWithRules(ctx context.Context, n *store.Node, inbound
 		}
 		sock["acceptProxyProtocol"] = true
 	}
+	if len(routedDefaultPorts) > 0 {
+		for i := range spec.Sites {
+			if routedDefaultPorts[spec.Sites[i].LocalPort] {
+				spec.Sites[i].ProxyProtocol = true
+			}
+		}
+	}
 	for _, key := range routerKeys {
 		spec.Streams = append(spec.Streams, *routers[key])
 	}
-	for l, tag := range xrayListens {
-		if spec.HTTPPort != 0 && l.port == strconv.Itoa(spec.HTTPPort) && (len(spec.Sites) > 0 || len(spec.Streams) > 0) {
-			problems = append(problems, fmt.Sprintf("inbound %s listens on port %s which nginx needs for certificates", tag, l.port))
+	for _, st := range spec.Streams {
+		bind := normListen(st.Bind)
+		if tag, ok := xrayPortOwner(bind, st.Port, ""); ok {
+			problems = append(problems, fmt.Sprintf("nginx SNI router: %s:%d is taken by inbound %s", bind, st.Port, tag))
+		}
+	}
+	for _, x := range xrayTCP {
+		if spec.HTTPPort != 0 && x.port == spec.HTTPPort && (len(spec.Sites) > 0 || len(spec.Streams) > 0) {
+			problems = append(problems, fmt.Sprintf("inbound %s listens on port %d which nginx needs for certificates", x.tag, x.port))
 		}
 	}
 	return spec, problems, nil
