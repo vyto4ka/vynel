@@ -200,7 +200,7 @@ func TestServicePageNeverStartsSecondPanel(t *testing.T) {
 
 func TestFirewallSwitchPreservesOtherSettings(t *testing.T) {
 	t.Setenv("VYNEL_FIREWALL_CONF", filepath.Join(t.TempDir(), "firewall.json"))
-	conf := firewall.Conf{NoTrap: true, NoPing: true, Allow: []string{"8080"}, GatewayOpen: true}
+	conf := firewall.Conf{NoTrap: true, NoPing: true, NoDDoS: true, Allow: []string{"8080"}, Trusted: []string{"203.0.113.5"}, GatewayOpen: true}
 	if err := firewall.SaveConf(conf); err != nil {
 		t.Fatal(err)
 	}
@@ -215,7 +215,7 @@ func TestFirewallSwitchPreservesOtherSettings(t *testing.T) {
 	if err := m.firewallSetting("enabled"); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(argv, "--no-trap=true") || !slices.Contains(argv, "--no-ping=true") {
+	if !slices.Contains(argv, "--no-trap=true") || !slices.Contains(argv, "--no-ping=true") || !slices.Contains(argv, "--no-ddos=true") {
 		t.Fatalf("enabling firewall resets its settings: %v", argv)
 	}
 	m.selectItem = menuScript(t, "on", ":back") // enable scanner blocking: invert NoTrap only
@@ -223,7 +223,7 @@ func TestFirewallSwitchPreservesOtherSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := firewall.LoadConf()
-	if err != nil || got.NoTrap || !got.NoPing || !got.Enabled || !got.GatewayOpen || !reflect.DeepEqual(got.Allow, conf.Allow) {
+	if err != nil || got.NoTrap || !got.NoPing || !got.NoDDoS || !got.Enabled || !got.GatewayOpen || !reflect.DeepEqual(got.Allow, conf.Allow) || !reflect.DeepEqual(got.Trusted, conf.Trusted) {
 		t.Fatalf("unrelated settings changed: %+v %v", got, err)
 	}
 }
@@ -349,6 +349,36 @@ func TestFirewallAllowWarnsOn9443AndDisabledFirewall(t *testing.T) {
 	}
 	if !strings.Contains(got, "firewall is currently off") {
 		t.Fatalf("expected warning about disabled firewall, got:\n%s", got)
+	}
+}
+
+func TestFirewallTrustAndUntrust(t *testing.T) {
+	t.Setenv("VYNEL_FIREWALL_CONF", filepath.Join(t.TempDir(), "firewall.json"))
+	run := func(args ...string) (string, error) {
+		var out strings.Builder
+		root := newRootCommand()
+		root.SetOut(&out)
+		root.SetErr(&out)
+		root.SetArgs(args)
+		err := root.ExecuteContext(context.Background())
+		return out.String(), err
+	}
+	if _, err := run("firewall", "trust", "0.0.0.0/0"); err == nil {
+		t.Fatal("0.0.0.0/0 must not be accepted in trust")
+	}
+	out, err := run("firewall", "trust", "203.0.113.5", "198.51.100.7/24")
+	if err != nil {
+		t.Fatalf("firewall trust: %v", err)
+	}
+	if !strings.Contains(out, "203.0.113.5 198.51.100.0/24") {
+		t.Fatalf("unexpected trust output:\n%s", out)
+	}
+	if _, err := run("firewall", "untrust", "198.51.100.0/24"); err != nil {
+		t.Fatalf("firewall untrust: %v", err)
+	}
+	conf, err := firewall.LoadConf()
+	if err != nil || !reflect.DeepEqual(conf.Trusted, []string{"203.0.113.5"}) {
+		t.Fatalf("trusted after untrust = %v, %v", conf.Trusted, err)
 	}
 }
 

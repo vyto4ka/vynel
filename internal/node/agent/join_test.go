@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -58,5 +60,31 @@ func TestFormatJoinError(t *testing.T) {
 				t.Fatalf("wrapped error lost original error: %v", got)
 			}
 		})
+	}
+}
+
+func TestPanelIP(t *testing.T) {
+	if got := panelIP(""); got != "" {
+		t.Fatalf("empty dir = %q", got)
+	}
+	cases := []struct {
+		addr string
+		want string
+	}{
+		{"203.0.113.10:9443", "203.0.113.10"},
+		{"[2001:db8::1]:9443", "2001:db8::1"},
+		{"127.0.0.1:9443", ""},
+		{"[::1]:9443", ""},
+		{"panel.example.com:9443", ""},
+		{"bad-addr", ""},
+	}
+	for _, tc := range cases {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, filePanel), []byte(`{"addr":"`+tc.addr+`"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := panelIP(dir); got != tc.want {
+			t.Errorf("panelIP(%q) = %q, want %q", tc.addr, got, tc.want)
+		}
 	}
 }

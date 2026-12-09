@@ -22,20 +22,52 @@ var Settings = []struct{ Key, Value string }{
 	{"net.ipv4.tcp_fastopen", "3"},
 }
 
-// Harden are network safety settings: SYN cookies, no ICMP redirects or source routing, no
-// answers to broadcast pings. Applied with the tuning but never reported as warnings: some
-// containers do not allow them, and nothing breaks without them.
+// Harden are network safety settings: SYN cookies, loose RPF (safe for multi-IP/WARP), no
+// ICMP redirects or source routing, TIME-WAIT assassination guard, tighter SYN-ACK/FIN and
+// conntrack cleanup timeouts (leaving established VPN connections untouched). Applied with the
+// tuning but never reported as warnings: some containers do not allow them, and nothing breaks
+// without them.
 var Harden = []struct{ Key, Value string }{
 	{"net.ipv4.tcp_syncookies", "1"},
+	{"net.ipv4.tcp_rfc1337", "1"},
+	{"net.ipv4.tcp_synack_retries", "2"},
+	{"net.ipv4.tcp_fin_timeout", "15"},
+	// Loose reverse-path filtering (RFC 3704): drops unroutable spoofed packets without breaking
+	// multi-IP nodes, policy routing or WARP/WireGuard interfaces.
+	{"net.ipv4.conf.all.rp_filter", "2"},
+	{"net.ipv4.conf.default.rp_filter", "2"},
 	{"net.ipv4.conf.all.accept_redirects", "0"},
 	{"net.ipv4.conf.default.accept_redirects", "0"},
+	{"net.ipv4.conf.all.secure_redirects", "0"},
+	{"net.ipv4.conf.default.secure_redirects", "0"},
 	{"net.ipv6.conf.all.accept_redirects", "0"},
 	{"net.ipv6.conf.default.accept_redirects", "0"},
 	{"net.ipv4.conf.all.send_redirects", "0"},
+	{"net.ipv4.conf.default.send_redirects", "0"},
 	{"net.ipv4.conf.all.accept_source_route", "0"},
 	{"net.ipv6.conf.all.accept_source_route", "0"},
 	{"net.ipv4.icmp_echo_ignore_broadcasts", "1"},
 	{"net.ipv4.icmp_ignore_bogus_error_responses", "1"},
+	// Conntrack garbage-collection timeouts (applied only when nf_conntrack is loaded).
+	// Established TCP and UDP stream timeouts stay at kernel defaults so idle VPN tunnels survive.
+	{"net.netfilter.nf_conntrack_tcp_timeout_syn_recv", "20"},
+	{"net.netfilter.nf_conntrack_tcp_timeout_syn_sent", "30"},
+	{"net.netfilter.nf_conntrack_tcp_timeout_fin_wait", "30"},
+	{"net.netfilter.nf_conntrack_tcp_timeout_time_wait", "30"},
+	{"net.netfilter.nf_conntrack_tcp_timeout_close_wait", "20"},
+	{"net.netfilter.nf_conntrack_tcp_timeout_unacknowledged", "60"},
+	{"net.netfilter.nf_conntrack_icmp_timeout", "10"},
+}
+
+// HardenMin are minimum queue and table sizes raised to absorb SYN/packet bursts without
+// downgrading a host the admin already tuned higher.
+var HardenMin = []struct {
+	Key string
+	Min int
+}{
+	{"net.ipv4.tcp_max_syn_backlog", 8192},
+	{"net.core.somaxconn", 8192},
+	{"net.core.netdev_max_backlog", 16384},
 }
 
 // ConfPath persists the settings across reboots.
@@ -54,6 +86,64 @@ func Read(key string) string {
 	return strings.TrimSpace(string(b))
 }
 
+// conntrackTarget picks a RAM-safe nf_conntrack_max floor (~300 B kernel slab per entry).
+func conntrackTarget(memBytes uint64) int {
+	const gib = 1 << 30
+	switch {
+	case memBytes >= 4*gib:
+		return 524288
+	case memBytes >= 2*gib:
+		return 262144
+	case memBytes >= gib:
+		return 131072
+	default:
+		return 65536
+	}
+}
+
+func parseMemTotalBytes(meminfo []byte) uint64 {
+	for _, line := range strings.Split(string(meminfo), "\n") {
+		if !strings.HasPrefix(line, "MemTotal:") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			return 0
+		}
+		kb, err := strconv.ParseUint(fields[1], 10, 64)
+		if err != nil {
+			return 0
+		}
+		return kb * 1024
+	}
+	return 0
+}
+
+func memTotalBytes() uint64 {
+	b, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 0
+	}
+	return parseMemTotalBytes(b)
+}
+
+// floorAction decides whether a capacity sysctl should be persisted and/or raised.
+// Existing values strictly above min are left untouched so custom host tuning is preserved.
+func floorAction(curRaw string, minVal int) (writeProc, writeConf bool, val string) {
+	if curRaw == "" || minVal <= 0 {
+		return false, false, ""
+	}
+	cur, err := strconv.Atoi(strings.TrimSpace(curRaw))
+	if err != nil {
+		return false, false, ""
+	}
+	if cur > minVal {
+		return false, false, ""
+	}
+	val = strconv.Itoa(minVal)
+	return cur < minVal, true, val
+}
+
 // Tune applies the settings (needs root) and returns warnings for anything not in place.
 func Tune(apply bool) []string {
 	if apply {
@@ -68,6 +158,23 @@ func Tune(apply bool) []string {
 			}
 			conf.WriteString(s.Key + " = " + s.Value + "\n")
 			_ = os.WriteFile(procPath(s.Key), []byte(s.Value), 0o644)
+		}
+		floors := append([]struct {
+			Key string
+			Min int
+		}(nil), HardenMin...)
+		floors = append(floors, struct {
+			Key string
+			Min int
+		}{"net.netfilter.nf_conntrack_max", conntrackTarget(memTotalBytes())})
+		for _, f := range floors {
+			writeProc, writeConf, val := floorAction(Read(f.Key), f.Min)
+			if writeConf {
+				conf.WriteString(f.Key + " = " + val + "\n")
+			}
+			if writeProc {
+				_ = os.WriteFile(procPath(f.Key), []byte(val), 0o644)
+			}
 		}
 		_ = os.WriteFile(ConfPath, []byte(conf.String()), 0o644)
 	}

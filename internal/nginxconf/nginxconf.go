@@ -196,14 +196,14 @@ func Build(spec Spec) (string, error) {
 	w(0, "worker_rlimit_nofile 65535;")
 	w(0, "pid %s/nginx.pid;", TokRun)
 	w(0, "error_log %s/error.log warn;", TokRun)
-	w(0, "events { worker_connections 8192; }")
+	w(0, "events { worker_connections 16384; }")
 
 	if len(spec.Streams) > 0 {
 		w(0, "")
 		w(0, "stream {")
 		w(1, "proxy_connect_timeout 5s;")
 		w(1, "proxy_timeout 1h;")
-		w(1, "preread_timeout 10s;")
+		w(1, "preread_timeout 5s;")
 		for i, st := range spec.Streams {
 			if st.Default == "" {
 				return "", fmt.Errorf("stream on port %d without a default backend", st.Port)
@@ -245,13 +245,38 @@ func Build(spec Spec) (string, error) {
 		w(0, "}")
 	}
 
+	anyDefault := false
+	knownSet := map[string]bool{}
+	for _, srv := range servers {
+		if srv.def != "" {
+			anyDefault = true
+		}
+		for _, d := range srv.domains {
+			knownSet[d] = true
+			for _, n := range srv.names[d] {
+				knownSet[n] = true
+			}
+		}
+	}
+	knownHosts := make([]string, 0, len(knownSet))
+	for h := range knownSet {
+		knownHosts = append(knownHosts, h)
+	}
+	sort.Strings(knownHosts)
+	strictHTTP := !anyDefault && len(knownHosts) > 0
+
 	w(0, "")
 	w(0, "http {")
 	w(1, "server_tokens off;")
 	w(1, "access_log off;")
 	w(1, "sendfile on;")
 	w(1, "tcp_nodelay on;")
-	w(1, "keepalive_timeout 75s;")
+	w(1, "keepalive_timeout 30s;")
+	w(1, "keepalive_requests 1000;")
+	w(1, "client_header_timeout 10s;")
+	w(1, "client_body_timeout 15s;")
+	w(1, "send_timeout 15s;")
+	w(1, "reset_timedout_connection on;")
 	w(1, "types_hash_max_size 2048;")
 	w(1, "default_type application/octet-stream;")
 	w(1, "types {")
@@ -282,8 +307,33 @@ func Build(spec Spec) (string, error) {
 	w(1, "set_real_ip_from ::1;")
 	w(1, "proxy_http_version 1.1;")
 	w(1, "proxy_set_header Connection \"\";")
+	// Loopback maps to "" so nginx skips L7 rate/connection limits when PROXY protocol is absent
+	// or during local health checks. Zones stay modest (12 MB total) for small VPSes.
+	w(1, "map $remote_addr $vynel_limit_key {")
+	w(2, "default $binary_remote_addr;")
+	w(2, "\"127.0.0.1\" \"\";")
+	w(2, "\"::1\" \"\";")
+	w(2, "\"::ffff:127.0.0.1\" \"\";")
+	w(1, "}")
+	w(1, "limit_req_zone $vynel_limit_key zone=vynel_decoy:4m rate=30r/s;")
+	w(1, "limit_req_zone $vynel_limit_key zone=vynel_proxy:4m rate=15r/s;")
+	w(1, "limit_conn_zone $vynel_limit_key zone=vynel_conn:4m;")
+	w(1, "limit_req_status 429;")
+	w(1, "limit_conn_status 429;")
+	w(1, "limit_req_log_level warn;")
+	w(1, "limit_conn_log_level warn;")
+	if strictHTTP {
+		w(1, "map $host $vynel_http_known {")
+		w(2, "hostnames;")
+		w(2, "default 0;")
+		for _, h := range knownHosts {
+			w(2, "%s 1;", h)
+		}
+		w(1, "}")
+	}
 
-	// :80: ACME HTTP-01 and the redirect to HTTPS.
+	// :80: ACME HTTP-01 and the redirect to HTTPS. With strict SNI, bare-IP or unknown-Host
+	// probes on :80 are dropped silently (444) instead of leaking a 301 / Server: nginx banner.
 	httpPort := spec.HTTPPort
 	if httpPort == 0 {
 		httpPort = 80
@@ -301,12 +351,21 @@ func Build(spec Spec) (string, error) {
 		}
 	}
 	w(2, "server_name _;")
+	w(2, "limit_req zone=vynel_decoy burst=20 nodelay;")
+	w(2, "limit_conn vynel_conn 20;")
 	w(2, "location ^~ /.well-known/acme-challenge/ {")
 	w(3, "root %s;", TokACME)
 	w(3, "default_type text/plain;")
 	w(3, "try_files $uri =404;")
 	w(2, "}")
-	w(2, "location / { return 301 https://$host$request_uri; }")
+	if strictHTTP {
+		w(2, "location / {")
+		w(3, "if ($vynel_http_known = 0) { return 444; }")
+		w(3, "return 301 https://$host$request_uri;")
+		w(2, "}")
+	} else {
+		w(2, "location / { return 301 https://$host$request_uri; }")
+	}
 	w(1, "}")
 
 	keys := make([]string, 0, len(servers))
@@ -369,7 +428,8 @@ func Build(spec Spec) (string, error) {
 					w(2, "%s", strings.TrimRight(line, " \t"))
 				}
 			}
-			if err := locations(w, srv.routes[d]); err != nil {
+			// Never rate-limit a CDN origin (Default site): all visitors share the CDN's edge IPs.
+			if err := locations(w, srv.routes[d], d != srv.def); err != nil {
 				return "", fmt.Errorf("%s: %w", d, err)
 			}
 			w(1, "}")
@@ -419,7 +479,7 @@ type decoyTarget struct {
 func (d decoyTarget) set() bool { return d.name != "" || d.path != "" }
 
 // decoyLocation serves a decoy site with clean URLs: /about is about.html or about/index.html.
-func decoyLocation(w func(int, string, ...any), indent int, path string, d decoyTarget) {
+func decoyLocation(w func(int, string, ...any), indent int, path string, d decoyTarget, limit bool) {
 	w(indent, "location %s {", locationPath(path))
 	switch {
 	case d.path != "" && decoy.IsHTMLFile(d.path):
@@ -434,14 +494,18 @@ func decoyLocation(w func(int, string, ...any), indent int, path string, d decoy
 		w(indent+1, "index index.html;")
 		w(indent+1, "try_files $uri $uri.html $uri/index.html =404;")
 	}
+	if limit {
+		w(indent+1, "limit_req zone=vynel_decoy burst=60 nodelay;")
+		w(indent+1, "limit_conn vynel_conn 64;")
+	}
 	w(indent, "}")
 }
 
 func errorPages(w func(int, string, ...any), indent int, d decoyTarget) {
 	w(indent, "error_page 404 /404.html;")
-	// nginx's own error pages name nginx; a site whose backend is down or restarting shows its
-	// usual missing page instead.
-	w(indent, "error_page 403 500 502 503 504 =404 /404.html;")
+	// nginx's own error pages name nginx; a site whose backend is down or restarting (or probed
+	// with POST/TRACE on a static decoy) shows its usual missing page instead.
+	w(indent, "error_page 403 405 500 502 503 504 =404 /404.html;")
 	switch {
 	case d.path != "" && decoy.IsHTMLFile(d.path):
 		w(indent, "location = /404.html { root %s; try_files /%s =404; internal; }", filepath.Dir(d.path), filepath.Base(d.path))
@@ -461,7 +525,7 @@ func locationPath(prefix string) string {
 
 // locations renders the routes of one domain. Routes with a path prefix are matched as
 // prefixes, the catch-all goes to "location /".
-func locations(w func(int, string, ...any), rs []Route) error {
+func locations(w func(int, string, ...any), rs []Route, limit bool) error {
 	var dt decoyTarget
 	seen := map[string]bool{}
 	// Real routes go before decoys for the same path: with subscription links at the domain
@@ -480,12 +544,12 @@ func locations(w func(int, string, ...any), rs []Route) error {
 			}
 			continue
 		}
-		if err := location(w, r, &dt, seen); err != nil {
+		if err := location(w, r, &dt, seen, limit); err != nil {
 			return err
 		}
 	}
 	for _, r := range append(decoyRoutes, builtin...) {
-		if err := location(w, r, &dt, seen); err != nil {
+		if err := location(w, r, &dt, seen, limit); err != nil {
 			return err
 		}
 	}
@@ -500,7 +564,7 @@ func locations(w func(int, string, ...any), rs []Route) error {
 
 var decoyNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
 
-func location(w func(int, string, ...any), r Route, dt *decoyTarget, seen map[string]bool) error {
+func location(w func(int, string, ...any), r Route, dt *decoyTarget, seen map[string]bool, limit bool) error {
 	p := r.PathPrefix
 	if p != "" && !prefixRe.MatchString(p) {
 		return fmt.Errorf("path %q is not a URL path", p)
@@ -534,7 +598,7 @@ func location(w func(int, string, ...any), r Route, dt *decoyTarget, seen map[st
 	seen[p] = true
 	switch r.Kind {
 	case KindDecoy:
-		decoyLocation(w, 2, p, cur)
+		decoyLocation(w, 2, p, cur, limit)
 	case KindProxy:
 		if err := checkAddr(r.Upstream); err != nil {
 			return err
@@ -546,6 +610,10 @@ func location(w func(int, string, ...any), r Route, dt *decoyTarget, seen map[st
 			w(3, "proxy_intercept_errors on;")
 		}
 		w(3, "client_max_body_size 16m;")
+		if limit {
+			w(3, "limit_req zone=vynel_proxy burst=40 nodelay;")
+			w(3, "limit_conn vynel_conn 32;")
+		}
 		w(2, "}")
 	case KindStream:
 		if err := checkAddr(r.Upstream); err != nil {
@@ -558,6 +626,7 @@ func location(w func(int, string, ...any), r Route, dt *decoyTarget, seen map[st
 		w(3, "proxy_request_buffering off;")
 		w(3, "proxy_read_timeout 1h;")
 		w(3, "proxy_send_timeout 1h;")
+		w(3, "send_timeout 1h;")
 		w(3, "client_max_body_size 0;")
 		w(3, "client_body_timeout 1h;")
 		w(2, "}")

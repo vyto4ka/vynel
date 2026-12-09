@@ -207,3 +207,19 @@ func TestRevokeNodeDropsCertPeerIPsAndPendingTokens(t *testing.T) {
 		t.Fatalf("gateway firewall must close after pure revoke, got %+v", acc)
 	}
 }
+
+func TestJoinRateLimit(t *testing.T) {
+	e := newEnv(t)
+	bad := jointoken.Token{Addr: e.addr, SNI: sni, CAFingerprint: e.ca.Fingerprint(), Secret: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"}.Encode()
+	for i := 0; i < 8; i++ {
+		_, err := agent.Join(e.ctx, filepath.Join(t.TempDir(), "bad"), bad, "")
+		if err == nil || code(unwrap(err)) != codes.PermissionDenied {
+			t.Fatalf("attempt %d: got %v, want PermissionDenied", i+1, err)
+		}
+	}
+	// The 9th attempt from the same IP is throttled before touching SQLite/CA.
+	_, err := agent.Join(e.ctx, filepath.Join(t.TempDir(), "blocked"), bad, "")
+	if err == nil || code(unwrap(err)) != codes.ResourceExhausted {
+		t.Fatalf("9th attempt: got %v, want ResourceExhausted", err)
+	}
+}

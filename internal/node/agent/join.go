@@ -178,6 +178,27 @@ func loadPanelInfo(dir string) (*panelInfo, error) {
 	return &info, json.Unmarshal(raw, &info)
 }
 
+// panelIP returns the panel's literal IP from panel.json so the node's firewall never bans or
+// rate-limits its own panel (e.g. during site health checks).
+func panelIP(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	info, err := loadPanelInfo(dir)
+	if err != nil {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(strings.TrimSpace(info.Addr))
+	if err != nil {
+		return ""
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || ip.IsLoopback() {
+		return ""
+	}
+	return ip.String()
+}
+
 // GRPCDialer returns a Dialer using the stored credentials.
 func GRPCDialer(dir string) (Dialer, func(), error) {
 	dial, _, closeFn, err := GRPCClient(dir)

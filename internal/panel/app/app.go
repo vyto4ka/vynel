@@ -322,6 +322,9 @@ func Run(ctx context.Context, cfg Config) error {
 	if cfg.Firewall {
 		fw = &firewall.Manager{Log: cfg.Log.With("component", "firewall"), Trusted: func() []string {
 			ips := p.Service.WebSessionIPs(ctx)
+			if acc, err := p.Service.GatewayAccess(ctx); err == nil {
+				ips = append(ips, acc.IPs...)
+			}
 			if trustedVPN != nil {
 				ips = append(ips, trustedVPN()...)
 			}

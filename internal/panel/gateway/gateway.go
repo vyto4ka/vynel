@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc"
@@ -28,14 +29,23 @@ import (
 	nodev1 "github.com/vyto4ka/vynel/internal/proto/vynel/node/v1"
 )
 
+const (
+	maxGatewayConns   = 256
+	joinFailLimit     = 8
+	joinFailWindow    = 5 * time.Minute
+	joinBlockFor      = 15 * time.Minute
+	maxTrackedJoinIPs = 4096
+)
+
 // Server implements NodeGateway.
 type Server struct {
 	nodev1.UnimplementedNodeGatewayServer
-	svc *service.Service
-	ca  *ca.CA
-	rec *reconciler.Reconciler
-	sni string
-	log *slog.Logger
+	svc       *service.Service
+	ca        *ca.CA
+	rec       *reconciler.Reconciler
+	sni       string
+	log       *slog.Logger
+	joinGuard *joinGuard
 }
 
 // New creates the gateway.
@@ -43,7 +53,7 @@ func New(svc *service.Service, authority *ca.CA, rec *reconciler.Reconciler, sni
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Server{svc: svc, ca: authority, rec: rec, sni: sni, log: log}
+	return &Server{svc: svc, ca: authority, rec: rec, sni: sni, log: log, joinGuard: newJoinGuard()}
 }
 
 // TLSConfig requires the exact SNI (anything else aborts the handshake before a certificate is
@@ -77,12 +87,14 @@ func (g *Server) Serve(ctx context.Context, addr string) error {
 	if err != nil {
 		return err
 	}
-	lis, err := net.Listen("tcp", addr)
+	rawLis, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
 	}
+	lis := newLimitListener(rawLis, maxGatewayConns)
 	srv := grpc.NewServer(
 		grpc.Creds(credentials.NewTLS(tlsCfg)),
+		grpc.ConnectionTimeout(10*time.Second),
 		grpc.MaxConcurrentStreams(16),
 		grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (_ any, err error) {
 			defer func() {
@@ -135,6 +147,11 @@ func (g *Server) Serve(ctx context.Context, addr string) error {
 
 // Join registers a node with a one-time install token.
 func (g *Server) Join(ctx context.Context, req *nodev1.JoinRequest) (*nodev1.JoinResponse, error) {
+	ip := peerIP(ctx)
+	if g.joinGuard != nil && ip != "" && g.joinGuard.blocked(ip) {
+		g.log.Warn("node join rate-limited", "peer", peerAddr(ctx))
+		return nil, status.Error(codes.ResourceExhausted, "too many failed join attempts")
+	}
 	var certDER []byte
 	node, err := g.svc.ConsumeInstallToken(ctx, req.Token, func(n *store.Node) (string, error) {
 		der, serial, err := g.ca.SignNode(req.CsrDer, n.ID)
@@ -143,10 +160,16 @@ func (g *Server) Join(ctx context.Context, req *nodev1.JoinRequest) (*nodev1.Joi
 	})
 	if err != nil {
 		if errors.Is(err, service.ErrInvalid) {
+			if g.joinGuard != nil && ip != "" {
+				g.joinGuard.fail(ip)
+			}
 			g.log.Warn("node join rejected", "peer", peerAddr(ctx), "err", err)
 			return nil, status.Error(codes.PermissionDenied, err.Error())
 		}
 		return nil, status.Error(codes.Internal, err.Error())
+	}
+	if g.joinGuard != nil && ip != "" {
+		g.joinGuard.ok(ip)
 	}
 	if err := g.svc.LearnNodeCountry(ctx, node.ID, req.Country); err != nil {
 		g.log.Warn("node country", "node", node.Code, "err", err)
@@ -238,6 +261,18 @@ func (g *Server) notePeer(ctx context.Context, nodeID int64) {
 	}
 }
 
+func peerIP(ctx context.Context) string {
+	p, ok := peer.FromContext(ctx)
+	if !ok || p.Addr == nil {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(p.Addr.String())
+	if err != nil {
+		return ""
+	}
+	return host
+}
+
 func peerAddr(ctx context.Context) string {
 	if p, ok := peer.FromContext(ctx); ok {
 		return p.Addr.String()
@@ -247,3 +282,124 @@ func peerAddr(ctx context.Context) string {
 
 // String helps debugging.
 func (g *Server) String() string { return fmt.Sprintf("gateway(%s)", g.sni) }
+
+// joinGuard throttles repeated failed Join RPCs per source IP while an install token is pending.
+type joinGuard struct {
+	mu        sync.Mutex
+	m         map[string]*joinFails
+	lastPrune time.Time
+	now       func() time.Time
+}
+
+type joinFails struct {
+	n     int
+	since time.Time
+	until time.Time
+}
+
+func newJoinGuard() *joinGuard {
+	return &joinGuard{m: map[string]*joinFails{}, now: time.Now}
+}
+
+func (jg *joinGuard) blocked(ip string) bool {
+	jg.mu.Lock()
+	defer jg.mu.Unlock()
+	now := jg.now()
+	if f := jg.m[ip]; f != nil {
+		return now.Before(f.until)
+	}
+	if len(jg.m) >= maxTrackedJoinIPs {
+		for _, f := range jg.m {
+			if !now.Before(f.until) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func (jg *joinGuard) fail(ip string) {
+	jg.mu.Lock()
+	defer jg.mu.Unlock()
+	now := jg.now()
+	if len(jg.m) > maxTrackedJoinIPs/2 && (len(jg.m) >= maxTrackedJoinIPs || now.Sub(jg.lastPrune) >= time.Minute) {
+		jg.lastPrune = now
+		for k, f := range jg.m {
+			if !now.Before(f.until) && now.Sub(f.since) > joinFailWindow {
+				delete(jg.m, k)
+			}
+		}
+	}
+	f := jg.m[ip]
+	if f == nil {
+		if len(jg.m) >= maxTrackedJoinIPs {
+			for k, old := range jg.m {
+				if !now.Before(old.until) {
+					delete(jg.m, k)
+					break
+				}
+			}
+			if len(jg.m) >= maxTrackedJoinIPs {
+				return
+			}
+		}
+		f = &joinFails{since: now}
+		jg.m[ip] = f
+	} else if now.Sub(f.since) > joinFailWindow {
+		f.n, f.since = 0, now
+	}
+	if f.n++; f.n >= joinFailLimit {
+		f.until, f.n = now.Add(joinBlockFor), 0
+	}
+}
+
+func (jg *joinGuard) ok(ip string) {
+	jg.mu.Lock()
+	delete(jg.m, ip)
+	jg.mu.Unlock()
+}
+
+// limitListener bounds concurrent accepted TCP connections on the gateway listener so a flood
+// of stalled handshakes cannot exhaust file descriptors or goroutines.
+type limitListener struct {
+	net.Listener
+	sem       chan struct{}
+	done      chan struct{}
+	closeOnce sync.Once
+}
+
+func newLimitListener(l net.Listener, limit int) net.Listener {
+	return &limitListener{Listener: l, sem: make(chan struct{}, limit), done: make(chan struct{})}
+}
+
+func (l *limitListener) Accept() (net.Conn, error) {
+	select {
+	case <-l.done:
+		return nil, net.ErrClosed
+	case l.sem <- struct{}{}:
+	}
+	c, err := l.Listener.Accept()
+	if err != nil {
+		<-l.sem
+		return nil, err
+	}
+	return &limitConn{Conn: c, release: func() { <-l.sem }}, nil
+}
+
+func (l *limitListener) Close() error {
+	l.closeOnce.Do(func() { close(l.done) })
+	return l.Listener.Close()
+}
+
+type limitConn struct {
+	net.Conn
+	once    sync.Once
+	release func()
+}
+
+func (c *limitConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(c.release)
+	return err
+}
