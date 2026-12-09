@@ -183,6 +183,10 @@ func (c *client) getMe(ctx context.Context) (*User, error) {
 	return &u, c.call(ctx, "getMe", map[string]any{}, &u)
 }
 
+func (c *client) deleteWebhook(ctx context.Context) error {
+	return c.call(ctx, "deleteWebhook", map[string]any{"drop_pending_updates": false}, nil)
+}
+
 func (c *client) getUpdates(ctx context.Context, offset int64, timeout int) ([]Update, error) {
 	var ups []Update
 	err := c.call(ctx, "getUpdates", map[string]any{"offset": offset, "timeout": timeout,

@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -608,5 +609,538 @@ func TestNginxNodeLevelDecoyPathAndOverride(t *testing.T) {
 	contains(t, ds.Nginx, "root /var/www/inbound-decoy;", "location = /404.html { root /var/www/inbound-decoy;")
 	if strings.Contains(ds.Nginx, "root /var/www/node-decoy;") {
 		t.Fatalf("node-level decoy should be overridden by inbound DECOY_PATH:\n%s", ds.Nginx)
+	}
+}
+
+// vless-xhttp-tls on an all-in-one local node must offload TLS to nginx so the web panel and
+// subscription site keep serving :443 alongside the XHTTP path, while client links stay on :443 TLS.
+func TestNginxXHTTPTLSAllInOnePanelAlive(t *testing.T) {
+	f := newFixture(t)
+	n := must(f.s.EnsureLocalNode(f.ctx, NodeInput{Name: "RU", Country: "ru", Domain: "nl.example.com"}))
+	f.nginxNode(t, n)
+	if err := f.s.SetSetting(f.ctx, ActorCLI, SettingSubDomain, "nl.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.EnsureWebDefaults(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	webPath := must(f.s.WebPath(f.ctx))
+
+	if _, err := f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{TemplateID: "vless-xhttp-tls"}); err != nil {
+		t.Fatalf("ApplyNodeConfig(vless-xhttp-tls): %v", err)
+	}
+	ds := must(f.s.DesiredState(f.ctx, n.ID))
+	if len(ds.Problems) > 0 {
+		t.Fatalf("unexpected problems: %v", ds.Problems)
+	}
+	in := inboundByTag(t, ds.Config, "vless-xhttp-tls")
+	if in["listen"] != "127.0.0.1" || in["port"] != float64(10443) {
+		t.Fatalf("expected XHTTP inbound offloaded to 127.0.0.1:10443, got %v:%v", in["listen"], in["port"])
+	}
+	ss := in["streamSettings"].(map[string]any)
+	if ss["security"] != "none" || ss["tlsSettings"] != nil {
+		t.Fatalf("expected plain HTTP on loopback, got streamSettings=%v", ss)
+	}
+	contains(t, ds.Nginx,
+		"listen 443 ssl http2;",
+		"server_name nl.example.com;",
+		"location ^~ /s/ {",
+		"location ^~ "+webPath+" {",
+		"location ^~ /api/stream {",
+		"proxy_pass http://127.0.0.1:10443;",
+	)
+	nis := must(store.ListNodeInbounds(f.ctx, f.s.st.DB, n.ID, 0))
+	if len(nis) != 1 {
+		t.Fatalf("expected 1 inbound, got %d", len(nis))
+	}
+	h := must(f.s.HostFor(f.ctx, nis[0]))
+	if h.Port != 443 || h.Security != "tls" || h.SNI != "nl.example.com" || !strings.HasPrefix(h.Path, "/api/stream") {
+		t.Fatalf("unexpected client host: %+v", h)
+	}
+}
+
+// vless-xhttp-tls + hysteria2 on an all-in-one local node: panel + XHTTP share TCP 443 via nginx
+// while Hysteria2 keeps UDP 443.
+func TestNginxXHTTPTLSAndHysteria2AllInOne(t *testing.T) {
+	f := newFixture(t)
+	n := must(f.s.EnsureLocalNode(f.ctx, NodeInput{Name: "RU", Country: "ru", Domain: "nl.example.com"}))
+	f.nginxNode(t, n)
+	if err := f.s.SetSetting(f.ctx, ActorCLI, SettingSubDomain, "nl.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.EnsureWebDefaults(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	webPath := must(f.s.WebPath(f.ctx))
+
+	cfg := `{
+  "inbounds": [
+    {
+      "tag": "vless-xhttp-tls",
+      "port": 443,
+      "listen": "0.0.0.0",
+      "protocol": "vless",
+      "settings": {"clients": [], "decryption": "none"},
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "tls",
+        "tlsSettings": {"alpn": ["h2", "http/1.1"], "certificates": [{"certificateFile": "vynel:cert:$NODE_DOMAIN", "keyFile": "vynel:key:$NODE_DOMAIN"}]},
+        "xhttpSettings": {"path": "/api/stream", "mode": "auto"}
+      }
+    },
+    {
+      "tag": "hysteria2",
+      "port": 443,
+      "listen": "0.0.0.0",
+      "protocol": "hysteria",
+      "settings": {"version": 2, "clients": []},
+      "streamSettings": {
+        "network": "hysteria",
+        "security": "tls",
+        "tlsSettings": {"alpn": ["h3"], "certificates": [{"certificateFile": "vynel:cert:$NODE_DOMAIN", "keyFile": "vynel:key:$NODE_DOMAIN"}]},
+        "hysteriaSettings": {"version": 2, "masquerade": {"type": "file", "dir": "vynel:decoy:cloud"}}
+      }
+    }
+  ]
+}`
+	ports := []xrayconf.PortRule{
+		{Kind: xrayconf.RuleDirect, InboundTag: "vless-xhttp-tls"},
+		{Kind: xrayconf.RuleDirect, InboundTag: "hysteria2"},
+		{Kind: xrayconf.RuleCert, Domain: "$NODE_DOMAIN"},
+	}
+	if _, err := f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{ConfigJSON: cfg, Ports: ports}); err != nil {
+		t.Fatalf("ApplyNodeConfig: %v", err)
+	}
+	ds := must(f.s.DesiredState(f.ctx, n.ID))
+	if len(ds.Problems) > 0 {
+		t.Fatalf("unexpected problems: %v", ds.Problems)
+	}
+	xhttp := inboundByTag(t, ds.Config, "vless-xhttp-tls")
+	if xhttp["listen"] != "127.0.0.1" || xhttp["port"] != float64(10443) {
+		t.Fatalf("xhttp not offloaded: %v:%v", xhttp["listen"], xhttp["port"])
+	}
+	hy := inboundByTag(t, ds.Config, "hysteria2")
+	if hy["listen"] != "0.0.0.0" || hy["port"] != float64(443) {
+		t.Fatalf("hysteria2 moved: %v:%v", hy["listen"], hy["port"])
+	}
+	contains(t, ds.Nginx,
+		"listen 443 ssl http2;",
+		"location ^~ /s/ {",
+		"location ^~ "+webPath+" {",
+		"location ^~ /api/stream {",
+		"proxy_pass http://127.0.0.1:10443;",
+	)
+}
+
+// Reality + vless-xhttp-tls on an all-in-one local node work together both on the same domain
+// (behind Reality's local fallback target) and across distinct domains (via nginx's SNI router).
+func TestNginxRealityAndXHTTPTLSAllInOne(t *testing.T) {
+	t.Run("same-domain", func(t *testing.T) {
+		f := newFixture(t)
+		n := must(f.s.EnsureLocalNode(f.ctx, NodeInput{Name: "RU", Country: "ru", Domain: "nl.example.com"}))
+		f.nginxNode(t, n)
+		if err := f.s.SetSetting(f.ctx, ActorCLI, SettingSubDomain, "nl.example.com"); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.s.EnsureWebDefaults(f.ctx); err != nil {
+			t.Fatal(err)
+		}
+		webPath := must(f.s.WebPath(f.ctx))
+
+		cfg := `{
+  "inbounds": [
+    {
+      "tag": "vless-reality",
+      "port": 443,
+      "listen": "0.0.0.0",
+      "protocol": "vless",
+      "settings": {"clients": [], "decryption": "none"},
+      "streamSettings": {
+        "network": "raw",
+        "security": "reality",
+        "realitySettings": {"xver": 0, "target": "127.0.0.1:8443", "shortIds": ["$REALITY_SHORT_ID"], "privateKey": "$REALITY_PRIVATE_KEY", "serverNames": ["$NODE_DOMAIN"]}
+      }
+    },
+    {
+      "tag": "vless-xhttp-tls",
+      "port": 443,
+      "listen": "0.0.0.0",
+      "protocol": "vless",
+      "settings": {"clients": [], "decryption": "none"},
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "tls",
+        "tlsSettings": {"alpn": ["h2", "http/1.1"], "certificates": [{"certificateFile": "vynel:cert:$NODE_DOMAIN", "keyFile": "vynel:key:$NODE_DOMAIN"}]},
+        "xhttpSettings": {"path": "/api/stream", "mode": "auto"}
+      }
+    }
+  ]
+}`
+		ports := []xrayconf.PortRule{
+			{Kind: xrayconf.RuleDirect, InboundTag: "vless-reality"},
+			{Kind: xrayconf.RuleRealityFallback, InboundTag: "vless-reality"},
+			{Kind: xrayconf.RuleDirect, InboundTag: "vless-xhttp-tls"},
+			{Kind: xrayconf.RuleCert, Domain: "$NODE_DOMAIN"},
+		}
+		if _, err := f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{ConfigJSON: cfg, Ports: ports}); err != nil {
+			t.Fatalf("ApplyNodeConfig: %v", err)
+		}
+		ds := must(f.s.DesiredState(f.ctx, n.ID))
+		if len(ds.Problems) > 0 {
+			t.Fatalf("unexpected problems: %v", ds.Problems)
+		}
+		if strings.Contains(ds.Nginx, "ssl_preread") {
+			t.Fatalf("same-domain Reality + XHTTP TLS needs no SNI router:\n%s", ds.Nginx)
+		}
+		re := inboundByTag(t, ds.Config, "vless-reality")
+		if re["listen"] != "0.0.0.0" || re["port"] != float64(443) {
+			t.Fatalf("Reality moved: %v:%v", re["listen"], re["port"])
+		}
+		xhttp := inboundByTag(t, ds.Config, "vless-xhttp-tls")
+		if xhttp["listen"] != "127.0.0.1" || xhttp["port"] != float64(10443) {
+			t.Fatalf("XHTTP not offloaded: %v:%v", xhttp["listen"], xhttp["port"])
+		}
+		contains(t, ds.Nginx,
+			"listen 127.0.0.1:8443 ssl proxy_protocol http2;",
+			"server_name nl.example.com;",
+			"location ^~ /s/ {",
+			"location ^~ "+webPath+" {",
+			"location ^~ /api/stream {",
+			"proxy_pass http://127.0.0.1:10443;",
+		)
+	})
+
+	t.Run("different-domains", func(t *testing.T) {
+		f := newFixture(t)
+		n := must(f.s.EnsureLocalNode(f.ctx, NodeInput{Name: "RU", Country: "ru", Domain: "nl.example.com"}))
+		f.nginxNode(t, n)
+		if err := f.s.SetSetting(f.ctx, ActorCLI, SettingSubDomain, "sub.example.com"); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.s.EnsureWebDefaults(f.ctx); err != nil {
+			t.Fatal(err)
+		}
+		webPath := must(f.s.WebPath(f.ctx))
+
+		cfg := `{
+  "inbounds": [
+    {
+      "tag": "vless-reality",
+      "port": 443,
+      "listen": "0.0.0.0",
+      "protocol": "vless",
+      "settings": {"clients": [], "decryption": "none"},
+      "streamSettings": {
+        "network": "raw",
+        "security": "reality",
+        "realitySettings": {"xver": 0, "target": "127.0.0.1:8443", "shortIds": ["$REALITY_SHORT_ID"], "privateKey": "$REALITY_PRIVATE_KEY", "serverNames": ["$NODE_DOMAIN"]}
+      }
+    },
+    {
+      "tag": "vless-xhttp-tls",
+      "port": 443,
+      "listen": "0.0.0.0",
+      "protocol": "vless",
+      "settings": {"clients": [], "decryption": "none"},
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "tls",
+        "tlsSettings": {"alpn": ["h2", "http/1.1"], "certificates": [{"certificateFile": "vynel:cert:xhttp.example.com", "keyFile": "vynel:key:xhttp.example.com"}]},
+        "xhttpSettings": {"path": "/api/stream", "mode": "auto"}
+      }
+    }
+  ]
+}`
+		ports := []xrayconf.PortRule{
+			{Kind: xrayconf.RuleDirect, InboundTag: "vless-reality"},
+			{Kind: xrayconf.RuleRealityFallback, InboundTag: "vless-reality"},
+			{Kind: xrayconf.RuleDirect, InboundTag: "vless-xhttp-tls"},
+			{Kind: xrayconf.RuleCert, Domain: "xhttp.example.com"},
+		}
+		if _, err := f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{ConfigJSON: cfg, Ports: ports}); err != nil {
+			t.Fatalf("ApplyNodeConfig: %v", err)
+		}
+		ds := must(f.s.DesiredState(f.ctx, n.ID))
+		if len(ds.Problems) > 0 {
+			t.Fatalf("unexpected problems: %v", ds.Problems)
+		}
+		re := inboundByTag(t, ds.Config, "vless-reality")
+		if re["listen"] != "127.0.0.1" || re["port"] != float64(10444) {
+			t.Fatalf("Reality not routed to 127.0.0.1:10444: %v:%v", re["listen"], re["port"])
+		}
+		ss := re["streamSettings"].(map[string]any)
+		if ss["sockopt"].(map[string]any)["acceptProxyProtocol"] != true {
+			t.Fatalf("Reality missing acceptProxyProtocol: %v", ss)
+		}
+		contains(t, ds.Nginx,
+			"ssl_preread on;",
+			"nl.example.com 127.0.0.1:10444;",
+			"default 127.0.0.1:8443;",
+			"server_name sub.example.com;",
+			"server_name xhttp.example.com;",
+			"location ^~ "+webPath+" {",
+			"location ^~ /api/stream {",
+			"proxy_pass http://127.0.0.1:10443;",
+		)
+	})
+}
+
+// A non-offloadable TLS inbound (e.g. Trojan on its own domain) shares :443 with the panel via
+// nginx's SNI router; when it collides with a public site's SNI (regardless of inbound order), the
+// conflict is detected and rejected.
+func TestNginxNonOffloadableTLSSeparateDomainAndSameDomainConflict(t *testing.T) {
+	f := newFixture(t)
+	n := must(f.s.EnsureLocalNode(f.ctx, NodeInput{Name: "RU", Country: "ru", Domain: "vpn.example.com"}))
+	f.nginxNode(t, n)
+	if err := f.s.SetSetting(f.ctx, ActorCLI, SettingSubDomain, "sub.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.EnsureWebDefaults(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	trojanSeparate := `{
+  "inbounds": [
+    {
+      "tag": "trojan-tls",
+      "port": 443,
+      "listen": "0.0.0.0",
+      "protocol": "trojan",
+      "settings": {"clients": []},
+      "streamSettings": {
+        "network": "raw",
+        "security": "tls",
+        "tlsSettings": {"certificates": [{"certificateFile": "vynel:cert:vpn.example.com", "keyFile": "vynel:key:vpn.example.com"}]}
+      }
+    }
+  ]
+}`
+	if _, err := f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{
+		ConfigJSON: trojanSeparate,
+		Ports:      []xrayconf.PortRule{{Kind: xrayconf.RuleDirect, InboundTag: "trojan-tls"}},
+	}); err != nil {
+		t.Fatalf("ApplyNodeConfig(trojan separate domain): %v", err)
+	}
+	ds := must(f.s.DesiredState(f.ctx, n.ID))
+	if len(ds.Problems) > 0 {
+		t.Fatalf("unexpected problems: %v", ds.Problems)
+	}
+	tr := inboundByTag(t, ds.Config, "trojan-tls")
+	if tr["listen"] != "127.0.0.1" || tr["port"] != float64(10443) {
+		t.Fatalf("trojan not routed behind SNI router: %v:%v", tr["listen"], tr["port"])
+	}
+	if tr["streamSettings"].(map[string]any)["sockopt"].(map[string]any)["acceptProxyProtocol"] != true {
+		t.Fatalf("trojan missing acceptProxyProtocol")
+	}
+	contains(t, ds.Nginx,
+		"ssl_preread on;",
+		"vpn.example.com 127.0.0.1:10443;",
+		"default 127.0.0.1:8443;",
+		"listen 127.0.0.1:8443 ssl proxy_protocol http2;",
+		"server_name sub.example.com;",
+	)
+
+	// Trojan + XHTTP TLS sharing the exact same domain on :443 (with Trojan listed FIRST) must be rejected.
+	sameDomainConflict := `{
+  "inbounds": [
+    {
+      "tag": "trojan-tls",
+      "port": 443,
+      "listen": "0.0.0.0",
+      "protocol": "trojan",
+      "settings": {"clients": []},
+      "streamSettings": {
+        "network": "raw",
+        "security": "tls",
+        "tlsSettings": {"certificates": [{"certificateFile": "vynel:cert:vpn.example.com", "keyFile": "vynel:key:vpn.example.com"}]}
+      }
+    },
+    {
+      "tag": "vless-xhttp-tls",
+      "port": 443,
+      "listen": "0.0.0.0",
+      "protocol": "vless",
+      "settings": {"clients": [], "decryption": "none"},
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "tls",
+        "tlsSettings": {"certificates": [{"certificateFile": "vynel:cert:vpn.example.com", "keyFile": "vynel:key:vpn.example.com"}]},
+        "xhttpSettings": {"path": "/api/stream", "mode": "auto"}
+      }
+    }
+  ]
+}`
+	if _, err := f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{
+		ConfigJSON: sameDomainConflict,
+		Ports: []xrayconf.PortRule{
+			{Kind: xrayconf.RuleDirect, InboundTag: "trojan-tls"},
+			{Kind: xrayconf.RuleDirect, InboundTag: "vless-xhttp-tls"},
+		},
+	}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for Trojan + XHTTP TLS on same domain, got %v", err)
+	}
+}
+
+// If xrayconf.BuildConfig fails and drops Xray inbounds on the local node, DesiredStates must
+// recompute nginx without those dropped inbounds so the panel keeps binding :443 directly instead
+// of staying stranded on 127.0.0.1:8443 proxy_protocol.
+func TestDesiredFallbackKeepsPanelAliveOnBuildError(t *testing.T) {
+	f := newFixture(t)
+	n, _ := f.aio(t, "nl.example.com")
+	f.nginxNode(t, n)
+	if err := f.s.EnsureWebDefaults(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	webPath := must(f.s.WebPath(f.ctx))
+
+	// Save a broken node_config directly into the store (two plain TCP inbounds on :9000 alongside
+	// Reality on :443) so xrayconf.BuildConfig fails during DesiredState.
+	brokenCfg := `{
+  "inbounds": [
+    {
+      "tag": "vless-reality",
+      "port": 443,
+      "listen": "0.0.0.0",
+      "protocol": "vless",
+      "settings": {"clients": [], "decryption": "none"},
+      "streamSettings": {
+        "network": "raw",
+        "security": "reality",
+        "realitySettings": {"xver": 0, "target": "127.0.0.1:8443", "shortIds": ["$REALITY_SHORT_ID"], "privateKey": "$REALITY_PRIVATE_KEY", "serverNames": ["$NODE_DOMAIN"]}
+      }
+    },
+    {
+      "tag": "dup-a",
+      "port": 9000,
+      "listen": "0.0.0.0",
+      "protocol": "vless",
+      "settings": {"clients": [], "decryption": "none"},
+      "streamSettings": {"network": "raw", "security": "none"}
+    },
+    {
+      "tag": "dup-b",
+      "port": 9000,
+      "listen": "0.0.0.0",
+      "protocol": "vless",
+      "settings": {"clients": [], "decryption": "none"},
+      "streamSettings": {"network": "raw", "security": "none"}
+    }
+  ]
+}`
+	doc := must(xrayconf.ParseConfigJSON(brokenCfg))
+	if err := syncNodeInboundsTx(f.ctx, f.s.st.DB, n.ID, doc, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveNodeConfig(f.ctx, f.s.st.DB, &store.NodeXrayConfig{
+		NodeID:     n.ID,
+		ConfigJSON: brokenCfg,
+		Ports: []xrayconf.PortRule{
+			{Kind: xrayconf.RuleDirect, InboundTag: "vless-reality"},
+			{Kind: xrayconf.RuleRealityFallback, InboundTag: "vless-reality"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ds := must(f.s.DesiredState(f.ctx, n.ID))
+	if len(ds.Problems) == 0 {
+		t.Fatal("expected build conflict problem")
+	}
+	if len(ds.Inbounds) != 0 {
+		t.Fatalf("expected dropped inbounds on BuildConfig error, got %d", len(ds.Inbounds))
+	}
+	if strings.Contains(ds.Nginx, "127.0.0.1:8443") || strings.Contains(ds.Nginx, "proxy_protocol") {
+		t.Fatalf("panel nginx stayed stranded on loopback after BuildConfig fallback:\n%s", ds.Nginx)
+	}
+	contains(t, ds.Nginx,
+		"listen 443 ssl http2;",
+		"server_name nl.example.com;",
+		"location ^~ /s/ {",
+		"location ^~ "+webPath+" {",
+	)
+}
+
+// ApplyNodeConfig and SetNodeInboundBinding reject conflicting layouts (two Reality fronts with the
+// same SNI on :443) before saving, while disabling an inbound is always allowed.
+func TestApplyNodeConfigAndBindingConflictValidation(t *testing.T) {
+	f := newFixture(t)
+	n := must(f.s.EnsureLocalNode(f.ctx, NodeInput{Name: "RU", Country: "ru", Domain: "nl.example.com"}))
+	f.nginxNode(t, n)
+	if err := f.s.SetSetting(f.ctx, ActorCLI, SettingSubDomain, "nl.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.EnsureWebDefaults(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	twoSameSNI := `{
+  "inbounds": [
+    {
+      "tag": "reality-a",
+      "port": 443,
+      "listen": "0.0.0.0",
+      "protocol": "vless",
+      "settings": {"clients": [], "decryption": "none"},
+      "streamSettings": {
+        "network": "raw",
+        "security": "reality",
+        "realitySettings": {"xver": 0, "target": "127.0.0.1:8443", "shortIds": ["$REALITY_SHORT_ID"], "privateKey": "$REALITY_PRIVATE_KEY", "serverNames": ["$NODE_DOMAIN"]}
+      }
+    },
+    {
+      "tag": "reality-b",
+      "port": 443,
+      "listen": "0.0.0.0",
+      "protocol": "vless",
+      "settings": {"clients": [], "decryption": "none"},
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "reality",
+        "realitySettings": {"xver": 0, "target": "127.0.0.1:8443", "shortIds": ["$REALITY_SHORT_ID"], "privateKey": "$REALITY_PRIVATE_KEY", "serverNames": ["$NODE_DOMAIN"]},
+        "xhttpSettings": {"path": "/", "mode": "auto"}
+      }
+    }
+  ]
+}`
+	rules := []xrayconf.PortRule{
+		{Kind: xrayconf.RuleDirect, InboundTag: "reality-a"},
+		{Kind: xrayconf.RuleRealityFallback, InboundTag: "reality-a"},
+		{Kind: xrayconf.RuleDirect, InboundTag: "reality-b"},
+		{Kind: xrayconf.RuleRealityFallback, InboundTag: "reality-b"},
+	}
+
+	// ApplyNodeConfig must reject two Reality fronts sharing :443 and the same SNI.
+	if _, err := f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{ConfigJSON: twoSameSNI, Ports: rules}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("ApplyNodeConfig accepted duplicate Reality SNI: %v", err)
+	}
+
+	// Start from a valid config where reality-b uses a distinct port (8444).
+	validCfg := strings.Replace(twoSameSNI, `"tag": "reality-b",
+      "port": 443,`, `"tag": "reality-b",
+      "port": 8444,`, 1)
+	if _, err := f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{ConfigJSON: validCfg, Ports: rules}); err != nil {
+		t.Fatalf("ApplyNodeConfig(valid): %v", err)
+	}
+	nis := must(store.ListNodeInbounds(f.ctx, f.s.st.DB, n.ID, 0))
+	var idB int64
+	for _, ni := range nis {
+		if ni.Tag == "reality-b" {
+			idB = ni.ID
+		}
+	}
+	if idB == 0 {
+		t.Fatal("reality-b inbound not found")
+	}
+
+	// Overriding reality-b onto port 443 (colliding SNI with reality-a) must be rejected.
+	port443 := 443
+	if err := f.s.SetNodeInboundBinding(f.ctx, ActorCLI, idB, nil, nil, nil, false, &port443); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("SetNodeInboundBinding accepted colliding port override: %v", err)
+	}
+
+	// Disabling an inbound is always allowed.
+	disabled := false
+	if err := f.s.SetNodeInboundBinding(f.ctx, ActorCLI, idB, &disabled, nil, nil, false, nil); err != nil {
+		t.Fatalf("disabling inbound failed: %v", err)
 	}
 }

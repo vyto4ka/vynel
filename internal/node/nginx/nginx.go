@@ -213,11 +213,15 @@ func (m *Manager) Apply(ctx context.Context, conf string) error {
 		}
 	}
 	streamChanged := strings.Contains(conf, "\nstream {") != strings.Contains(m.current, "\nstream {")
-	if m.cmd != nil && (upgraded || streamChanged) {
-		if upgraded {
+	portsDropped := publicPortsDropped(m.current, conf)
+	if m.cmd != nil && (upgraded || streamChanged || portsDropped) {
+		switch {
+		case upgraded:
 			m.Log.Info("nginx binary changed on disk, restarting to load updated binary")
-		} else {
+		case streamChanged:
 			m.Log.Info("nginx stream router changed, restarting to apply listeners cleanly")
+		default:
+			m.Log.Info("nginx public listeners changed, restarting to release ports cleanly")
 		}
 		m.stopLocked()
 		if m.closed {
@@ -254,6 +258,22 @@ func (m *Manager) lastSource() string {
 		return string(b)
 	}
 	return "# the previous config\n" // never equal to a real one: the next Apply rebuilds
+}
+
+func publicPortsDropped(oldConf, newConf string) bool {
+	if oldConf == "" {
+		return false
+	}
+	next := map[nginxconf.Listener]bool{}
+	for _, l := range nginxconf.PublicListeners(newConf) {
+		next[l] = true
+	}
+	for _, l := range nginxconf.PublicListeners(oldConf) {
+		if !next[l] {
+			return true
+		}
+	}
+	return false
 }
 
 func writeAtomic(path string, b []byte) error {

@@ -232,6 +232,19 @@ func (s *Service) Setting(ctx context.Context, key, def string) (string, error) 
 	return def, nil
 }
 
+// settingFresh reads one setting directly from SQLite, bypassing the in-memory settings cache so
+// updates made by another process (such as `vynel admin bot code` or `bot token`) take effect at once.
+func (s *Service) settingFresh(ctx context.Context, key, def string) (string, error) {
+	v, ok, err := store.GetSetting(ctx, s.st.DB, key)
+	if err != nil {
+		return def, err
+	}
+	if !ok {
+		return def, nil
+	}
+	return v, nil
+}
+
 // SetSetting stores a setting, redacting secret keys in the audit log.
 func (s *Service) SetSetting(ctx context.Context, actor Actor, key, value string) error {
 	shown := value

@@ -60,23 +60,22 @@ func (s *Service) caddySpecWithRules(ctx context.Context, n *store.Node, inbound
 		spec.HTTPPort, _ = strconv.Atoi(hp)
 	}
 
-	type listener struct{ ip, port string }
 	var fronts []realityFront
-	xrayListens := map[listener]string{}
+	var xrayTCP []*xrayTCPListener
+	var tlsCandidates []*xrayTCPListener
 	byTag := map[string]*xrayconf.RenderedInbound{}
 	for _, r := range inbounds {
 		byTag[r.Tag] = r
-		listen, _ := r.Inbound["listen"].(string)
-		if listen == "" {
-			listen = "0.0.0.0"
-		}
+		listen := normListen(str(r.Inbound["listen"]))
 		port, _ := r.Inbound["port"].(int)
 		if xrayconf.Transport(r.Inbound) == "udp" {
 			continue // Hysteria on UDP 443 does not compete with Caddy or Reality on TCP 443
 		}
-		xrayListens[listener{listen, strconv.Itoa(port)}] = r.Tag
+		tl := &xrayTCPListener{listen: listen, port: port, tag: r.Tag, inbound: r.Inbound}
+		xrayTCP = append(xrayTCP, tl)
 		ss, _ := r.Inbound["streamSettings"].(map[string]any)
-		if ss["security"] == "reality" {
+		switch ss["security"] {
+		case "reality":
 			rs, _ := ss["realitySettings"].(map[string]any)
 			f := realityFront{tag: r.Tag, listen: listen, port: port}
 			if lp := xrayconf.LocalTargetPort(xrayconf.RealityTarget(rs)); lp > 0 {
@@ -86,10 +85,15 @@ func (s *Service) caddySpecWithRules(ctx context.Context, n *store.Node, inbound
 				rs["xver"] = 2
 			}
 			fronts = append(fronts, f)
+		case "tls":
+			if !xrayconf.IsLoopbackHost(listen) && port > 0 {
+				tlsCandidates = append(tlsCandidates, tl)
+			}
 		}
 	}
 
 	var sites []caddyconf.Site
+	certDecoys := map[string]caddyconf.Route{}
 	for _, rule := range rules {
 		tagLabel := rule.InboundTag
 		if tagLabel == "" {
@@ -124,6 +128,11 @@ func (s *Service) caddySpecWithRules(ctx context.Context, n *store.Node, inbound
 			port := rule.LocalPort
 			if port == 0 {
 				port = 8443
+			}
+			if dom := strings.ToLower(strings.TrimSpace(rule.Domain)); dom != "" {
+				if _, ok := certDecoys[dom]; !ok {
+					certDecoys[dom] = decoyRoute
+				}
 			}
 			sites = append(sites, caddyconf.Site{Domain: rule.Domain, LocalPort: port,
 				Routes: []caddyconf.Route{decoyRoute}})
@@ -162,31 +171,125 @@ func (s *Service) caddySpecWithRules(ctx context.Context, n *store.Node, inbound
 		sites = withPanelSites(sites, panelSites, slices.Clone)
 	}
 
+	localPorts := map[int]bool{}
+	for _, site := range sites {
+		if site.LocalPort > 0 {
+			localPorts[site.LocalPort] = true
+		}
+	}
+	for _, f := range fronts {
+		if f.localPort > 0 {
+			localPorts[f.localPort] = true
+		}
+	}
+	xrayPortOwner := func(listen string, port int, excludeTag string) (string, bool) {
+		for _, x := range xrayTCP {
+			if x.tag != excludeTag && x.port == port && listenersOverlap(x.listen, listen) {
+				return x.tag, true
+			}
+		}
+		return "", false
+	}
+	for _, tc := range tlsCandidates {
+		shared := false
+		for _, site := range sites {
+			if site.LocalPort > 0 {
+				continue
+			}
+			sp := site.Port
+			if sp == 0 {
+				sp = 443
+			}
+			if sp == tc.port && listenersOverlap(tc.listen, site.Bind) {
+				shared = true
+				break
+			}
+		}
+		if !shared {
+			if _, busy := xrayPortOwner(tc.listen, tc.port, tc.tag); busy {
+				shared = true
+			}
+		}
+		if !shared {
+			continue
+		}
+		httpPath, domains, ok := canOffloadXHTTPTLS(tc.inbound)
+		if !ok {
+			continue
+		}
+		origBind := tc.listen
+		if origBind == "0.0.0.0" {
+			origBind = ""
+		}
+		origPort := tc.port
+		internal := 10000 + origPort
+		for {
+			if _, busy := xrayPortOwner("127.0.0.1", internal, ""); !busy && !localPorts[internal] && internal != spec.HTTPPort {
+				break
+			}
+			internal++
+		}
+		tc.inbound["listen"] = "127.0.0.1"
+		tc.inbound["port"] = internal
+		ss, _ := tc.inbound["streamSettings"].(map[string]any)
+		ss["security"] = "none"
+		delete(ss, "tlsSettings")
+		if sock, _ := ss["sockopt"].(map[string]any); sock != nil {
+			delete(sock, "acceptProxyProtocol")
+		}
+		tc.listen = "127.0.0.1"
+		tc.port = internal
+
+		decoyRoute, hasDecoy := certDecoys[domains[0]]
+		if !hasDecoy {
+			dn, dp := nodeDecoyRule(tc.tag, "", "", n.DecoyPath, &problems)
+			decoyRoute = caddyconf.Route{Kind: caddyconf.KindDecoy, Decoy: dn, DecoyPath: dp}
+		}
+		sites = append(sites, caddyconf.Site{
+			Domain: domains[0], Bind: origBind, Port: origPort,
+			Routes: []caddyconf.Route{
+				{Kind: caddyconf.KindStream, Upstream: fmt.Sprintf("127.0.0.1:%d", internal), PathPrefix: httpPath},
+				decoyRoute,
+			},
+		})
+	}
+
 	// Place public sites: behind a Reality front on the same (IP, port), or directly.
 	for _, site := range sites {
 		if site.LocalPort > 0 {
-			if tag, ok := xrayListens[listener{"127.0.0.1", strconv.Itoa(site.LocalPort)}]; ok {
-				problems = append(problems, fmt.Sprintf("%s: Caddy needs 127.0.0.1:%d but inbound %s listens there", site.Domain, site.LocalPort, tag))
-				continue
-			}
-			if tag, ok := xrayListens[listener{"0.0.0.0", strconv.Itoa(site.LocalPort)}]; ok {
-				problems = append(problems, fmt.Sprintf("%s: Caddy needs 127.0.0.1:%d but inbound %s listens on all addresses there", site.Domain, site.LocalPort, tag))
+			if tag, ok := xrayPortOwner("127.0.0.1", site.LocalPort, ""); ok {
+				ownerListen := "127.0.0.1"
+				for _, x := range xrayTCP {
+					if x.tag == tag && x.port == site.LocalPort {
+						ownerListen = x.listen
+						break
+					}
+				}
+				if ownerListen == "0.0.0.0" {
+					problems = append(problems, fmt.Sprintf("%s: Caddy needs 127.0.0.1:%d but inbound %s listens on all addresses there", site.Domain, site.LocalPort, tag))
+				} else {
+					problems = append(problems, fmt.Sprintf("%s: Caddy needs 127.0.0.1:%d but inbound %s listens there", site.Domain, site.LocalPort, tag))
+				}
 				continue
 			}
 			spec.Sites = append(spec.Sites, site)
 			continue
 		}
+		port := site.Port
+		if port == 0 {
+			port = 443
+		}
 		var front *realityFront
 		for i := range fronts {
 			f := &fronts[i]
-			if f.port == site.Port && (f.listen == "0.0.0.0" || site.Bind == "" || f.listen == site.Bind) {
+			if f.port == port && listenersOverlap(f.listen, site.Bind) {
 				front = f
 				break
 			}
 		}
 		if front != nil {
 			if front.localPort == 0 {
-				problems = append(problems, fmt.Sprintf("%s: port %d is taken by Reality inbound %s whose target is not local, the site cannot hide behind it", site.Domain, site.Port, front.tag))
+				problems = append(problems, fmt.Sprintf("%s: port %d is taken by Reality inbound %s whose target is not local, the site cannot hide behind it", site.Domain, port, front.tag))
 				continue
 			}
 			site.LocalPort = front.localPort
@@ -194,19 +297,16 @@ func (s *Service) caddySpecWithRules(ctx context.Context, n *store.Node, inbound
 			spec.Sites = append(spec.Sites, site)
 			continue
 		}
-		bind := site.Bind
-		if bind == "" {
-			bind = "0.0.0.0"
-		}
-		if tag, ok := xrayListens[listener{bind, strconv.Itoa(site.Port)}]; ok {
-			problems = append(problems, fmt.Sprintf("%s: %s:%d is taken by inbound %s", site.Domain, bind, site.Port, tag))
+		bind := normListen(site.Bind)
+		if tag, ok := xrayPortOwner(bind, port, ""); ok {
+			problems = append(problems, fmt.Sprintf("%s: %s:%d is taken by inbound %s", site.Domain, bind, port, tag))
 			continue
 		}
 		spec.Sites = append(spec.Sites, site)
 	}
-	for l, tag := range xrayListens {
-		if spec.HTTPPort != 0 && l.port == strconv.Itoa(spec.HTTPPort) && len(spec.Sites) > 0 {
-			problems = append(problems, fmt.Sprintf("inbound %s listens on port %s which Caddy needs for certificates", tag, l.port))
+	for _, x := range xrayTCP {
+		if spec.HTTPPort != 0 && x.port == spec.HTTPPort && len(spec.Sites) > 0 {
+			problems = append(problems, fmt.Sprintf("inbound %s listens on port %d which Caddy needs for certificates", x.tag, x.port))
 		}
 	}
 	return spec, problems, nil

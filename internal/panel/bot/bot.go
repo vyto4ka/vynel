@@ -141,9 +141,22 @@ func (b *Bot) runWith(ctx context.Context, token string) {
 	}()
 	var me *User
 	for {
+		callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		var err error
-		if me, err = api.getMe(ctx); err == nil {
+		me, err = api.getMe(callCtx)
+		cancel()
+		if err == nil {
 			break
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		var ae *apiError
+		if errors.As(err, &ae) && ae.Code == 401 {
+			b.setStatus(Status{Error: "Telegram не принял токен (401): проверьте его в @BotFather"})
+			b.log.Error("telegram bot: invalid token (401)")
+			<-ctx.Done()
+			return
 		}
 		b.setStatus(Status{Error: err.Error()})
 		b.log.Warn("telegram bot: cannot start", "err", err)
@@ -151,17 +164,29 @@ func (b *Bot) runWith(ctx context.Context, token string) {
 			return
 		}
 	}
+	// A leftover webhook from another integration blocks long-polling (getUpdates) with 409 Conflict.
+	{
+		callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		if err := api.deleteWebhook(callCtx); err != nil && ctx.Err() == nil {
+			b.log.Warn("telegram deleteWebhook", "err", err)
+		}
+		cancel()
+	}
 	b.mu.Lock()
 	b.api = api
 	b.status = Status{Running: true, Username: me.Username}
 	b.mu.Unlock()
 	b.log.Info("telegram bot started", "username", me.Username)
-	_ = api.setCommands(ctx, [][2]string{
-		{"menu", "Главное меню"}, {"users", "Пользователи"}, {"new", "Новый пользователь: /new имя"},
-		{"find", "Найти пользователя: /find имя"}, {"nodes", "Ноды"}, {"login", "Ссылка входа в веб-панель"},
-		{"sessions", "Кто вошёл в веб-панель"}, {"summary", "Сводка за сутки"}, {"firewall", "Файрвол: разблокировать, выключить"},
-		{"backup", "Бэкап сейчас"}, {"help", "Что умеет бот"},
-	})
+	{
+		callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		_ = api.setCommands(callCtx, [][2]string{
+			{"menu", "Главное меню"}, {"users", "Пользователи"}, {"new", "Новый пользователь: /new имя"},
+			{"find", "Найти пользователя: /find имя"}, {"nodes", "Ноды"}, {"login", "Ссылка входа в веб-панель"},
+			{"sessions", "Кто вошёл в веб-панель"}, {"summary", "Сводка за сутки"}, {"firewall", "Файрвол: разблокировать, выключить"},
+			{"backup", "Бэкап сейчас"}, {"help", "Что умеет бот"},
+		})
+		cancel()
+	}
 	b.loadAlerts(ctx)
 
 	var wg sync.WaitGroup
@@ -182,8 +207,14 @@ func (b *Bot) runWith(ctx context.Context, token string) {
 			var ae *apiError
 			if errors.As(err, &ae) && ae.Code == 401 {
 				b.setStatus(Status{Error: "Telegram не принял токен (401): проверьте его в @BotFather"})
+				b.log.Error("telegram bot: invalid token (401)")
 				<-ctx.Done()
 				return
+			}
+			if errors.As(err, &ae) && ae.Code == 409 && strings.Contains(strings.ToLower(ae.Description), "webhook") {
+				callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+				_ = api.deleteWebhook(callCtx)
+				cancel()
 			}
 			b.log.Warn("telegram getUpdates", "err", err)
 			if !sleep(ctx, 5*time.Second) {
@@ -314,13 +345,21 @@ func (b *Bot) handle(ctx context.Context, api *client, u Update) {
 // onStranger handles a message from someone who is not an admin: only "/start CODE" binds;
 // everything else is ignored silently, so the bot does not reveal what it is.
 func (b *Bot) onStranger(ctx context.Context, api *client, m *Message) {
-	code, ok := strings.CutPrefix(strings.TrimSpace(m.Text), "/start")
-	code = strings.TrimSpace(code)
-	if !ok || code == "" {
+	fields := strings.Fields(m.Text)
+	if len(fields) == 0 {
 		return
 	}
+	cmd, _, _ := strings.Cut(fields[0], "@")
+	if !strings.EqualFold(cmd, "/start") {
+		return
+	}
+	if len(fields) < 2 {
+		b.log.Info("telegram bind: /start without code ignored", "id", m.From.ID, "username", m.From.Username)
+		return
+	}
+	code := fields[1]
 	name := strings.TrimSpace(m.From.FirstName + " " + m.From.LastName)
-	bound, err := b.svc.BindBotAdmin(ctx, code, service.BotAdmin{ID: m.From.ID, Name: name, Username: m.From.Username})
+	bound, reason, err := b.svc.BindBotAdminReason(ctx, code, service.BotAdmin{ID: m.From.ID, Name: name, Username: m.From.Username})
 	if errors.Is(err, service.ErrBindCodeBurned) {
 		b.log.Warn("telegram bot: " + err.Error())
 		return
@@ -330,6 +369,7 @@ func (b *Bot) onStranger(ctx context.Context, api *client, m *Message) {
 		return
 	}
 	if !bound {
+		b.log.Warn("telegram bind rejected", "id", m.From.ID, "username", m.From.Username, "reason", reason)
 		return
 	}
 	b.log.Info("telegram admin bound", "id", m.From.ID, "username", m.From.Username)
