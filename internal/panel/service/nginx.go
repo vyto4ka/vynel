@@ -34,16 +34,11 @@ type xrayTCPListener struct {
 }
 
 func normListen(s string) string {
-	s = strings.TrimSpace(s)
+	s = xrayconf.NormalizeBind(s)
 	if s == "" {
 		return "0.0.0.0"
 	}
 	return s
-}
-
-func listenersOverlap(a, b string) bool {
-	a, b = normListen(a), normListen(b)
-	return a == "0.0.0.0" || b == "0.0.0.0" || a == b
 }
 
 // extractTLSDomains collects the SNI/certificate domain names of a security:"tls" inbound.
@@ -160,9 +155,7 @@ func (s *Service) nginxSpecWithRules(ctx context.Context, n *store.Node, inbound
 	spec := nginxconf.Spec{}
 	spec.Email, _ = s.Setting(ctx, SettingCaddyEmail, "")
 	spec.Issuer, _ = s.Setting(ctx, SettingCaddyIssuer, "acme")
-	if hp, _ := s.Setting(ctx, SettingCaddyHTTPPort, "80"); hp != "" {
-		spec.HTTPPort, _ = strconv.Atoi(hp)
-	}
+	spec.HTTPPort = s.webHTTPPort(ctx)
 
 	var fronts []*nginxFront
 	var xrayTCP []*xrayTCPListener
@@ -172,7 +165,7 @@ func (s *Service) nginxSpecWithRules(ctx context.Context, n *store.Node, inbound
 		byTag[r.Tag] = r
 		listen := normListen(str(r.Inbound["listen"]))
 		port, _ := r.Inbound["port"].(int)
-		if xrayconf.Transport(r.Inbound) == "udp" {
+		if !slices.Contains(xrayconf.Transports(r.Inbound), "tcp") || xrayconf.IsUnixListenAddress(listen) {
 			continue // Hysteria on UDP 443 does not compete with nginx or Reality on TCP 443
 		}
 		tl := &xrayTCPListener{listen: listen, port: port, tag: r.Tag, inbound: r.Inbound}
@@ -250,10 +243,7 @@ func (s *Service) nginxSpecWithRules(ctx context.Context, n *store.Node, inbound
 			if r == nil {
 				continue
 			}
-			bind := str(r.Values["LISTEN_IP"])
-			if bind == "0.0.0.0" {
-				bind = ""
-			}
+			bind := xrayconf.NormalizeBind(str(r.Values["LISTEN_IP"]))
 			inPort, _ := r.Inbound["port"].(int)
 			upstream := fmt.Sprintf("127.0.0.1:%d", inPort)
 			pathPrefix := strings.TrimSpace(rule.Path)
@@ -298,7 +288,7 @@ func (s *Service) nginxSpecWithRules(ctx context.Context, n *store.Node, inbound
 	}
 	xrayPortOwner := func(listen string, port int, excludeTag string) (string, bool) {
 		for _, x := range xrayTCP {
-			if x.tag != excludeTag && x.port == port && listenersOverlap(x.listen, listen) {
+			if x.tag != excludeTag && x.port == port && xrayconf.ListenAddressesOverlap(x.listen, listen) {
 				return x.tag, true
 			}
 		}
@@ -317,7 +307,7 @@ func (s *Service) nginxSpecWithRules(ctx context.Context, n *store.Node, inbound
 	defaultHTTPSPort := func(bind string, port int) int {
 		b := normListen(bind)
 		for _, f := range fronts {
-			if !f.isTLS && f.port == port && listenersOverlap(f.listen, b) && f.localPort > 0 {
+			if !f.isTLS && f.port == port && xrayconf.ListenAddressesOverlap(f.listen, b) && f.localPort > 0 {
 				return f.localPort
 			}
 		}
@@ -325,7 +315,7 @@ func (s *Service) nginxSpecWithRules(ctx context.Context, n *store.Node, inbound
 		if p, ok := httpsDefaults[k]; ok {
 			return p
 		}
-		if _, busy := xrayPortOwner("127.0.0.1", 8443, ""); !busy && spec.HTTPPort != 8443 {
+		if _, busy := xrayPortOwner("127.0.0.1", 8443, ""); len(httpsDefaults) == 0 && !busy && !localPorts[8443] && spec.HTTPPort != 8443 {
 			localPorts[8443] = true
 			httpsDefaults[k] = 8443
 			return 8443
@@ -357,24 +347,21 @@ func (s *Service) nginxSpecWithRules(ctx context.Context, n *store.Node, inbound
 			if sp == 0 {
 				sp = 443
 			}
-			if sp == tc.port && listenersOverlap(tc.listen, site.Bind) {
+			if sp == tc.port && xrayconf.ListenAddressesOverlap(tc.listen, site.Bind) {
 				return true
 			}
 		}
 		_, busy := xrayPortOwner(tc.listen, tc.port, tc.tag)
 		return busy
 	}
-	offloadedPaths := map[string]string{}
+	offloadedPaths := map[nginxRouteKey]string{}
 	var remainingTLS []*xrayTCPListener
 	for _, tc := range tlsCandidates {
 		if !isPortShared(tc) {
 			continue
 		}
 		if httpPath, domains, ok := canOffloadXHTTPTLS(tc.inbound); ok {
-			origBind := tc.listen
-			if origBind == "0.0.0.0" {
-				origBind = ""
-			}
+			origBind := xrayconf.NormalizeBind(tc.listen)
 			origPort := tc.port
 			internal := allocLoopback(origPort)
 			tc.inbound["listen"] = "127.0.0.1"
@@ -388,14 +375,22 @@ func (s *Service) nginxSpecWithRules(ctx context.Context, n *store.Node, inbound
 			tc.listen = "127.0.0.1"
 			tc.port = internal
 
-			normPath := strings.TrimRight(httpPath, "/")
+			// XHTTP treats trailing slashes as equivalent and may answer on multiple names.
+			key := nginxRouteKey{bind: origBind, port: origPort, path: routePath(httpPath)}
+			duplicate := false
 			for _, dom := range domains {
-				pk := dom + "\x00" + strconv.Itoa(origPort) + "\x00" + normPath
-				if prev, dup := offloadedPaths[pk]; dup && prev != tc.tag {
+				key.domain = dom
+				if prev, dup := offloadedPaths[key]; dup {
 					problems = append(problems, fmt.Sprintf("%s shares port %d, domain %s and path %s with %s: use different paths, domains or ports", tc.tag, origPort, dom, httpPath, prev))
-				} else {
-					offloadedPaths[pk] = tc.tag
+					duplicate = true
 				}
+			}
+			if duplicate {
+				continue
+			}
+			for _, dom := range domains {
+				key.domain = dom
+				offloadedPaths[key] = tc.tag
 			}
 			decoyRoute, hasDecoy := certDecoys[domains[0]]
 			if !hasDecoy {
@@ -433,7 +428,7 @@ func (s *Service) nginxSpecWithRules(ctx context.Context, n *store.Node, inbound
 			if sp == 0 {
 				sp = 443
 			}
-			if sp == tc.port && listenersOverlap(tc.listen, site.Bind) && siteNamesOverlap(site, domains) {
+			if sp == tc.port && xrayconf.ListenAddressesOverlap(tc.listen, site.Bind) && siteNamesOverlap(site, domains) {
 				overlapsPublicSite = true
 				break
 			}
@@ -478,7 +473,7 @@ func (s *Service) nginxSpecWithRules(ctx context.Context, n *store.Node, inbound
 		var front *nginxFront
 		matchingFronts := 0
 		for _, f := range fronts {
-			if f.port == port && listenersOverlap(f.listen, site.Bind) {
+			if f.port == port && xrayconf.ListenAddressesOverlap(f.listen, site.Bind) {
 				matchingFronts++
 				if front == nil || (front.isTLS && !f.isTLS) {
 					front = f
@@ -499,7 +494,7 @@ func (s *Service) nginxSpecWithRules(ctx context.Context, n *store.Node, inbound
 			}
 			lp := front.localPort
 			if lp == 0 {
-				lp = defaultHTTPSPort(site.Bind, port)
+				lp = defaultHTTPSPort(front.listen, port)
 			}
 			front.routed = true
 			site.Bind, site.Port, site.LocalPort, site.ProxyProtocol = "", 0, lp, true
@@ -564,10 +559,7 @@ func (s *Service) nginxSpecWithRules(ctx context.Context, n *store.Node, inbound
 			continue
 		}
 		internal := allocLoopback(f.port)
-		bind := f.listen
-		if bind == "0.0.0.0" {
-			bind = ""
-		}
+		bind := xrayconf.NormalizeBind(f.listen)
 		key := bind + "\x00" + strconv.Itoa(f.port)
 		st := routers[key]
 		if st == nil {
@@ -609,11 +601,56 @@ func (s *Service) nginxSpecWithRules(ctx context.Context, n *store.Node, inbound
 		}
 	}
 	for _, x := range xrayTCP {
-		if spec.HTTPPort != 0 && x.port == spec.HTTPPort && (len(spec.Sites) > 0 || len(spec.Streams) > 0) {
+		if x.port == spec.HTTPPort && (len(spec.Sites) > 0 || len(spec.Streams) > 0) {
 			problems = append(problems, fmt.Sprintf("inbound %s listens on port %d which nginx needs for certificates", x.tag, x.port))
 		}
 	}
+	problems = append(problems, dropDuplicateNginxRoutes(spec.Sites)...)
 	return spec, problems, nil
+}
+
+type nginxRouteKey struct {
+	bind, domain string
+	port         int
+	path         string
+}
+
+func routePath(path string) string {
+	path = strings.TrimRight(path, "/")
+	if path == "" {
+		return "/"
+	}
+	return path
+}
+
+// Match nginxconf.Build's site and route order on the final HTTPS listeners.
+func dropDuplicateNginxRoutes(sites []nginxconf.Site) []string {
+	var problems []string
+	seen := map[nginxRouteKey]bool{}
+	for i := range sites {
+		site := &sites[i]
+		bind, port := site.Bind, site.Port
+		if site.LocalPort > 0 {
+			bind, port = "127.0.0.1", site.LocalPort
+		} else if port == 0 {
+			port = 443
+		}
+		key := nginxRouteKey{bind: xrayconf.NormalizeBind(bind), domain: strings.ToLower(strings.TrimSpace(site.Domain)), port: port}
+		routes := site.Routes[:0]
+		for _, route := range site.Routes {
+			if route.Kind != nginxconf.KindDecoy {
+				key.path = routePath(route.PathPrefix)
+				if seen[key] {
+					problems = append(problems, fmt.Sprintf("%s shares port %d and path %s with another nginx route", key.domain, port, key.path))
+					continue
+				}
+				seen[key] = true
+			}
+			routes = append(routes, route)
+		}
+		site.Routes = routes
+	}
+	return problems
 }
 
 // nginxSites converts the panel's sites (shared with the Caddy layout) to nginx sites.

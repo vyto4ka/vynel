@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -30,37 +31,98 @@ func (s *Service) DuplicateInbound(ctx context.Context, actor Actor, id int64) (
 			if err != nil {
 				return err
 			}
-			p, err := store.GetProfile(ctx, q, src.ProfileID)
-			if err != nil {
-				return err
-			}
-			tpl, err := s.template(ctx, p.TemplateID)
-			if err != nil {
+			nc, err := store.GetNodeConfig(ctx, q, node.ID)
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
 				return err
 			}
 			if err := s.checkAddresses(ctx, q, node.ID, src.ListenAddressID, src.EgressAddressID); err != nil {
 				return err
 			}
-			// Keep typed node values (the domain), regenerate generated ones: new keys.
 			values := copyMap(src.Values)
-			for _, v := range tpl.Variables {
-				if v.Scope == xrayconf.ScopeNode && v.Source == xrayconf.SourceGenerate {
-					delete(values, v.Name)
+			var doc map[string]any
+			var byTag map[string]map[string]any
+			var inbound map[string]any
+			if nc != nil {
+				doc, err = xrayconf.ParseConfigJSON(nc.ConfigJSON)
+				if err != nil {
+					return err
 				}
+				byTag = xrayconf.InboundByTagMap(doc)
+				if byTag[src.Tag] == nil {
+					return invalid("inbound %s not found in node config", src.Tag)
+				}
+				inbound = deepCopyMap(byTag[src.Tag])
+				delete(values, xrayconf.TokRealityPrivateKey)
+				delete(values, xrayconf.TokRealityShortID)
 			}
-			gen, err := tpl.GenerateValues(xrayconf.ScopeNode, values)
-			if err != nil {
-				return err
-			}
-			for k, v := range gen {
-				values[k] = v
+			var pattern string
+			if nc == nil {
+				p, err := store.GetProfile(ctx, q, src.ProfileID)
+				if err != nil {
+					return err
+				}
+				pattern = p.TagPattern
+				tpl, err := s.template(ctx, p.TemplateID)
+				if err != nil {
+					return err
+				}
+				for _, v := range tpl.Variables {
+					if v.Scope == xrayconf.ScopeNode && v.Source == xrayconf.SourceGenerate {
+						delete(values, v.Name)
+					}
+				}
+				gen, err := tpl.GenerateValues(xrayconf.ScopeNode, values)
+				if err != nil {
+					return err
+				}
+				for k, v := range gen {
+					values[k] = v
+				}
 			}
 			ni := &store.NodeInbound{NodeID: src.NodeID, ProfileID: src.ProfileID, Values: values,
 				Override: copyMap(src.Override), Host: copyMap(src.Host), PortOverride: src.PortOverride, Enabled: true,
 				ListenAddressID: src.ListenAddressID, EgressAddressID: src.EgressAddressID}
 			// pickTag counts from the original's base, so a copy of VLESS_NL is VLESS_NL_2 and a copy of that is VLESS_NL_3.
-			if ni.Tag, err = s.pickTag(ctx, q, tagBase(src.Tag), p, node); err != nil {
+			if ni.Tag, err = pickTagWithReserved(ctx, q, tagBase(src.Tag), pattern, node, byTag); err != nil {
 				return err
+			}
+			if src.TemplateID != "" {
+				ni.TemplateID, ni.TemplateTag = src.TemplateID, firstNonEmpty(src.TemplateTag, src.Tag)
+			}
+			if nc != nil {
+				inbound["tag"] = ni.Tag
+				// A document can contain literal Reality credentials. Tokenize the copy so it gets its own.
+				ss, _ := inbound["streamSettings"].(map[string]any)
+				if rs, _ := ss["realitySettings"].(map[string]any); ss["security"] == "reality" && rs != nil {
+					rs["privateKey"] = "$" + xrayconf.TokRealityPrivateKey
+					rs["shortIds"] = []any{"$" + xrayconf.TokRealityShortID}
+				}
+				ni.Values, _, err = xrayconf.EnsureInboundSecrets(inbound, ni.Values)
+				if err != nil {
+					return err
+				}
+				doc["inbounds"] = append(anyList(doc["inbounds"]), inbound)
+				routing, _ := doc["routing"].(map[string]any)
+				for _, raw := range anyList(routing["rules"]) {
+					rule, _ := raw.(map[string]any)
+					if rule["inboundTag"] == src.Tag {
+						rule["inboundTag"] = []any{src.Tag, ni.Tag}
+						continue
+					}
+					tags := anyList(rule["inboundTag"])
+					if i := slices.Index(tags, any(src.Tag)); i >= 0 && !slices.Contains(tags, any(ni.Tag)) {
+						rule["inboundTag"] = slices.Insert(tags, i+1, any(ni.Tag))
+					}
+				}
+				for _, rule := range nc.Ports {
+					if strings.TrimSpace(rule.InboundTag) == src.Tag {
+						rule.InboundTag = ni.Tag
+						nc.Ports = append(nc.Ports, rule)
+					}
+				}
+				if err := saveNodeConfigDocument(ctx, q, nc, doc); err != nil {
+					return err
+				}
 			}
 			if err := store.CreateNodeInbound(ctx, q, ni); err != nil {
 				return err

@@ -840,16 +840,25 @@ preflight_system() {
   fi
 }
 
-# gateway_port_spec ADDR -> prints "PORT:any" or "PORT:loopback" for a gateway listen address.
+# gateway_port_spec ADDR -> prints "PORT:BIND" for a gateway listen address.
 gateway_port_spec() {
   local addr="${1:-:9443}" port bind="any"
   port="${addr##*:}"
   [[ "$port" =~ ^[0-9]+$ ]] || port=9443
-  [[ "$addr" == 127.0.0.1:* || "$addr" == "[::1]:"* ]] && bind="loopback"
+  case "$addr" in
+    127.0.0.1:*|localhost:*) bind="loopback" ;;
+    '[::1]:'*) bind="loopback6" ;;
+  esac
   printf '%s:%s\n' "$port" "$bind"
 }
 
-# mode_ports MODE [GATEWAY_LISTEN] -> prints "PORT:BIND:ROLE" lines required by MODE.
+gateway_port() {
+  local spec
+  spec="$(gateway_port_spec "$1")"
+  printf '%s\n' "${spec%%:*}"
+}
+
+# mode_ports MODE [GATEWAY_LISTEN] -> prints "PORT[/udp]:BIND:ROLE" lines required by MODE.
 mode_ports() {
   local mode="$1" gw="${2:-:9443}" gw_spec gw_port gw_bind
   gw_spec="$(gateway_port_spec "$gw")"
@@ -864,7 +873,8 @@ mode_ports() {
         "2096:loopback:сервер подписок" \
         "2097:loopback:веб-панель" \
         "${gw_port}:${gw_bind}:шлюз подключения нод" \
-        "10085:loopback:Xray API"
+        "10085:loopback:Xray API" \
+        "443/udp:any:Hysteria2"
       ;;
     panel)
       printf '%s\n' \
@@ -879,7 +889,8 @@ mode_ports() {
         "80:any:HTTP и сертификаты Let's Encrypt" \
         "443:any:VPN и HTTPS" \
         "8443:loopback:локальный nginx (self-steal / заглушка)" \
-        "10085:loopback:Xray API"
+        "10085:loopback:Xray API" \
+        "443/udp:any:Hysteria2"
       ;;
     restore)
       printf '%s\n' \
@@ -894,18 +905,29 @@ mode_ports() {
 
 # check_busy_ports MODE [GATEWAY_LISTEN]: reports every busy required port with its owner process.
 check_busy_ports() {
-  local mode="$1" gw="${2:-:9443}" ss_out specs report=""
+  local mode="$1" gw="${2:-:9443}" ss_tcp ss_udp="" ss_out specs report=""
   specs="$(mode_ports "$mode" "$gw")"
   [[ -n "$specs" ]] || return 0
-  ss_out="$(ss -Hltnp 2>/dev/null || true)"
-  [[ -n "$ss_out" ]] || return 0
+  ss_tcp="$(ss -Hltnp 2>/dev/null || true)"
+  # An existing installation can still have Xray listening on UDP.
+  if [[ $PANEL_WITH_NODE -eq 0 && $NODE_INSTALLED -eq 0 && "$specs" == *'/udp:'* ]]; then
+    ss_udp="$(ss -Hlunp 2>/dev/null || true)"
+  fi
 
-  local spec port bind role matches label details
+  local spec port proto bind role matches label details
   local -a web_svcs=()
-  local other_pid=""
+  local other_pid="" busy_tcp=0 busy_udp=0
   while IFS= read -r spec; do
     [[ -n "$spec" ]] || continue
     port="${spec%%:*}"
+    proto=tcp
+    ss_out="$ss_tcp"
+    if [[ "$port" == */udp ]]; then
+      [[ -n "$ss_udp" ]] || continue
+      port="${port%/udp}"
+      proto=udp
+      ss_out="$ss_udp"
+    fi
     bind="${spec#*:}"; bind="${bind%%:*}"
     role="${spec#*:*:}"
     matches="$(awk -v port="$port" -v bind="$bind" '
@@ -918,6 +940,7 @@ check_busy_ports() {
         sub(/%[^]]*/, "", host)
         gsub(/^\[|\]$/, "", host)
         if (bind == "loopback" && host != "127.0.0.1" && host != "0.0.0.0" && host != "*" && host != "::" && host != "::ffff:0.0.0.0" && host != "::ffff:127.0.0.1") next
+        if (bind == "loopback6" && host != "::1" && host != "::" && host != "*") next
         print $0
       }
     ' <<<"$ss_out")"
@@ -925,6 +948,8 @@ check_busy_ports() {
 
     label="$port"
     [[ "$bind" == loopback ]] && label="127.0.0.1:$port"
+    [[ "$bind" == loopback6 ]] && label="[::1]:$port"
+    if [[ "$proto" == udp ]]; then busy_udp=1; else busy_tcp=1; fi
     details="$(awk '
       {
         addr = $4
@@ -952,7 +977,7 @@ check_busy_ports() {
       }
       END { print out }
     ' <<<"$matches")"
-    report+="  • ${label} (${role}) — ${details}"$'\n'
+    report+="  • ${label}/${proto} (${role}) — ${details}"$'\n'
 
     local proc pid svc
     while IFS=: read -r proc pid; do
@@ -994,7 +1019,8 @@ check_busy_ports() {
   if [[ -n "$other_pid" ]]; then
     echo "  Посмотреть процесс:    ps -fp $other_pid && systemctl status $other_pid"
   elif [[ ${#web_svcs[@]} -eq 0 ]]; then
-    echo "  Посмотреть процессы:   ss -Hltnp"
+    if [[ $busy_tcp -eq 1 ]]; then echo "  Посмотреть процессы:   ss -Hltnp"; fi
+    if [[ $busy_udp -eq 1 ]]; then echo "  Посмотреть процессы:   ss -Hlunp"; fi
   fi
   return 1
 }
@@ -1696,7 +1722,7 @@ drop_temp_swap() {
 
 # open_ports PORT[/PROTO]...: only when ufw is active; a bare port means TCP.
 open_ports() {
-  if command -v ufw >/dev/null && [[ "$(ufw status 2>/dev/null || true)" == *"Status: active"* ]]; then
+  if command -v ufw >/dev/null && [[ "$(LC_ALL=C LANGUAGE=C ufw status 2>/dev/null || true)" == *"Status: active"* ]]; then
     info "opening ports in ufw: $*"
     local p
     for p in "$@"; do
@@ -1759,7 +1785,7 @@ After=network-online.target time-sync.target
 Wants=network-online.target time-sync.target
 
 [Service]
-ExecStart=/usr/local/bin/vynel panel --data-dir $DATA --gateway-listen $GATEWAY_LISTEN --public-addr $PUBLIC_IP:${GATEWAY_LISTEN##*:}$extra
+ExecStart=/usr/local/bin/vynel panel --data-dir $DATA --gateway-listen ${GATEWAY_LISTEN:-:9443} --public-addr $PUBLIC_IP:$(gateway_port "$GATEWAY_LISTEN")$extra
 Restart=always
 RestartSec=3
 LimitNOFILE=1048576
@@ -2054,7 +2080,7 @@ print_bot_block() {
     pink "  Восстановлено из бэкапа"
     echo "  $RESTORED"
     if [[ "${BACKUP_REMOTE_NODES:-0}" =~ ^[1-9][0-9]*$ ]]; then
-      echo "  Если у панели новый IP, на каждой внешней ноде: vynel node set-panel ${PUBLIC_IP}:${GATEWAY_LISTEN##*:}"
+      echo "  Если у панели новый IP, на каждой внешней ноде: vynel node set-panel ${PUBLIC_IP}:$(gateway_port "$GATEWAY_LISTEN")"
     fi
     echo
   fi
@@ -2151,7 +2177,7 @@ do_aio() {
     echo "  Подписки:  https://$SUB_DOMAIN/s/…"
     echo "  Клиенты:   ${NAME} (${COUNTRY:-без флага})"
     echo "  Email:     ${EMAIL:-—}"
-    echo "  Ноды:      $([[ "$GATEWAY_LISTEN" == 127.0.0.1:* ]] && echo "только этот сервер" || echo "порт 9443 открыт")"
+    echo "  Ноды:      $([[ "$(gateway_port_spec "$GATEWAY_LISTEN")" != *:any ]] && echo "только этот сервер" || echo "порт $(gateway_port "$GATEWAY_LISTEN") открыт")"
     echo "  Панель:    логин $ADMIN_LOGIN, пароль будет показан в конце"
     echo "  Защита:    файрвол $([[ "$FIREWALL" == on ]] && echo "включён" || echo "выключен")$([[ "$SSH_KEYS_ONLY" == yes ]] && echo ", SSH только по ключу")$([[ -n "$SSH_PORT" ]] && echo ", SSH на другой порт")"
     echo
@@ -2182,7 +2208,11 @@ do_aio() {
   install_nginx
   drop_temp_swap
   # 443/udp: Hysteria2 inbounds (docs/PROFILES.md §9).
-  if [[ "$GATEWAY_LISTEN" == 127.0.0.1:* ]]; then open_ports 80 443 443/udp; else open_ports 80 443 443/udp "${GATEWAY_LISTEN##*:}"; fi
+  if [[ "$(gateway_port_spec "$GATEWAY_LISTEN")" == *:any ]]; then
+    open_ports 80 443 443/udp "$(gateway_port "$GATEWAY_LISTEN")"
+  else
+    open_ports 80 443 443/udp
+  fi
 
   restore_backup
   import_users
@@ -2253,7 +2283,7 @@ do_aio() {
   line "Сертификат" "$(cert_summary_text)"
   line "Сайт-заглушка" "https://$DOMAIN/"
   line "Подписки" "https://$SUB_DOMAIN${sub_prefix:-/s/}<токен>"
-  line "Подключение других нод" "$([[ "$GATEWAY_LISTEN" == 127.0.0.1:* ]] && echo "закрыто (только этот сервер)" || echo "порт ${GATEWAY_LISTEN##*:} открыт")"
+  line "Подключение других нод" "$([[ "$(gateway_port_spec "$GATEWAY_LISTEN")" != *:any ]] && echo "закрыто (только этот сервер)" || echo "порт $(gateway_port "$GATEWAY_LISTEN") открыт")"
   line "Данные" "$DATA  (бэкап: скопировать папку)"
   echo
   print_web_block
@@ -2300,7 +2330,7 @@ do_panel() {
     ask_security
     SUB_DOMAIN="${SUB_DOMAIN:-$DOMAIN}"
     echo
-    echo "  Сервер:    $PUBLIC_IP, ноды подключаются на порт ${GATEWAY_LISTEN##*:}"
+    echo "  Сервер:    $PUBLIC_IP, ноды подключаются на порт $(gateway_port "$GATEWAY_LISTEN")"
     echo "  Домен:     $DOMAIN (панель по секретному пути, сайт-заглушка)"
     echo "  Подписки:  https://$SUB_DOMAIN/s/…"
     echo "  Email:     ${EMAIL:-—}"
@@ -2311,7 +2341,7 @@ do_panel() {
   inspect_backup
   [[ -n "$DOMAIN" ]] || { usage; die "--domain is required"; }
   [[ "$ADMIN_LOGIN" =~ ^[A-Za-z0-9_.@-]{1,64}$ ]] || die "the login may contain latin letters, digits and _ . - @"
-  [[ "$GATEWAY_LISTEN" == 127.0.0.1:* ]] && die "a panel without its own node needs the node port open (--gateway-listen :9443)"
+  [[ "$(gateway_port_spec "$GATEWAY_LISTEN")" != *:any ]] && die "a panel without its own node needs the node port open (--gateway-listen :9443)"
   SUB_DOMAIN="${SUB_DOMAIN:-$DOMAIN}"
   FIREWALL="${FIREWALL:-on}"
   preflight_ports
@@ -2323,7 +2353,7 @@ do_panel() {
   install_vynel
   install_nginx
   drop_temp_swap
-  open_ports 80 443 "${GATEWAY_LISTEN##*:}"
+  open_ports 80 443 "$(gateway_port "$GATEWAY_LISTEN")"
 
   restore_backup
   import_users
@@ -2371,7 +2401,7 @@ do_panel() {
   local sub_prefix
   sub_prefix="$(admin setting sub.prefix 2>/dev/null || true)"
   line "Подписки" "https://$SUB_DOMAIN${sub_prefix:-/s/}<токен>"
-  line "Ноды подключаются" "$PUBLIC_IP:${GATEWAY_LISTEN##*:}"
+  line "Ноды подключаются" "$PUBLIC_IP:$(gateway_port "$GATEWAY_LISTEN")"
   line "Данные" "$DATA  (бэкап: скопировать папку)"
   echo
   print_web_block

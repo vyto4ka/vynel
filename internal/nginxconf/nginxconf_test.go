@@ -38,6 +38,34 @@ func TestBuildMergesRoutesOfOneDomain(t *testing.T) {
 	}
 }
 
+func TestBuildIPv6WildcardSite(t *testing.T) {
+	for _, bind := range []string{"::", "0:0:0:0:0:0:0:0"} {
+		t.Run(bind, func(t *testing.T) {
+			site := Site{Domain: "vpn.example.com", Bind: bind, Routes: []Route{
+				{Kind: KindStream, PathPrefix: "/x", Upstream: "127.0.0.1:10443"},
+			}}
+			for _, sites := range [][]Site{{site}, {{Domain: "sub.example.com"}, site}} {
+				spec := Spec{Sites: sites, HTTPPort: -1, HTTPBinds: []string{"", bind}}
+				conf, err := Build(spec)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, line := range []string{"listen 80 default_server;", "#ipv6#listen [::]:80 default_server;",
+					"listen 443 ssl http2 default_server;", "listen [::]:443 ssl http2 default_server;"} {
+					if got := strings.Count(conf, line); got != 1 {
+						t.Fatalf("want one %q, got %d:\n%s", line, got, conf)
+					}
+				}
+				for _, line := range []string{"listen 443 ssl http2;", "#ipv6#listen [::]:443 ssl http2;"} {
+					if got := strings.Count(conf, line); got != len(sites) {
+						t.Fatalf("want %d lines %q, got %d:\n%s", len(sites), line, got, conf)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestNamesAndConflicts(t *testing.T) {
 	_, err := Build(Spec{Sites: []Site{
 		{Domain: "a.example.com", Names: []string{"cdn.example.com"}, Routes: []Route{{Kind: KindDecoy, Decoy: "cloud"}}},
@@ -61,6 +89,30 @@ func TestNamesAndConflicts(t *testing.T) {
 	}
 	if l := PublicListeners(c); len(l) != 1 || l[0].Port != 80 {
 		t.Fatalf("only :80 is public here: %v", l)
+	}
+}
+
+func TestBuildKeepsFirstDuplicateRoute(t *testing.T) {
+	for _, tt := range []struct {
+		name, bind, firstPath, secondPath, want string
+	}{
+		{"same path", "", "/stream", "/stream", "/stream"},
+		{"same root", "", "", "/", "/"},
+		{"same wildcard listener", "0.0.0.0", "/stream", "/stream", "/stream"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			conf, err := Build(Spec{Sites: []Site{
+				{Domain: "node.example.com", Routes: []Route{{Kind: KindProxy, PathPrefix: tt.firstPath, Upstream: "127.0.0.1:10001"}}},
+				{Domain: "node.example.com", Bind: tt.bind, Routes: []Route{{Kind: KindStream, PathPrefix: tt.secondPath, Upstream: "127.0.0.1:10002"}}},
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(conf, "location "+locationPath(tt.want)+" {\n            proxy_pass http://127.0.0.1:10001;") ||
+				strings.Contains(conf, "127.0.0.1:10002") {
+				t.Fatalf("expected the first route for %s to win:\n%s", tt.want, conf)
+			}
+		})
 	}
 }
 

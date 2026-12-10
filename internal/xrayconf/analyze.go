@@ -171,8 +171,20 @@ func AnalyzeConfig(raw string, tokenizeForTemplate bool) (*AnalyzedConfig, error
 		return nil, fmt.Errorf("config.json contains no inbounds")
 	}
 
-	var keptInbounds []any
 	seenTags := map[string]bool{}
+	for _, raw := range rawInbounds {
+		in, _ := raw.(map[string]any)
+		tag, _ := in["tag"].(string)
+		tag = strings.TrimSpace(tag)
+		if tag == "" || (in["protocol"] == "dokodemo-door" && (tag == "api" || tag == "API")) {
+			continue
+		}
+		if seenTags[tag] {
+			return nil, fmt.Errorf("duplicate inbound tag %q", tag)
+		}
+		seenTags[tag] = true
+	}
+	var keptInbounds []any
 	seenClientIDs := map[string]bool{}
 	var clients []ExtractedClient
 
@@ -202,9 +214,9 @@ func AnalyzeConfig(raw string, tokenizeForTemplate bool) (*AnalyzedConfig, error
 				tag = base + "-" + strconv.Itoa(idx+1)
 			}
 			in["tag"] = tag
+			seenTags[tag] = true
 			notes = append(notes, fmt.Sprintf("assigned tag %q to untagged inbound", tag))
 		}
-		seenTags[tag] = true
 
 		// Extract existing clients and preserve any non-default flow hint viainbound settings/flow.
 		if settings, _ := in["settings"].(map[string]any); settings != nil && AcceptsClients(proto) {

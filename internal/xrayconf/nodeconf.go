@@ -94,25 +94,26 @@ func RenderNodeDocument(
 		delete(doc, k)
 	}
 
+	FillNodeDocumentFallback(doc, fallbackBase)
 	expandedBase, _ := ExpandNodeTokensValue(doc, baseVals).(map[string]any)
 	if expandedBase == nil {
 		expandedBase = map[string]any{}
 	}
 
-	// Fill missing routing/outbounds/dns/log from global default routing (fallbackBase).
-	if fallbackBase != nil {
-		for _, k := range []string{"outbounds", "routing", "dns", "log"} {
-			if _, exists := expandedBase[k]; !exists {
-				if fv, ok := fallbackBase[k]; ok {
-					expandedBase[k] = ExpandNodeTokensValue(fv, baseVals)
-				}
-			}
-		}
-	}
-
 	var rendered []*RenderedInbound
 	var allTags []string
 	disabledTags := map[string]bool{}
+
+	usedTags := map[string]bool{}
+	for _, raw := range rawInbounds {
+		in, _ := raw.(map[string]any)
+		tag, _ := in["tag"].(string)
+		tag = strings.TrimSpace(tag)
+		isAPI := in["protocol"] == "dokodemo-door" && (tag == "api" || tag == "API")
+		if tag != "" && !isAPI {
+			usedTags[tag] = true
+		}
+	}
 
 	for idx, raw := range rawInbounds {
 		inMap, ok := raw.(map[string]any)
@@ -126,7 +127,12 @@ func RenderNodeDocument(
 			continue
 		}
 		if tag == "" {
-			tag = fmt.Sprintf("%s-%d", nonEmpty(proto, "inbound"), idx+1)
+			base := nonEmpty(proto, "inbound")
+			tag = fmt.Sprintf("%s-%d", base, idx+1)
+			for i := idx + 2; usedTags[tag]; i++ {
+				tag = fmt.Sprintf("%s-%d", base, i)
+			}
+			usedTags[tag] = true
 		}
 
 		bind, hasBind := bindings[tag]
@@ -162,7 +168,7 @@ func RenderNodeDocument(
 		}
 		if bind.ListenIP != "" {
 			listen, _ := inExpanded["listen"].(string)
-			if !IsLoopbackHost(listen) {
+			if IsPublicListen(listen) {
 				inExpanded["listen"] = bind.ListenIP
 			}
 		}
@@ -224,4 +230,16 @@ func RenderNodeDocument(
 		AllTags:  allTags,
 		Ports:    expandedPorts,
 	}, nil
+}
+
+// FillNodeDocumentFallback fills omitted sections before merging or expanding node tokens.
+func FillNodeDocumentFallback(doc, fallbackBase map[string]any) {
+	for _, k := range []string{"outbounds", "routing", "dns", "log"} {
+		if _, exists := doc[k]; !exists {
+			if v, ok := fallbackBase[k]; ok {
+				// Copy: several documents share one fallback and merging edits rules in place.
+				doc[k] = deepCopy(map[string]any{"v": v})["v"]
+			}
+		}
+	}
 }

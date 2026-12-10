@@ -3,11 +3,101 @@ package xrayconf
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 )
+
+func TestDetectPortRulesRealityTargetOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		name, protocol, listen string
+		wantFallback           bool
+	}{
+		{"UDP wildcard", "hysteria", "0.0.0.0", true},
+		{"UDP loopback", "hysteria", "127.0.0.1", true},
+		{"TCP public address", "vless", "203.0.113.1", true},
+		{"TCP wildcard", "vless", "0.0.0.0", false},
+		{"TCP loopback", "vless", "127.0.0.1", false},
+		{"TCP IPv6 loopback", "vless", "::1", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc, err := ParseConfigJSON(fmt.Sprintf(`{"inbounds":[
+			  {"tag":"reality","port":443,"protocol":"vless","streamSettings":{"security":"reality",
+			   "realitySettings":{"target":"127.0.0.1:8443"}}},
+			  {"tag":"other","port":8443,"protocol":%q,"listen":%q}
+			]}`, tc.protocol, tc.listen))
+			if err != nil {
+				t.Fatal(err)
+			}
+			rules, _ := DetectPortRules(doc)
+			found := false
+			for _, r := range rules {
+				if r.Kind == RuleRealityFallback && r.InboundTag == "reality" {
+					found = true
+				}
+			}
+			if found != tc.wantFallback {
+				t.Fatalf("Reality fallback = %t, want %t; rules: %+v", found, tc.wantFallback, rules)
+			}
+		})
+	}
+}
+
+func TestDetectPortRulesFallbackAddress(t *testing.T) {
+	for _, dest := range []string{"127.0.0.1:8443", "[::1]:8443"} {
+		t.Run(dest, func(t *testing.T) {
+			doc, err := ParseConfigJSON(fmt.Sprintf(`{"inbounds":[
+				{"tag":"front","protocol":"vless","port":443,"settings":{"fallbacks":[{"dest":%q}]}},
+				{"tag":"v4","port":8443,"listen":"127.0.0.1","streamSettings":{"network":"xhttp"}},
+				{"tag":"v6","port":8443,"listen":"::1","streamSettings":{"network":"xhttp"}}
+			]}`, dest))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "v6"
+			if dest[0] == '[' {
+				want = "v4"
+			}
+			rules, _ := DetectPortRules(doc)
+			if len(rules) != 2 || rules[1].Kind != RuleNginxTLS || rules[1].InboundTag != want {
+				t.Fatalf("expected nginx TLS rule for %s, got %+v", want, rules)
+			}
+		})
+	}
+}
+
+func TestComputeNodeNeedsDualTransport(t *testing.T) {
+	doc, err := ParseConfigJSON(`{"inbounds":[
+		{"tag":"both","port":2443,"protocol":"shadowsocks","settings":{"network":"tcp,udp"}}
+	]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	needs := ComputeNodeNeeds(doc, []PortRule{{Kind: RuleDirect, InboundTag: "both"}})
+	if len(needs.Ports) != 2 || needs.Ports[0].Proto != "tcp" || needs.Ports[1].Proto != "udp" {
+		t.Fatalf("expected both protocols, got %+v", needs.Ports)
+	}
+}
+
+func TestAnalyzeConfigReservesExplicitTags(t *testing.T) {
+	analyzed, err := AnalyzeConfig(`{"inbounds":[{"protocol":"vless","port":443},
+		{"tag":"vless-1","protocol":"vless","port":8443}]}`, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inbounds := analyzed.Doc["inbounds"].([]any)
+	if inbounds[0].(map[string]any)["tag"] != "vless-2" || inbounds[1].(map[string]any)["tag"] != "vless-1" {
+		t.Fatalf("unexpected generated and explicit tags: %v", inbounds)
+	}
+	_, err = AnalyzeConfig(`{"inbounds":[{"tag":"repeated","protocol":"vless","port":443},
+		{"tag":"repeated","protocol":"hysteria","port":443}]}`, false)
+	if err == nil || !strings.Contains(err.Error(), `duplicate inbound tag "repeated"`) {
+		t.Fatalf("expected duplicate tag error, got %v", err)
+	}
+}
 
 func TestLowercaseDirectAndFreedomEgressAndWarp(t *testing.T) {
 	baseRaw := `{
@@ -352,5 +442,49 @@ func TestTemplateBlockRuTrafficRouting(t *testing.T) {
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("xray -test with RU block rules failed: %v\n%s", err, out)
 		}
+	}
+}
+
+func TestRenderNodeDocumentReservesExplicitTags(t *testing.T) {
+	const raw = `{"inbounds":[
+		{"port":443,"protocol":"vless"},
+		{"tag":" vless-1 ","port":444,"protocol":"vless"},
+		{"tag":"vless-2","port":445,"protocol":"vless"}
+	]}`
+	cfg, err := RenderNodeDocument(raw, nil, nil, NodeContext{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"vless-3", "vless-1", "vless-2"}; !slices.Equal(cfg.AllTags, want) {
+		t.Fatalf("rendered tags = %v, want %v", cfg.AllTags, want)
+	}
+}
+
+func TestUnixSocketInboundIsNotPublic(t *testing.T) {
+	for _, network := range []string{"raw", "xhttp", "ws", "grpc", "httpupgrade"} {
+		doc, err := ParseConfigJSON(`{"inbounds":[{"tag":"sock","listen":"/dev/shm/vless.sock","port":443,"protocol":"vless",
+			"streamSettings":{"network":"` + network + `","security":"none"}}]}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rules, _ := DetectPortRules(doc)
+		if len(rules) != 0 {
+			t.Fatalf("%s: unix socket inbound got port rules: %+v", network, rules)
+		}
+		in := doc["inbounds"].([]any)[0].(map[string]any)
+		if !IsInternalInbound(in, rules) {
+			t.Fatalf("%s: unix socket inbound must not be offered to clients", network)
+		}
+		if problems := ValidatePortRules(doc, []PortRule{{Kind: RuleDirect, InboundTag: "sock"}}); len(problems) == 0 {
+			t.Fatalf("%s: a direct rule on a unix socket passed validation", network)
+		}
+	}
+	rendered, err := RenderNodeDocument(`{"inbounds":[{"tag":"sock","listen":"/dev/shm/vless.sock","protocol":"vless"}]}`, nil, nil,
+		NodeContext{Domain: "node.example"}, map[string]InboundNodeBinding{"sock": {Enabled: true, ListenIP: "203.0.113.10"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if listen := rendered.Inbounds[0].Inbound["listen"]; listen != "/dev/shm/vless.sock" {
+		t.Fatalf("listen address binding replaced the unix socket: %v", listen)
 	}
 }

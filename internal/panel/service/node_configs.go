@@ -5,17 +5,23 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"reflect"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/vyto4ka/vynel/internal/caddyconf"
 	"github.com/vyto4ka/vynel/internal/nginxconf"
 	"github.com/vyto4ka/vynel/internal/panel/store"
 	"github.com/vyto4ka/vynel/internal/panel/usertransfer"
 	"github.com/vyto4ka/vynel/internal/xrayconf"
 )
+
+// ErrNodeConfigChanged signals a concurrent change to the configuration being appended to.
+var ErrNodeConfigChanged = errors.New("node configuration changed during apply; retry")
 
 // SaveAsTemplateSpec optionally turns a pasted/edited node config into a reusable XrayTemplate.
 type SaveAsTemplateSpec struct {
@@ -27,6 +33,8 @@ type SaveAsTemplateSpec struct {
 // NodeConfigApplyInput applies a template or raw config.json + PortRule list onto one node.
 type NodeConfigApplyInput struct {
 	TemplateID        string              `json:"templateId,omitempty"`
+	TemplateIDs       []string            `json:"templateIds,omitempty"`
+	Append            bool                `json:"append,omitempty"`
 	ConfigJSON        string              `json:"configJson,omitempty"`
 	Ports             []xrayconf.PortRule `json:"ports,omitempty"`
 	Client            *ProfileClient      `json:"client,omitempty"`
@@ -87,8 +95,15 @@ type NodeConfigPreviewResult struct {
 	ExtractedClients []xrayconf.ExtractedClient `json:"extractedClients,omitempty"`
 	Notes            []string                   `json:"notes,omitempty"`
 	RuleProblems     []xrayconf.RuleProblem     `json:"ruleProblems,omitempty"`
+	PortRuleIndexes  []int                      `json:"portRuleIndexes,omitempty"`
 	Problems         []string                   `json:"problems,omitempty"`
+	Blocked          bool                       `json:"blocked,omitempty"`
 	RawXrayForTest   []byte                     `json:"-"`
+	source           *resolvedApplySource
+	xrayBuildErr     error
+	hasNginxConfig   bool
+	previousInbounds []*store.NodeInbound
+	fleetLayout      fleetNodeLayout
 }
 
 // NodeXrayConfigDetail is the full node config inspector payload for GET /api/nodes/{id}/xray-config.
@@ -230,6 +245,17 @@ func (s *Service) compileNodeConfigDoc(
 	if err != nil {
 		return nil, err
 	}
+	return renderNodeConfigDoc(node, nc, addrs, nis, includeDisabled, fallback)
+}
+
+func renderNodeConfigDoc(
+	node *store.Node,
+	nc *store.NodeXrayConfig,
+	addrs []*store.Address,
+	nis []*store.NodeInbound,
+	includeDisabled bool,
+	fallback map[string]any,
+) (*xrayconf.CompiledDocument, error) {
 	addrByID := map[int64]string{}
 	var primaryIP string
 	for _, a := range addrs {
@@ -577,6 +603,10 @@ func (s *Service) PreviewNodeConfigApply(
 	in NodeConfigApplyInput,
 	includeSecrets bool,
 ) (*NodeConfigPreviewResult, error) {
+	return s.previewNodeConfigApply(ctx, nodeID, in, includeSecrets, true)
+}
+
+func (s *Service) previewNodeConfigApply(ctx context.Context, nodeID int64, in NodeConfigApplyInput, includeSecrets, includeDetails bool) (*NodeConfigPreviewResult, error) {
 	q := s.st.DB
 	nodeCp, err := store.GetNode(ctx, q, nodeID)
 	if err != nil {
@@ -592,12 +622,20 @@ func (s *Service) PreviewNodeConfigApply(
 		}
 	}
 
+	prev, err := store.GetNodeConfig(ctx, q, nodeID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return nil, err
+	}
 	var prevCfg string
-	if prev, pErr := store.GetNodeConfig(ctx, q, nodeID); pErr == nil {
+	if prev != nil {
 		prevCfg = prev.ConfigJSON
 	}
 
-	resolved, err := s.resolveApplySource(ctx, q, in)
+	existingNIs, err := store.ListNodeInbounds(ctx, q, nodeID, 0)
+	if err != nil {
+		return nil, err
+	}
+	resolved, err := s.resolveApplySource(ctx, q, prev, existingNIs, in)
 	if err != nil {
 		return nil, err
 	}
@@ -622,17 +660,6 @@ func (s *Service) PreviewNodeConfigApply(
 	if err != nil {
 		return nil, err
 	}
-	existingNIs, err := store.ListNodeInbounds(ctx, q, nodeID, 0)
-	if err != nil {
-		return nil, err
-	}
-	cascades, err := store.ListCascades(ctx, q)
-	if err != nil {
-		return nil, err
-	}
-
-	checklist := s.evaluateNodeNeedsChecklist(ctx, &node, addrs, needs)
-
 	res := &NodeConfigPreviewResult{
 		TemplateID:       resolved.templateID,
 		TemplateTitle:    resolved.templateTitle,
@@ -642,10 +669,16 @@ func (s *Service) PreviewNodeConfigApply(
 		PreviousConfig:   prevCfg,
 		Ports:            resolved.ports,
 		Needs:            needs,
-		Checklist:        checklist,
 		ExtractedClients: resolved.extractedClients,
 		Notes:            resolved.notes,
 		RuleProblems:     ruleProbs,
+		PortRuleIndexes:  resolved.portRuleIndexes,
+		Blocked:          len(ruleProbs) > 0,
+		source:           resolved,
+		previousInbounds: existingNIs,
+	}
+	if includeDetails {
+		res.Checklist = s.evaluateNodeNeedsChecklist(ctx, &node, addrs, needs)
 	}
 	if len(ruleProbs) > 0 {
 		return res, nil
@@ -699,15 +732,21 @@ func (s *Service) PreviewNodeConfigApply(
 		}
 	}
 
-	for _, oldNI := range existingNIs {
-		if !newTagSet[oldNI.Tag] {
-			w := RemovedInboundWarning{ID: oldNI.ID, Tag: oldNI.Tag}
-			for _, c := range cascades {
-				if c.EntryInboundID == oldNI.ID || c.ExitInboundID == oldNI.ID {
-					w.Cascades = append(w.Cascades, c.Name)
+	if includeDetails {
+		cascades, err := store.ListCascades(ctx, q)
+		if err != nil {
+			return nil, err
+		}
+		for _, oldNI := range existingNIs {
+			if !newTagSet[oldNI.Tag] {
+				w := RemovedInboundWarning{ID: oldNI.ID, Tag: oldNI.Tag}
+				for _, c := range cascades {
+					if c.EntryInboundID == oldNI.ID || c.ExitInboundID == oldNI.ID {
+						w.Cascades = append(w.Cascades, c.Name)
+					}
 				}
+				res.RemovedInbounds = append(res.RemovedInbounds, w)
 			}
-			res.RemovedInbounds = append(res.RemovedInbounds, w)
 		}
 	}
 
@@ -720,15 +759,43 @@ func (s *Service) PreviewNodeConfigApply(
 		TemplateVersion: resolved.templateVersion,
 	}
 
-	// Compute endpoints BEFORE nginxSpec mutates Reality ports to loopback!
-	res.Inbounds, res.InternalInbounds = s.buildNodeInboundEndpoints(ctx, q, &node, draftNC, addrs, simulatedNIs)
+	if includeDetails {
+		res.Inbounds, res.InternalInbounds = s.buildNodeInboundEndpoints(ctx, q, &node, draftNC, addrs, simulatedNIs)
+	}
 
-	compiled, err := s.compileNodeConfigDoc(ctx, q, &node, draftNC, addrs, simulatedNIs, false)
+	fallback, err := s.defaultBaseMap(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	compiled, err := renderNodeConfigDoc(&node, draftNC, addrs, simulatedNIs, false, fallback)
 	if err != nil {
 		return nil, invalid("%v", err)
 	}
+	if !includeDetails {
+		// Web planning uses the settings cache. Discard the snapshot if a refresh or
+		// invalidation could make it read settings from more than one revision.
+		settings, err := s.settingsMap(ctx)
+		if err != nil {
+			return nil, err
+		}
+		s.cache.mu.Lock()
+		settingsGen, settingsAt := s.cache.gen, s.cache.settingsAt
+		s.cache.mu.Unlock()
+		res.fleetLayout = newFleetNodeLayout(nodeCp, addrs, settings, fallback)
+		defer func() {
+			s.cache.mu.Lock()
+			defer s.cache.mu.Unlock()
+			if s.cache.gen != settingsGen || s.cache.settingsAt != settingsAt || s.cache.settingsG != settingsGen ||
+				!reflect.DeepEqual(s.cache.settings, settings) {
+				res.fleetLayout.settings = nil
+			}
+		}()
+	}
 	if !hasNonEmptyLog(compiled.Base) {
-		logLevel, _ := s.nodeSetting(ctx, SettingXrayLog, node.Code, DefaultXrayLog)
+		logLevel, err := s.nodeSetting(ctx, SettingXrayLog, node.Code, DefaultXrayLog)
+		if err != nil {
+			return nil, err
+		}
 		compiled.Base["log"] = XrayLog(logLevel)
 	}
 
@@ -738,22 +805,26 @@ func (s *Service) PreviewNodeConfigApply(
 	}
 
 	var nginxConf string
-	if !node.Manual && (node.Domain != "" || !needs.NeedsDomain) {
-		nSpec, nProbs, nErr := s.nginxSpecWithRules(ctx, &node, compiled.Inbounds, compiled.Ports)
-		if nErr != nil {
-			problems = append(problems, "nginx: "+nErr.Error())
-		} else {
-			problems = append(problems, nProbs...)
-			if built, bErr := nginxconf.Build(nSpec); bErr != nil {
-				problems = append(problems, "nginx: "+bErr.Error())
-			} else {
-				nginxConf = built
-			}
+	if node.Domain != "" || !needs.NeedsDomain {
+		var webProblems []string
+		nginxConf, webProblems = s.planNodeConfigWeb(ctx, &node, compiled)
+		problems = append(problems, webProblems...)
+	}
+	res.hasNginxConfig = nginxConf != ""
+	if !res.hasNginxConfig {
+		nginxConf = "# nginx is not configured for this node"
+		if !node.Manual && !NodeUsesNginx(&node) {
+			nginxConf = "# this node uses Caddy"
 		}
 	}
+	res.CompiledNginx = nginxConf
+	res.Problems = problems
 
 	// Inject active users into compiled Xray preview so "what will be on the node" shows real clients.
-	activeUsers, _ := store.ListUsers(ctx, q, store.UserFilter{Status: store.StatusActive})
+	activeUsers, err := store.ListUsers(ctx, q, store.UserFilter{Status: store.StatusActive})
+	if err != nil {
+		return nil, err
+	}
 	clientsByTag := map[string][]xrayconf.Client{}
 	for idx, r := range compiled.Inbounds {
 		if !xrayconf.AcceptsClients(r.Protocol) {
@@ -771,17 +842,28 @@ func (s *Service) PreviewNodeConfigApply(
 		clientsByTag[r.Tag] = cs
 	}
 
-	wp, _ := s.planWarp(ctx, q, []*store.Node{&node})
-	apiPortStr, _ := s.Setting(ctx, SettingXrayAPIPort+"."+node.Code, strconv.Itoa(DefaultXrayAPIPort))
-	cfg, err := xrayconf.BuildConfig(xrayconf.NodeConfig{
+	wp, err := s.planWarp(ctx, q, []*store.Node{&node})
+	if err != nil {
+		return nil, err
+	}
+	apiAddr, err := s.nodeXrayAPIAddr(ctx, node.Code)
+	if err != nil {
+		return nil, err
+	}
+	res.fleetLayout.warp = wp.configs[nodeID]
+
+	cfg, err := buildNodeConfigForValidation(xrayconf.NodeConfig{
 		Base:     compiled.Base,
 		Inbounds: compiled.Inbounds,
 		Clients:  clientsByTag,
-		APIAddr:  "127.0.0.1:" + apiPortStr,
+		APIAddr:  apiAddr,
 		Warp:     wp.configs[node.ID],
 	})
 	if err != nil {
-		return nil, invalid("xray config: %v", err)
+		res.xrayBuildErr = err
+		res.Problems = append(res.Problems, fmt.Sprintf("xray config: %v", err))
+		res.Blocked = true
+		return res, nil
 	}
 	rawTest, _ := json.Marshal(cfg)
 	res.RawXrayForTest = rawTest
@@ -790,41 +872,122 @@ func (s *Service) PreviewNodeConfigApply(
 		maskCompiledConfig(cfg)
 	}
 	prettyCompiled, _ := xrayconf.MarshalIndent(cfg)
-	if nginxConf == "" {
-		nginxConf = "# nginx is not configured for this node"
-	}
 	res.CompiledXray = string(prettyCompiled)
-	res.CompiledNginx = nginxConf
-	res.Problems = problems
+	res.Blocked = res.blockingProblem() != nil
 	return res, nil
 }
 
-// isBlockingNginxProblem identifies layout conflicts that would drop a web/panel site or leave
+// Node-specific validation includes the panel-managed API listener alongside proxy inbounds.
+func buildNodeConfigForValidation(cfg xrayconf.NodeConfig) (map[string]any, error) {
+	apiHost, apiPortStr, _ := net.SplitHostPort(cfg.APIAddr)
+	apiPort, _ := strconv.Atoi(apiPortStr)
+	apiIP := net.ParseIP(apiHost)
+	for _, r := range cfg.Inbounds {
+		if apiPort <= 0 || toInt(r.Inbound["port"]) != apiPort || xrayconf.Transport(r.Inbound) != "tcp" {
+			continue
+		}
+		listen := strings.TrimSpace(str(r.Inbound["listen"]))
+		ip := net.ParseIP(listen)
+		if listen == "" || listen == apiHost || ip.IsUnspecified() || ip.Equal(apiIP) {
+			return nil, fmt.Errorf("inbound %s conflicts with the Xray API listener on %s", r.Tag, cfg.APIAddr)
+		}
+	}
+	return xrayconf.BuildConfig(cfg)
+}
+
+// NodeUsesNginx reports whether the node gets an nginx plan: it can run nginx, or it never
+// reported and gets nginx, the web server installed by default.
+func NodeUsesNginx(n *store.Node) bool {
+	unreported := n.LastSeenAt == nil && n.AgentVersion == "" &&
+		len(n.Capabilities) == 0 && n.CaddyVersion == "" && n.NginxVersion == ""
+	return n.Can(CapNginx) || unreported
+}
+
+func (s *Service) planNodeConfigWeb(ctx context.Context, n *store.Node, compiled *xrayconf.CompiledDocument) (string, []string) {
+	if n.Manual {
+		return "", nil
+	}
+	if NodeUsesNginx(n) {
+		spec, problems, err := s.nginxSpecWithRules(ctx, n, compiled.Inbounds, compiled.Ports)
+		if err != nil {
+			return "", []string{"nginx: " + err.Error()}
+		}
+		conf, err := nginxconf.Build(spec)
+		if err != nil {
+			problems = append(problems, "nginx: "+err.Error())
+		}
+		return conf, problems
+	}
+	spec, problems, err := s.caddySpecWithRules(ctx, n, compiled.Inbounds, compiled.Ports)
+	if err != nil {
+		return "", []string{"caddy: " + err.Error()}
+	}
+	if _, err := caddyconf.Build(spec); err != nil {
+		problems = append(problems, "caddy: "+err.Error())
+	}
+	return "", problems
+}
+
+// isBlockingWebProblem identifies layout conflicts that would drop a web/panel site or leave
 // an inbound unreachable, while letting non-fatal warnings (like custom decoy fallback) pass.
-func isBlockingNginxProblem(p string) bool {
+func isBlockingWebProblem(p string) bool {
 	return strings.HasPrefix(p, "nginx: ") ||
+		strings.HasPrefix(p, "caddy: ") ||
 		strings.Contains(p, "is taken by inbound") ||
 		strings.Contains(p, "the site cannot share it") ||
+		strings.Contains(p, "the site cannot hide behind it") ||
 		strings.Contains(p, "shares port ") ||
 		strings.Contains(p, "nginx needs 127.0.0.1:") ||
-		strings.Contains(p, "which nginx needs for certificates")
+		strings.Contains(p, "Caddy needs 127.0.0.1:") ||
+		strings.Contains(p, "which nginx needs for certificates") ||
+		strings.Contains(p, "which Caddy needs for certificates")
+}
+
+type inboundTemplateSource struct {
+	id  string
+	tag string
 }
 
 type resolvedApplySource struct {
 	templateID       string
+	templateIDs      []string
 	templateTitle    string
 	templateVersion  int
 	configJSON       string
 	ports            []xrayconf.PortRule
+	portRuleIndexes  []int
 	clientJSON       string
 	extractedClients []xrayconf.ExtractedClient
 	notes            []string
+	detached         bool
+	inboundSources   map[string]inboundTemplateSource
+	previousConfig   *store.NodeXrayConfig
 }
 
-func (s *Service) resolveApplySource(ctx context.Context, q store.DBTX, in NodeConfigApplyInput) (*resolvedApplySource, error) {
-	out := &resolvedApplySource{}
-	if strings.TrimSpace(in.TemplateID) != "" {
-		tpl, _, err := s.resolveXrayTemplateTx(ctx, q, strings.TrimSpace(in.TemplateID))
+func (s *Service) resolveApplySource(ctx context.Context, q store.DBTX, prev *store.NodeXrayConfig, existingNIs []*store.NodeInbound, in NodeConfigApplyInput) (*resolvedApplySource, error) {
+	if in.Append && in.SaveAsTemplate != nil {
+		return nil, invalid("cannot save as template when appending to a node configuration")
+	}
+	out := &resolvedApplySource{previousConfig: prev}
+	templateIDs := []string{}
+	seen := map[string]bool{}
+	for _, id := range append([]string{in.TemplateID}, in.TemplateIDs...) {
+		id = strings.TrimSpace(id)
+		if id != "" && !seen[id] {
+			seen[id] = true
+			templateIDs = append(templateIDs, id)
+		}
+	}
+	out.templateIDs = templateIDs
+	if in.Append {
+		for _, ni := range existingNIs {
+			if seen[ni.TemplateID] {
+				return nil, invalid("template %s is already applied to this node", ni.TemplateID)
+			}
+		}
+	}
+	if len(templateIDs) > 0 {
+		tpl, _, err := s.resolveXrayTemplateTx(ctx, q, templateIDs[0])
 		if err != nil {
 			return nil, err
 		}
@@ -857,6 +1020,85 @@ func (s *Service) resolveApplySource(ctx context.Context, q store.DBTX, in NodeC
 			out.ports = nonNilPortSlice(analyzed.Ports)
 		}
 	}
+	// Appending to an empty node is a plain apply: keep the template link.
+	out.detached = (in.Append && prev != nil) || len(templateIDs) > 1
+	if out.detached {
+		doc, err := xrayconf.ParseConfigJSON(out.configJSON)
+		if err != nil {
+			return nil, invalid("%v", err)
+		}
+		// Every merged part gets the base sections it omits, or its inbounds lose the base rules.
+		fallback, err := s.defaultBaseMap(ctx, q)
+		if err != nil {
+			return nil, err
+		}
+		xrayconf.FillNodeDocumentFallback(doc, fallback)
+		out.inboundSources = map[string]inboundTemplateSource{}
+		if out.templateID != "" {
+			for tag := range xrayconf.InboundByTagMap(doc) {
+				out.inboundSources[tag] = inboundTemplateSource{id: out.templateID, tag: tag}
+			}
+		}
+		for i := 1; i < len(templateIDs); i++ {
+			tpl, _, err := s.resolveXrayTemplateTx(ctx, q, templateIDs[i])
+			if err != nil {
+				return nil, err
+			}
+			src, err := xrayconf.ParseConfigJSON(tpl.ConfigJSON)
+			if err != nil {
+				return nil, invalid("%v", err)
+			}
+			xrayconf.FillNodeDocumentFallback(src, fallback)
+			var renamed map[string]string
+			doc, out.ports, renamed = xrayconf.MergeConfigs(doc, out.ports, src, tpl.Ports)
+			for tag, inbound := range xrayconf.InboundByTagMap(src) {
+				if !xrayconf.AcceptsClients(str(inbound["protocol"])) {
+					continue
+				}
+				finalTag := tag
+				if next := renamed[tag]; next != "" {
+					finalTag = next
+				}
+				out.inboundSources[finalTag] = inboundTemplateSource{id: tpl.ID, tag: tag}
+			}
+			if out.clientJSON == "" {
+				out.clientJSON = tpl.ClientJSON
+			}
+		}
+		if in.Append {
+			if prev != nil {
+				dst, err := xrayconf.ParseConfigJSON(prev.ConfigJSON)
+				if err != nil {
+					return nil, invalid("%v", err)
+				}
+				xrayconf.FillNodeDocumentFallback(dst, fallback)
+				var renamed map[string]string
+				doc, out.ports, renamed, out.portRuleIndexes = xrayconf.MergeConfigsWithPortRuleIndexes(dst, prev.Ports, doc, out.ports)
+				sources := make(map[string]inboundTemplateSource, len(out.inboundSources))
+				for tag, source := range out.inboundSources {
+					if next := renamed[tag]; next != "" {
+						tag = next
+					}
+					sources[tag] = source
+				}
+				out.inboundSources = sources
+				for i := range out.extractedClients {
+					if next := renamed[out.extractedClients[i].InboundTag]; next != "" {
+						out.extractedClients[i].InboundTag = next
+					}
+				}
+				if prev.ClientJSON != "" {
+					out.clientJSON = prev.ClientJSON
+				}
+			}
+		}
+		raw, err := xrayconf.MarshalIndent(doc)
+		if err != nil {
+			return nil, err
+		}
+		out.configJSON = string(raw)
+		out.templateID, out.templateTitle, out.templateVersion = "", "", 0
+	}
 	if in.Client != nil {
 		raw, err := encodeClient(*in.Client)
 		if err != nil {
@@ -867,6 +1109,36 @@ func (s *Service) resolveApplySource(ctx context.Context, q store.DBTX, in NodeC
 	return out, nil
 }
 
+func (preview *NodeConfigPreviewResult) blockingProblem() error {
+	if len(preview.RuleProblems) > 0 {
+		return invalid("port rule #%d: %s", preview.RuleProblems[0].Index+1, preview.RuleProblems[0].Message)
+	}
+	if preview.xrayBuildErr != nil {
+		return invalid("xray config: %v", preview.xrayBuildErr)
+	}
+	for _, p := range preview.Problems {
+		if strings.Contains(p, "$NODE_DOMAIN is empty") {
+			return InField("domain", invalid("node domain is required for this template"))
+		}
+		if isBlockingWebProblem(p) {
+			return invalid("%s", p)
+		}
+	}
+	return nil
+}
+
+func validateNodeConfigPreview(preview *NodeConfigPreviewResult) error {
+	if err := preview.blockingProblem(); err != nil {
+		return err
+	}
+	if preview.hasNginxConfig {
+		if err := runNginxCheck(preview.CompiledNginx); err != nil {
+			return invalid("nginx: %v", err)
+		}
+	}
+	return nil
+}
+
 // ApplyNodeConfig validates and saves a template copy or custom config.json + PortRule list onto nodeID,
 // syncing node_inbounds in place by tag while preserving existing IDs and Reality keys.
 func (s *Service) ApplyNodeConfig(ctx context.Context, actor Actor, nodeID int64, in NodeConfigApplyInput) (*NodeXrayConfigDetail, error) {
@@ -874,27 +1146,11 @@ func (s *Service) ApplyNodeConfig(ctx context.Context, actor Actor, nodeID int64
 	if err != nil {
 		return nil, err
 	}
-	if len(preview.RuleProblems) > 0 {
-		return nil, invalid("port rule #%d: %s", preview.RuleProblems[0].Index+1, preview.RuleProblems[0].Message)
-	}
-	for _, p := range preview.Problems {
-		if strings.Contains(p, "$NODE_DOMAIN is empty") {
-			return nil, InField("domain", invalid("node domain is required for this template"))
-		}
-		if isBlockingNginxProblem(p) {
-			return nil, invalid("%s", p)
-		}
-	}
-	if !strings.HasPrefix(preview.CompiledNginx, "# ") {
-		if err := runNginxCheck(preview.CompiledNginx); err != nil {
-			return nil, invalid("nginx: %v", err)
-		}
-	}
-
-	resolved, err := s.resolveApplySource(ctx, s.st.DB, in)
-	if err != nil {
+	if err := validateNodeConfigPreview(preview); err != nil {
 		return nil, err
 	}
+
+	resolved := preview.source
 	doc, err := xrayconf.ParseConfigJSON(preview.ConfigJSON)
 	if err != nil {
 		return nil, invalid("%v", err)
@@ -906,11 +1162,20 @@ func (s *Service) ApplyNodeConfig(ctx context.Context, actor Actor, nodeID int64
 		entity:   "node",
 		entityID: func() int64 { return nodeID },
 		event:    EvNodeChanged,
-		diff:     map[string]any{"templateId": resolved.templateID},
+		diff:     map[string]any{"templateId": resolved.templateID, "templateIds": resolved.templateIDs, "append": in.Append},
 	}, func(q store.DBTX) error {
 		node, err := store.GetNode(ctx, q, nodeID)
 		if err != nil {
 			return err
+		}
+		if in.Append {
+			current, err := store.GetNodeConfig(ctx, q, nodeID)
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+			if !reflect.DeepEqual(current, resolved.previousConfig) {
+				return ErrNodeConfigChanged
+			}
 		}
 		if in.Domain != nil {
 			if d := strings.ToLower(strings.TrimSpace(*in.Domain)); d != "" && d != node.Domain {
@@ -924,6 +1189,7 @@ func (s *Service) ApplyNodeConfig(ctx context.Context, actor Actor, nodeID int64
 		// Optional "Save as template" from a pasted config.json.
 		tplID := resolved.templateID
 		tplVer := resolved.templateVersion
+		sources := resolved.inboundSources
 		appliedHash := ""
 		if in.SaveAsTemplate != nil && strings.TrimSpace(in.SaveAsTemplate.Title) != "" {
 			title := strings.TrimSpace(in.SaveAsTemplate.Title)
@@ -955,6 +1221,7 @@ func (s *Service) ApplyNodeConfig(ctx context.Context, actor Actor, nodeID int64
 			}
 			tplID = newTpl.ID
 			tplVer = newTpl.Version
+			sources = nil
 		}
 
 		if tplID != "" {
@@ -964,7 +1231,7 @@ func (s *Service) ApplyNodeConfig(ctx context.Context, actor Actor, nodeID int64
 					tplVer = tpl.Version
 				}
 			}
-		} else if !in.DetachTemplate {
+		} else if !in.DetachTemplate && !resolved.detached {
 			if prevNC, pErr := store.GetNodeConfig(ctx, q, node.ID); pErr == nil && prevNC.TemplateID != "" {
 				tplID = prevNC.TemplateID
 				tplVer = prevNC.TemplateVersion
@@ -975,7 +1242,7 @@ func (s *Service) ApplyNodeConfig(ctx context.Context, actor Actor, nodeID int64
 			}
 		}
 
-		if err := syncNodeInboundsTx(ctx, q, node.ID, doc, tplID); err != nil {
+		if err := syncNodeInboundsTx(ctx, q, node.ID, doc, tplID, sources); err != nil {
 			return err
 		}
 
@@ -1019,7 +1286,7 @@ func (s *Service) ApplyNodeConfig(ctx context.Context, actor Actor, nodeID int64
 	return s.GetNodeXrayConfig(ctx, nodeID, false)
 }
 
-func syncNodeInboundsTx(ctx context.Context, q store.DBTX, nodeID int64, doc map[string]any, templateID string) error {
+func syncNodeInboundsTx(ctx context.Context, q store.DBTX, nodeID int64, doc map[string]any, templateID string, sources map[string]inboundTemplateSource) error {
 	existing, err := store.ListNodeInbounds(ctx, q, nodeID, 0)
 	if err != nil {
 		return err
@@ -1045,6 +1312,10 @@ func syncNodeInboundsTx(ctx context.Context, q store.DBTX, nodeID int64, doc map
 			continue
 		}
 		sortIdx++
+		source, fromTemplate := sources[tag]
+		if !fromTemplate {
+			source = inboundTemplateSource{id: templateID, tag: tag}
+		}
 		if prev, ok := byTag[tag]; ok {
 			kept[prev.ID] = true
 			vals, _, err := xrayconf.EnsureInboundSecrets(inMap, prev.Values)
@@ -1052,8 +1323,11 @@ func syncNodeInboundsTx(ctx context.Context, q store.DBTX, nodeID int64, doc map
 				return err
 			}
 			prev.Values = vals
-			prev.TemplateID = templateID
-			prev.TemplateTag = tag
+			// Merged configs keep existing template-based access on retained inbounds.
+			if sources == nil || fromTemplate {
+				prev.TemplateID = source.id
+				prev.TemplateTag = source.tag
+			}
 			prev.Sort = sortIdx
 			if err := store.UpdateNodeInbound(ctx, q, prev); err != nil {
 				return err
@@ -1065,8 +1339,8 @@ func syncNodeInboundsTx(ctx context.Context, q store.DBTX, nodeID int64, doc map
 			}
 			ni := &store.NodeInbound{
 				NodeID:      nodeID,
-				TemplateID:  templateID,
-				TemplateTag: tag,
+				TemplateID:  source.id,
+				TemplateTag: source.tag,
 				Tag:         tag,
 				Values:      vals,
 				Override:    map[string]any{},
@@ -1333,25 +1607,17 @@ func (s *Service) validateNodeInboundBinding(
 		logLevel, _ := s.nodeSetting(ctx, SettingXrayLog, node.Code, DefaultXrayLog)
 		compiled.Base["log"] = XrayLog(logLevel)
 	}
-	if !node.Manual {
-		nSpec, nProbs, nErr := s.nginxSpecWithRules(ctx, node, compiled.Inbounds, compiled.Ports)
-		if nErr != nil {
-			return invalid("nginx: %v", nErr)
-		}
-		for _, p := range nProbs {
-			if isBlockingNginxProblem(p) {
-				return invalid("%s", p)
-			}
-		}
-		if _, bErr := nginxconf.Build(nSpec); bErr != nil {
-			return invalid("nginx: %v", bErr)
+	_, problems := s.planNodeConfigWeb(ctx, node, compiled)
+	for _, p := range problems {
+		if isBlockingWebProblem(p) {
+			return invalid("%s", p)
 		}
 	}
-	apiPortStr, _ := s.Setting(ctx, SettingXrayAPIPort+"."+node.Code, strconv.Itoa(DefaultXrayAPIPort))
-	if _, err := xrayconf.BuildConfig(xrayconf.NodeConfig{
+	apiAddr, _ := s.nodeXrayAPIAddr(ctx, node.Code)
+	if _, err := buildNodeConfigForValidation(xrayconf.NodeConfig{
 		Base:     compiled.Base,
 		Inbounds: compiled.Inbounds,
-		APIAddr:  "127.0.0.1:" + apiPortStr,
+		APIAddr:  apiAddr,
 	}); err != nil {
 		return invalid("xray config: %v", err)
 	}
@@ -1425,6 +1691,62 @@ func (s *Service) PreviewTemplateFleetUpdate(ctx context.Context, templateID str
 	return out, nil
 }
 
+// fleetNodeLayout holds the inputs that can change the validated Xray listeners or web config.
+type fleetNodeLayout struct {
+	node      store.Node
+	nginx     bool
+	addresses []*store.Address
+	settings  map[string]string
+	base      map[string]any
+	warp      *xrayconf.WarpConfig
+}
+
+// newFleetNodeLayout drops what a live node changes on its own (heartbeats, stats, reported
+// facts, inventory and bot bookkeeping), so an update is not skipped because the node is online.
+func newFleetNodeLayout(n *store.Node, addrs []*store.Address, settings map[string]string, base map[string]any) fleetNodeLayout {
+	node := *n
+	node.LastSeenAt, node.AgentVersion, node.XrayVersion, node.CertSerial = nil, "", "", ""
+	node.DesiredRevision, node.DesiredHash, node.AppliedHash, node.LastError = 0, "", "", ""
+	node.UpdatedAt, node.StatsEpoch, node.StatsSeq, node.Warnings, node.PeerIPs = 0, "", 0, nil, nil
+	var kept map[string]string
+	if settings != nil {
+		kept = make(map[string]string, len(settings))
+		for k, v := range settings {
+			if !strings.HasPrefix(k, nodeInventorySettingPrefix) && !strings.HasPrefix(k, "bot.") {
+				kept[k] = v
+			}
+		}
+	}
+	return fleetNodeLayout{node: node, nginx: NodeUsesNginx(n), addresses: addrs, settings: kept, base: base}
+}
+
+func (s *Service) currentFleetNodeLayout(ctx context.Context, q store.DBTX, nodeID int64) (fleetNodeLayout, error) {
+	var layout fleetNodeLayout
+	node, err := store.GetNode(ctx, q, nodeID)
+	if err != nil {
+		return layout, err
+	}
+	addrs, err := store.ListAddresses(ctx, q, nodeID)
+	if err != nil {
+		return layout, err
+	}
+	settings, err := store.AllSettings(ctx, q)
+	if err != nil {
+		return layout, err
+	}
+	base, err := s.defaultBaseMap(ctx, q)
+	if err != nil {
+		return layout, err
+	}
+	wp, err := s.planWarp(ctx, q, []*store.Node{node})
+	if err != nil {
+		return layout, err
+	}
+	layout = newFleetNodeLayout(node, addrs, settings, base)
+	layout.warp = wp.configs[nodeID]
+	return layout, nil
+}
+
 // UpdateNodesFromTemplate updates nodes using templateID to its latest version, keeping every
 // node's own Reality keys and domain. Manually modified nodes are skipped unless listed in overwriteNodeIDs.
 func (s *Service) UpdateNodesFromTemplate(
@@ -1434,21 +1756,6 @@ func (s *Service) UpdateNodesFromTemplate(
 	nodeIDs []int64,
 	overwriteNodeIDs []int64,
 ) (*FleetUpdateResult, error) {
-	q := s.st.DB
-	tpl, _, err := s.resolveXrayTemplateTx(ctx, q, templateID)
-	if err != nil {
-		return nil, err
-	}
-	doc, err := xrayconf.ParseConfigJSON(tpl.ConfigJSON)
-	if err != nil {
-		return nil, invalid("%v", err)
-	}
-	prettyCfg, err := xrayconf.MarshalIndent(doc)
-	if err != nil {
-		return nil, err
-	}
-	targetHash := xrayconf.ConfigContentHash(tpl.ConfigJSON, tpl.Ports)
-
 	wantSet := map[int64]bool{}
 	for _, id := range nodeIDs {
 		wantSet[id] = true
@@ -1459,48 +1766,153 @@ func (s *Service) UpdateNodesFromTemplate(
 	}
 
 	res := &FleetUpdateResult{Updated: []string{}, Skipped: []string{}}
-	err = s.mutate(ctx, change{
-		actor:  actor,
-		action: "xray_template.update_nodes",
-		entity: "xray_template",
-		event:  EvNodeChanged,
-		diff:   map[string]any{"templateId": templateID, "version": tpl.Version},
-	}, func(q store.DBTX) error {
-		configs, err := store.ListNodeConfigs(ctx, q)
+	if err := s.syncTemplates(ctx); err != nil {
+		return res, err
+	}
+	q := s.st.DB
+	tpl, _, err := s.resolveXrayTemplateTx(ctx, q, templateID)
+	if err != nil {
+		return res, err
+	}
+	configs, err := store.ListNodeConfigs(ctx, q)
+	if err != nil {
+		return res, err
+	}
+	targetHash := xrayconf.ConfigContentHash(tpl.ConfigJSON, tpl.Ports)
+	const changedDuringUpdate = " (changed during update)"
+	type pendingUpdate struct {
+		code    string
+		preview *NodeConfigPreviewResult
+		doc     map[string]any
+	}
+	var updates []pendingUpdate
+	input := NodeConfigApplyInput{TemplateID: tpl.ID, ConfigJSON: tpl.ConfigJSON, Ports: tpl.Ports}
+	// Preview and run the nginx check before taking SQLite's single connection for writing.
+	for _, nc := range configs {
+		if nc.TemplateID != tpl.ID || (len(wantSet) > 0 && !wantSet[nc.NodeID]) {
+			continue
+		}
+		node, err := store.GetNode(ctx, q, nc.NodeID)
+		if errors.Is(err, store.ErrNotFound) {
+			continue // deleted after the list was read
+		}
 		if err != nil {
+			return res, err
+		}
+		curHash := xrayconf.ConfigContentHash(nc.ConfigJSON, nc.Ports)
+		modified := nc.AppliedHash != "" && curHash != nc.AppliedHash
+		if modified && !overwriteSet[nc.NodeID] {
+			res.Skipped = append(res.Skipped, node.Code+" (modified manually)")
+			continue
+		}
+		preview, err := s.previewNodeConfigApply(ctx, node.ID, input, true, false)
+		if err == nil {
+			if preview.TemplateVersion != tpl.Version || !reflect.DeepEqual(preview.source.previousConfig, nc) {
+				res.Skipped = append(res.Skipped, node.Code+changedDuringUpdate)
+				continue
+			}
+			err = validateNodeConfigPreview(preview)
+		}
+		if ctx.Err() != nil {
+			return res, ctx.Err()
+		}
+		if errors.Is(err, store.ErrNotFound) {
+			continue // deleted during the preview
+		}
+		if errors.Is(err, ErrInvalid) {
+			res.Skipped = append(res.Skipped, fmt.Sprintf("%s (%v)", node.Code, err))
+			continue
+		}
+		if err != nil {
+			return res, err
+		}
+		doc, err := xrayconf.ParseConfigJSON(preview.ConfigJSON)
+		if err != nil {
+			return res, err
+		}
+		updates = append(updates, pendingUpdate{code: node.Code, preview: preview, doc: doc})
+	}
+	if len(updates) == 0 {
+		return res, nil
+	}
+
+	var updated []string
+	err = s.st.Tx(ctx, func(q store.DBTX) error {
+		current, _, err := s.resolveXrayTemplateTx(ctx, q, templateID)
+		if err != nil && !errors.Is(err, ErrNotFound) {
 			return err
 		}
-		for _, nc := range configs {
-			if nc.TemplateID != tpl.ID {
+		templateChanged := !reflect.DeepEqual(current, tpl)
+		for _, update := range updates {
+			if templateChanged {
+				res.Skipped = append(res.Skipped, update.code+changedDuringUpdate)
 				continue
 			}
-			if len(wantSet) > 0 && !wantSet[nc.NodeID] {
+			preview := update.preview
+			previous := preview.source.previousConfig
+			nc, err := store.GetNodeConfig(ctx, q, previous.NodeID)
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+			if !reflect.DeepEqual(nc, previous) {
+				res.Skipped = append(res.Skipped, update.code+changedDuringUpdate)
 				continue
 			}
-			node, nErr := store.GetNode(ctx, q, nc.NodeID)
-			if nErr != nil {
+			inbounds, err := store.ListNodeInbounds(ctx, q, nc.NodeID, 0)
+			if err != nil {
+				return err
+			}
+			if !reflect.DeepEqual(inbounds, preview.previousInbounds) {
+				res.Skipped = append(res.Skipped, update.code+changedDuringUpdate)
 				continue
 			}
-			curHash := xrayconf.ConfigContentHash(nc.ConfigJSON, nc.Ports)
-			modified := nc.AppliedHash != "" && curHash != nc.AppliedHash
-			if modified && !overwriteSet[nc.NodeID] {
-				res.Skipped = append(res.Skipped, node.Code+" (modified manually)")
+			// Compare with the inputs used by the preview while holding the write transaction.
+			layout, err := s.currentFleetNodeLayout(ctx, q, nc.NodeID)
+			if errors.Is(err, store.ErrNotFound) {
+				res.Skipped = append(res.Skipped, update.code+changedDuringUpdate)
 				continue
 			}
-			if err := syncNodeInboundsTx(ctx, q, node.ID, doc, tpl.ID); err != nil {
-				return fmt.Errorf("node %s: %w", node.Code, err)
+			if err != nil {
+				return err
 			}
-			nc.ConfigJSON = string(prettyCfg)
-			nc.Ports = append([]xrayconf.PortRule(nil), tpl.Ports...)
+			if !reflect.DeepEqual(layout, preview.fleetLayout) {
+				res.Skipped = append(res.Skipped, update.code+" (node layout or settings changed during update)")
+				continue
+			}
+			if err := syncNodeInboundsTx(ctx, q, nc.NodeID, update.doc, tpl.ID, nil); err != nil {
+				return fmt.Errorf("node %s: %w", update.code, err)
+			}
+			nc.ConfigJSON = preview.ConfigJSON
+			nc.Ports = preview.Ports
 			nc.ClientJSON = tpl.ClientJSON
 			nc.TemplateVersion = tpl.Version
 			nc.AppliedHash = targetHash
 			if err := store.SaveNodeConfig(ctx, q, nc); err != nil {
 				return err
 			}
-			res.Updated = append(res.Updated, node.Code)
+			updated = append(updated, update.code)
 		}
-		return nil
+		if len(updated) == 0 {
+			return nil
+		}
+		diff, err := json.Marshal(map[string]any{"templateId": templateID, "version": tpl.Version})
+		if err != nil {
+			return err
+		}
+		if err := store.AddAudit(ctx, q, store.AuditEntry{
+			Actor: actor.Kind, ActorID: actor.ID, Action: "xray_template.update_nodes", Entity: "xray_template", Diff: string(diff),
+		}); err != nil {
+			return err
+		}
+		return store.AddEvent(ctx, q, EvNodeChanged, 0, nil)
 	})
-	return res, err
+	if err != nil || len(updated) == 0 {
+		return res, err
+	}
+	res.Updated = updated
+	s.Invalidate()
+	if s.OnChange != nil {
+		s.OnChange()
+	}
+	return res, nil
 }

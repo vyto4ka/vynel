@@ -3,7 +3,10 @@ package xrayconf
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
+	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -102,28 +105,59 @@ func BuildConfig(nc NodeConfig) (map[string]any, error) {
 	if nc.APIAddr == "" {
 		return nil, fmt.Errorf("api address is required")
 	}
-	if _, _, err := net.SplitHostPort(nc.APIAddr); err != nil {
+	apiHost, apiPort, err := net.SplitHostPort(strings.TrimSpace(nc.APIAddr))
+	if err != nil {
 		return nil, fmt.Errorf("api address: %w", err)
 	}
+	apiHost, apiPort = NormalizeListenAddress(apiHost), strings.TrimSpace(apiPort)
 	cfg := deepCopy(nc.Base)
 	if cfg == nil {
 		cfg = map[string]any{}
 	}
 
 	seenTags := map[string]bool{}
-	seenListen := map[string]string{}
+	type listener struct {
+		address, transport, tag string
+		ports                   portRange
+	}
+	var seenListen []listener
+	seenSockets := map[string]string{}
+	if port, err := net.LookupPort("tcp", apiPort); err == nil && port > 0 {
+		seenListen = append(seenListen, listener{apiHost, "tcp", "api", portRange{port, port}})
+	}
 	inbounds := make([]any, 0, len(nc.Inbounds))
 	for _, r := range nc.Inbounds {
 		if seenTags[r.Tag] {
 			return nil, fmt.Errorf("duplicate inbound tag %s", r.Tag)
 		}
 		seenTags[r.Tag] = true
-		key := listenKey(r.Inbound)
-		if other, ok := seenListen[key]; ok {
-			return nil, fmt.Errorf("inbounds %s and %s both listen on %s", other, r.Tag, key)
-		}
-		seenListen[key] = r.Tag
 		in := deepCopy(r.Inbound)
+		address, hasListen := in["listen"].(string)
+		address = nonEmpty(NormalizeListenAddress(address), "0.0.0.0")
+		if hasListen {
+			in["listen"] = address
+		}
+		if IsUnixListenAddress(address) {
+			if other, ok := seenSockets[address]; ok {
+				return nil, fmt.Errorf("inbounds %s and %s both listen on Unix socket %s", other, r.Tag, address)
+			}
+			seenSockets[address] = r.Tag
+		} else {
+			ranges := listenPortRanges(r.Inbound["port"])
+			previous := seenListen
+			for _, transport := range Transports(r.Inbound) {
+				for _, ports := range ranges {
+					for _, other := range previous {
+						port := max(ports.first, other.ports.first)
+						if other.transport == transport && port <= min(ports.last, other.ports.last) &&
+							ListenAddressesOverlap(address, other.address) {
+							return nil, fmt.Errorf("inbounds %s and %s both listen on %s %s", other.tag, r.Tag, transport, net.JoinHostPort(address, strconv.Itoa(port)))
+						}
+					}
+					seenListen = append(seenListen, listener{address, transport, r.Tag, ports})
+				}
+			}
+		}
 		if AcceptsClients(r.Protocol) {
 			settings, ok := in["settings"].(map[string]any)
 			if !ok {
@@ -170,6 +204,11 @@ func BuildConfig(nc NodeConfig) (map[string]any, error) {
 		cfg["outbounds"] = append(obs, map[string]any{"tag": IPBlockTag, "protocol": "blackhole"})
 	}
 
+	if routing, ok := cfg["routing"].(map[string]any); ok {
+		rules, _ := routing["rules"].([]any)
+		uniqueRuleTags(rules)
+	}
+
 	// Without a routing section Xray runs a stub router that refuses rules added through the API
 	// (the blocks of addresses over the limit): there is always one.
 	if _, ok := cfg["routing"].(map[string]any); !ok {
@@ -178,7 +217,7 @@ func BuildConfig(nc NodeConfig) (map[string]any, error) {
 
 	cfg["api"] = map[string]any{
 		"tag":      "api",
-		"listen":   nc.APIAddr,
+		"listen":   net.JoinHostPort(apiHost, apiPort),
 		"services": []any{"HandlerService", "StatsService", "LoggerService", "RoutingService"},
 	}
 	cfg["stats"] = map[string]any{}
@@ -240,28 +279,91 @@ func clientsJSON(cs []Client, protocol, flow string) []any {
 	return out
 }
 
-// listenKey identifies the socket an inbound binds: Hysteria listens on UDP, so it can share a
-// port number with a TCP inbound (Reality on TCP 443 and Hysteria2 on UDP 443).
-func listenKey(in map[string]any) string {
-	listen, _ := in["listen"].(string)
-	if listen == "" {
-		listen = "0.0.0.0"
+// NormalizeListenAddress trims a listen address and normalizes the spelling of localhost.
+func NormalizeListenAddress(address string) string {
+	address = strings.TrimSpace(address)
+	if strings.EqualFold(address, "localhost") {
+		return "localhost"
 	}
-	port, _ := toInt(in["port"])
-	return Transport(in) + " " + net.JoinHostPort(listen, strconv.Itoa(port))
+	return address
 }
 
-// Transport is "udp" for inbounds that listen on UDP (Hysteria, KCP) and "tcp" otherwise.
+// NormalizeBind canonicalizes a web server bind. All wildcard spellings bind both families.
+func NormalizeBind(bind string) string {
+	bind = NormalizeListenAddress(bind)
+	ip, err := netip.ParseAddr(bind)
+	if err != nil {
+		return bind
+	}
+	ip = ip.Unmap()
+	if ip.IsUnspecified() {
+		return ""
+	}
+	return ip.String()
+}
+
+// IsUnixListenAddress reports whether the address names a filesystem or abstract socket.
+func IsUnixListenAddress(address string) bool {
+	return strings.HasPrefix(address, "/") || strings.HasPrefix(address, "@")
+}
+
+// ListenAddressesOverlap compares binds. Wildcards are dual-stack and localhost covers both loopbacks.
+func ListenAddressesOverlap(a, b string) bool {
+	a, b = NormalizeBind(a), NormalizeBind(b)
+	switch {
+	case a == b:
+		return true
+	case IsUnixListenAddress(a) || IsUnixListenAddress(b):
+		return false
+	case a == "" || b == "":
+		return true
+	case a == "localhost":
+		return b == "127.0.0.1" || b == "::1"
+	case b == "localhost":
+		return a == "127.0.0.1" || a == "::1"
+	}
+	return false
+}
+
+// Transport returns the first transport, preferring TCP for inbounds that also listen on UDP.
 func Transport(in map[string]any) string {
-	if proto, _ := in["protocol"].(string); proto == "hysteria" {
-		return "udp"
+	return Transports(in)[0]
+}
+
+// Transports returns the socket protocols an inbound listens on.
+func Transports(in map[string]any) []string {
+	proto, _ := in["protocol"].(string)
+	if proto == "hysteria" || proto == "wireguard" {
+		return []string{"udp"}
 	}
 	ss, _ := in["streamSettings"].(map[string]any)
 	switch ss["network"] {
 	case "hysteria", "kcp", "mkcp":
-		return "udp"
+		return []string{"udp"}
 	}
-	return "tcp"
+	if proto == "dokodemo-door" || proto == "shadowsocks" {
+		settings, _ := in["settings"].(map[string]any)
+		networks := stringSlice(settings["network"])
+		if network, ok := settings["network"].(string); ok {
+			networks = strings.Split(network, ",")
+		}
+		var tcp, udp bool
+		for _, name := range networks {
+			switch strings.ToLower(strings.TrimSpace(name)) {
+			case "tcp":
+				tcp = true
+			case "udp":
+				udp = true
+			}
+		}
+		if udp {
+			if tcp {
+				return []string{"tcp", "udp"}
+			}
+			return []string{"udp"}
+		}
+	}
+	return []string{"tcp"}
 }
 
 // findDirectOutbound locates the primary direct outbound in cfg["outbounds"]: matching tag
@@ -294,7 +396,7 @@ func findDirectOutbound(cfg map[string]any) (map[string]any, string) {
 
 // addEgress makes traffic from inbounds with an egress IP leave through that IP
 // (docs/INBOUNDS.md §2.4): a DIRECT@ip outbound with sendThrough plus an inboundTag rule
-// inserted right before the first rule that routes to the direct outbound, so block rules still apply first.
+// inserted before the first DIRECT rule for each inbound, so block rules still apply first.
 func addEgress(cfg map[string]any, inbounds []*RenderedInbound) error {
 	byIP := map[string][]string{}
 	var ips []string
@@ -338,26 +440,12 @@ func addEgress(cfg map[string]any, inbounds []*RenderedInbound) error {
 		routing = map[string]any{}
 		cfg["routing"] = routing
 	}
-	existing, _ := routing["rules"].([]any)
-	at := len(existing)
-	for i, r := range existing {
-		if m, ok := r.(map[string]any); ok {
-			if ot, _ := m["outboundTag"].(string); strings.EqualFold(ot, directTag) {
-				at = i
-				break
-			}
-		}
-	}
-	merged := make([]any, 0, len(existing)+len(rules))
-	merged = append(merged, existing[:at]...)
-	merged = append(merged, rules...)
-	merged = append(merged, existing[at:]...)
-	routing["rules"] = merged
+	insertBeforeDirectRules(routing, directTag, rules)
 	return nil
 }
 
 // addWarp appends the VYNEL_WARP WireGuard outbound (always with noKernelTun=true) and inserts
-// WARP routing rules right before the first rule targeting DIRECT.
+// WARP routing rules before the first DIRECT rule for each inbound.
 func addWarp(cfg map[string]any, w *WarpConfig) error {
 	if w == nil || w.SecretKey == "" {
 		return nil
@@ -542,20 +630,114 @@ func addWarp(cfg map[string]any, w *WarpConfig) error {
 		}
 	}
 	_, directTag := findDirectOutbound(cfg)
+	insertBeforeDirectRules(routing, directTag, rules)
+	return nil
+}
+
+func insertBeforeDirectRules(routing map[string]any, directTag string, rules []any) {
 	existing, _ := routing["rules"].([]any)
-	at := len(existing)
-	for i, r := range existing {
-		if m, ok := r.(map[string]any); ok {
-			if ot, _ := m["outboundTag"].(string); strings.EqualFold(ot, directTag) {
-				at = i
-				break
+	merged := make([]any, 0, len(existing)+len(rules))
+	covered := map[string]bool{}
+	insert := func(directScope []string) {
+		for _, raw := range rules {
+			rule := raw.(map[string]any)
+			scope := routingInboundTags(rule)
+			candidates := scope
+			if len(directScope) > 0 {
+				candidates = directScope
+			} else if len(scope) == 0 {
+				// Earlier scoped rules already handle their tags for this unscoped rule.
+				merged = append(merged, rule)
+				continue
+			}
+			var tags []any
+			for _, tag := range candidates {
+				if !covered[tag] && (len(scope) == 0 || slices.Contains(scope, tag)) {
+					tags = append(tags, tag)
+				}
+			}
+			if len(tags) > 0 {
+				if len(directScope) > 0 || len(tags) != len(scope) {
+					rule = maps.Clone(rule)
+					rule["inboundTag"] = tags
+				}
+				merged = append(merged, rule)
 			}
 		}
 	}
-	merged := make([]any, 0, len(existing)+len(rules))
-	merged = append(merged, existing[:at]...)
-	merged = append(merged, rules...)
-	merged = append(merged, existing[at:]...)
+	for i, r := range existing {
+		rule, _ := r.(map[string]any)
+		if tag, _ := rule["outboundTag"].(string); strings.EqualFold(tag, directTag) {
+			directScope := routingInboundTags(rule)
+			insert(directScope)
+			if len(directScope) == 0 {
+				routing["rules"] = append(merged, existing[i:]...)
+				return
+			}
+			for _, tag := range directScope {
+				covered[tag] = true
+			}
+		}
+		merged = append(merged, r)
+	}
+	insert(nil)
 	routing["rules"] = merged
-	return nil
+}
+
+// uniqueRuleTags renames repeated ruleTags (Xray refuses duplicates); the first occurrence keeps its name.
+func uniqueRuleTags(rules []any) {
+	taken := map[string]bool{}
+	for _, raw := range rules {
+		if rule, ok := raw.(map[string]any); ok {
+			if tag, _ := rule["ruleTag"].(string); tag != "" {
+				taken[tag] = true
+			}
+		}
+	}
+	seen := map[string]bool{}
+	for i, raw := range rules {
+		rule, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		tag, _ := rule["ruleTag"].(string)
+		if tag == "" {
+			continue
+		}
+		if !seen[tag] {
+			seen[tag] = true
+			continue
+		}
+		next := tag
+		for n := 2; taken[next]; n++ {
+			next = fmt.Sprintf("%s-%d", tag, n)
+		}
+		taken[next], seen[next] = true, true
+		rule = maps.Clone(rule)
+		rule["ruleTag"] = next
+		rules[i] = rule
+	}
+}
+
+func routingInboundTags(rule map[string]any) []string {
+	switch tags := rule["inboundTag"].(type) {
+	case string:
+		var out []string
+		for _, tag := range strings.Split(tags, ",") {
+			if tag = strings.TrimSpace(tag); tag != "" {
+				out = append(out, tag)
+			}
+		}
+		return out
+	case []any:
+		out := make([]string, 0, len(tags))
+		for _, tag := range tags {
+			if s, ok := tag.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
 }
