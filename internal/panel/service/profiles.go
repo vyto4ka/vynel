@@ -342,18 +342,13 @@ func (s *Service) AttachProfile(ctx context.Context, actor Actor, in AttachInput
 					return pErr
 				}
 				doc["inbounds"] = append(anyList(doc["inbounds"]), r.Inbound)
-				prettyCfg, mErr := xrayconf.MarshalIndent(doc)
-				if mErr != nil {
-					return mErr
-				}
 				extraRules, _ := legacyRulesFromInbounds([]*xrayconf.RenderedInbound{r})
-				nc.ConfigJSON = string(prettyCfg)
 				nc.Ports = append(nonNilPortSlice(nc.Ports), extraRules...)
 				if nc.TemplateID != p.TemplateID {
 					nc.TemplateID = ""
 					nc.AppliedHash = ""
 				}
-				if err := store.SaveNodeConfig(ctx, q, nc); err != nil {
+				if err := saveNodeConfigDocument(ctx, q, nc, doc); err != nil {
 					return err
 				}
 				_, err = s.renderNodeInbound(ctx, q, ni)
@@ -411,13 +406,16 @@ func (s *Service) applyNodeInbound(ctx context.Context, q store.DBTX, id int64, 
 	if err != nil {
 		return nil, nil, err
 	}
-	p, err := store.GetProfile(ctx, q, ni.ProfileID)
-	if err != nil {
-		return nil, nil, err
-	}
-	tpl, err := s.template(ctx, p.TemplateID)
-	if err != nil {
-		return nil, nil, err
+	var tpl *xrayconf.Template
+	if ni.ProfileID != 0 || in.Values != nil || in.RegenerateKeys {
+		p, err := store.GetProfile(ctx, q, ni.ProfileID)
+		if err != nil {
+			return nil, nil, err
+		}
+		tpl, err = s.template(ctx, p.TemplateID)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	if in.Values != nil {
 		if err := checkScope(tpl, in.Values, xrayconf.ScopeNode); err != nil {
@@ -467,10 +465,16 @@ func (s *Service) applyNodeInbound(ctx context.Context, q store.DBTX, id int64, 
 		ni.Enabled = *in.Enabled
 	}
 	if in.Tag != "" && in.Tag != ni.Tag {
-		if exists, err := store.TagExists(ctx, q, in.Tag); err != nil {
+		if exists, err := store.TagExistsOnNode(ctx, q, ni.NodeID, in.Tag); err != nil {
 			return nil, nil, err
 		} else if exists {
 			return nil, nil, fmt.Errorf("%w: tag %s", ErrConflict, in.Tag)
+		}
+		if err := renameNodeConfigInbound(ctx, q, ni, in.Tag); err != nil {
+			return nil, nil, err
+		}
+		if ni.TemplateTag == "" {
+			ni.TemplateTag = ni.Tag
 		}
 		ni.Tag = in.Tag
 	}
@@ -482,6 +486,54 @@ func (s *Service) applyNodeInbound(ctx context.Context, q store.DBTX, id int64, 
 		return nil, nil, err
 	}
 	return ni, r, nil
+}
+
+func renameNodeConfigInbound(ctx context.Context, q store.DBTX, ni *store.NodeInbound, tag string) error {
+	nc, err := store.GetNodeConfig(ctx, q, ni.NodeID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	doc, err := xrayconf.ParseConfigJSON(nc.ConfigJSON)
+	if err != nil {
+		return err
+	}
+	byTag := xrayconf.InboundByTagMap(doc)
+	if byTag[strings.TrimSpace(tag)] != nil {
+		return fmt.Errorf("%w: tag %s", ErrConflict, tag)
+	}
+	inbound := byTag[ni.Tag]
+	if inbound == nil {
+		return invalid("inbound %s not found in node config", ni.Tag)
+	}
+	inbound["tag"] = tag
+	for i, rule := range nc.Ports {
+		if strings.TrimSpace(rule.InboundTag) == ni.Tag {
+			nc.Ports[i].InboundTag = tag
+		}
+	}
+	routing, _ := doc["routing"].(map[string]any)
+	for _, raw := range anyList(routing["rules"]) {
+		rule, _ := raw.(map[string]any)
+		inboundTags := anyList(rule["inboundTag"])
+		for i, oldTag := range inboundTags {
+			if oldTag == ni.Tag {
+				inboundTags[i] = tag
+			}
+		}
+	}
+	return saveNodeConfigDocument(ctx, q, nc, doc)
+}
+
+func saveNodeConfigDocument(ctx context.Context, q store.DBTX, nc *store.NodeXrayConfig, doc map[string]any) error {
+	pretty, err := xrayconf.MarshalIndent(doc)
+	if err != nil {
+		return err
+	}
+	nc.ConfigJSON = string(pretty)
+	return store.SaveNodeConfig(ctx, q, nc)
 }
 
 // DetachInbound removes a node inbound (and strips it with its port rules from node_configs if present).
@@ -819,22 +871,32 @@ func (s *Service) checkAddresses(ctx context.Context, q store.DBTX, nodeID int64
 
 // pickTag renders the profile's tag pattern for the node and makes it unique (VLESS_NL, VLESS_NL_2, ...).
 func (s *Service) pickTag(ctx context.Context, q store.DBTX, want string, p *store.Profile, node *store.Node) (string, error) {
+	return pickTagWithReserved(ctx, q, want, p.TagPattern, node, nil)
+}
+
+func pickTagWithReserved(ctx context.Context, q store.DBTX, want, pattern string, node *store.Node, reserved map[string]map[string]any) (string, error) {
 	if want == "" {
-		want = strings.NewReplacer("${NODE_CODE}", node.Code, "${NODE_COUNTRY}", node.Country).Replace(p.TagPattern)
+		want = strings.NewReplacer("${NODE_CODE}", node.Code, "${NODE_COUNTRY}", node.Country).Replace(pattern)
 	}
 	if strings.Contains(want, "${") || want == "" {
-		return "", invalid("tag pattern %q can only use ${NODE_CODE} and ${NODE_COUNTRY}", p.TagPattern)
+		return "", invalid("tag pattern %q can only use ${NODE_CODE} and ${NODE_COUNTRY}", pattern)
 	}
 	for i := 1; i < 100; i++ {
 		tag := want
 		if i > 1 {
 			tag = fmt.Sprintf("%s_%d", want, i)
 		}
-		exists, err := store.TagExists(ctx, q, tag)
+		var exists bool
+		var err error
+		if reserved == nil {
+			exists, err = store.TagExists(ctx, q, tag)
+		} else {
+			exists, err = store.TagExistsOnNode(ctx, q, node.ID, tag)
+		}
 		if err != nil {
 			return "", err
 		}
-		if !exists {
+		if !exists && reserved[tag] == nil {
 			return tag, nil
 		}
 	}

@@ -236,7 +236,7 @@ func portOf(v any) int {
 	return 0
 }
 
-// XrayPorts lists the public inbounds of an Xray config. Hysteria (QUIC) is UDP, the rest TCP.
+// XrayPorts lists the public inbounds of an Xray config.
 func XrayPorts(cfg []byte) []Port {
 	var c struct {
 		Inbounds []struct {
@@ -257,7 +257,8 @@ func XrayPorts(cfg []byte) []Port {
 			continue
 		}
 		proto := "tcp"
-		if in.Protocol == "hysteria" || in.StreamSettings["network"] == "hysteria" || in.StreamSettings["network"] == "kcp" {
+		network := in.StreamSettings["network"]
+		if in.Protocol == "hysteria" || network == "hysteria" || network == "kcp" || network == "mkcp" {
 			proto = "udp"
 		}
 		out = append(out, Port{Port: p, Proto: proto, Why: "Xray " + in.Tag})

@@ -213,8 +213,15 @@ func DetectPortRules(doc map[string]any) ([]PortRule, []string) {
 		if proto == "dokodemo-door" && tag == "api" {
 			continue
 		}
-		if p, err := toInt(in["port"]); err == nil && p > 0 {
-			portOwner[p] = tag
+		if Transport(in) != "tcp" {
+			continue
+		}
+		listen, _ := in["listen"].(string)
+		listen = strings.TrimSpace(listen)
+		if listen == "" || IsLoopbackHost(listen) || net.ParseIP(listen).IsUnspecified() {
+			if p, err := toInt(in["port"]); err == nil && p > 0 {
+				portOwner[p] = strings.TrimSpace(tag)
+			}
 		}
 		if settings, _ := in["settings"].(map[string]any); settings != nil {
 			if fbs, _ := settings["fallbacks"].([]any); len(fbs) > 0 {
@@ -301,7 +308,7 @@ func DetectPortRules(doc map[string]any) ([]PortRule, []string) {
 		}
 
 		// Loopback listener (127.0.0.1 / ::1).
-		if fromTag, isFallback := fallbackTargets[port]; isFallback {
+		if fromTag, isFallback := fallbackTargets[port]; isFallback && Transport(in) == "tcp" {
 			notes = append(notes, fmt.Sprintf("%s: internal fallback target from %s on 127.0.0.1:%d", tag, fromTag, port))
 			continue
 		}

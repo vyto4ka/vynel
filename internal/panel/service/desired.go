@@ -298,7 +298,6 @@ func (s *Service) desiredStatesWithOverrides(ctx context.Context, baseJSON *stri
 						if !xrayconf.AcceptsClients(r.Protocol) {
 							continue
 						}
-						ds.Inbounds = append(ds.Inbounds, DesiredInbound{Tag: r.Tag, Protocol: r.Protocol, Flow: r.Flow})
 						ni := niByTag[r.Tag]
 						if ni == nil {
 							continue
@@ -339,7 +338,6 @@ func (s *Service) desiredStatesWithOverrides(ctx context.Context, baseJSON *stri
 						continue
 					}
 					rendered = append(rendered, r)
-					ds.Inbounds = append(ds.Inbounds, DesiredInbound{Tag: r.Tag, Protocol: r.Protocol, Flow: r.Flow})
 					clients := make([]xrayconf.Client, 0, len(usersByInbound[ni.ID])+len(casc.clients[ni.ID]))
 					for uid, uuid := range usersByInbound[ni.ID] {
 						clients = append(clients, xrayconf.Client{Email: InboundEmail(uid, ni.ID), ID: uuid})
@@ -370,50 +368,103 @@ func (s *Service) desiredStatesWithOverrides(ctx context.Context, baseJSON *stri
 		var problems []string
 		useNginx := !n.Manual && n.Can(CapNginx)
 		useCaddy := !n.Manual && !useNginx
-		if useNginx {
-			if hasNodeConfig {
-				nginxSpec, problems, err = s.nginxSpecWithRules(ctx, n, rendered, activeRules)
-			} else {
-				nginxSpec, problems, err = s.nginxSpec(ctx, n, rendered)
+		prepareInbounds := func(inbounds []*xrayconf.RenderedInbound) ([]*xrayconf.RenderedInbound, error) {
+			if !useNginx && !useCaddy {
+				return inbounds, nil
 			}
-		} else if useCaddy {
-			if hasNodeConfig {
-				caddySpec, problems, err = s.caddySpecWithRules(ctx, n, rendered, activeRules)
-			} else {
-				caddySpec, problems, err = s.caddySpec(ctx, n, rendered)
+			// Sidecar setup rewrites listeners in place. Each retry starts with the original listeners.
+			prepared := make([]*xrayconf.RenderedInbound, len(inbounds))
+			for i, r := range inbounds {
+				clone := *r
+				clone.Inbound = deepCopyMap(r.Inbound)
+				prepared[i] = &clone
 			}
+			var err error
+			if useNginx {
+				if hasNodeConfig {
+					nginxSpec, problems, err = s.nginxSpecWithRules(ctx, n, prepared, activeRules)
+				} else {
+					nginxSpec, problems, err = s.nginxSpec(ctx, n, prepared)
+				}
+			} else {
+				if hasNodeConfig {
+					caddySpec, problems, err = s.caddySpecWithRules(ctx, n, prepared, activeRules)
+				} else {
+					caddySpec, problems, err = s.caddySpec(ctx, n, prepared)
+				}
+			}
+			return prepared, err
 		}
+		prepared, err := prepareInbounds(rendered)
 		if err != nil {
 			return nil, err
 		}
 		ds.Problems = append(ds.Problems, casc.problems[n.ID]...)
 		ds.Problems = append(ds.Problems, wp.problems[n.ID]...)
-		cfg, err := xrayconf.BuildConfig(xrayconf.NodeConfig{Base: baseMap, Inbounds: rendered, APIAddr: apiAddr,
-			Outbounds: casc.outbounds[n.ID], FrontRules: casc.rules[n.ID], Warp: wp.configs[n.ID]})
-		if err != nil && wp.configs[n.ID] != nil {
-			// Fail-safe: a WARP config conflict must never take down the node's inbounds/users.
-			ds.Problems = append(ds.Problems, "warp: "+err.Error())
-			cfg, err = xrayconf.BuildConfig(xrayconf.NodeConfig{Base: baseMap, Inbounds: rendered, APIAddr: apiAddr,
-				Outbounds: casc.outbounds[n.ID], FrontRules: casc.rules[n.ID]})
+		build := xrayconf.NodeConfig{Base: baseMap, Inbounds: prepared, APIAddr: apiAddr,
+			Outbounds: casc.outbounds[n.ID], FrontRules: casc.rules[n.ID], Warp: wp.configs[n.ID]}
+		cfg, err := xrayconf.BuildConfig(build)
+		if err != nil && build.Warp != nil {
+			withoutWarp := build
+			withoutWarp.Warp = nil
+			if next, buildErr := xrayconf.BuildConfig(withoutWarp); buildErr == nil {
+				ds.Problems = append(ds.Problems, "warp: "+err.Error())
+				cfg, err = next, nil
+			}
 		}
 		if err != nil {
-			// A structural conflict (e.g. two inbounds on one port) blocks the whole node config.
-			ds.Problems = append(ds.Problems, err.Error())
-			cfg, err = xrayconf.BuildConfig(xrayconf.NodeConfig{Base: baseMap, APIAddr: apiAddr})
-			if err != nil {
+			var kept []*xrayconf.RenderedInbound
+			keptTags := map[string]bool{}
+			for {
+				var inboundProblems []string
+				var firstBuildErr error
+				for _, r := range rendered {
+					candidate := append(kept, r)
+					build.Inbounds, err = prepareInbounds(candidate)
+					if err != nil {
+						return nil, err
+					}
+					next, buildErr := xrayconf.BuildConfig(build)
+					if buildErr != nil {
+						if firstBuildErr == nil {
+							firstBuildErr = buildErr
+						}
+						inboundProblems = append(inboundProblems, fmt.Sprintf("%s: %v", r.Tag, buildErr))
+						continue
+					}
+					kept, cfg = candidate, next
+					if !hasNodeConfig || xrayconf.AcceptsClients(r.Protocol) {
+						keptTags[r.Tag] = true
+					}
+				}
+				if len(kept) > 0 || build.Warp == nil || firstBuildErr == nil {
+					ds.Problems = append(ds.Problems, inboundProblems...)
+					break
+				}
+				// Retry without WARP when every inbound failed with it enabled.
+				ds.Problems = append(ds.Problems, "warp: "+firstBuildErr.Error())
+				build.Warp = nil
+			}
+			for tag := range ds.Users {
+				if !keptTags[tag] {
+					delete(ds.Users, tag)
+				}
+			}
+			if len(kept) == 0 {
+				cfg, err = xrayconf.BuildConfig(xrayconf.NodeConfig{Base: baseMap, APIAddr: apiAddr})
+				if err != nil {
+					return nil, err
+				}
+				activeRules = nil
+			}
+			if _, err := prepareInbounds(kept); err != nil {
 				return nil, err
 			}
-			ds.Inbounds, ds.Users = nil, map[string][]xrayconf.Client{}
-			// Recompute the web server config without Xray inbounds so the local panel and
-			// subscription sites keep binding :443 directly instead of waiting on a dropped Reality front.
-			if useNginx {
-				if fbSpec, fbProbs, fbErr := s.nginxSpecWithRules(ctx, n, nil, nil); fbErr == nil {
-					nginxSpec, problems = fbSpec, fbProbs
-				}
-			} else if useCaddy {
-				if fbSpec, fbProbs, fbErr := s.caddySpecWithRules(ctx, n, nil, nil); fbErr == nil {
-					caddySpec, problems = fbSpec, fbProbs
-				}
+			rendered = kept
+		}
+		for _, r := range rendered {
+			if !hasNodeConfig || xrayconf.AcceptsClients(r.Protocol) {
+				ds.Inbounds = append(ds.Inbounds, DesiredInbound{Tag: r.Tag, Protocol: r.Protocol, Flow: r.Flow})
 			}
 		}
 		if ds.Config, err = json.Marshal(cfg); err != nil {

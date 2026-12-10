@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/vyto4ka/vynel/internal/panel/store"
+	"github.com/vyto4ka/vynel/internal/xrayconf"
 )
 
 // TestDuplicateInbound copies a node inbound: same node and profile, regenerated node
@@ -49,6 +50,131 @@ func TestDuplicateInbound(t *testing.T) {
 	inbounds := must(f.s.NodeInbounds(f.ctx, nl.ID))
 	if len(inbounds) != 3 {
 		t.Fatalf("want 3 inbounds on the node, got %d", len(inbounds))
+	}
+}
+
+func (f *fixture) storeRealityInbound(t *testing.T, n *store.Node) (*store.NodeXrayConfig, *store.NodeInbound) {
+	t.Helper()
+	nc := &store.NodeXrayConfig{
+		NodeID: n.ID,
+		ConfigJSON: `{
+		  "inbounds": [
+		    {"tag":"reality","port":443,"protocol":"vless","settings":{"decryption":"none"},
+		     "streamSettings":{"security":"reality","realitySettings":{"target":"127.0.0.1:8443",
+		      "privateKey":"$REALITY_PRIVATE_KEY","shortIds":["$REALITY_SHORT_ID"],"serverNames":["$NODE_DOMAIN"]}}},
+		    {"tag":"internal","port":8443,"listen":"127.0.0.1","protocol":"dokodemo-door"}
+		  ],
+		  "routing":{"rules":[{"inboundTag":["reality","internal"],"outboundTag":"DIRECT"}]}
+		}`,
+		Ports: []xrayconf.PortRule{
+			{Kind: xrayconf.RuleDirect, InboundTag: "reality"},
+			{Kind: xrayconf.RuleRealityFallback, InboundTag: "reality"},
+			{Kind: xrayconf.RuleOpenPort, Port: 443, Proto: "udp"},
+		},
+	}
+	doc := must(xrayconf.ParseConfigJSON(nc.ConfigJSON))
+	must0(t, syncNodeInboundsTx(f.ctx, f.s.st.DB, n.ID, doc, "", nil))
+	must0(t, store.SaveNodeConfig(f.ctx, f.s.st.DB, nc))
+	orig := must(store.GetNodeInboundByNodeAndTag(f.ctx, f.s.st.DB, n.ID, "reality"))
+	return nc, orig
+}
+
+func TestDuplicateInboundInStoredConfig(t *testing.T) {
+	f := newFixture(t)
+	n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl", Domain: "nl.example.com"}))
+	nc, orig := f.storeRealityInbound(t, n)
+	before := must(f.s.RenderNodeInbound(f.ctx, orig.ID))
+
+	dup := must(f.s.DuplicateInbound(f.ctx, ActorCLI, orig.ID))
+	if dup.Tag != "reality_2" || must(f.s.RenderNodeInbound(f.ctx, dup.ID)).Tag != dup.Tag {
+		t.Fatalf("duplicate did not render with its own tag: %+v", dup)
+	}
+	for _, key := range []string{xrayconf.TokRealityPrivateKey, xrayconf.TokRealityShortID} {
+		if dup.Values[key] == nil || dup.Values[key] == orig.Values[key] {
+			t.Fatalf("duplicate did not regenerate %s", key)
+		}
+	}
+	if got := must(f.s.RenderNodeInbound(f.ctx, orig.ID)); !equalJSON(got.Inbound, before.Inbound) {
+		t.Fatal("original inbound changed during duplication")
+	}
+	stored := must(store.GetNodeConfig(f.ctx, f.s.st.DB, n.ID))
+	wantRules := append([]xrayconf.PortRule(nil), nc.Ports...)
+	for _, r := range nc.Ports[:2] {
+		r.InboundTag = dup.Tag
+		wantRules = append(wantRules, r)
+	}
+	if !equalJSON(stored.Ports, wantRules) {
+		t.Fatalf("rules after duplicate: %+v", stored.Ports)
+	}
+}
+
+func TestRenameInboundInStoredConfig(t *testing.T) {
+	f := newFixture(t)
+	n, other, _, _ := f.setup(t)
+	otherTag := must(f.s.NodeInbounds(f.ctx, other.ID))[0].Tag
+	nc, orig := f.storeRealityInbound(t, n)
+	if _, err := f.s.UpdateNodeInbound(f.ctx, ActorCLI, orig.ID, NodeInboundInput{Tag: "internal"}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("rename to document-only tag: want conflict, got %v", err)
+	}
+	updated := must(f.s.UpdateNodeInbound(f.ctx, ActorCLI, orig.ID, NodeInboundInput{Tag: otherTag}))
+	if updated.Tag != otherTag || must(f.s.RenderNodeInbound(f.ctx, orig.ID)).Tag != otherTag {
+		t.Fatalf("renamed inbound did not render: %+v", updated)
+	}
+	stored := must(store.GetNodeConfig(f.ctx, f.s.st.DB, n.ID))
+	wantRules := nc.Ports
+	for i := range wantRules[:2] {
+		wantRules[i].InboundTag = otherTag
+	}
+	if !equalJSON(stored.Ports, wantRules) {
+		t.Fatalf("rules after rename: %+v", stored.Ports)
+	}
+	doc := must(xrayconf.ParseConfigJSON(stored.ConfigJSON))
+	byTag := xrayconf.InboundByTagMap(doc)
+	if byTag[orig.Tag] != nil || len(byTag) != 2 {
+		t.Fatalf("inbound tags after rename: %v", byTag)
+	}
+	rules := doc["routing"].(map[string]any)["rules"].([]any)
+	if tags := rules[0].(map[string]any)["inboundTag"]; !equalJSON(tags, []string{otherTag, "internal"}) {
+		t.Fatalf("routing inbound tags after rename: %v", tags)
+	}
+}
+
+func TestRenameInboundPreservesTemplateInboundAccess(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		templateTag string
+	}{
+		{name: "original template tag", templateTag: "template-reality"},
+		{name: "empty template tag"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFixture(t)
+			n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl", Domain: "nl.example.com"}))
+			_, orig := f.storeRealityInbound(t, n)
+			orig.TemplateID = "vless-reality-selfsteal"
+			orig.TemplateTag = tt.templateTag
+			must0(t, store.UpdateNodeInbound(f.ctx, f.s.st.DB, orig))
+
+			grantTag := orig.TemplateTag
+			if grantTag == "" {
+				grantTag = orig.Tag
+			}
+			group := must(f.s.CreateGroup(f.ctx, ActorCLI, "template-only", ""))
+			must0(t, f.s.GrantAccessFull(f.ctx, ActorCLI, group.ID, store.AccessTemplateInbound, 0, orig.TemplateID+":"+grantTag))
+			user := must(f.s.CreateUser(f.ctx, ActorCLI, CreateUserInput{Username: "template-user", GroupIDs: []int64{group.ID}}))
+			before := must(f.s.DesiredState(f.ctx, n.ID))
+			if clients := before.Users[orig.Tag]; len(clients) != 1 || clients[0].ID != user.UUID {
+				t.Fatalf("template grant did not give access before rename: %+v", clients)
+			}
+
+			const renamed = "renamed-reality"
+			must(f.s.UpdateNodeInbound(f.ctx, ActorCLI, orig.ID, NodeInboundInput{Tag: renamed}))
+			after := must(f.s.DesiredState(f.ctx, n.ID))
+			inboundByTag(t, after.Config, renamed)
+			if clients := after.Users[renamed]; len(clients) != 1 || clients[0].ID != user.UUID {
+				t.Fatalf("template grant did not preserve access after rename: %+v", clients)
+			}
+		})
 	}
 }
 

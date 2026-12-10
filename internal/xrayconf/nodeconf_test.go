@@ -3,11 +3,63 @@ package xrayconf
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"strings"
 	"testing"
 )
+
+func TestDetectPortRulesRealityTargetOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		name, protocol, listen string
+		wantFallback           bool
+	}{
+		{"UDP wildcard", "hysteria", "0.0.0.0", true},
+		{"UDP loopback", "hysteria", "127.0.0.1", true},
+		{"TCP public address", "vless", "203.0.113.1", true},
+		{"TCP wildcard", "vless", "0.0.0.0", false},
+		{"TCP loopback", "vless", "127.0.0.1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc, err := ParseConfigJSON(fmt.Sprintf(`{"inbounds":[
+			  {"tag":"reality","port":443,"protocol":"vless","streamSettings":{"security":"reality",
+			   "realitySettings":{"target":"127.0.0.1:8443"}}},
+			  {"tag":"other","port":8443,"protocol":%q,"listen":%q}
+			]}`, tc.protocol, tc.listen))
+			if err != nil {
+				t.Fatal(err)
+			}
+			rules, _ := DetectPortRules(doc)
+			found := false
+			for _, r := range rules {
+				if r.Kind == RuleRealityFallback && r.InboundTag == "reality" {
+					found = true
+				}
+			}
+			if found != tc.wantFallback {
+				t.Fatalf("Reality fallback = %t, want %t; rules: %+v", found, tc.wantFallback, rules)
+			}
+		})
+	}
+}
+
+func TestAnalyzeConfigReservesExplicitTags(t *testing.T) {
+	analyzed, err := AnalyzeConfig(`{"inbounds":[{"protocol":"vless","port":443},
+		{"tag":"vless-1","protocol":"vless","port":8443}]}`, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inbounds := analyzed.Doc["inbounds"].([]any)
+	if inbounds[0].(map[string]any)["tag"] != "vless-2" || inbounds[1].(map[string]any)["tag"] != "vless-1" {
+		t.Fatalf("unexpected generated and explicit tags: %v", inbounds)
+	}
+	_, err = AnalyzeConfig(`{"inbounds":[{"tag":"repeated","protocol":"vless","port":443},
+		{"tag":"repeated","protocol":"hysteria","port":443}]}`, false)
+	if err == nil || !strings.Contains(err.Error(), `duplicate inbound tag "repeated"`) {
+		t.Fatalf("expected duplicate tag error, got %v", err)
+	}
+}
 
 func TestLowercaseDirectAndFreedomEgressAndWarp(t *testing.T) {
 	baseRaw := `{

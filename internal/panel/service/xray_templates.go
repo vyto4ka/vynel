@@ -270,15 +270,23 @@ func extractTemplateInbounds(doc map[string]any, ports []xrayconf.PortRule) []Te
 		if listen == "" {
 			listen = "0.0.0.0"
 		}
-		port := toInt(in["port"])
+		inboundPort := toInt(in["port"])
+		port := inboundPort
 		ss, _ := in["streamSettings"].(map[string]any)
 		netw := str(ss["network"])
 		if netw == "" || netw == "raw" {
 			netw = "tcp"
 		}
 		sec := str(ss["security"])
+		transport := xrayconf.Transport(in)
 		var matchedPorts []xrayconf.PortRule
 		for _, r := range ports {
+			if r.Kind == xrayconf.RuleOpenPort && r.InboundTag == "" && r.Port == inboundPort {
+				proto := strings.ToLower(strings.TrimSpace(r.Proto))
+				if firstNonEmpty(proto, "tcp") == transport {
+					matchedPorts = append(matchedPorts, r)
+				}
+			}
 			if r.InboundTag == tag {
 				matchedPorts = append(matchedPorts, r)
 				if r.Kind == xrayconf.RuleNginxTLS {

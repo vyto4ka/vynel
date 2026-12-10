@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +12,20 @@ import (
 	"github.com/vyto4ka/vynel/internal/panel/store"
 	"github.com/vyto4ka/vynel/internal/xrayconf"
 )
+
+func TestExtractTemplateInboundsKeepsMatchingOpenPorts(t *testing.T) {
+	doc := must(xrayconf.ParseConfigJSON(`{"inbounds":[
+		{"tag":"vless","port":443,"protocol":"vless"},
+		{"tag":"hysteria","port":443,"protocol":"hysteria"}
+	]}`))
+	tcp := xrayconf.PortRule{Kind: xrayconf.RuleOpenPort, Port: 443}
+	udp := xrayconf.PortRule{Kind: xrayconf.RuleOpenPort, Port: 443, Proto: "udp"}
+	other := xrayconf.PortRule{Kind: xrayconf.RuleOpenPort, Port: 8443, Proto: "udp"}
+	got := extractTemplateInbounds(doc, []xrayconf.PortRule{tcp, udp, other})
+	if len(got) != 2 || !reflect.DeepEqual(got[0].Ports, []xrayconf.PortRule{tcp}) || !reflect.DeepEqual(got[1].Ports, []xrayconf.PortRule{udp}) {
+		t.Fatalf("picker rules: %+v", got)
+	}
+}
 
 func customSource(t *testing.T, id, fingerprint string) string {
 	t.Helper()

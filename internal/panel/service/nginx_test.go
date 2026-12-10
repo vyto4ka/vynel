@@ -10,6 +10,7 @@ import (
 
 	"github.com/vyto4ka/vynel/internal/node/firewall"
 	"github.com/vyto4ka/vynel/internal/panel/store"
+	"github.com/vyto4ka/vynel/internal/warp"
 	"github.com/vyto4ka/vynel/internal/xrayconf"
 )
 
@@ -981,10 +982,7 @@ func TestNginxNonOffloadableTLSSeparateDomainAndSameDomainConflict(t *testing.T)
 	}
 }
 
-// If xrayconf.BuildConfig fails and drops Xray inbounds on the local node, DesiredStates must
-// recompute nginx without those dropped inbounds so the panel keeps binding :443 directly instead
-// of staying stranded on 127.0.0.1:8443 proxy_protocol.
-func TestDesiredFallbackKeepsPanelAliveOnBuildError(t *testing.T) {
+func TestDesiredFallbackKeepsWorkingInbounds(t *testing.T) {
 	f := newFixture(t)
 	n, _ := f.aio(t, "nl.example.com")
 	f.nginxNode(t, n)
@@ -1024,6 +1022,13 @@ func TestDesiredFallbackKeepsPanelAliveOnBuildError(t *testing.T) {
       "protocol": "vless",
       "settings": {"clients": [], "decryption": "none"},
       "streamSettings": {"network": "raw", "security": "none"}
+    },
+    {
+      "tag": "hysteria",
+      "port": 443,
+      "listen": "0.0.0.0",
+      "protocol": "hysteria",
+      "streamSettings": {"network": "hysteria"}
     }
   ]
 }`
@@ -1041,23 +1046,57 @@ func TestDesiredFallbackKeepsPanelAliveOnBuildError(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	group := must(f.s.GroupByName(f.ctx, "Основная"))
+	must0(t, f.s.GrantAccess(f.ctx, ActorCLI, group.ID, store.AccessNode, n.ID))
+	user := must(f.s.CreateUser(f.ctx, ActorCLI, CreateUserInput{Username: "fallback-user"}))
 
 	ds := must(f.s.DesiredState(f.ctx, n.ID))
-	if len(ds.Problems) == 0 {
-		t.Fatal("expected build conflict problem")
+	if len(ds.Problems) != 1 || !strings.Contains(ds.Problems[0], "dup-b: inbounds dup-a and dup-b both listen on") {
+		t.Fatalf("expected one problem for the skipped inbound, got %v", ds.Problems)
 	}
-	if len(ds.Inbounds) != 0 {
-		t.Fatalf("expected dropped inbounds on BuildConfig error, got %d", len(ds.Inbounds))
+	want := []string{"vless-reality", "dup-a", "hysteria"}
+	if len(ds.Inbounds) != len(want) || len(ds.Users) != len(want) {
+		t.Fatalf("unexpected desired inbounds or users: %+v, %+v", ds.Inbounds, ds.Users)
 	}
-	if strings.Contains(ds.Nginx, "127.0.0.1:8443") || strings.Contains(ds.Nginx, "proxy_protocol") {
-		t.Fatalf("panel nginx stayed stranded on loopback after BuildConfig fallback:\n%s", ds.Nginx)
+	for i, tag := range want {
+		if clients := ds.Users[tag]; ds.Inbounds[i].Tag != tag || len(clients) != 1 || clients[0].ID != user.UUID {
+			t.Fatalf("missing desired inbound or user for %s: %+v, %+v", tag, ds.Inbounds, clients)
+		}
+		inboundByTag(t, ds.Config, tag)
+	}
+	if strings.Contains(string(ds.Config), "dup-b") {
+		t.Fatalf("conflicting inbound stayed in the config: %s", ds.Config)
 	}
 	contains(t, ds.Nginx,
-		"listen 443 ssl http2;",
+		"listen 127.0.0.1:8443 ssl proxy_protocol http2;",
 		"server_name nl.example.com;",
 		"location ^~ /s/ {",
 		"location ^~ "+webPath+" {",
 	)
+
+	t.Run("with WARP", func(t *testing.T) {
+		must(f.s.SaveNodeWarp(f.ctx, ActorCLI, n.ID, NodeWarpInput{
+			Enabled:       true,
+			Transport:     warp.TransportWireGuard,
+			RuleMode:      warp.RuleModeAll,
+			CredMode:      "manual",
+			SecretKey:     "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+			PeerPublicKey: warp.DefaultPeerPublicKey,
+			AddrV4:        "172.16.0.2/32",
+			Endpoint:      warp.DefaultEndpoint,
+		}))
+		withWarp := must(f.s.DesiredState(f.ctx, n.ID))
+		if !equalJSON(withWarp.Inbounds, ds.Inbounds) || !equalJSON(withWarp.Users, ds.Users) {
+			t.Fatalf("unexpected desired inbounds or users: %+v, %+v", withWarp.Inbounds, withWarp.Users)
+		}
+		if !equalJSON(withWarp.Problems, ds.Problems) {
+			t.Fatalf("expected only the skipped inbound problem, got %v", withWarp.Problems)
+		}
+		for _, tag := range want {
+			inboundByTag(t, withWarp.Config, tag)
+		}
+		contains(t, string(withWarp.Config), `"tag":"`+xrayconf.WarpTag+`"`)
+	})
 }
 
 // ApplyNodeConfig and SetNodeInboundBinding reject conflicting layouts (two Reality fronts with the
