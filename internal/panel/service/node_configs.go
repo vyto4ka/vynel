@@ -781,7 +781,7 @@ func (s *Service) previewNodeConfigApply(ctx context.Context, nodeID int64, in N
 		s.cache.mu.Lock()
 		settingsGen, settingsAt := s.cache.gen, s.cache.settingsAt
 		s.cache.mu.Unlock()
-		res.fleetLayout = fleetNodeLayout{node: nodeCp, addresses: addrs, settings: settings, base: fallback}
+		res.fleetLayout = newFleetNodeLayout(nodeCp, addrs, settings, fallback)
 		defer func() {
 			s.cache.mu.Lock()
 			defer s.cache.mu.Unlock()
@@ -813,7 +813,7 @@ func (s *Service) previewNodeConfigApply(ctx context.Context, nodeID int64, in N
 	res.hasNginxConfig = nginxConf != ""
 	if !res.hasNginxConfig {
 		nginxConf = "# nginx is not configured for this node"
-		if !node.Manual && !useNginxForNodeConfig(&node) {
+		if !node.Manual && !NodeUsesNginx(&node) {
 			nginxConf = "# this node uses Caddy"
 		}
 	}
@@ -895,9 +895,9 @@ func buildNodeConfigForValidation(cfg xrayconf.NodeConfig) (map[string]any, erro
 	return xrayconf.BuildConfig(cfg)
 }
 
-// Validate an unreported node for nginx, the web server installed by default.
-// The first hello saves web server facts before recording LastSeenAt.
-func useNginxForNodeConfig(n *store.Node) bool {
+// NodeUsesNginx reports whether the node gets an nginx plan: it can run nginx, or it never
+// reported and gets nginx, the web server installed by default.
+func NodeUsesNginx(n *store.Node) bool {
 	unreported := n.LastSeenAt == nil && n.AgentVersion == "" &&
 		len(n.Capabilities) == 0 && n.CaddyVersion == "" && n.NginxVersion == ""
 	return n.Can(CapNginx) || unreported
@@ -907,7 +907,7 @@ func (s *Service) planNodeConfigWeb(ctx context.Context, n *store.Node, compiled
 	if n.Manual {
 		return "", nil
 	}
-	if useNginxForNodeConfig(n) {
+	if NodeUsesNginx(n) {
 		spec, problems, err := s.nginxSpecWithRules(ctx, n, compiled.Inbounds, compiled.Ports)
 		if err != nil {
 			return "", []string{"nginx: " + err.Error()}
@@ -1693,11 +1693,31 @@ func (s *Service) PreviewTemplateFleetUpdate(ctx context.Context, templateID str
 
 // fleetNodeLayout holds the inputs that can change the validated Xray listeners or web config.
 type fleetNodeLayout struct {
-	node      *store.Node
+	node      store.Node
+	nginx     bool
 	addresses []*store.Address
 	settings  map[string]string
 	base      map[string]any
 	warp      *xrayconf.WarpConfig
+}
+
+// newFleetNodeLayout drops what a live node changes on its own (heartbeats, stats, reported
+// facts, inventory and bot bookkeeping), so an update is not skipped because the node is online.
+func newFleetNodeLayout(n *store.Node, addrs []*store.Address, settings map[string]string, base map[string]any) fleetNodeLayout {
+	node := *n
+	node.LastSeenAt, node.AgentVersion, node.XrayVersion, node.CertSerial = nil, "", "", ""
+	node.DesiredRevision, node.DesiredHash, node.AppliedHash, node.LastError = 0, "", "", ""
+	node.UpdatedAt, node.StatsEpoch, node.StatsSeq, node.Warnings, node.PeerIPs = 0, "", 0, nil, nil
+	var kept map[string]string
+	if settings != nil {
+		kept = make(map[string]string, len(settings))
+		for k, v := range settings {
+			if !strings.HasPrefix(k, nodeInventorySettingPrefix) && !strings.HasPrefix(k, "bot.") {
+				kept[k] = v
+			}
+		}
+	}
+	return fleetNodeLayout{node: node, nginx: NodeUsesNginx(n), addresses: addrs, settings: kept, base: base}
 }
 
 func (s *Service) currentFleetNodeLayout(ctx context.Context, q store.DBTX, nodeID int64) (fleetNodeLayout, error) {
@@ -1722,7 +1742,9 @@ func (s *Service) currentFleetNodeLayout(ctx context.Context, q store.DBTX, node
 	if err != nil {
 		return layout, err
 	}
-	return fleetNodeLayout{node: node, addresses: addrs, settings: settings, base: base, warp: wp.configs[nodeID]}, nil
+	layout = newFleetNodeLayout(node, addrs, settings, base)
+	layout.warp = wp.configs[nodeID]
+	return layout, nil
 }
 
 // UpdateNodesFromTemplate updates nodes using templateID to its latest version, keeping every
@@ -1771,6 +1793,9 @@ func (s *Service) UpdateNodesFromTemplate(
 			continue
 		}
 		node, err := store.GetNode(ctx, q, nc.NodeID)
+		if errors.Is(err, store.ErrNotFound) {
+			continue // deleted after the list was read
+		}
 		if err != nil {
 			return res, err
 		}
@@ -1790,6 +1815,9 @@ func (s *Service) UpdateNodesFromTemplate(
 		}
 		if ctx.Err() != nil {
 			return res, ctx.Err()
+		}
+		if errors.Is(err, store.ErrNotFound) {
+			continue // deleted during the preview
 		}
 		if errors.Is(err, ErrInvalid) {
 			res.Skipped = append(res.Skipped, fmt.Sprintf("%s (%v)", node.Code, err))
@@ -1840,6 +1868,10 @@ func (s *Service) UpdateNodesFromTemplate(
 			}
 			// Compare with the inputs used by the preview while holding the write transaction.
 			layout, err := s.currentFleetNodeLayout(ctx, q, nc.NodeID)
+			if errors.Is(err, store.ErrNotFound) {
+				res.Skipped = append(res.Skipped, update.code+changedDuringUpdate)
+				continue
+			}
 			if err != nil {
 				return err
 			}

@@ -91,7 +91,7 @@ func TestMigrateLegacyNodesByteIdentical(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// fi stays on Caddy (legacy agent without CapNginx) to test Caddy byte-identity too!
+	f.oldAgent(t, fi.ID) // fi stays on Caddy (legacy agent without CapNginx) to test Caddy byte-identity too
 
 	pReality := must(f.s.CreateProfile(f.ctx, ActorCLI, ProfileInput{Name: "Reality", TemplateID: "vless-reality-selfsteal"}))
 	pHy2 := must(f.s.CreateProfile(f.ctx, ActorCLI, ProfileInput{Name: "Hysteria2", TemplateID: "hysteria2"}))
@@ -147,6 +147,9 @@ func TestMigrateLegacyNodesByteIdentical(t *testing.T) {
 		}
 		if b.Nginx != a.Nginx {
 			t.Fatalf("node %s Nginx differs!\nbefore:\n%s\nafter:\n%s", n.Code, b.Nginx, a.Nginx)
+		}
+		if n.ID == fi.ID && len(a.Caddy) == 0 {
+			t.Fatalf("node %s lost its Caddy config", n.Code)
 		}
 		if !bytes.Equal(b.Caddy, a.Caddy) {
 			t.Fatalf("node %s Caddy differs!\nbefore:\n%s\nafter:\n%s", n.Code, b.Caddy, a.Caddy)

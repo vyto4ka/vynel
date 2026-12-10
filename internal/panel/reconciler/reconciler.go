@@ -416,7 +416,18 @@ func (s *session) handle(ctx context.Context, msg *nodev1.NodeMessage) error {
 				}
 			}
 		}
-		capsChanged := prev.NginxVersion != h.NginxVersion || !slices.Equal(prev.Capabilities, h.Capabilities)
+		if !refresh {
+			// Before the recompute: an agent that reports in stops being planned as a fresh nginx node.
+			if err := store.SetNodeRuntime(ctx, svc.Store().DB, s.nodeID, store.NodeRuntime{AgentVersion: h.AgentVersion, XrayVersion: h.XrayVersion, AppliedHash: h.AppliedHash}); err != nil {
+				return err
+			}
+		}
+		cur, err := store.GetNode(ctx, svc.Store().DB, s.nodeID)
+		if err != nil {
+			return err
+		}
+		capsChanged := prev.NginxVersion != h.NginxVersion || !slices.Equal(prev.Capabilities, h.Capabilities) ||
+			service.NodeUsesNginx(prev) != service.NodeUsesNginx(cur)
 		// What the node can run decides its config (nginx or Caddy). If that changed, the
 		// first snapshot must already be built for it, not the old web server.
 		if capsChanged {
@@ -434,11 +445,6 @@ func (s *session) handle(ctx context.Context, msg *nodev1.NodeMessage) error {
 			s.hello = h
 		}
 		s.mu.Unlock()
-		if !refresh {
-			if err := store.SetNodeRuntime(ctx, svc.Store().DB, s.nodeID, store.NodeRuntime{AgentVersion: h.AgentVersion, XrayVersion: h.XrayVersion, AppliedHash: h.AppliedHash}); err != nil {
-				return err
-			}
-		}
 		for _, w := range h.Warnings {
 			s.r.log.Warn("node warning", "node", s.nodeID, "warning", w)
 		}

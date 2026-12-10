@@ -83,11 +83,12 @@ func TestHysteria2NextToReality(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// A node already seen without nginx (an old agent) is planned for Caddy: without HTTP/3.
+	must(t, store.SetNodeRuntime(ctx, svc.Store().DB, node.ID, store.NodeRuntime{}))
 	ds, err := svc.DesiredState(ctx, node.ID)
 	if err != nil || len(ds.Problems) > 0 {
 		t.Fatalf("desired state: %v %v", err, ds.Problems)
 	}
-	// Before the node says it runs nginx, the panel plans Caddy (old agents): without HTTP/3.
 	if !bytes.Contains(ds.Caddy, []byte(`"protocols":["h1","h2"]`)) {
 		t.Fatalf("caddy keeps HTTP/3 on: %s", ds.Caddy)
 	}

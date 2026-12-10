@@ -168,7 +168,7 @@ func RenderNodeDocument(
 		}
 		if bind.ListenIP != "" {
 			listen, _ := inExpanded["listen"].(string)
-			if !IsLoopbackHost(listen) {
+			if IsPublicListen(listen) {
 				inExpanded["listen"] = bind.ListenIP
 			}
 		}

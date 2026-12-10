@@ -492,7 +492,7 @@ func legacyRulesFromInbounds(inbounds []*xrayconf.RenderedInbound) ([]xrayconf.P
 	var problems []string
 	for _, r := range inbounds {
 		listen, _ := r.Inbound["listen"].(string)
-		if !xrayconf.IsLoopbackHost(listen) {
+		if xrayconf.IsPublicListen(listen) {
 			rules = append(rules, xrayconf.PortRule{Kind: xrayconf.RuleDirect, InboundTag: r.Tag})
 		}
 		if r.Template == nil || r.Template.Web() == nil {

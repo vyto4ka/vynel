@@ -356,7 +356,7 @@ func (s *Service) desiredStatesWithOverrides(ctx context.Context, baseJSON *stri
 		var caddySpec caddyconf.Spec
 		var nginxSpec nginxconf.Spec
 		var problems []string
-		useNginx := !n.Manual && useNginxForNodeConfig(n)
+		useNginx := !n.Manual && NodeUsesNginx(n)
 		useCaddy := !n.Manual && !useNginx
 		prepareInbounds := func(inbounds []*xrayconf.RenderedInbound, rules []xrayconf.PortRule) ([]*xrayconf.RenderedInbound, error) {
 			if !useNginx && !useCaddy {

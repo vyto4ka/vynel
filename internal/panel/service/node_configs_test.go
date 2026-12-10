@@ -142,7 +142,7 @@ func TestFleetTemplateUpdateSkipsConflictingBinding(t *testing.T) {
 }
 
 func TestFleetTemplateUpdateRechecksLayout(t *testing.T) {
-	for _, change := range []string{"config", "domain", "capabilities", "address", "API port"} {
+	for _, change := range []string{"config", "domain", "capabilities", "address", "API port", "heartbeat"} {
 		t.Run(change, func(t *testing.T) {
 			testFleetTemplateUpdateRechecksLayout(t, change)
 		})
@@ -220,10 +220,22 @@ while [ ! -f "$dir/release" ]; do sleep 0.01; done
 		}))
 	case "API port":
 		must0(t, store.SetSetting(ctx, f.s.st.DB, SettingXrayAPIPort, "443"))
+	case "heartbeat":
+		// A live node keeps reporting during the update: that is not a layout change.
+		must0(t, store.SetStatsCursor(ctx, f.s.st.DB, n.ID, "epoch", 42))
+		must0(t, store.SetNodeRuntime(ctx, f.s.st.DB, n.ID, store.NodeRuntime{AgentVersion: "9.9.9", AppliedHash: "x"}))
+		must0(t, store.SetSetting(ctx, f.s.st.DB, nodeInventoryKey(n.ID), `{"agent":{}}`))
+		must0(t, store.SetSetting(ctx, f.s.st.DB, SettingBotSummaryLast, "2026-12-10"))
 	}
 	must0(t, os.WriteFile(release, nil, 0600))
 	<-done
 	must0(t, updateErr)
+	if change == "heartbeat" {
+		if !slices.Equal(result.Updated, []string{n.Code}) || len(result.Skipped) != 0 {
+			t.Errorf("fleet update should go through a heartbeat, got %+v", result)
+		}
+		return
+	}
 	if len(result.Updated) != 0 || !slices.Equal(result.Skipped, []string{n.Code + reason}) {
 		t.Errorf("fleet update should skip the changed node, got %+v", result)
 	}

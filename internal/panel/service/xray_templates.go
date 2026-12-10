@@ -283,7 +283,7 @@ func extractTemplateInbounds(doc map[string]any, ports []xrayconf.PortRule) []Te
 		var matchedPorts []xrayconf.PortRule
 		for _, r := range ports {
 			if r.Kind == xrayconf.RuleOpenPort && r.InboundTag == "" && inboundPort > 0 &&
-				r.Port == inboundPort && !xrayconf.IsLoopbackHost(listen) {
+				r.Port == inboundPort && xrayconf.IsPublicListen(listen) {
 				proto := strings.ToLower(strings.TrimSpace(r.Proto))
 				if slices.Contains(transports, firstNonEmpty(proto, "tcp")) {
 					matchedPorts = append(matchedPorts, r)

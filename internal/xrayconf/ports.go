@@ -89,8 +89,8 @@ func IsLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// isPublicListen reports whether clients can reach the listener from outside: Unix sockets are local too.
-func isPublicListen(listen string) bool {
+// IsPublicListen reports whether clients can reach the listener from outside: Unix sockets are local too.
+func IsPublicListen(listen string) bool {
 	return !IsLoopbackHost(listen) && !IsUnixListenAddress(NormalizeListenAddress(listen))
 }
 
@@ -339,7 +339,7 @@ func DetectPortRules(doc map[string]any) ([]PortRule, []string) {
 			}
 		}
 
-		if isPublicListen(listen) {
+		if IsPublicListen(listen) {
 			rules = append(rules, PortRule{Kind: RuleDirect, InboundTag: tag})
 			if sec == "reality" && ss != nil {
 				rs, _ := ss["realitySettings"].(map[string]any)
@@ -361,6 +361,10 @@ func DetectPortRules(doc map[string]any) ([]PortRule, []string) {
 			continue
 		}
 
+		if IsUnixListenAddress(NormalizeListenAddress(listen)) {
+			notes = append(notes, fmt.Sprintf("%s: internal Unix socket inbound (not exposed in subscription)", tag))
+			continue
+		}
 		// Loopback listener (127.0.0.1 / ::1).
 		if slices.Contains(Transports(in), "tcp") {
 			targets := fallbackTargets[port]
@@ -412,8 +416,8 @@ func ValidatePortRules(doc map[string]any, rules []PortRule) []RuleProblem {
 				continue
 			}
 			listen, _ := in["listen"].(string)
-			if IsLoopbackHost(listen) {
-				problems = append(problems, RuleProblem{Index: i, Message: fmt.Sprintf("inbound %q listens on %s (loopback) and cannot be exposed directly; use nginx_tls or listen on 0.0.0.0", r.InboundTag, listen)})
+			if !IsPublicListen(listen) {
+				problems = append(problems, RuleProblem{Index: i, Message: fmt.Sprintf("inbound %q listens on %s (loopback or Unix socket) and cannot be exposed directly; use nginx_tls or listen on 0.0.0.0", r.InboundTag, listen)})
 			}
 			if port, _ := toInt(in["port"]); port < 1 || port > 65535 {
 				problems = append(problems, RuleProblem{Index: i, Message: fmt.Sprintf("inbound %q has invalid port %v", r.InboundTag, in["port"])})
@@ -631,7 +635,7 @@ func IsInternalInbound(in map[string]any, rules []PortRule) bool {
 		return true
 	}
 	listen, _ := in["listen"].(string)
-	if isPublicListen(listen) {
+	if IsPublicListen(listen) {
 		return false
 	}
 	tag, _ := in["tag"].(string)

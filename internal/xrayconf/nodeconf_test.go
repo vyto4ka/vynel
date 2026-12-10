@@ -461,15 +461,30 @@ func TestRenderNodeDocumentReservesExplicitTags(t *testing.T) {
 }
 
 func TestUnixSocketInboundIsNotPublic(t *testing.T) {
-	doc, err := ParseConfigJSON(`{"inbounds":[{"tag":"sock","listen":"/dev/shm/vless.sock","port":443,"protocol":"vless"}]}`)
+	for _, network := range []string{"raw", "xhttp", "ws", "grpc", "httpupgrade"} {
+		doc, err := ParseConfigJSON(`{"inbounds":[{"tag":"sock","listen":"/dev/shm/vless.sock","port":443,"protocol":"vless",
+			"streamSettings":{"network":"` + network + `","security":"none"}}]}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rules, _ := DetectPortRules(doc)
+		if len(rules) != 0 {
+			t.Fatalf("%s: unix socket inbound got port rules: %+v", network, rules)
+		}
+		in := doc["inbounds"].([]any)[0].(map[string]any)
+		if !IsInternalInbound(in, rules) {
+			t.Fatalf("%s: unix socket inbound must not be offered to clients", network)
+		}
+		if problems := ValidatePortRules(doc, []PortRule{{Kind: RuleDirect, InboundTag: "sock"}}); len(problems) == 0 {
+			t.Fatalf("%s: a direct rule on a unix socket passed validation", network)
+		}
+	}
+	rendered, err := RenderNodeDocument(`{"inbounds":[{"tag":"sock","listen":"/dev/shm/vless.sock","protocol":"vless"}]}`, nil, nil,
+		NodeContext{Domain: "node.example"}, map[string]InboundNodeBinding{"sock": {Enabled: true, ListenIP: "203.0.113.10"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	rules, _ := DetectPortRules(doc)
-	if slices.ContainsFunc(rules, func(r PortRule) bool { return r.Kind == RuleDirect }) {
-		t.Fatalf("unix socket inbound got a public port rule: %+v", rules)
-	}
-	if !IsInternalInbound(doc["inbounds"].([]any)[0].(map[string]any), rules) {
-		t.Fatal("unix socket inbound must not be offered to clients")
+	if listen := rendered.Inbounds[0].Inbound["listen"]; listen != "/dev/shm/vless.sock" {
+		t.Fatalf("listen address binding replaced the unix socket: %v", listen)
 	}
 }
