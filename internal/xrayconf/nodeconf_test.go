@@ -459,3 +459,17 @@ func TestRenderNodeDocumentReservesExplicitTags(t *testing.T) {
 		t.Fatalf("rendered tags = %v, want %v", cfg.AllTags, want)
 	}
 }
+
+func TestUnixSocketInboundIsNotPublic(t *testing.T) {
+	doc, err := ParseConfigJSON(`{"inbounds":[{"tag":"sock","listen":"/dev/shm/vless.sock","port":443,"protocol":"vless"}]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules, _ := DetectPortRules(doc)
+	if slices.ContainsFunc(rules, func(r PortRule) bool { return r.Kind == RuleDirect }) {
+		t.Fatalf("unix socket inbound got a public port rule: %+v", rules)
+	}
+	if !IsInternalInbound(doc["inbounds"].([]any)[0].(map[string]any), rules) {
+		t.Fatal("unix socket inbound must not be offered to clients")
+	}
+}

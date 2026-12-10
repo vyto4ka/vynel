@@ -89,6 +89,11 @@ func IsLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// isPublicListen reports whether clients can reach the listener from outside: Unix sockets are local too.
+func isPublicListen(listen string) bool {
+	return !IsLoopbackHost(listen) && !IsUnixListenAddress(NormalizeListenAddress(listen))
+}
+
 // RealityTarget extracts the target/dest string from realitySettings.
 func RealityTarget(rs map[string]any) string {
 	if rs == nil {
@@ -334,7 +339,7 @@ func DetectPortRules(doc map[string]any) ([]PortRule, []string) {
 			}
 		}
 
-		if !IsLoopbackHost(listen) {
+		if isPublicListen(listen) {
 			rules = append(rules, PortRule{Kind: RuleDirect, InboundTag: tag})
 			if sec == "reality" && ss != nil {
 				rs, _ := ss["realitySettings"].(map[string]any)
@@ -626,7 +631,7 @@ func IsInternalInbound(in map[string]any, rules []PortRule) bool {
 		return true
 	}
 	listen, _ := in["listen"].(string)
-	if !IsLoopbackHost(listen) {
+	if isPublicListen(listen) {
 		return false
 	}
 	tag, _ := in["tag"].(string)

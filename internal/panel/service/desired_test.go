@@ -51,3 +51,11 @@ func TestDesiredFallbackDiagnosesWarpSeparately(t *testing.T) {
 		})
 	}
 }
+
+func TestRulesForInboundsKeepsStandaloneRules(t *testing.T) {
+	open := xrayconf.PortRule{Kind: xrayconf.RuleOpenPort, Port: 8443}
+	tagged := xrayconf.PortRule{Kind: xrayconf.RuleOpenPort, Port: 9443, InboundTag: "gone"}
+	if got := rulesForInbounds([]xrayconf.PortRule{open, tagged}, nil); len(got) != 1 || got[0].Port != open.Port || got[0].InboundTag != "" {
+		t.Fatalf("rules without inbounds = %+v, want only the standalone open port", got)
+	}
+}

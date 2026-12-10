@@ -477,7 +477,7 @@ func (s *Service) desiredStatesWithOverrides(ctx context.Context, baseJSON *stri
 }
 
 func rulesForInbounds(rules []xrayconf.PortRule, inbounds []*xrayconf.RenderedInbound) []xrayconf.PortRule {
-	if len(inbounds) == 0 || len(rules) == 0 {
+	if len(rules) == 0 {
 		return nil
 	}
 	tags := make(map[string]bool, len(inbounds))
