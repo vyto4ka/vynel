@@ -15,11 +15,53 @@ func TestCheckPortsFreeFree(t *testing.T) {
 	}
 }
 
+func TestDefaultUDPPorts(t *testing.T) {
+	for _, mode := range []string{"aio", "node", "panel", "restore", "node-manual"} {
+		var udpPorts []int
+		for _, spec := range RequiredPorts(mode) {
+			if spec.protocol() == "udp" {
+				udpPorts = append(udpPorts, spec.Port)
+			}
+		}
+		var want []int
+		if mode == "aio" || mode == "node" {
+			want = []int{443}
+		}
+		if !slices.Equal(udpPorts, want) {
+			t.Errorf("%s UDP ports = %v, want %v", mode, udpPorts, want)
+		}
+	}
+}
+
+func TestCheckPortSpecsUDP(t *testing.T) {
+	held, err := net.ListenPacket("udp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = held.Close() }()
+	port := held.LocalAddr().(*net.UDPAddr).Port
+	addr := held.LocalAddr().String()
+	specs := []PortSpec{{Port: port}, {Port: port, Protocol: "udp"}}
+
+	err = checkPortSpecs(specs, func(proto string) map[int][]portOwner {
+		if proto != "udp" {
+			t.Errorf("looked up %s owners for a UDP-only conflict", proto)
+		}
+		return parseSSOwners(fmt.Sprintf(`UNCONN 0 0 %s 0.0.0.0:* users:(("hysteria",pid=4242,fd=7))`, addr))
+	})
+	want := fmt.Sprintf("%d/udp — hysteria (pid 4242, %s)", port, addr)
+	if err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "/tcp") {
+		t.Fatalf("want only %q, got %v", want, err)
+	}
+}
+
 func TestRequiredPorts(t *testing.T) {
 	portsOf := func(mode string) []int {
 		var out []int
 		for _, s := range RequiredPorts(mode) {
-			out = append(out, s.Port)
+			if s.protocol() == "tcp" {
+				out = append(out, s.Port)
+			}
 		}
 		return out
 	}
@@ -80,7 +122,7 @@ func TestCheckPortSpecsBusy(t *testing.T) {
 		t.Fatal("every released port reported busy")
 	}
 
-	fakeOwners := func() map[int][]portOwner {
+	fakeOwners := func(_ string) map[int][]portOwner {
 		return map[int][]portOwner{
 			heldPort: {{addr: fmt.Sprintf("0.0.0.0:%d", heldPort), host: "0.0.0.0", proc: "python", pid: 415781}},
 		}
@@ -102,7 +144,7 @@ func TestCheckPortSpecsBusy(t *testing.T) {
 			t.Fatalf("error missing %q:\n%v", want, err)
 		}
 	}
-	if strings.Contains(err.Error(), fmt.Sprintf("• %d ", freePort)) {
+	if strings.Contains(err.Error(), fmt.Sprintf("• %d/tcp ", freePort)) {
 		t.Fatalf("free port %d unexpectedly listed:\n%v", freePort, err)
 	}
 }
@@ -130,12 +172,12 @@ func TestParseSSOwnersAndHints(t *testing.T) {
 		{Port: 80, Role: "HTTP и сертификаты Let's Encrypt"},
 		{Port: 8443, Bind: "127.0.0.1", Role: "локальный nginx (self-steal / заглушка)"},
 		{Port: 2097, Bind: "127.0.0.1", Role: "веб-панель"},
-	}, owners)
+	}, map[string]map[int][]portOwner{"tcp": owners})
 	msg := err.Error()
 	for _, want := range []string{
-		"80 (HTTP и сертификаты Let's Encrypt) — nginx (pid 101, +1, 0.0.0.0:80, [::]:80)",
-		"127.0.0.1:8443 (локальный nginx (self-steal / заглушка)) — python (pid 415781, 0.0.0.0:8443)",
-		"127.0.0.1:2097 (веб-панель) — 127.0.0.1:2097",
+		"80/tcp (HTTP и сертификаты Let's Encrypt) — nginx (pid 101, +1, 0.0.0.0:80, [::]:80)",
+		"127.0.0.1:8443/tcp (локальный nginx (self-steal / заглушка)) — python (pid 415781, 0.0.0.0:8443)",
+		"127.0.0.1:2097/tcp (веб-панель) — 127.0.0.1:2097",
 		"systemctl disable --now nginx",
 		"ps -fp 415781 && systemctl status 415781",
 	} {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os/exec"
 	"regexp"
@@ -13,14 +14,22 @@ import (
 	"time"
 )
 
-// PortSpec describes one TCP port that a fresh vynel installation needs free.
+// PortSpec describes one port that a fresh vynel installation needs free.
 type PortSpec struct {
-	Port int
-	Bind string // "" = all interfaces (0.0.0.0 and [::]), "127.0.0.1" = loopback only
-	Role string // short Russian description shown in pre-flight errors
+	Port     int
+	Protocol string // empty means TCP
+	Bind     string // "" = all interfaces (0.0.0.0 and [::]), "127.0.0.1" = loopback only
+	Role     string // short Russian description shown in pre-flight errors
 }
 
-// RequiredPorts returns the default TCP ports needed by a fresh installation in mode.
+func (s PortSpec) protocol() string {
+	if s.Protocol == "" {
+		return "tcp"
+	}
+	return s.Protocol
+}
+
+// RequiredPorts returns the default ports reserved by a fresh installation in mode.
 // Manual nodes and maintenance modes manage no default listeners here.
 func RequiredPorts(mode string) []PortSpec {
 	switch mode {
@@ -33,6 +42,7 @@ func RequiredPorts(mode string) []PortSpec {
 			{Port: 2097, Bind: "127.0.0.1", Role: "веб-панель"},
 			{Port: 9443, Role: "шлюз подключения нод"},
 			{Port: 10085, Bind: "127.0.0.1", Role: "Xray API"},
+			{Port: 443, Protocol: "udp", Role: "Hysteria2"},
 		}
 	case "panel":
 		return []PortSpec{
@@ -48,6 +58,7 @@ func RequiredPorts(mode string) []PortSpec {
 			{Port: 443, Role: "VPN и HTTPS"},
 			{Port: 8443, Bind: "127.0.0.1", Role: "локальный nginx (self-steal / заглушка)"},
 			{Port: 10085, Bind: "127.0.0.1", Role: "Xray API"},
+			{Port: 443, Protocol: "udp", Role: "Hysteria2"},
 		}
 	case "restore":
 		// Before the backup is unpacked we do not know whether it is aio or panel;
@@ -65,7 +76,7 @@ func RequiredPorts(mode string) []PortSpec {
 	}
 }
 
-// CheckPreflight verifies host prerequisites (systemd, disk space) and every default TCP port
+// CheckPreflight verifies host prerequisites (systemd, disk space) and every default port
 // required by mode before the installer asks questions or installs packages.
 func CheckPreflight(mode string) error {
 	sysProblems := checkSystem()
@@ -89,12 +100,12 @@ func CheckPreflight(mode string) error {
 	return errors.New(strings.TrimRight(b.String(), "\n"))
 }
 
-// CheckPortsFree checks the full all-in-one port set (80, 443, 8443, 2096, 2097, 9443, 10085).
+// CheckPortsFree checks the full all-in-one port set, including UDP 443.
 func CheckPortsFree() error {
 	return CheckPortsForMode("aio")
 }
 
-// CheckPortsForMode makes sure every TCP port required by mode is free.
+// CheckPortsForMode makes sure every default port required by mode is free.
 func CheckPortsForMode(mode string) error {
 	specs := RequiredPorts(mode)
 	if len(specs) == 0 {
@@ -113,30 +124,32 @@ func hasIPv6Loopback() bool {
 }
 
 func probePort(spec PortSpec, ipv6 bool) bool {
+	proto := spec.protocol()
 	if spec.Bind == "127.0.0.1" {
-		l, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", spec.Port))
-		if err != nil {
-			return false
-		}
-		l.Close() //nolint:gosec // opened only to check it is free
-		return true
+		return probeBind(proto+"4", fmt.Sprintf("127.0.0.1:%d", spec.Port))
 	}
-	l4, err := net.Listen("tcp4", fmt.Sprintf("0.0.0.0:%d", spec.Port))
+	if !probeBind(proto+"4", fmt.Sprintf("0.0.0.0:%d", spec.Port)) {
+		return false
+	}
+	return !ipv6 || probeBind(proto+"6", fmt.Sprintf("[::]:%d", spec.Port))
+}
+
+func probeBind(network, addr string) bool {
+	var socket io.Closer
+	var err error
+	if strings.HasPrefix(network, "udp") {
+		socket, err = net.ListenPacket(network, addr)
+	} else {
+		socket, err = net.Listen(network, addr)
+	}
 	if err != nil {
 		return false
 	}
-	l4.Close() //nolint:gosec // opened only to check it is free
-	if ipv6 {
-		l6, err := net.Listen("tcp6", fmt.Sprintf("[::]:%d", spec.Port))
-		if err != nil {
-			return false
-		}
-		l6.Close() //nolint:gosec // opened only to check it is free
-	}
+	socket.Close() // opened only to check it is free
 	return true
 }
 
-func checkPortSpecs(specs []PortSpec, ownersFn func() map[int][]portOwner) error {
+func checkPortSpecs(specs []PortSpec, ownersFn func(string) map[int][]portOwner) error {
 	ipv6 := hasIPv6Loopback()
 	var busy []PortSpec
 	for _, spec := range specs {
@@ -147,9 +160,14 @@ func checkPortSpecs(specs []PortSpec, ownersFn func() map[int][]portOwner) error
 	if len(busy) == 0 {
 		return nil
 	}
-	var owners map[int][]portOwner
+	owners := map[string]map[int][]portOwner{}
 	if ownersFn != nil {
-		owners = ownersFn()
+		for _, spec := range busy {
+			proto := spec.protocol()
+			if _, ok := owners[proto]; !ok {
+				owners[proto] = ownersFn(proto)
+			}
+		}
 	}
 	return formatBusyPortsError(busy, owners)
 }
@@ -163,14 +181,21 @@ type portOwner struct {
 
 var ssUserRe = regexp.MustCompile(`"([^"]+)",pid=(\d+)`)
 
-func listSSOwners() map[int][]portOwner {
+func listSSOwners(protocol string) map[int][]portOwner {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "ss", "-Hltnp").Output()
+	out, err := exec.CommandContext(ctx, "ss", ssPortFlag(protocol)).Output()
 	if err != nil {
 		return nil
 	}
 	return parseSSOwners(string(out))
+}
+
+func ssPortFlag(protocol string) string {
+	if protocol == "udp" {
+		return "-Hlunp"
+	}
+	return "-Hltnp"
 }
 
 func parseSSOwners(out string) map[int][]portOwner {
@@ -243,7 +268,7 @@ var knownWebServers = map[string]string{
 	"haproxy": "haproxy",
 }
 
-func formatBusyPortsError(busy []PortSpec, owners map[int][]portOwner) error {
+func formatBusyPortsError(busy []PortSpec, owners map[string]map[int][]portOwner) error {
 	var b strings.Builder
 	b.WriteString("Нужные для установки порты уже заняты:\n")
 	var webSvcs []string
@@ -253,12 +278,13 @@ func formatBusyPortsError(busy []PortSpec, owners map[int][]portOwner) error {
 		if spec.Bind != "" {
 			label = fmt.Sprintf("%s:%d", spec.Bind, spec.Port)
 		}
+		label += "/" + spec.protocol()
 		desc := label
 		if spec.Role != "" {
 			desc = fmt.Sprintf("%s (%s)", label, spec.Role)
 		}
 		var matching []portOwner
-		for _, o := range owners[spec.Port] {
+		for _, o := range owners[spec.protocol()][spec.Port] {
 			if ownerConflicts(spec.Bind, o.host) {
 				matching = append(matching, o)
 			}
@@ -285,7 +311,14 @@ func formatBusyPortsError(busy []PortSpec, owners map[int][]portOwner) error {
 	if otherPID > 0 {
 		fmt.Fprintf(&b, "\n  ps -fp %d && systemctl status %d", otherPID, otherPID)
 	} else if len(webSvcs) == 0 {
-		b.WriteString("\n  ss -Hltnp   # посмотреть, какой процесс держит порт")
+		var flags []string
+		for _, spec := range busy {
+			flag := ssPortFlag(spec.protocol())
+			if !slices.Contains(flags, flag) {
+				flags = append(flags, flag)
+				fmt.Fprintf(&b, "\n  ss %s   # посмотреть, какой процесс держит порт", flag)
+			}
+		}
 	}
 	return errors.New(b.String())
 }

@@ -708,7 +708,7 @@
   <div class="table-scroll"><table>
     <thead><tr><th>Симптом</th><th class="wrap">Решение</th></tr></thead>
     <tbody>
-      <tr><td>Нужные порты заняты</td><td class="wrap">Установщик проверяет <code>80</code>, <code>443</code>, <code>127.0.0.1:8443</code>, <code>2096</code>, <code>2097</code>, <code>9443</code>, <code>10085</code> и показывает процесс с PID. Остановите веб-сервер (<code>systemctl disable --now nginx</code> или apache2) либо проверьте процесс через <code>ps -fp &lt;PID&gt;</code>, освободите порт и запустите установщик повторно</td></tr>
+      <tr><td>Нужные порты заняты</td><td class="wrap">Установщик проверяет TCP-порты выбранного режима, а для режима «Всё на этом сервере» и управляемой ноды также <code>443/udp</code> для Hysteria2. В сообщении указаны протокол, адрес привязки, процесс и PID. Остановите веб-сервер (<code>systemctl disable --now nginx</code> или apache2) либо проверьте процесс через <code>ps -fp &lt;PID&gt;</code>, освободите порт и запустите установщик повторно</td></tr>
       <tr><td>Домен не указывает на IP</td><td class="wrap">A-запись ещё не обновилась или указан неверный адрес (шаг 02)</td></tr>
       <tr><td>Сертификат не выпускается</td><td class="wrap">Закрыт порт 80 у хостера или включено оранжевое облако Cloudflare. После исправления нода повторит выпуск сама</td></tr>
       <tr><td>Ошибка на ноде</td><td class="wrap">Причина видна в карточке ноды. Полный журнал: <code>journalctl -u vynel -e</code></td></tr>
