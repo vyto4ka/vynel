@@ -238,6 +238,33 @@ func TestPreviewNodeConfigAppendPreservesFallback(t *testing.T) {
 	}
 }
 
+func TestPreviewNodeConfigMultiTemplateKeepsFallbackRouting(t *testing.T) {
+	f := newFixture(t)
+	n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl", Domain: "nl.example.com", Manual: true}))
+	base := strings.Replace(xrayconf.DefaultBaseJSON, "geoip:private", "geoip:loopback", 1)
+	if err := store.UpsertBaseConfig(f.ctx, f.s.st.DB, &store.BaseConfig{Name: "default", IsDefault: true, JSON: base}); err != nil {
+		t.Fatal(err)
+	}
+	must(f.s.SaveXrayTemplate(f.ctx, ActorCLI, "plain-vmess", XrayTemplateInput{
+		Title:      "VMess",
+		ConfigJSON: `{"inbounds":[{"tag":"vmess","protocol":"vmess","listen":"0.0.0.0","port":8388,"settings":{"clients":[]}}]}`,
+	}, true))
+	preview := must(f.s.PreviewNodeConfigApply(f.ctx, n.ID, NodeConfigApplyInput{TemplateIDs: []string{"plain-vmess", "hysteria2"}}, false))
+	if preview.Blocked {
+		t.Fatalf("preview blocked: %v", preview.Problems)
+	}
+	doc := must(xrayconf.ParseConfigJSON(preview.CompiledXray))
+	for _, raw := range doc["routing"].(map[string]any)["rules"].([]any) {
+		rule := raw.(map[string]any)
+		scope, _ := json.Marshal(rule["inboundTag"])
+		ips, _ := json.Marshal(rule["ip"])
+		if (rule["inboundTag"] == nil || strings.Contains(string(scope), `"vmess"`)) && strings.Contains(string(ips), "geoip:loopback") && rule["outboundTag"] == "BLOCK" {
+			return
+		}
+	}
+	t.Fatalf("vmess lost the base BLOCK rule: %s", preview.CompiledXray)
+}
+
 func TestPreviewNodeConfigAppendPortRuleIndexes(t *testing.T) {
 	f := newFixture(t)
 	n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl", Manual: true}))

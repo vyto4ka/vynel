@@ -134,6 +134,17 @@ func TestMergeConfigsRoutesWithoutIncomingTags(t *testing.T) {
 	}
 }
 
+func TestMergeConfigsRenamesDuplicateRuleTags(t *testing.T) {
+	dst := mergeTestConfig(t, `{"inbounds":[{"tag":"a","protocol":"vless"}],"routing":{"rules":[{"ruleTag":"block","inboundTag":["a"],"ip":["geoip:private"],"outboundTag":"BLOCK"}]}}`)
+	src := mergeTestConfig(t, `{"inbounds":[{"tag":"b","protocol":"vless"}],"routing":{"rules":[{"ruleTag":"block","ip":["geoip:ru"],"outboundTag":"BLOCK"}]}}`)
+	doc, _, _ := MergeConfigs(dst, nil, src, nil)
+	rules := doc["routing"].(map[string]any)["rules"].([]any)
+	assertUniqueRuleTags(t, rules)
+	if len(rules) != 2 || rules[0].(map[string]any)["ruleTag"] != "block" || rules[1].(map[string]any)["ruleTag"] != "block-2" {
+		t.Fatalf("rules = %v, want incoming block first and existing renamed", rules)
+	}
+}
+
 func TestMergeConfigsIdenticalRoutesAfterTagRewrite(t *testing.T) {
 	dst := mergeTestConfig(t, `{
 		"inbounds":[{"protocol":"dokodemo-door","tag":"api"}],

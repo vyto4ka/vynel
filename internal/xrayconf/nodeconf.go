@@ -221,7 +221,8 @@ func FillNodeDocumentFallback(doc, fallbackBase map[string]any) {
 	for _, k := range []string{"outbounds", "routing", "dns", "log"} {
 		if _, exists := doc[k]; !exists {
 			if v, ok := fallbackBase[k]; ok {
-				doc[k] = v
+				// Copy: several documents share one fallback and merging edits rules in place.
+				doc[k] = deepCopy(map[string]any{"v": v})["v"]
 			}
 		}
 	}
