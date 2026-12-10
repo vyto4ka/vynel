@@ -79,6 +79,34 @@ func (f *fixture) storeRealityInbound(t *testing.T, n *store.Node) (*store.NodeX
 	return nc, orig
 }
 
+func TestAttachProfileAllocatesTagsPerNode(t *testing.T) {
+	f := newFixture(t)
+	nl, de, profile, _ := f.setup(t)
+	const tag = "shared"
+	for i, node := range []*store.Node{nl, de, de} {
+		in := must(f.s.AttachProfile(f.ctx, ActorCLI, AttachInput{NodeID: node.ID, ProfileID: profile.ID, Tag: tag}))
+		want := []string{tag, tag, tag + "_2"}[i]
+		if in.Tag != want {
+			t.Errorf("node %s allocated tag %q, want %q", node.Code, in.Tag, want)
+		}
+	}
+}
+
+func TestAttachProfileReservesDocumentOnlyTags(t *testing.T) {
+	f := newFixture(t)
+	n, _, profile, _ := f.setup(t)
+	f.storeRealityInbound(t, n)
+	in := must(f.s.AttachProfile(f.ctx, ActorCLI, AttachInput{NodeID: n.ID, ProfileID: profile.ID, Tag: "internal"}))
+	if in.Tag != "internal_2" {
+		t.Fatalf("allocated tag %q over existing internal inbound, want internal_2", in.Tag)
+	}
+	stored := must(store.GetNodeConfig(f.ctx, f.s.st.DB, n.ID))
+	byTag := xrayconf.InboundByTagMap(must(xrayconf.ParseConfigJSON(stored.ConfigJSON)))
+	if byTag["internal"]["protocol"] != "dokodemo-door" || byTag[in.Tag]["protocol"] != "vless" {
+		t.Fatalf("config did not preserve both inbounds: %v", byTag)
+	}
+}
+
 func TestDuplicateInboundInStoredConfig(t *testing.T) {
 	f := newFixture(t)
 	n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl", Domain: "nl.example.com"}))

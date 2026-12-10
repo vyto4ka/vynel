@@ -1,14 +1,278 @@
 package service
 
 import (
+	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/vyto4ka/vynel/internal/panel/store"
 	"github.com/vyto4ka/vynel/internal/xrayconf"
 )
+
+func TestCaddyNodeConfigRejectsLayoutRequiringSNIRouter(t *testing.T) {
+	f := newFixture(t)
+	n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl", Domain: "nl.example.com"}))
+	input := NodeConfigApplyInput{TemplateIDs: []string{"vless-reality-selfsteal", "vless-xhttp-reality-std"}}
+	preset, _ := xrayconf.GetBuiltinPreset(input.TemplateIDs[0])
+	input.TemplateID = input.TemplateIDs[0]
+	input.ConfigJSON = strings.ReplaceAll(preset.ConfigJSON, "$NODE_DOMAIN", "other.example.com")
+	preview := must(f.s.PreviewNodeConfigApply(f.ctx, n.ID, input, false))
+	if !strings.Contains(preview.CompiledNginx, "ssl_preread on;") || strings.Contains(preview.CompiledNginx, "uses Caddy") {
+		t.Fatalf("expected an nginx SNI router for a new node, got %q", preview.CompiledNginx)
+	}
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, input))
+
+	must0(t, store.SetNodeFacts(f.ctx, f.s.st.DB, n.ID, store.NodeFacts{Capabilities: []string{"inventory"}}))
+	if p := must(f.s.PreviewNodeConfigApply(f.ctx, n.ID, input, false)); !slices.ContainsFunc(p.Problems, func(s string) bool { return strings.Contains(s, "both listen") }) {
+		t.Errorf("Caddy preview should report both TCP listeners on 443, got %v", p.Problems)
+	}
+	must0(t, store.SetNodeRuntime(f.ctx, f.s.st.DB, n.ID, store.NodeRuntime{}))
+	if _, err := f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, input); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "both listen") {
+		t.Errorf("Caddy apply should reject both TCP listeners on 443, got %v", err)
+	}
+	input.ConfigJSON = strings.Replace(input.ConfigJSON, `"port": 443`, `"port": 9443`, 1)
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, input))
+	rows := must(f.s.NodeInbounds(f.ctx, n.ID))
+	port := 443
+	if err := f.s.SetNodeInboundBinding(f.ctx, ActorCLI, rows[0].ID, nil, nil, nil, false, &port); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "both listen") {
+		t.Errorf("Caddy binding should reject both TCP listeners on 443, got %v", err)
+	}
+}
+
+func TestCaddyNodeConfigReportsBlockedPanelSite(t *testing.T) {
+	f := newFixture(t)
+	n := must(f.s.EnsureLocalNode(f.ctx, NodeInput{Name: "NL", Country: "nl", Domain: "nl.example.com"}))
+	must0(t, store.SetNodeRuntime(f.ctx, f.s.st.DB, n.ID, store.NodeRuntime{}))
+	must0(t, f.s.SetSetting(f.ctx, ActorCLI, SettingSubDomain, "sub.example.com"))
+	preset, _ := xrayconf.GetBuiltinPreset("vless-reality-selfsteal")
+	input := NodeConfigApplyInput{
+		TemplateID: preset.ID,
+		ConfigJSON: strings.ReplaceAll(preset.ConfigJSON, "127.0.0.1:8443", "other.example.com:443"),
+		Ports:      preset.Ports[:1],
+	}
+	preview := must(f.s.PreviewNodeConfigApply(f.ctx, n.ID, input, false))
+	if !slices.ContainsFunc(preview.Problems, func(p string) bool { return strings.Contains(p, "the site cannot hide behind it") }) {
+		t.Errorf("Caddy preview should report the blocked site, got %v", preview.Problems)
+	}
+	if _, err := f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, input); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "the site cannot hide behind it") {
+		t.Errorf("Caddy apply should reject the blocked site, got %v", err)
+	}
+}
+
+func TestCaddyNodeConfigIgnoresNginxSnippet(t *testing.T) {
+	f := newFixture(t)
+	n := must(f.s.EnsureLocalNode(f.ctx, NodeInput{Name: "NL", Country: "nl", Domain: "nl.example.com"}))
+	must0(t, store.SetNodeRuntime(f.ctx, f.s.st.DB, n.ID, store.NodeRuntime{}))
+	must0(t, f.s.SetSetting(f.ctx, ActorCLI, SettingSubDomain, n.Domain))
+	preset, _ := xrayconf.GetBuiltinPreset("vless-xhttp-tls")
+	ports := slices.Clone(preset.Ports)
+	ports[1].ServerSnippet = "location / {"
+	input := NodeConfigApplyInput{TemplateID: preset.ID, TemplateIDs: []string{"hysteria2"}, Ports: ports}
+	preview := must(f.s.PreviewNodeConfigApply(f.ctx, n.ID, input, false))
+	if len(preview.Problems) != 0 || !strings.HasPrefix(preview.CompiledNginx, "# ") || !strings.Contains(preview.CompiledNginx, "Caddy") {
+		t.Errorf("Caddy preview should ignore nginx snippet and identify Caddy, got problems %v and nginx preview %q", preview.Problems, preview.CompiledNginx)
+	}
+	if _, err := f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, input); err != nil {
+		t.Fatalf("Caddy apply should ignore nginx snippet, got %v", err)
+	}
+	if err := f.s.SetNodeInboundBinding(f.ctx, ActorCLI, must(f.s.NodeInbounds(f.ctx, n.ID))[0].ID, nil, nil, nil, false, nil); err != nil {
+		t.Errorf("Caddy binding should ignore nginx snippet, got %v", err)
+	}
+	desired := must(f.s.DesiredState(f.ctx, n.ID))
+	if len(desired.Problems) != 0 {
+		t.Fatalf("unexpected desired state problems: %v", desired.Problems)
+	}
+	for _, cfg := range [][]byte{preview.RawXrayForTest, desired.Config} {
+		xhttp := inboundByTag(t, cfg, preset.ID)
+		hysteria := inboundByTag(t, cfg, "hysteria2")
+		if xhttp["listen"] != "127.0.0.1" || xhttp["port"] != float64(10443) || hysteria["port"] != float64(443) {
+			t.Fatalf("expected XHTTP behind Caddy and Hysteria2 on UDP 443, got %v and %v", xhttp, hysteria)
+		}
+	}
+}
+
+func TestFleetTemplateUpdateSkipsConflictingBinding(t *testing.T) {
+	f := newFixture(t)
+	bad, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl"}))
+	good := must(f.s.EnsureLocalNode(f.ctx, NodeInput{Name: "DE", Country: "de"}))
+	must0(t, f.s.SetSetting(f.ctx, ActorCLI, SettingSubDomain, "sub.example.com"))
+	must0(t, f.s.SetSetting(f.ctx, ActorCLI, SettingSubPort, "444"))
+	const template = "two-inbounds"
+	in := XrayTemplateInput{Title: "Two inbounds", ConfigJSON: `{"inbounds":[
+		{"tag":"first","port":443,"protocol":"vless","settings":{"decryption":"none"}},
+		{"tag":"second","port":9443,"protocol":"vless","settings":{"decryption":"none"}}
+	]}`}
+	must(f.s.SaveXrayTemplate(f.ctx, ActorCLI, template, in, true))
+	apply := NodeConfigApplyInput{TemplateID: template}
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, bad.ID, apply))
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, good.ID, apply))
+	port := 8443
+	row := must(f.s.NodeInbounds(f.ctx, bad.ID))[0]
+	must0(t, f.s.SetNodeInboundBinding(f.ctx, ActorCLI, row.ID, nil, nil, nil, false, &port))
+	before := must(store.GetNodeConfig(f.ctx, f.s.st.DB, bad.ID))
+	in.ConfigJSON = strings.Replace(in.ConfigJSON, `9443`, `8443`, 1)
+	tpl := must(f.s.SaveXrayTemplate(f.ctx, ActorCLI, template, in, false))
+	if _, err := f.s.ApplyNodeConfig(f.ctx, ActorCLI, bad.ID, apply); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "both listen") {
+		t.Fatalf("individual apply should fail with the preserved binding, got %v", err)
+	}
+	result := must(f.s.UpdateNodesFromTemplate(f.ctx, ActorCLI, template, nil, nil))
+	if !slices.Equal(result.Updated, []string{good.Code}) || len(result.Skipped) != 1 ||
+		!strings.Contains(result.Skipped[0], bad.Code) || !strings.Contains(result.Skipped[0], "both listen") {
+		t.Errorf("fleet update should skip the conflicting node and update the other, got %+v", result)
+	}
+	if after := must(store.GetNodeConfig(f.ctx, f.s.st.DB, bad.ID)); !reflect.DeepEqual(before, after) {
+		t.Error("fleet update changed the conflicting node's config")
+	}
+	if after := must(store.GetNodeConfig(f.ctx, f.s.st.DB, good.ID)); after.TemplateVersion != tpl.Version {
+		t.Errorf("valid node template version = %d, want %d", after.TemplateVersion, tpl.Version)
+	}
+}
+
+func TestFleetTemplateUpdateSkipsNodeConfigChangedDuringValidation(t *testing.T) {
+	f := newFixture(t)
+	n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl", Domain: "nl.example.com"}))
+	f.nginxNode(t, n)
+	const template = "vless-reality-selfsteal"
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{TemplateID: template}))
+	changed := must(store.GetNodeConfig(f.ctx, f.s.st.DB, n.ID))
+	changed.TemplateID = ""
+
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "nginx")
+	must0(t, os.WriteFile(bin, []byte(`#!/bin/sh
+case "$1" in
+  -V|-v) echo 'nginx version: nginx/1.26.3' >&2; exit 0 ;;
+esac
+dir=${0%/*}
+: > "$dir/checking"
+while [ ! -f "$dir/release" ]; do sleep 0.01; done
+`), 0700))
+	original := NginxCheckBin
+	t.Cleanup(func() { NginxCheckBin = original })
+	NginxCheckBin = bin
+	ctx, cancel := context.WithTimeout(f.ctx, 10*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	var result *FleetUpdateResult
+	var updateErr error
+	go func() {
+		defer close(done)
+		result, updateErr = f.s.UpdateNodesFromTemplate(f.ctx, ActorCLI, template, nil, nil)
+	}()
+	release := filepath.Join(dir, "release")
+	defer func() {
+		_ = os.WriteFile(release, nil, 0600)
+		<-done
+	}()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "checking")); err == nil {
+			break
+		}
+		select {
+		case <-done:
+			t.Fatalf("fleet update finished before nginx validation: %+v, %v", result, updateErr)
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for nginx validation")
+		case <-ticker.C:
+		}
+	}
+	if err := store.SaveNodeConfig(ctx, f.s.st.DB, changed); err != nil {
+		t.Fatalf("could not edit node config while nginx was running: %v", err)
+	}
+	must0(t, os.WriteFile(release, nil, 0600))
+	<-done
+	must0(t, updateErr)
+	if len(result.Updated) != 0 || !slices.Equal(result.Skipped, []string{n.Code + " (changed during update)"}) {
+		t.Errorf("fleet update should skip the changed node, got %+v", result)
+	}
+	if after := must(store.GetNodeConfig(f.ctx, f.s.st.DB, n.ID)); !reflect.DeepEqual(after, changed) {
+		t.Error("fleet update overwrote the edited node config")
+	}
+}
+
+func TestNodeConfigAllowsPanelSessionPathsWarning(t *testing.T) {
+	f := newFixture(t)
+	n, _ := f.aio(t, "nl.example.com")
+	f.nginxNode(t, n)
+	must0(t, f.s.EnsureWebDefaults(f.ctx))
+	must0(t, f.s.SetSetting(f.ctx, ActorCLI, SettingSubPrefix, "/"))
+	must0(t, f.s.SetLoginMode(f.ctx, ActorCLI, ModeLink))
+	must0(t, f.s.SetSessionPaths(f.ctx, ActorCLI, true))
+	input := NodeConfigApplyInput{TemplateID: "vless-reality-selfsteal"}
+	preview := must(f.s.PreviewNodeConfigApply(f.ctx, n.ID, input, false))
+	if !slices.ContainsFunc(preview.Problems, func(p string) bool {
+		return strings.Contains(p, "subscription links at the domain root conflict with session paths")
+	}) {
+		t.Fatalf("expected session paths warning, got %v", preview.Problems)
+	}
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, input))
+	row := must(f.s.NodeInbounds(f.ctx, n.ID))[0]
+	must0(t, f.s.SetNodeInboundBinding(f.ctx, ActorCLI, row.ID, nil, nil, nil, false, nil))
+	result := must(f.s.UpdateNodesFromTemplate(f.ctx, ActorCLI, input.TemplateID, nil, nil))
+	if !slices.Equal(result.Updated, []string{n.Code}) || len(result.Skipped) != 0 {
+		t.Errorf("fleet update should allow the session paths warning, got %+v", result)
+	}
+}
+
+func TestNodeConfigUsesGlobalXrayAPIPort(t *testing.T) {
+	f := newFixture(t)
+	n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl", Manual: true}))
+	input := NodeConfigApplyInput{ConfigJSON: `{"inbounds":[{"tag":"proxy","port":12085,"protocol":"vless","settings":{"decryption":"none"}}]}`}
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, input))
+	must0(t, f.s.SetSetting(f.ctx, ActorCLI, SettingXrayAPIPort, "12085"))
+	const conflict = "inbound proxy conflicts with the Xray API listener on 127.0.0.1:12085"
+	if p := must(f.s.PreviewNodeConfigApply(f.ctx, n.ID, input, false)); !slices.ContainsFunc(p.Problems, func(s string) bool { return strings.Contains(s, conflict) }) {
+		t.Errorf("preview should report the global API port conflict, got %v", p.Problems)
+	}
+	if _, err := f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, input); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), conflict) {
+		t.Errorf("apply should report the global API port conflict, got %v", err)
+	}
+	row := must(f.s.NodeInbounds(f.ctx, n.ID))[0]
+	if err := f.s.SetNodeInboundBinding(f.ctx, ActorCLI, row.ID, nil, nil, nil, false, nil); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), conflict) {
+		t.Errorf("binding should report the global API port conflict, got %v", err)
+	}
+	must0(t, f.s.SetSetting(f.ctx, ActorCLI, SettingXrayAPIPort+"."+n.Code, "12086"))
+	preview := must(f.s.PreviewNodeConfigApply(f.ctx, n.ID, input, false))
+	contains(t, preview.CompiledXray, "127.0.0.1:12086")
+	desired := must(f.s.DesiredState(f.ctx, n.ID))
+	contains(t, string(desired.Config), "127.0.0.1:12086")
+}
+
+func TestNodeConfigChecksGeneratedNginx(t *testing.T) {
+	f := newFixture(t)
+	n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl", Domain: "nl.example.com"}))
+	f.nginxNode(t, n)
+	input := NodeConfigApplyInput{TemplateID: "vless-reality-selfsteal"}
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, input))
+
+	const diagnostic = "nginx syntax check failed"
+	bin := filepath.Join(t.TempDir(), "nginx")
+	must0(t, os.WriteFile(bin, []byte(`#!/bin/sh
+case "$1" in
+  -V|-v) echo 'nginx version: nginx/1.26.3' >&2; exit 0 ;;
+esac
+echo '`+diagnostic+`' >&2
+exit 1
+`), 0700))
+	original := NginxCheckBin
+	t.Cleanup(func() { NginxCheckBin = original })
+	NginxCheckBin = bin
+	if _, err := f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, input); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), diagnostic) {
+		t.Errorf("apply should report the failed nginx check, got %v", err)
+	}
+	result := must(f.s.UpdateNodesFromTemplate(f.ctx, ActorCLI, input.TemplateID, nil, nil))
+	if len(result.Updated) != 0 || len(result.Skipped) != 1 || !strings.Contains(result.Skipped[0], diagnostic) {
+		t.Errorf("fleet update should skip the node after the failed nginx check, got %+v", result)
+	}
+}
 
 func TestApplyNodeConfigMergeTemplates(t *testing.T) {
 	const xhttp = "vless-xhttp-tls"

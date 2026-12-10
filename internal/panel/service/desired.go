@@ -58,6 +58,15 @@ func EmailRef(email string) string {
 	return ref
 }
 
+func (s *Service) nodeXrayAPIAddr(ctx context.Context, code string) (string, error) {
+	port, err := s.Setting(ctx, SettingXrayAPIPort, strconv.Itoa(DefaultXrayAPIPort))
+	if err == nil {
+		// Per-node override for several nodes sharing one host.
+		port, err = s.Setting(ctx, SettingXrayAPIPort+"."+code, port)
+	}
+	return "127.0.0.1:" + port, err
+}
+
 // DesiredStates computes the desired state of every node in one pass.
 func (s *Service) DesiredStates(ctx context.Context) (map[int64]*DesiredState, error) {
 	return s.desiredStates(ctx, nil)
@@ -113,11 +122,6 @@ func (s *Service) desiredStatesWithOverrides(ctx context.Context, baseJSON *stri
 	if err != nil {
 		return nil, err
 	}
-	apiPort, err := s.Setting(ctx, SettingXrayAPIPort, strconv.Itoa(DefaultXrayAPIPort))
-	if err != nil {
-		return nil, err
-	}
-
 	access := ResolveAccess(rules, inbounds)
 	// inbound id -> set of users (dedup when a user is in several groups granting the same inbound)
 	usersByInbound := map[int64]map[int64]string{}
@@ -191,12 +195,10 @@ func (s *Service) desiredStatesWithOverrides(ctx context.Context, baseJSON *stri
 	out := make(map[int64]*DesiredState, len(nodes))
 	for _, n := range nodes {
 		ds := &DesiredState{NodeID: n.ID, Users: map[string][]xrayconf.Client{}, GeoAssets: wp.assets[n.ID]}
-		// Per-node override exists for several nodes sharing one host (tests, unusual setups).
-		nodePort, err := s.Setting(ctx, SettingXrayAPIPort+"."+n.Code, apiPort)
+		apiAddr, err := s.nodeXrayAPIAddr(ctx, n.Code)
 		if err != nil {
 			return nil, err
 		}
-		apiAddr := "127.0.0.1:" + nodePort
 
 		var baseMap map[string]any
 		var rendered []*xrayconf.RenderedInbound

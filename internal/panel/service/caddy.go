@@ -59,6 +59,9 @@ func (s *Service) caddySpecWithRules(ctx context.Context, n *store.Node, inbound
 	if hp, _ := s.Setting(ctx, SettingCaddyHTTPPort, "80"); hp != "" {
 		spec.HTTPPort, _ = strconv.Atoi(hp)
 	}
+	if spec.HTTPPort == 0 {
+		spec.HTTPPort = 80
+	}
 
 	var fronts []realityFront
 	var xrayTCP []*xrayTCPListener
@@ -304,8 +307,35 @@ func (s *Service) caddySpecWithRules(ctx context.Context, n *store.Node, inbound
 		}
 		spec.Sites = append(spec.Sites, site)
 	}
+	// Caddy merges sites on the same listener and runs only the first matching route.
+	type routeKey struct {
+		domain, bind, path string
+		port               int
+	}
+	streamRoutes := map[routeKey]string{}
+	for i := range spec.Sites {
+		site := &spec.Sites[i]
+		bind, port := site.Bind, site.Port
+		if site.LocalPort > 0 {
+			bind, port = "127.0.0.1", site.LocalPort
+		} else if port == 0 {
+			port = 443
+		}
+		site.Routes = slices.DeleteFunc(site.Routes, func(route caddyconf.Route) bool {
+			if route.Kind != caddyconf.KindStream {
+				return false
+			}
+			key := routeKey{strings.ToLower(site.Domain), bind, route.PathPrefix, port}
+			if prev := streamRoutes[key]; prev != "" && prev != route.Upstream {
+				problems = append(problems, fmt.Sprintf("%s: Caddy upstream %s shares port %d and path %q with %s", site.Domain, route.Upstream, port, route.PathPrefix, prev))
+				return true
+			}
+			streamRoutes[key] = route.Upstream
+			return false
+		})
+	}
 	for _, x := range xrayTCP {
-		if spec.HTTPPort != 0 && x.port == spec.HTTPPort && len(spec.Sites) > 0 {
+		if x.port == spec.HTTPPort && len(spec.Sites) > 0 {
 			problems = append(problems, fmt.Sprintf("inbound %s listens on port %d which Caddy needs for certificates", x.tag, x.port))
 		}
 	}

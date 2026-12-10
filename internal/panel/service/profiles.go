@@ -871,7 +871,18 @@ func (s *Service) checkAddresses(ctx context.Context, q store.DBTX, nodeID int64
 
 // pickTag renders the profile's tag pattern for the node and makes it unique (VLESS_NL, VLESS_NL_2, ...).
 func (s *Service) pickTag(ctx context.Context, q store.DBTX, want string, p *store.Profile, node *store.Node) (string, error) {
-	return pickTagWithReserved(ctx, q, want, p.TagPattern, node, nil)
+	var reserved map[string]map[string]any
+	nc, err := store.GetNodeConfig(ctx, q, node.ID)
+	if err == nil {
+		doc, err := xrayconf.ParseConfigJSON(nc.ConfigJSON)
+		if err != nil {
+			return "", err
+		}
+		reserved = xrayconf.InboundByTagMap(doc)
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return "", err
+	}
+	return pickTagWithReserved(ctx, q, want, p.TagPattern, node, reserved)
 }
 
 func pickTagWithReserved(ctx context.Context, q store.DBTX, want, pattern string, node *store.Node, reserved map[string]map[string]any) (string, error) {
@@ -886,13 +897,7 @@ func pickTagWithReserved(ctx context.Context, q store.DBTX, want, pattern string
 		if i > 1 {
 			tag = fmt.Sprintf("%s_%d", want, i)
 		}
-		var exists bool
-		var err error
-		if reserved == nil {
-			exists, err = store.TagExists(ctx, q, tag)
-		} else {
-			exists, err = store.TagExistsOnNode(ctx, q, node.ID, tag)
-		}
+		exists, err := store.TagExistsOnNode(ctx, q, node.ID, tag)
 		if err != nil {
 			return "", err
 		}
