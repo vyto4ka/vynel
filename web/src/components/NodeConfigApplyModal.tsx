@@ -1,11 +1,13 @@
 import { ChangeEvent, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AnalyzedConfig,
+  ApiError,
   get,
   Node,
   NodeConfigPreviewResult,
   PortRule,
   post,
+  RuleProblem,
   TemplateInboundSummary,
   XrayTemplateInfo,
 } from '../api'
@@ -15,6 +17,11 @@ import { scrubDemoText, useDemo } from '../mode'
 import { Badge, CopyField, Field, Icon, Loading, Modal, useAction, useLoad, useToast } from '../ui'
 import { hasBlockRuTraffic } from '../xrayRouting'
 import { extractInboundTagsFromJson, NodeNeedsSummary, PortRulesEditor } from './PortRulesEditor'
+
+type ApplyPreview = NodeConfigPreviewResult & {
+  blocked?: boolean
+  portRuleIndexes?: number[]
+}
 
 export function NodeConfigApplyModal({
   node,
@@ -36,7 +43,8 @@ export function NodeConfigApplyModal({
   })
   const [mode, setMode] = useState<'template' | 'paste'>(initialMode)
   const [selection, setSelection] = useState<string[] | null>(null)
-  const [append, setAppend] = useState(false)
+  const [appendRequested, setAppend] = useState(false)
+  const append = !!node.hasConfig && appendRequested
   const [domainDraft, setDomainDraft] = useState<string>(node.domain || '')
 
   // Paste mode state
@@ -51,17 +59,18 @@ export function NodeConfigApplyModal({
 
   // Preview state
   const [previewTab, setPreviewTab] = useState<'summary' | 'xray' | 'nginx'>('summary')
-  const [preview, setPreview] = useState<NodeConfigPreviewResult | null>(null)
+  const [preview, setPreview] = useState<ApplyPreview | null>(null)
   const [previewErr, setPreviewErr] = useState<string | null>(null)
   const [previewLoading, setPreviewLoading] = useState(false)
   const [applying, setApplying] = useState(false)
   const act = useAction()
 
   const defaultId = initialTemplateId || node.templateId || templates.data?.[0]?.id
+  const currentTemplateIds = useMemo(() => new Set(node.inbounds?.map((inbound) => inbound.templateId)), [node.inbounds])
   const selectedIds = useMemo(() => {
     const ids = selection ?? (defaultId ? [defaultId] : [])
-    return append ? ids.filter((id) => id !== node.templateId) : ids
-  }, [selection, defaultId, append, node.templateId])
+    return append ? ids.filter((id) => !currentTemplateIds.has(id)) : ids
+  }, [selection, defaultId, append, currentTemplateIds])
 
   // Debounced analyze when pasting custom config.json
   useEffect(() => {
@@ -131,7 +140,7 @@ export function NodeConfigApplyModal({
     const ac = new AbortController()
     setPreviewLoading(true)
     const timer = setTimeout(() => {
-      post<NodeConfigPreviewResult>(`nodes/${node.id}/xray-config/preview`, applyPayload, ac.signal)
+      post<ApplyPreview>(`nodes/${node.id}/xray-config/preview`, applyPayload, ac.signal)
         .then((res) => {
           if (ac.signal.aborted) return
           setPreview(res)
@@ -170,6 +179,8 @@ export function NodeConfigApplyModal({
     !preview?.compiledXray ||
     previewLoading ||
     !!previewErr ||
+    !!preview?.blocked ||
+    preview?.problems?.some((problem) => problem.startsWith('xray: ')) ||
     (preview?.ruleProblems && preview.ruleProblems.length > 0) ||
     (needsDomainInput && !domainDraft.trim())
 
@@ -177,7 +188,12 @@ export function NodeConfigApplyModal({
     if (!applyPayload || hasBlockingProblem) return
     setApplying(true)
     const res = await act(
-      () => post(`nodes/${node.id}/xray-config/apply`, applyPayload),
+      () => post(`nodes/${node.id}/xray-config/apply`, applyPayload).catch((error: unknown) => {
+        if (error instanceof ApiError && error.status === 409 && error.message === 'node configuration changed during apply; retry') {
+          throw new Error(t('nodes.config_changed_during_apply'))
+        }
+        throw error
+      }),
       t('nodes.config_applied_ok'),
     )
     setApplying(false)
@@ -191,6 +207,18 @@ export function NodeConfigApplyModal({
     () => (analyzed ? extractInboundTagsFromJson(analyzed.configJson) : []),
     [analyzed],
   )
+  const editorProblems: RuleProblem[] = []
+  const previewProblems = [...(preview?.problems ?? [])]
+  for (const problem of preview?.ruleProblems ?? []) {
+    const index = append ? preview?.portRuleIndexes?.[problem.index] : problem.index
+    if (mode === 'paste' && index !== undefined && index >= 0 && index < pastePorts.length) {
+      editorProblems.push({ ...problem, index })
+    } else {
+      previewProblems.push(index === -1
+        ? t('nodes.existing_port_rule_problem', { message: problem.message })
+        : t('nodes.port_rule_problem', { n: problem.index + 1, message: problem.message }))
+    }
+  }
 
   return (
     <Modal
@@ -202,9 +230,11 @@ export function NodeConfigApplyModal({
           <div className="grow small muted">
             {previewLoading
               ? t('nodes.preview_updating')
-              : preview
-                ? t('nodes.preview_ready_hint')
-                : ''}
+              : (preview || previewErr) && hasBlockingProblem
+                ? t('nodes.preview_blocked_hint')
+                : preview
+                  ? t('nodes.preview_ready_hint')
+                  : ''}
           </div>
           <button type="button" className="btn ghost" onClick={onClose}>
             {t('common.cancel')}
@@ -229,10 +259,12 @@ export function NodeConfigApplyModal({
             {t('nodes.apply_mode_paste')}
           </button>
         </div>
-        <label className="check">
-          <input type="checkbox" checked={append} onChange={(e) => setAppend(e.target.checked)} />
-          {t('nodes.append_to_current_config')}
-        </label>
+        {node.hasConfig && (
+          <label className="check">
+            <input type="checkbox" checked={append} onChange={(e) => setAppend(e.target.checked)} />
+            {t('nodes.append_to_current_config')}
+          </label>
+        )}
         {mode === 'paste' && (
           <div>
             <input ref={fileRef} type="file" accept=".json,application/json,text/plain" hidden onChange={onPickFile} />
@@ -253,7 +285,8 @@ export function NodeConfigApplyModal({
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 {templates.data.map((tpl) => {
                   const active = selectedIds.includes(tpl.id)
-                  const unavailable = append && node.templateId === tpl.id
+                  const current = currentTemplateIds.has(tpl.id)
+                  const unavailable = append && current
                   return (
                     <div key={tpl.id} className="tpl-pick">
                       <button
@@ -265,7 +298,7 @@ export function NodeConfigApplyModal({
                         <div className="row between" style={{ gap: 8, marginBottom: 4 }}>
                           <b style={{ fontSize: 14 }}>{tpl.title}</b>
                           <div className="row" style={{ gap: 6 }}>
-                            {node.templateId === tpl.id && <Badge color="green">{t('nodes.current_on_node')}</Badge>}
+                            {current && <Badge color="green">{t('nodes.current_on_node')}</Badge>}
                             {hasBlockRuTraffic(tpl.configJson) && <Badge color="pink">{t('profiles.block_ru_badge')}</Badge>}
                             <Badge>{tpl.builtin ? t('profiles.built_in') : t('profiles.own_2')}</Badge>
                           </div>
@@ -358,7 +391,7 @@ export function NodeConfigApplyModal({
                     onChange={setPastePorts}
                     inboundTags={pasteInboundTags}
                     needs={preview?.needs || analyzed.needs}
-                    problems={preview?.ruleProblems}
+                    problems={editorProblems}
                   />
                 </>
               )}
@@ -409,6 +442,17 @@ export function NodeConfigApplyModal({
               </div>
             </div>
 
+            {!previewErr && previewProblems.length > 0 && (
+              <div className="card-pad">
+                <div className="alert pink">
+                  <ul className="list-plain" style={{ color: 'inherit' }}>
+                    {previewProblems.map((p, i) => (
+                      <li key={i}>{demo ? scrubDemoText(p) : p}</li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+            )}
             <div className="card-pad">
               {previewErr ? (
                 <div className="alert pink">{demo ? scrubDemoText(previewErr) : previewErr}</div>
@@ -421,23 +465,13 @@ export function NodeConfigApplyModal({
                       : t('common.loading')}
                 </div>
               ) : previewTab === 'xray' ? (
-                <CodeEditor lang="json" value={demo ? scrubDemoText(preview.compiledXray) : preview.compiledXray} readOnly height={420} />
+                preview.compiledXray && <CodeEditor lang="json" value={demo ? scrubDemoText(preview.compiledXray) : preview.compiledXray} readOnly height={420} />
               ) : previewTab === 'nginx' ? (
-                <pre className="code" style={{ maxHeight: 420, fontSize: 12.5, lineHeight: 1.55 }}>
+                preview.compiledNginx && <pre className="code" style={{ maxHeight: 420, fontSize: 12.5, lineHeight: 1.55 }}>
                   {demo ? scrubDemoText(preview.compiledNginx) : preview.compiledNginx}
                 </pre>
-              ) : (
+              ) : preview.ruleProblems?.length ? null : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                  {preview.problems && preview.problems.length > 0 && (
-                    <div className="alert pink">
-                      <ul className="list-plain" style={{ color: 'inherit' }}>
-                        {preview.problems.map((p, i) => (
-                          <li key={i}>{demo ? scrubDemoText(p) : p}</li>
-                        ))}
-                      </ul>
-                    </div>
-                  )}
-
                   {preview.removedInbounds && preview.removedInbounds.length > 0 && (
                     <div className="alert amber">
                       <div style={{ fontWeight: 600, marginBottom: 4 }}>{t('nodes.removed_inbounds_warn')}</div>
@@ -456,7 +490,7 @@ export function NodeConfigApplyModal({
                     <div className="label" style={{ marginBottom: 8 }}>
                       {t('nodes.subscription_endpoints')}
                     </div>
-                    {preview.inbounds.length === 0 ? (
+                    {!preview.inbounds?.length ? (
                       <div className="muted small">{t('nodes.no_client_inbounds_in_cfg')}</div>
                     ) : (
                       preview.inbounds.map((ep) => (

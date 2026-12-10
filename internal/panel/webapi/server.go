@@ -399,6 +399,8 @@ func (s *Server) respond(w http.ResponseWriter, r *http.Request, fn apiFunc) {
 			switch {
 			case errors.Is(err, service.ErrNotFound):
 				he = &httpError{http.StatusNotFound, "не найдено"}
+			case errors.Is(err, service.ErrNodeConfigChanged):
+				he = &httpError{http.StatusConflict, service.ErrNodeConfigChanged.Error()}
 			case errors.Is(err, service.ErrConflict):
 				he = &httpError{http.StatusConflict, "такое имя уже занято"}
 			case errors.Is(err, service.ErrInvalid):

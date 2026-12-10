@@ -94,20 +94,10 @@ func RenderNodeDocument(
 		delete(doc, k)
 	}
 
+	FillNodeDocumentFallback(doc, fallbackBase)
 	expandedBase, _ := ExpandNodeTokensValue(doc, baseVals).(map[string]any)
 	if expandedBase == nil {
 		expandedBase = map[string]any{}
-	}
-
-	// Fill missing routing/outbounds/dns/log from global default routing (fallbackBase).
-	if fallbackBase != nil {
-		for _, k := range []string{"outbounds", "routing", "dns", "log"} {
-			if _, exists := expandedBase[k]; !exists {
-				if fv, ok := fallbackBase[k]; ok {
-					expandedBase[k] = ExpandNodeTokensValue(fv, baseVals)
-				}
-			}
-		}
 	}
 
 	var rendered []*RenderedInbound
@@ -239,4 +229,15 @@ func RenderNodeDocument(
 		AllTags:  allTags,
 		Ports:    expandedPorts,
 	}, nil
+}
+
+// FillNodeDocumentFallback fills omitted sections before merging or expanding node tokens.
+func FillNodeDocumentFallback(doc, fallbackBase map[string]any) {
+	for _, k := range []string{"outbounds", "routing", "dns", "log"} {
+		if _, exists := doc[k]; !exists {
+			if v, ok := fallbackBase[k]; ok {
+				doc[k] = v
+			}
+		}
+	}
 }

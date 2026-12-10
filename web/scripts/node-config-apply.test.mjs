@@ -1,0 +1,122 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import test from 'node:test'
+import { createElement } from 'react'
+import * as jsxRuntime from 'react/jsx-runtime'
+import { renderToStaticMarkup } from 'react-dom/server'
+import ts from 'typescript'
+
+const source = readFileSync(new URL('../src/components/NodeConfigApplyModal.tsx', import.meta.url), 'utf8')
+const { outputText } = ts.transpileModule(source, {
+  compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS },
+})
+const loadModal = new Function('require', 'exports', outputText)
+
+function renderModal({ tab = 'summary', preview = null, paste = false, append = false, node = {}, templates = [] } = {}) {
+  // Seed the modal between requests so all preview tabs can be rendered without a browser.
+  const states = {
+    2: append,
+    5: paste ? { configJson: '{"inbounds":[]}', needs: {} } : null,
+    7: [{ kind: 'open_port', port: 8080 }, { kind: 'open_port', port: 70000 }],
+    11: tab,
+    12: preview,
+  }
+  let stateIndex = 0
+  const modules = {
+    'react/jsx-runtime': jsxRuntime,
+    react: {
+      useState: (initial) => {
+        const index = stateIndex++
+        return [Object.hasOwn(states, index) ? states[index] : initial, () => {}]
+      },
+      useEffect: () => {},
+      useMemo: (compute) => compute(),
+      useRef: () => ({ current: null }),
+    },
+    '../api': {},
+    '../code': { CodeEditor: ({ readOnly }) => readOnly ? createElement('div', null, 'preview editor') : null },
+    '../i18n': { t: (key, vars) => vars ? `${key} ${vars.message}` : key },
+    '../mode': { useDemo: () => ({ demo: false }) },
+    '../ui': {
+      Badge: ({ children }) => children,
+      Field: ({ children }) => children,
+      Icon: () => null,
+      Modal: ({ children, footer }) => createElement('section', null, children, footer),
+      useLoad: () => ({ data: templates }),
+      useAction: () => {},
+    },
+    '../xrayRouting': { hasBlockRuTraffic: () => false },
+    './PortRulesEditor': {
+      extractInboundTagsFromJson: () => [],
+      NodeNeedsSummary: () => null,
+      PortRulesEditor: ({ problems }) => createElement('div', null,
+        problems.map(({ index, message }) => createElement('p', { key: index }, `row ${index}: ${message}`))),
+    },
+  }
+  const exports = {}
+  loadModal((module) => modules[module], exports)
+  return renderToStaticMarkup(createElement(exports.NodeConfigApplyModal, {
+    node: { id: 1, name: 'Test', domain: 'node.example', hasConfig: true, inbounds: [], ...node },
+    initialMode: paste ? 'paste' : 'template',
+    initialTemplateId: 'new',
+  }))
+}
+
+test('append preview highlights the pasted row and explains errors in retained port rules', () => {
+  const html = renderModal({
+    paste: true,
+    append: true,
+    preview: {
+      needs: {},
+      portRuleIndexes: [-1, -1, 1],
+      ruleProblems: [{ index: 0, message: 'invalid retained port' }, { index: 2, message: 'invalid pasted port' }],
+    },
+  })
+  assert.match(html, /row 1: invalid pasted port/)
+  assert.match(html, /nodes\.existing_port_rule_problem invalid retained port/)
+  assert.doesNotMatch(html, /row 0: invalid retained port/)
+  assert.match(html, /class="btn primary" disabled=""/)
+})
+
+test('blocking preview messages appear on all tabs and replace the ready hint', () => {
+  for (const tab of ['summary', 'xray', 'nginx']) {
+    const html = renderModal({
+      tab,
+      preview: { needs: {}, inbounds: [], blocked: true, problems: ['xray config failed'], compiledXray: '' },
+    })
+    assert.match(html, /xray config failed/)
+    assert.match(html, /nodes\.preview_blocked_hint/)
+    assert.doesNotMatch(html, /nodes\.preview_ready_hint|preview editor/)
+    assert.match(html, /class="btn primary" disabled=""/)
+  }
+
+  const html = renderModal({
+    tab: 'xray',
+    preview: { needs: {}, blocked: true, problems: ['nginx listener conflict'], compiledXray: '{}' },
+  })
+  assert.match(html, /nginx listener conflict/)
+  assert.match(html, /preview editor/)
+  assert.match(html, /class="btn primary" disabled=""/)
+
+  const xrayCheck = renderModal({
+    tab: 'xray',
+    preview: { needs: {}, problems: ['xray: invalid config'], compiledXray: '{}' },
+  })
+  assert.match(xrayCheck, /xray: invalid config/)
+  assert.match(xrayCheck, /nodes\.preview_blocked_hint/)
+  assert.match(xrayCheck, /class="btn primary" disabled=""/)
+})
+
+test('append is hidden on an empty node and uses inbound provenance on configured nodes', () => {
+  assert.doesNotMatch(renderModal({ node: { hasConfig: false } }), /nodes\.append_to_current_config/)
+
+  const html = renderModal({
+    node: { templateId: 'stale-link', inbounds: [{ templateId: 'new', enabled: false }] },
+    append: true,
+    templates: ['new', 'stale-link'].map((id) => ({ id, title: id, inbounds: [] })),
+  })
+  assert.match(html, /class="tpl-pick-btn" disabled=""><div[^>]*><b[^>]*>new<\/b>/)
+  assert.match(html, /class="tpl-pick-btn"><div[^>]*><b[^>]*>stale-link<\/b>/)
+  assert.match(html, /nodes\.current_on_node/)
+  assert.match(html, /nodes\.select_templates/)
+})

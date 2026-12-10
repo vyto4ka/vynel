@@ -1267,7 +1267,7 @@ details.form-section > summary .muted { font-weight: 400; }
   transition: border-color .15s var(--ease), background-color .15s var(--ease);
 }
 .tpl-pick-btn:enabled:hover { background: var(--container); border-color: color-mix(in srgb, var(--primary) 45%, var(--surface-1)); }
-.tpl-pick-btn:disabled { cursor: default; }
+.tpl-pick-btn:disabled { cursor: default; opacity: .55; }
 .tpl-pick-btn.selected { border-color: var(--primary); background: color-mix(in srgb, var(--primary) 10%, var(--container-low)); }
 input.tpl-pick-check { position: absolute; inset-block-start: 14px; inset-inline-start: 14px; }
 .port-rule-card .field { margin-bottom: 0; }
