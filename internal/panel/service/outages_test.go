@@ -170,3 +170,48 @@ func TestNodeOutagesClassificationAndAvailability(t *testing.T) {
 		t.Fatalf("disabling a node should close its ongoing outage: %+v", latestDE)
 	}
 }
+
+func TestAvailabilityWatchedDowntime(t *testing.T) {
+	f := newFixture(t)
+	node, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "Remote", Domain: "remote.example.com"}))
+	db := f.s.Store().DB
+	if err := store.SetNodeCert(f.ctx, db, node.ID, "serial-remote"); err != nil {
+		t.Fatal(err)
+	}
+	f.now = f.now.Add(6 * 24 * time.Hour)
+	check := func(watched, ongoing int, downtime int64) *AvailabilityReport {
+		t.Helper()
+		rep := must(f.s.ServerAvailability(f.ctx, "7d", 0))
+		sum := rep.Summary
+		if sum.WatchedNodes != watched || sum.WatchedOngoingOutages != ongoing || sum.WatchedDowntimeSec != downtime || sum.UptimePct != 100 {
+			t.Fatalf("unexpected watched availability: %+v", sum)
+		}
+		return rep
+	}
+
+	if err := f.s.RecordNodeDisconnect(f.ctx, node.ID); err != nil {
+		t.Fatal(err)
+	}
+	check(1, 1, 0)
+	if err := f.s.RecordNodeReconnect(f.ctx, node.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	rep := check(1, 0, 0)
+	if n := rep.Nodes[0]; n.TotalOutages != 1 || n.TotalDowntimeSec != 0 || n.Ongoing {
+		t.Fatalf("expected a closed zero-duration outage: %+v", n)
+	}
+
+	f.now = f.now.Add(time.Second)
+	if err := f.s.RecordNodeDisconnect(f.ctx, node.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.now = f.now.Add(20 * time.Second)
+	check(1, 1, 20)
+	if err := f.s.RevokeNode(f.ctx, ActorCLI, node.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	rep = check(0, 0, 0)
+	if n := rep.Nodes[0]; !n.Enabled || !n.Ongoing || n.TotalDowntimeSec != 20 || rep.Summary.TotalDowntimeSec != 20 {
+		t.Fatalf("expected downtime to remain in incident statistics: node=%+v summary=%+v", n, rep.Summary)
+	}
+}

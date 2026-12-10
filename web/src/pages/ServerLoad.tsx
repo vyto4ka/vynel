@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
-import { AvailabilityEvent, AvailabilityReport, AvailabilitySummary, get, NodeAvailability } from '../api'
+import { AvailabilityEvent, AvailabilityReport, get, NodeAvailability } from '../api'
+import { fmtUptime, uptimeColor } from '../availability'
 import { BarList, Legend, Segmented, SERIES, TimeChart } from '../charts'
 import { ago, dateTime, duration, GiB } from '../format'
 import { Badge, Empty, Icon, Info, Loading, Select, useLoad } from '../ui'
@@ -312,27 +313,6 @@ function NodeLoadCard({ n, d }: { n: LoadNodeSeries; d: LoadT }) {
 
 // ---------- режим «Доступность» ----------
 
-type UptimeStats = Pick<AvailabilitySummary, 'uptimePct' | 'totalOutages' | 'totalDowntimeSec'>
-
-function hasDowntime({ totalOutages, totalDowntimeSec }: UptimeStats): boolean {
-  return totalOutages > 0 || totalDowntimeSec > 0
-}
-
-function uptimeColor(stats: UptimeStats, hadDowntime = hasDowntime(stats)): 'green' | 'amber' | 'pink' {
-  const u = stats.uptimePct
-  if (u >= 99.5) return hadDowntime && Number(u.toFixed(2)) >= 100 ? 'amber' : 'green'
-  if (u >= 98) return 'amber'
-  return 'pink'
-}
-
-function fmtUptime(stats: UptimeStats, hadDowntime = hasDowntime(stats)): string {
-  const u = stats.uptimePct
-  const rounded = u.toFixed(u >= 99 ? 2 : 1)
-  // The API rounds to two decimals, so brief outages can still report 100.
-  if (Number(rounded) >= 100) return u < 100 || hadDowntime ? '<100%' : '100%'
-  return `${rounded}%`
-}
-
 function kindBadge(ev: Pick<AvailabilityEvent, 'kind' | 'ongoing'>) {
   if (ev.ongoing || ev.kind === 'unknown') {
     return <Badge color="red" dot>{t('serverload.avail_kind_ongoing')}</Badge>
@@ -401,9 +381,7 @@ function AvailabilityView() {
     })
   }, [data])
 
-  // The summary counts only watched nodes, and outages are recorded only for them, so disabled nodes are left out.
-  const summaryHadDowntime = data ? data.summary.uptimePct < 100 || data.nodes.some((n) => n.enabled && hasDowntime(n)) : false
-  const summaryColor = data ? uptimeColor(data.summary, summaryHadDowntime) : 'green'
+  const summaryColor = data ? uptimeColor(data.summary.uptimePct) : 'green'
 
   return (
     <>
@@ -426,11 +404,11 @@ function AvailabilityView() {
             <div className="card stat kpi">
               <div className="k">{t('serverload.avail_uptime')}</div>
               <div className={summaryColor === 'green' ? 'v num' : `v num ${summaryColor}-text`}>
-                {fmtUptime(data.summary, summaryHadDowntime)}
+                {fmtUptime(data.summary)}
               </div>
               <div className="s">
-                {data.summary.ongoingOutages > 0 ? (
-                  <span className="pink-text">{t('serverload.avail_now_offline', { n: data.summary.ongoingOutages })}</span>
+                {data.summary.watchedOngoingOutages > 0 ? (
+                  <span className="pink-text">{t('serverload.avail_now_offline', { n: data.summary.watchedOngoingOutages })}</span>
                 ) : (
                   t('serverload.avail_watched_nodes', { n: data.summary.watchedNodes })
                 )}
@@ -581,7 +559,7 @@ function AvailabilityView() {
                           </div>
                         </td>
                         <td className="nowrap num">
-                          <Badge color={uptimeColor(n)} dot>{fmtUptime(n)}</Badge>
+                          <Badge color={uptimeColor(n.uptimePct)} dot>{fmtUptime(n)}</Badge>
                         </td>
                         <td className="num" style={{ textAlign: 'right' }}>
                           <b>{n.totalOutages}</b>
@@ -629,7 +607,7 @@ function AvailabilityView() {
 
           {/* Filterable incident log */}
           <div className="card">
-            <div className="card-head nowrap avail-events-head">
+            <div className="card-head avail-events-head">
               <div>
                 <h3>{t('serverload.avail_events_title')}</h3>
                 <div className="card-sub">{t('serverload.avail_events_sub')}</div>

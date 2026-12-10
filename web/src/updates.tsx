@@ -444,9 +444,11 @@ export function UpdateBanner() {
     return (
       <>
         <div className={'banner update-banner' + (!inProgress ? ' compact' : '') + (busy.length === 0 && failed.length > 0 ? ' error' : '')}>
-          {busy.length > 0 || waiting ? <span className="spinner" /> : <Icon name="refresh" />}
-          <div className={'update-banner-body ' + (!inProgress ? 'banner-inline' : 'grow')}>
-            <b className="update-banner-title">{busy.length > 0 || waiting ? t('updates.update_in_progress') : failed.length > 0 ? t('updates.the_update_finished_with_errors') : t('updates.update_finished')}</b>
+          <div className="update-banner-body">
+            <b className="update-banner-title">
+              {busy.length > 0 || waiting ? <span className="spinner" /> : <Icon name="refresh" />}
+              {busy.length > 0 || waiting ? t('updates.update_in_progress') : failed.length > 0 ? t('updates.the_update_finished_with_errors') : t('updates.update_finished')}
+            </b>
             <div className="update-list">
               {all.filter((n) => n.state).map((n) => (
                 <span key={n.id} className="update-item">
@@ -474,9 +476,8 @@ export function UpdateBanner() {
   return (
     <>
       <div className="banner update-banner">
-        <Icon name="refresh" />
-        <div className="update-banner-body grow">
-          <b className="update-banner-title"><Trans k="updates.a_new_vynel_version_is" v={{ latest: data.latest }} /></b>
+        <div className="update-banner-body">
+          <b className="update-banner-title"><Icon name="refresh" /><span><Trans k="updates.a_new_vynel_version_is" v={{ latest: data.latest }} /></span></b>
           <div className="small text-2"><Trans k="updates.outdated_vynel_xray_and_nginx" v={{ what: what }} /></div>
         </div>
         <div className="update-banner-actions">

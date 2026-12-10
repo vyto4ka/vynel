@@ -249,7 +249,7 @@ export default {
   copy_ip: 'Скопировать IP',
   more_ips: '+{n} ещё',
   stats_7d_title: 'Статистика за 7 дней',
-  stats_7d_uptime: 'Доступность 7д: {v}%',
+  stats_7d_uptime: 'Доступность 7д: {v}',
   stats_7d_outages: 'сбоев: {n}',
   stats_7d_open_servers: 'Все серверы',
   disk_usage_col: 'Использование',

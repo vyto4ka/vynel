@@ -1,5 +1,6 @@
 import { FormEvent, useEffect, useMemo, useState } from 'react'
 import { AnalyzedConfig, AvailabilityReport, Billing as BillingT, CertInfo, del, get, Inbound, Node, NodeInventoryView, NodeNetInterface, NodeXrayConfigDetail, patch, PortRule, post } from '../api'
+import { fmtUptime, uptimeColor } from '../availability'
 import { CodeEditor, parseObject, pretty } from '../code'
 import { NodeAccessTab } from '../components/NodeAccessTab'
 import { InboundPickerModal, mergeInboundIntoConfig, NodeConfigApplyModal } from '../components/NodeConfigApplyModal'
@@ -401,8 +402,8 @@ export function NodeInspector({
                 <h3>{t('nodes.stats_7d_title')}</h3>
                 {availNode && (
                   <a href="#/overview/servers/availability" className="badge-btn">
-                    <Badge color={availNode.uptimePct >= 99.5 ? 'green' : availNode.uptimePct >= 98 ? 'amber' : 'pink'} dot>
-                      {t('nodes.stats_7d_uptime', { v: availNode.uptimePct >= 100 ? '100' : availNode.uptimePct.toFixed(availNode.uptimePct >= 99 ? 2 : 1) })}
+                    <Badge color={uptimeColor(availNode.uptimePct)} dot>
+                      {t('nodes.stats_7d_uptime', { v: fmtUptime(availNode) })}
                       {availNode.totalOutages > 0 ? ` · ${t('nodes.stats_7d_outages', { n: availNode.totalOutages })}` : ''}
                     </Badge>
                   </a>

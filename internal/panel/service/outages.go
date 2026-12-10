@@ -203,19 +203,21 @@ type AvailabilityReport struct {
 
 // AvailabilitySummary holds overall outage counts, downtime totals and fleet uptime.
 type AvailabilitySummary struct {
-	UptimePct          float64 `json:"uptimePct"`
-	TotalOutages       int     `json:"totalOutages"`
-	NetworkOutages     int     `json:"networkOutages"`
-	FullOutages        int     `json:"fullOutages"`
-	OngoingOutages     int     `json:"ongoingOutages"`
-	TotalDowntimeSec   int64   `json:"totalDowntimeSec"`
-	NetworkDowntimeSec int64   `json:"networkDowntimeSec"`
-	FullDowntimeSec    int64   `json:"fullDowntimeSec"`
-	OngoingDowntimeSec int64   `json:"ongoingDowntimeSec"`
-	AvgDurationSec     int64   `json:"avgDurationSec"`
-	MaxDurationSec     int64   `json:"maxDurationSec"`
-	AffectedNodes      int     `json:"affectedNodes"`
-	WatchedNodes       int     `json:"watchedNodes"`
+	UptimePct             float64 `json:"uptimePct"`
+	TotalOutages          int     `json:"totalOutages"`
+	NetworkOutages        int     `json:"networkOutages"`
+	FullOutages           int     `json:"fullOutages"`
+	OngoingOutages        int     `json:"ongoingOutages"`
+	TotalDowntimeSec      int64   `json:"totalDowntimeSec"`
+	NetworkDowntimeSec    int64   `json:"networkDowntimeSec"`
+	FullDowntimeSec       int64   `json:"fullDowntimeSec"`
+	OngoingDowntimeSec    int64   `json:"ongoingDowntimeSec"`
+	AvgDurationSec        int64   `json:"avgDurationSec"`
+	MaxDurationSec        int64   `json:"maxDurationSec"`
+	AffectedNodes         int     `json:"affectedNodes"`
+	WatchedNodes          int     `json:"watchedNodes"`
+	WatchedDowntimeSec    int64   `json:"watchedDowntimeSec"`
+	WatchedOngoingOutages int     `json:"watchedOngoingOutages"`
 }
 
 // AvailabilityBucket is one time bucket on the outages timeline chart.
@@ -312,10 +314,6 @@ func (s *Service) ServerAvailability(ctx context.Context, key string, nodeID int
 	nodeSpans := make([]int64, len(nodes))
 	nodeEpDurSum := make([]int64, len(nodes))
 
-	var totalMonSpan int64
-	var totalMonDown int64
-	var watchedCount int
-
 	for i, n := range nodes {
 		nodeMap[n.ID] = n
 		nodeIdx[n.ID] = i
@@ -343,14 +341,9 @@ func (s *Service) ServerAvailability(ctx context.Context, key string, nodeID int
 			span = 1
 		}
 		nodeSpans[i] = span
-		if n.Enabled && (n.Local || n.CertSerial != "") {
-			watchedCount++
-			totalMonSpan += span
-		}
 	}
 
 	var sum AvailabilitySummary
-	sum.WatchedNodes = watchedCount
 	var sumEpDur int64
 	events := make([]AvailabilityEvent, 0, min(len(outages), maxAvailabilityEvents))
 
@@ -463,6 +456,7 @@ func (s *Service) ServerAvailability(ctx context.Context, key string, nodeID int
 		}
 	}
 
+	var totalMonSpan int64
 	for i := range nodeStats {
 		ns := &nodeStats[i]
 		n := nodes[i]
@@ -473,7 +467,12 @@ func (s *Service) ServerAvailability(ctx context.Context, key string, nodeID int
 		down := min(ns.TotalDowntimeSec, nodeSpans[i])
 		ns.UptimePct = round2(100 * float64(nodeSpans[i]-down) / float64(nodeSpans[i]))
 		if n.Enabled && (n.Local || n.CertSerial != "") {
-			totalMonDown += down
+			sum.WatchedNodes++
+			totalMonSpan += nodeSpans[i]
+			sum.WatchedDowntimeSec += down
+			if ns.Ongoing {
+				sum.WatchedOngoingOutages++
+			}
 		}
 	}
 
@@ -481,8 +480,7 @@ func (s *Service) ServerAvailability(ctx context.Context, key string, nodeID int
 		sum.AvgDurationSec = sumEpDur / int64(sum.TotalOutages)
 	}
 	if totalMonSpan > 0 {
-		down := min(totalMonDown, totalMonSpan)
-		sum.UptimePct = round2(100 * float64(totalMonSpan-down) / float64(totalMonSpan))
+		sum.UptimePct = round2(100 * float64(totalMonSpan-sum.WatchedDowntimeSec) / float64(totalMonSpan))
 	} else {
 		sum.UptimePct = 100
 	}
