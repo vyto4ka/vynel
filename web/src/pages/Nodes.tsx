@@ -783,7 +783,7 @@ function NodeWizardModal({
     step === 3 ? 5000 : 0,
   )
   const nodes = useLoad(() => get<Node[]>('nodes'), [initial.id], 6000)
-  const [selectedTpl, setSelectedTpl] = useState(templates[0]?.id || '')
+  const [selection, setSelection] = useState<string[] | null>(null)
   const [domainDraft, setDomainDraft] = useState(initial.domain || '')
   const [busy, setBusy] = useState(false)
   const act = useAction()
@@ -794,15 +794,16 @@ function NodeWizardModal({
     if (found) setNode(found)
   }, [nodes.data, initial.id])
 
-  const chosen = templates.find((x) => x.id === selectedTpl)
+  const selectedIds = selection ?? templates.slice(0, 1).map((tpl) => tpl.id)
+  const needsDomain = templates.some((tpl) => selectedIds.includes(tpl.id) && tpl.needs.needsDomain)
 
   const applyTplStep = async () => {
-    if (!selectedTpl) return
+    if (selectedIds.length === 0) return
     setBusy(true)
     const r = await act(
       () =>
         post(`nodes/${cur.id}/xray-config/apply`, {
-          templateId: selectedTpl,
+          templateIds: selectedIds,
           grantDefaultGroup: true,
           ...(domainDraft.trim() && domainDraft.trim() !== cur.domain ? { domain: domainDraft.trim() } : {}),
         }),
@@ -840,24 +841,40 @@ function NodeWizardModal({
       <WizardSteps at={step} all />
       {step === 2 ? (
         <div>
-          <Field label={t('common.template')} help={chosen?.summary}>
-            <Select className="input" value={selectedTpl} onChange={(e) => setSelectedTpl(e.target.value)}>
+          <Field label={t('nodes.select_templates')}>
+            <div className="check-list">
               {templates.map((tpl) => (
-                <option key={tpl.id} value={tpl.id}>{tpl.title}</option>
+                <div key={tpl.id}>
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={selectedIds.includes(tpl.id)}
+                      onChange={(e) => setSelection(e.target.checked
+                        ? [...selectedIds, tpl.id]
+                        : selectedIds.filter((id) => id !== tpl.id))}
+                    />
+                    {tpl.title}
+                  </label>
+                  {selectedIds.includes(tpl.id) && (
+                    <>
+                      <div className="muted small">{tpl.summary}</div>
+                      <NodeNeedsSummary needs={tpl.needs} compact />
+                    </>
+                  )}
+                </div>
               ))}
-            </Select>
+            </div>
           </Field>
-          {chosen?.needs.needsDomain && !cur.domain && (
+          {needsDomain && !cur.domain && (
             <Field label={t('nodes.node_domain')} help={t('nodes.an_a_record_to_the')}>
               <input className="input mono" value={domainDraft} onChange={(e) => setDomainDraft(e.target.value)} placeholder="nl.example.com" />
             </Field>
           )}
-          {chosen && <NodeNeedsSummary needs={chosen.needs} />}
           <div className="row" style={{ marginTop: 14, gap: 8 }}>
             <button
               type="button"
               className="btn primary"
-              disabled={busy || !selectedTpl || !!(chosen?.needs.needsDomain && !cur.domain && !domainDraft.trim())}
+              disabled={busy || selectedIds.length === 0 || (needsDomain && !cur.domain && !domainDraft.trim())}
               onClick={applyTplStep}
             >
               {t('nodes.next_checks')}

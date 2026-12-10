@@ -1258,22 +1258,18 @@ details.form-section > summary .muted { font-weight: 400; }
 .chain-desc .chip { margin: 0 2px; }
 
 /* ---------- выбор шаблона карточками и Geo-проводник ---------- */
-.tpl-pick { border: 1px solid var(--outline-variant); transition: border-color .15s var(--ease), background-color .15s var(--ease); }
-.tpl-pick:hover { border-color: color-mix(in srgb, var(--primary) 42%, var(--surface-1)); }
-.tpl-pick.selected { border-color: var(--primary); background: color-mix(in srgb, var(--primary) 8%, var(--container)); }
+.tpl-pick { position: relative; }
 .tpl-pick-btn {
   display: block; width: 100%; text-align: left; padding: 12px 14px; border-radius: var(--shape-md);
+  padding-inline-start: 40px;
   background: var(--container-low); border: 1px solid var(--outline-variant);
   color: inherit; font: inherit; cursor: pointer;
   transition: border-color .15s var(--ease), background-color .15s var(--ease);
 }
-.tpl-pick-btn:hover { background: var(--container); border-color: color-mix(in srgb, var(--primary) 45%, var(--surface-1)); }
+.tpl-pick-btn:enabled:hover { background: var(--container); border-color: color-mix(in srgb, var(--primary) 45%, var(--surface-1)); }
+.tpl-pick-btn:disabled { cursor: default; }
 .tpl-pick-btn.selected { border-color: var(--primary); background: color-mix(in srgb, var(--primary) 10%, var(--container-low)); }
-.tpl-pick-check {
-  width: 22px; height: 22px; border-radius: 6px; flex: none; display: inline-flex;
-  align-items: center; justify-content: center;
-  background: var(--primary); color: var(--on-primary);
-}
+input.tpl-pick-check { position: absolute; inset-block-start: 14px; inset-inline-start: 14px; }
 .port-rule-card .field { margin-bottom: 0; }
 .geo-explorer-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); gap: 12px; min-height: 420px; }
 .geo-col {

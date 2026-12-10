@@ -1028,7 +1028,7 @@ func TestDesiredFallbackKeepsPanelAliveOnBuildError(t *testing.T) {
   ]
 }`
 	doc := must(xrayconf.ParseConfigJSON(brokenCfg))
-	if err := syncNodeInboundsTx(f.ctx, f.s.st.DB, n.ID, doc, ""); err != nil {
+	if err := syncNodeInboundsTx(f.ctx, f.s.st.DB, n.ID, doc, "", nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.SaveNodeConfig(f.ctx, f.s.st.DB, &store.NodeXrayConfig{
