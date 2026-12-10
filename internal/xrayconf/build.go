@@ -3,7 +3,9 @@ package xrayconf
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -294,7 +296,7 @@ func findDirectOutbound(cfg map[string]any) (map[string]any, string) {
 
 // addEgress makes traffic from inbounds with an egress IP leave through that IP
 // (docs/INBOUNDS.md §2.4): a DIRECT@ip outbound with sendThrough plus an inboundTag rule
-// inserted right before the first rule that routes to the direct outbound, so block rules still apply first.
+// inserted before the first DIRECT rule for each inbound, so block rules still apply first.
 func addEgress(cfg map[string]any, inbounds []*RenderedInbound) error {
 	byIP := map[string][]string{}
 	var ips []string
@@ -338,26 +340,12 @@ func addEgress(cfg map[string]any, inbounds []*RenderedInbound) error {
 		routing = map[string]any{}
 		cfg["routing"] = routing
 	}
-	existing, _ := routing["rules"].([]any)
-	at := len(existing)
-	for i, r := range existing {
-		if m, ok := r.(map[string]any); ok {
-			if ot, _ := m["outboundTag"].(string); strings.EqualFold(ot, directTag) {
-				at = i
-				break
-			}
-		}
-	}
-	merged := make([]any, 0, len(existing)+len(rules))
-	merged = append(merged, existing[:at]...)
-	merged = append(merged, rules...)
-	merged = append(merged, existing[at:]...)
-	routing["rules"] = merged
+	insertBeforeDirectRules(routing, directTag, rules)
 	return nil
 }
 
 // addWarp appends the VYNEL_WARP WireGuard outbound (always with noKernelTun=true) and inserts
-// WARP routing rules right before the first rule targeting DIRECT.
+// WARP routing rules before the first DIRECT rule for each inbound.
 func addWarp(cfg map[string]any, w *WarpConfig) error {
 	if w == nil || w.SecretKey == "" {
 		return nil
@@ -542,20 +530,73 @@ func addWarp(cfg map[string]any, w *WarpConfig) error {
 		}
 	}
 	_, directTag := findDirectOutbound(cfg)
+	insertBeforeDirectRules(routing, directTag, rules)
+	return nil
+}
+
+func insertBeforeDirectRules(routing map[string]any, directTag string, rules []any) {
 	existing, _ := routing["rules"].([]any)
-	at := len(existing)
-	for i, r := range existing {
-		if m, ok := r.(map[string]any); ok {
-			if ot, _ := m["outboundTag"].(string); strings.EqualFold(ot, directTag) {
-				at = i
-				break
+	merged := make([]any, 0, len(existing)+len(rules))
+	covered := map[string]bool{}
+	insert := func(directScope []string) {
+		for _, raw := range rules {
+			rule := raw.(map[string]any)
+			scope := routingInboundTags(rule)
+			candidates := scope
+			if len(directScope) > 0 {
+				candidates = directScope
+			} else if len(scope) == 0 {
+				// Earlier scoped rules already handle their tags for this unscoped rule.
+				merged = append(merged, rule)
+				continue
+			}
+			var tags []any
+			for _, tag := range candidates {
+				if !covered[tag] && (len(scope) == 0 || slices.Contains(scope, tag)) {
+					tags = append(tags, tag)
+				}
+			}
+			if len(tags) > 0 {
+				if len(directScope) > 0 || len(tags) != len(scope) {
+					rule = maps.Clone(rule)
+					rule["inboundTag"] = tags
+				}
+				merged = append(merged, rule)
 			}
 		}
 	}
-	merged := make([]any, 0, len(existing)+len(rules))
-	merged = append(merged, existing[:at]...)
-	merged = append(merged, rules...)
-	merged = append(merged, existing[at:]...)
+	for i, r := range existing {
+		rule, _ := r.(map[string]any)
+		if tag, _ := rule["outboundTag"].(string); strings.EqualFold(tag, directTag) {
+			directScope := routingInboundTags(rule)
+			insert(directScope)
+			if len(directScope) == 0 {
+				routing["rules"] = append(merged, existing[i:]...)
+				return
+			}
+			for _, tag := range directScope {
+				covered[tag] = true
+			}
+		}
+		merged = append(merged, r)
+	}
+	insert(nil)
 	routing["rules"] = merged
-	return nil
+}
+
+func routingInboundTags(rule map[string]any) []string {
+	switch tags := rule["inboundTag"].(type) {
+	case string:
+		return strings.Split(tags, ",")
+	case []any:
+		out := make([]string, 0, len(tags))
+		for _, tag := range tags {
+			if s, ok := tag.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
 }

@@ -1,9 +1,11 @@
 package service
 
 import (
+	"encoding/json"
 	"errors"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/vyto4ka/vynel/internal/panel/store"
@@ -47,6 +49,23 @@ func TestApplyNodeConfigMergeTemplates(t *testing.T) {
 				t.Fatalf("unexpected preview problems: %v, %v, removed %v", preview.Problems, preview.RuleProblems, preview.RemovedInbounds)
 			}
 			applied := must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, tc.input))
+			audit := must(store.ListAudit(f.ctx, f.s.st.DB, 1))[0]
+			var diff struct {
+				TemplateIDs []string `json:"templateIds"`
+				Append      *bool    `json:"append"`
+			}
+			wantTemplates := []string{xhttp, hysteria}
+			if tc.input.Append {
+				wantTemplates = []string{hysteria}
+				if tc.input.ConfigJSON != "" {
+					wantTemplates = []string{}
+				}
+			}
+			if err := json.Unmarshal([]byte(audit.Diff), &diff); err != nil ||
+				audit.Action != "node.xray_config.apply" || diff.TemplateIDs == nil ||
+				!slices.Equal(diff.TemplateIDs, wantTemplates) || diff.Append == nil || *diff.Append != tc.input.Append {
+				t.Fatalf("unexpected apply audit entry: %+v", audit)
+			}
 			if applied.ConfigJSON != preview.ConfigJSON || !reflect.DeepEqual(applied.Ports, preview.Ports) {
 				t.Fatal("applied config or port rules differ from preview")
 			}
@@ -134,14 +153,19 @@ func TestApplyNodeConfigAppendSameTemplate(t *testing.T) {
 	if detached.TemplateID != "" {
 		t.Fatalf("expected a detached config, got template %q", detached.TemplateID)
 	}
-	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, input))
-	rows := must(f.s.NodeInbounds(f.ctx, n.ID))
-	if len(rows) != 3 || rows[0].ID != original.ID || rows[0].Enabled || !reflect.DeepEqual(rows[0].Values, original.Values) {
-		t.Fatalf("append did not preserve the original disabled row and its keys")
+	for _, conflict := range []NodeConfigApplyInput{input, {TemplateID: "hysteria2", Append: true}} {
+		var invalid *invalidError
+		want := "template " + conflict.TemplateID + " is already applied to this node"
+		if _, err := f.s.PreviewNodeConfigApply(f.ctx, n.ID, conflict, false); !errors.As(err, &invalid) || invalid.text() != want {
+			t.Fatalf("detached preview error = %v, want %q", err, want)
+		}
+		if _, err := f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, conflict); !errors.As(err, &invalid) || invalid.text() != want {
+			t.Fatalf("detached apply error = %v, want %q", err, want)
+		}
 	}
-	if renamed := rows[2]; !renamed.Enabled || renamed.Tag != original.Tag+"-2" ||
-		renamed.TemplateID != original.TemplateID || renamed.TemplateTag != original.TemplateTag {
-		t.Fatalf("unexpected provenance or tag on renamed row: %+v", renamed)
+	rows := must(f.s.NodeInbounds(f.ctx, n.ID))
+	if len(rows) != 2 || rows[0].ID != original.ID || rows[0].Enabled || !reflect.DeepEqual(rows[0].Values, original.Values) {
+		t.Fatalf("append did not preserve the original disabled row and its keys")
 	}
 }
 
@@ -171,7 +195,7 @@ func TestApplyNodeConfigRejectsDuplicateListeners(t *testing.T) {
 			}
 			const want = "xray config: inbounds vless and vmess both listen on tcp 0.0.0.0:8388"
 			preview := must(f.s.PreviewNodeConfigApply(f.ctx, n.ID, tc.input, false))
-			if !slices.Equal(preview.Problems, []string{want}) || len(preview.RuleProblems) != 0 {
+			if !preview.Blocked || preview.CompiledXray != "" || !slices.Equal(preview.Problems, []string{want}) || len(preview.RuleProblems) != 0 {
 				t.Fatalf("preview problems = %v, port rule problems = %v, want %q", preview.Problems, preview.RuleProblems, want)
 			}
 			var invalid *invalidError
@@ -182,6 +206,81 @@ func TestApplyNodeConfigRejectsDuplicateListeners(t *testing.T) {
 				t.Fatalf("rejected apply changed the stored config to %s", after.ConfigJSON)
 			}
 		})
+	}
+}
+
+func TestPreviewNodeConfigAppendPreservesFallback(t *testing.T) {
+	f := newFixture(t)
+	n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl", Domain: "nl.example.com", Manual: true}))
+	base := strings.Replace(xrayconf.DefaultBaseJSON, "geoip:private", "geoip:loopback", 1)
+	base = strings.Replace(base, `"log":`, `"dns":{"servers":["$NODE_DOMAIN"]},"log":`, 1)
+	if err := store.UpsertBaseConfig(f.ctx, f.s.st.DB, &store.BaseConfig{Name: "default", IsDefault: true, JSON: base}); err != nil {
+		t.Fatal(err)
+	}
+	const input = `{"inbounds":[{"tag":"vmess","protocol":"vmess","port":8388}]}`
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{ConfigJSON: input}))
+	before := must(f.s.PreviewNodeConfigApply(f.ctx, n.ID, NodeConfigApplyInput{ConfigJSON: input}, false))
+	after := must(f.s.PreviewNodeConfigApply(f.ctx, n.ID, NodeConfigApplyInput{TemplateID: "hysteria2", Append: true}, false))
+	if before.Blocked || after.Blocked {
+		t.Fatalf("preview blocked: %v / %v", before.Problems, after.Problems)
+	}
+	beforeDoc := must(xrayconf.ParseConfigJSON(before.CompiledXray))
+	afterDoc := must(xrayconf.ParseConfigJSON(after.CompiledXray))
+	beforeRules := beforeDoc["routing"].(map[string]any)["rules"].([]any)
+	afterRules := afterDoc["routing"].(map[string]any)["rules"].([]any)
+	if len(afterRules) != 2*len(beforeRules) || !reflect.DeepEqual(afterRules[len(beforeRules):], beforeRules) {
+		t.Fatalf("fallback rules lost in append: before %v, after %v", beforeRules, afterRules)
+	}
+	for _, key := range []string{"log", "outbounds", "dns"} {
+		if !reflect.DeepEqual(afterDoc[key], beforeDoc[key]) {
+			t.Errorf("%s changed after append: %v -> %v", key, beforeDoc[key], afterDoc[key])
+		}
+	}
+}
+
+func TestPreviewNodeConfigAppendPortRuleIndexes(t *testing.T) {
+	f := newFixture(t)
+	n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl", Manual: true}))
+	const first = `{"inbounds":[{"tag":"first","protocol":"vmess","port":8388}]}`
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{ConfigJSON: first}))
+	nc := must(store.GetNodeConfig(f.ctx, f.s.st.DB, n.ID))
+	bad := xrayconf.PortRule{Kind: xrayconf.RuleOpenPort, Port: 0}
+	good := xrayconf.PortRule{Kind: xrayconf.RuleOpenPort, Port: 8080}
+	nc.Ports = []xrayconf.PortRule{bad, bad, good}
+	if err := store.SaveNodeConfig(f.ctx, f.s.st.DB, nc); err != nil {
+		t.Fatal(err)
+	}
+	preview := must(f.s.PreviewNodeConfigApply(f.ctx, n.ID, NodeConfigApplyInput{
+		Append:     true,
+		ConfigJSON: `{"inbounds":[{"tag":"second","protocol":"vmess","port":8389}]}`,
+		Ports:      []xrayconf.PortRule{good, {Kind: xrayconf.RuleOpenPort, Port: 70000}},
+	}, false))
+	if !preview.Blocked || !slices.Equal(preview.PortRuleIndexes, []int{-1, -1, 1}) ||
+		len(preview.RuleProblems) != 2 || preview.RuleProblems[0].Index != 0 || preview.RuleProblems[1].Index != 2 {
+		t.Fatalf("unexpected preview: blocked %v, indexes %v, problems %v", preview.Blocked, preview.PortRuleIndexes, preview.RuleProblems)
+	}
+}
+
+func TestApplyNodeConfigSavesMergedTemplateAndLinksNode(t *testing.T) {
+	f := newFixture(t)
+	n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl", Domain: "nl.example.com", Manual: true}))
+	const saved = "combined"
+	applied := must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{
+		TemplateIDs:    []string{"vless-xhttp-tls", "hysteria2"},
+		SaveAsTemplate: &SaveAsTemplateSpec{ID: saved, Title: "Combined"},
+	}))
+	nc := must(store.GetNodeConfig(f.ctx, f.s.st.DB, n.ID))
+	if applied.TemplateID != saved || nc.TemplateID != saved || nc.TemplateVersion == 0 || nc.AppliedHash == "" {
+		t.Fatalf("node did not bind to saved template: %+v", nc)
+	}
+	rows := must(f.s.NodeInbounds(f.ctx, n.ID))
+	if len(rows) != 2 {
+		t.Fatalf("expected two inbounds, got %d", len(rows))
+	}
+	for _, row := range rows {
+		if row.TemplateID != saved || row.TemplateTag != row.Tag {
+			t.Errorf("inbound not linked to saved template: %+v", row)
+		}
 	}
 }
 

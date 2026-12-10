@@ -3,12 +3,33 @@ package webapi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/vyto4ka/vynel/internal/panel/service"
 	"github.com/vyto4ka/vynel/internal/xray/xraytest"
 )
+
+func TestRespondNodeConfigConflict(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{fmt.Errorf("apply: %w", service.ErrNodeConfigChanged), "node configuration changed during apply; retry"},
+		{service.ErrConflict, "такое имя уже занято"},
+	} {
+		res := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/nodes/1/xray-config/apply", nil)
+		(&Server{}).respond(res, req, func(*http.Request) (any, error) { return nil, tc.err })
+		var body map[string]string
+		if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil || res.Code != http.StatusConflict || body["error"] != tc.want {
+			t.Errorf("%v returned %d %s, want 409 with %q", tc.err, res.Code, res.Body, tc.want)
+		}
+	}
+}
 
 func TestXrayTemplatesAndNodeConfigAPI(t *testing.T) {
 	c, svc, pw := newServer(t)
