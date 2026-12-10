@@ -447,7 +447,11 @@ func listener(s Site) (key, bind string, port int, local bool) {
 	if port == 0 {
 		port = 443
 	}
-	return net.JoinHostPort(s.Bind, strconv.Itoa(port)), s.Bind, port, false
+	bind = s.Bind
+	if bind == "0.0.0.0" {
+		bind = ""
+	}
+	return net.JoinHostPort(bind, strconv.Itoa(port)), bind, port, false
 }
 
 // listenLines returns the listen directives for bind:port; all addresses also get an IPv6
@@ -593,7 +597,7 @@ func location(w func(int, string, ...any), r Route, dt *decoyTarget, seen map[st
 		*dt = cur
 	}
 	if seen[p] {
-		return nil // the first route for a path wins, like the order of Caddy routes did
+		return nil // the first route for a path wins
 	}
 	seen[p] = true
 	switch r.Kind {

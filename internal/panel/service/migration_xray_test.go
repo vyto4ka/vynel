@@ -2,12 +2,74 @@ package service
 
 import (
 	"bytes"
+	"errors"
+	"log/slog"
 	"strings"
 	"testing"
 
 	"github.com/vyto4ka/vynel/internal/panel/store"
 	"github.com/vyto4ka/vynel/internal/xrayconf"
 )
+
+func TestMigrateLegacyPreservesUnrenderableSibling(t *testing.T) {
+	for _, existingConfig := range []bool{false, true} {
+		t.Run(map[bool]string{false: "legacy node", true: "existing config"}[existingConfig], func(t *testing.T) {
+			f := newFixture(t)
+			n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl", Domain: "nl.example.com"}))
+			reality := must(f.s.CreateProfile(f.ctx, ActorCLI, ProfileInput{Name: "Reality", TemplateID: "vless-reality-selfsteal"}))
+			hysteria := must(f.s.CreateProfile(f.ctx, ActorCLI, ProfileInput{Name: "Hysteria2", TemplateID: "hysteria2"}))
+			good := must(f.s.AttachProfile(f.ctx, ActorCLI, AttachInput{NodeID: n.ID, ProfileID: reality.ID}))
+			if existingConfig {
+				if err := f.s.MigrateLegacyToNodeConfigs(f.ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			bad := &store.NodeInbound{
+				NodeID: n.ID, ProfileID: hysteria.ID, Tag: "HY2_NL", Enabled: true,
+				Override: map[string]any{"port": "invalid"},
+			}
+			if err := store.CreateNodeInbound(f.ctx, f.s.st.DB, bad); err != nil {
+				t.Fatal(err)
+			}
+			_, renderErr := f.s.renderLegacyNodeInbound(f.ctx, f.s.st.DB, n, bad, hysteria)
+			if renderErr == nil {
+				t.Fatal("expected invalid legacy inbound to fail rendering")
+			}
+
+			var logs bytes.Buffer
+			logger := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+			t.Cleanup(func() { slog.SetDefault(logger) })
+			if err := f.s.MigrateLegacyToNodeConfigs(f.ctx); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.GetNodeInbound(f.ctx, f.s.st.DB, bad.ID); err != nil {
+				t.Fatalf("failed inbound %s was lost: %v", bad.Tag, err)
+			}
+			if !strings.Contains(logs.String(), bad.Tag) {
+				t.Fatalf("migration did not report inbound %s: %s", bad.Tag, &logs)
+			}
+			if existingConfig {
+				return
+			}
+			if _, err := store.GetNodeConfig(f.ctx, f.s.st.DB, n.ID); !errors.Is(err, store.ErrNotFound) {
+				t.Fatalf("expected to defer migration of the whole node, got %v", err)
+			}
+			bad.Override = nil
+			if err := store.UpdateNodeInbound(f.ctx, f.s.st.DB, bad); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.s.MigrateLegacyToNodeConfigs(f.ctx); err != nil {
+				t.Fatal(err)
+			}
+			doc := must(store.GetNodeConfig(f.ctx, f.s.st.DB, n.ID))
+			tags := validNodeConfigTags(must(xrayconf.ParseConfigJSON(doc.ConfigJSON)))
+			if !tags[good.Tag] || !tags[bad.Tag] {
+				t.Fatalf("migration after repair lost inbounds: %v", tags)
+			}
+		})
+	}
+}
 
 func TestMigrateLegacyNodesByteIdentical(t *testing.T) {
 	f := newFixture(t)

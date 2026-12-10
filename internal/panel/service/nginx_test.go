@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/vyto4ka/vynel/internal/nginxconf"
 	"github.com/vyto4ka/vynel/internal/node/firewall"
 	"github.com/vyto4ka/vynel/internal/panel/store"
 	"github.com/vyto4ka/vynel/internal/warp"
@@ -658,6 +659,167 @@ func TestNginxXHTTPTLSAllInOnePanelAlive(t *testing.T) {
 	if h.Port != 443 || h.Security != "tls" || h.SNI != "nl.example.com" || !strings.HasPrefix(h.Path, "/api/stream") {
 		t.Fatalf("unexpected client host: %+v", h)
 	}
+}
+
+func TestNginxXHTTPTLSOffloadsOnSeparateIPs(t *testing.T) {
+	for _, withSNI := range []bool{false, true} {
+		t.Run(fmt.Sprintf("SNI router=%t", withSNI), func(t *testing.T) {
+			f := newFixture(t)
+			n := &store.Node{Code: "NL", Local: !withSNI}
+			if n.Local {
+				for key, val := range map[string]string{
+					SettingSubDomain: "node.example.com", SettingSubAddress: "192.0.2.1",
+					SettingWebDomain: "node.example.com", SettingWebAddress: "192.0.2.2",
+				} {
+					if err := f.s.SetSetting(f.ctx, ActorCLI, key, val); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := f.s.EnsureWebDefaults(f.ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var inbounds []*xrayconf.RenderedInbound
+			for i, ip := range []string{"192.0.2.1", "192.0.2.2"} {
+				inbounds = append(inbounds, testTLSInbound(fmt.Sprintf("xhttp-%d", i), ip, "xhttp", "node.example.com"))
+				if withSNI {
+					inbounds = append(inbounds, testTLSInbound(fmt.Sprintf("raw-%d", i), ip, "raw", "raw.example.com"))
+				}
+			}
+			spec, problems, err := f.s.nginxSpecWithRules(f.ctx, n, inbounds, nil)
+			if err != nil || len(problems) > 0 {
+				t.Errorf("nginx layout error = %v, problems = %v", err, problems)
+			}
+			if withSNI && (len(spec.Streams) != 2 || spec.Streams[0].Default == spec.Streams[1].Default) {
+				t.Errorf("expected independent SNI router backends, got %+v", spec.Streams)
+			}
+			conf, err := nginxconf.Build(spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Count(conf, "location ^~ /api/stream {"); got != 2 {
+				t.Fatalf("got %d XHTTP routes, want 2", got)
+			}
+		})
+	}
+}
+
+func TestNginxDuplicateHTTPRoutesKeepOtherSites(t *testing.T) {
+	f := newFixture(t)
+	for key, value := range map[string]string{
+		SettingWebDomain: "node.example.com", SettingWebPath: "/panel/", SettingSubDomain: "sub.example.com",
+	} {
+		if err := f.s.SetSetting(f.ctx, ActorCLI, key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	inbounds := []*xrayconf.RenderedInbound{
+		{Tag: "first", Inbound: map[string]any{"listen": "127.0.0.1", "port": 8081}},
+		{Tag: "second", Inbound: map[string]any{"listen": "127.0.0.1", "port": 8082}},
+		testTLSInbound("third", "0.0.0.0", "xhttp", "node.example.com"),
+	}
+	rules := []xrayconf.PortRule{
+		{Kind: xrayconf.RuleNginxTLS, InboundTag: "first", Domain: "Node.Example.com", Path: "/api/stream"},
+		{Kind: xrayconf.RuleNginxTLS, InboundTag: "second", Domain: "node.example.com", Path: "/api/stream"},
+	}
+	spec, problems, err := f.s.nginxSpecWithRules(f.ctx, &store.Node{Code: "NL", Local: true}, inbounds, rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(problems) != 2 {
+		t.Fatalf("expected two duplicate route problems, got %v", problems)
+	}
+	for _, problem := range problems {
+		contains(t, problem, "shares port 443", "/api/stream")
+	}
+	var upstreams []string
+	for _, site := range spec.Sites {
+		for _, route := range site.Routes {
+			if route.PathPrefix == "/api/stream" {
+				upstreams = append(upstreams, route.Upstream)
+			}
+		}
+	}
+	if len(upstreams) != 1 || upstreams[0] != "127.0.0.1:8081" {
+		t.Fatalf("expected only the first route in the plan, got %v", upstreams)
+	}
+	conf := must(nginxconf.Build(spec))
+	contains(t, conf, "server_name sub.example.com;", "proxy_pass http://"+DefaultSubListen+";",
+		"server_name node.example.com;", "proxy_pass http://"+DefaultWebListen+";",
+		"proxy_pass http://127.0.0.1:8081;", "root @@DECOY@@/")
+}
+
+func TestNginxDuplicateXHTTPRouteWithSubscription(t *testing.T) {
+	f := newFixture(t)
+	for key, value := range map[string]string{SettingSubDomain: "node.example.com", SettingSubPrefix: "/api/stream/"} {
+		if err := f.s.SetSetting(f.ctx, ActorCLI, key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	in := testTLSInbound("xhttp", "0.0.0.0", "xhttp", "node.example.com")
+	in.Inbound["streamSettings"].(map[string]any)["xhttpSettings"].(map[string]any)["path"] = "/api/stream/"
+	spec, problems, err := f.s.nginxSpecWithRules(f.ctx, &store.Node{Code: "NL", Local: true}, []*xrayconf.RenderedInbound{in}, nil)
+	if err != nil || len(problems) != 1 {
+		t.Fatalf("nginx layout error = %v, problems = %v", err, problems)
+	}
+	contains(t, problems[0], "shares port 443", "/api/stream/")
+	conf := must(nginxconf.Build(spec))
+	contains(t, conf, "proxy_pass http://"+DefaultSubListen+";", "root @@DECOY@@/")
+	if strings.Contains(conf, "127.0.0.1:10443") {
+		t.Fatalf("XHTTP replaced the subscription route:\n%s", conf)
+	}
+}
+
+func TestNginxXHTTPTLSDuplicateWildcardRoutes(t *testing.T) {
+	for _, binds := range [][2]string{{"::", "0.0.0.0"}, {"::", "0:0:0:0:0:0:0:0"}, {"", "::"}} {
+		t.Run(fmt.Sprint(binds), func(t *testing.T) {
+			f := newFixture(t)
+			inbounds := []*xrayconf.RenderedInbound{
+				testTLSInbound("first", binds[0], "xhttp", "node.example.com"),
+				testTLSInbound("second", binds[1], "xhttp", "node.example.com"),
+			}
+			spec, problems, err := f.s.nginxSpecWithRules(f.ctx, &store.Node{Code: "NL"}, inbounds, nil)
+			if err != nil || len(problems) != 1 {
+				t.Fatalf("nginx layout error = %v, problems = %v", err, problems)
+			}
+			contains(t, problems[0], "second shares port 443", "/api/stream", "with first")
+			if len(spec.Sites) != 1 || spec.Sites[0].Routes[0].Upstream != "127.0.0.1:10443" {
+				t.Fatalf("expected the first XHTTP site, got %+v", spec.Sites)
+			}
+		})
+	}
+}
+
+func TestNginxDefaultHTTPPortConflicts(t *testing.T) {
+	for _, httpPort := range []string{"0", "junk"} {
+		t.Run(httpPort, func(t *testing.T) {
+			f := newFixture(t)
+			for key, value := range map[string]string{SettingSubDomain: "node.example.com", SettingCaddyHTTPPort: httpPort} {
+				if err := f.s.SetSetting(f.ctx, ActorCLI, key, value); err != nil {
+					t.Fatal(err)
+				}
+			}
+			in := &xrayconf.RenderedInbound{Tag: "tcp-80", Inbound: map[string]any{"listen": "0.0.0.0", "port": 80}}
+			spec, problems, err := f.s.nginxSpecWithRules(f.ctx, &store.Node{Code: "NL", Local: true}, []*xrayconf.RenderedInbound{in}, nil)
+			if err != nil || spec.HTTPPort != 80 || len(problems) != 1 {
+				t.Fatalf("HTTP port = %d, nginx layout error = %v, problems = %v", spec.HTTPPort, err, problems)
+			}
+			contains(t, problems[0], "inbound tcp-80 listens on port 80 which nginx needs for certificates")
+		})
+	}
+}
+
+func testTLSInbound(tag, ip, network, domain string) *xrayconf.RenderedInbound {
+	return &xrayconf.RenderedInbound{Tag: tag, Protocol: "vless", Inbound: map[string]any{
+		"tag": tag, "listen": ip, "port": 443, "protocol": "vless",
+		"streamSettings": map[string]any{
+			"network": network, "security": "tls",
+			"xhttpSettings": map[string]any{"path": "/api/stream"},
+			"tlsSettings": map[string]any{"certificates": []any{
+				map[string]any{"certificateFile": "vynel:cert:" + domain, "keyFile": "vynel:key:" + domain},
+			}},
+		},
+	}}
 }
 
 // vless-xhttp-tls + hysteria2 on an all-in-one local node: panel + XHTTP share TCP 443 via nginx

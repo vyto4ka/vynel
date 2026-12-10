@@ -64,6 +64,30 @@ func TestNamesAndConflicts(t *testing.T) {
 	}
 }
 
+func TestBuildKeepsFirstDuplicateRoute(t *testing.T) {
+	for _, tt := range []struct {
+		name, bind, firstPath, secondPath, want string
+	}{
+		{"same path", "", "/stream", "/stream", "/stream"},
+		{"same root", "", "", "/", "/"},
+		{"same wildcard listener", "0.0.0.0", "/stream", "/stream", "/stream"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			conf, err := Build(Spec{Sites: []Site{
+				{Domain: "node.example.com", Routes: []Route{{Kind: KindProxy, PathPrefix: tt.firstPath, Upstream: "127.0.0.1:10001"}}},
+				{Domain: "node.example.com", Bind: tt.bind, Routes: []Route{{Kind: KindStream, PathPrefix: tt.secondPath, Upstream: "127.0.0.1:10002"}}},
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(conf, "location "+locationPath(tt.want)+" {\n            proxy_pass http://127.0.0.1:10001;") ||
+				strings.Contains(conf, "127.0.0.1:10002") {
+				t.Fatalf("expected the first route for %s to win:\n%s", tt.want, conf)
+			}
+		})
+	}
+}
+
 func TestSnippets(t *testing.T) {
 	for _, bad := range []string{"include /etc/passwd;", "proxy_pass http://x;\n}", "location / {", "add_header X \"y;", "load_module x.so;",
 		// Every directive counts, not only the first on a line.

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
@@ -102,7 +103,8 @@ func BuildConfig(nc NodeConfig) (map[string]any, error) {
 	if nc.APIAddr == "" {
 		return nil, fmt.Errorf("api address is required")
 	}
-	if _, _, err := net.SplitHostPort(nc.APIAddr); err != nil {
+	apiHost, apiPort, err := net.SplitHostPort(nc.APIAddr)
+	if err != nil {
 		return nil, fmt.Errorf("api address: %w", err)
 	}
 	cfg := deepCopy(nc.Base)
@@ -111,18 +113,31 @@ func BuildConfig(nc NodeConfig) (map[string]any, error) {
 	}
 
 	seenTags := map[string]bool{}
-	seenListen := map[string]string{}
+	type listener struct {
+		address, transport, tag string
+	}
+	seenListen := map[int][]listener{}
+	if port, err := net.LookupPort("tcp", apiPort); err == nil && port > 0 {
+		seenListen[port] = []listener{{apiHost, "tcp", "api"}}
+	}
 	inbounds := make([]any, 0, len(nc.Inbounds))
 	for _, r := range nc.Inbounds {
 		if seenTags[r.Tag] {
 			return nil, fmt.Errorf("duplicate inbound tag %s", r.Tag)
 		}
 		seenTags[r.Tag] = true
-		key := listenKey(r.Inbound)
-		if other, ok := seenListen[key]; ok {
-			return nil, fmt.Errorf("inbounds %s and %s both listen on %s", other, r.Tag, key)
+		address, _ := r.Inbound["listen"].(string)
+		if address == "" {
+			address = "0.0.0.0"
 		}
-		seenListen[key] = r.Tag
+		port, _ := toInt(r.Inbound["port"])
+		transport := Transport(r.Inbound)
+		for _, other := range seenListen[port] {
+			if other.transport == transport && (address == other.address || port > 0 && ListenAddressesOverlap(address, other.address)) {
+				return nil, fmt.Errorf("inbounds %s and %s both listen on %s %s", other.tag, r.Tag, transport, net.JoinHostPort(address, strconv.Itoa(port)))
+			}
+		}
+		seenListen[port] = append(seenListen[port], listener{address, transport, r.Tag})
 		in := deepCopy(r.Inbound)
 		if AcceptsClients(r.Protocol) {
 			settings, ok := in["settings"].(map[string]any)
@@ -240,15 +255,15 @@ func clientsJSON(cs []Client, protocol, flow string) []any {
 	return out
 }
 
-// listenKey identifies the socket an inbound binds: Hysteria listens on UDP, so it can share a
-// port number with a TCP inbound (Reality on TCP 443 and Hysteria2 on UDP 443).
-func listenKey(in map[string]any) string {
-	listen, _ := in["listen"].(string)
-	if listen == "" {
-		listen = "0.0.0.0"
+// ListenAddressesOverlap compares IP binds. Xray's wildcard listeners are dual-stack by default.
+func ListenAddressesOverlap(a, b string) bool {
+	if a == b || a == "" || b == "" {
+		return true
 	}
-	port, _ := toInt(in["port"])
-	return Transport(in) + " " + net.JoinHostPort(listen, strconv.Itoa(port))
+	ipA, _ := netip.ParseAddr(a)
+	ipB, _ := netip.ParseAddr(b)
+	ipA, ipB = ipA.Unmap(), ipB.Unmap()
+	return ipA.IsUnspecified() || ipB.IsUnspecified() || ipA.IsValid() && ipA == ipB
 }
 
 // Transport is "udp" for inbounds that listen on UDP (Hysteria, KCP) and "tcp" otherwise.

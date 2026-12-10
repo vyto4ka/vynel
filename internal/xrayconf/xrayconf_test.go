@@ -373,6 +373,36 @@ func TestDuplicateListen(t *testing.T) {
 	}
 }
 
+func TestBuildConfigListenerOverlap(t *testing.T) {
+	inbound := func(tag, address string, port int, protocol string) *RenderedInbound {
+		return &RenderedInbound{Tag: tag, Protocol: protocol, Inbound: map[string]any{
+			"tag": tag, "listen": address, "port": port, "protocol": protocol,
+		}}
+	}
+	for _, tt := range []struct {
+		name, first, second, protocol, api, want string
+	}{
+		{"ipv4 wildcard", "0.0.0.0", "192.0.2.1", "vless", "127.0.0.1:10085", "inbounds first and second both listen on tcp 192.0.2.1:443"},
+		{"dual stack wildcard", "::", "0.0.0.0", "vless", "127.0.0.1:10085", "inbounds first and second both listen on tcp 0.0.0.0:443"},
+		{"implicit wildcard", "192.0.2.1", "", "vless", "127.0.0.1:10085", "inbounds first and second both listen on tcp 0.0.0.0:443"},
+		{"equivalent ipv6", "2001:db8::1", "2001:db8:0:0::1", "vless", "127.0.0.1:10085", "inbounds first and second both listen on tcp [2001:db8:0:0::1]:443"},
+		{"separate addresses", "192.0.2.1", "192.0.2.2", "vless", "127.0.0.1:10085", ""},
+		{"separate transports", "::", "0.0.0.0", "hysteria", "127.0.0.1:10085", ""},
+		{"api exact address", "192.0.2.1", "127.0.0.1", "vless", "127.0.0.1:443", "inbounds api and second both listen on tcp 127.0.0.1:443"},
+		{"api and wildcard", "::", "192.0.2.2", "hysteria", "127.0.0.1:443", "inbounds api and first both listen on tcp [::]:443"},
+		{"api and udp", "192.0.2.1", "0.0.0.0", "hysteria", "127.0.0.1:443", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := BuildConfig(NodeConfig{APIAddr: tt.api, Inbounds: []*RenderedInbound{
+				inbound("first", tt.first, 443, "vless"), inbound("second", tt.second, 443, tt.protocol),
+			}})
+			if (err == nil && tt.want != "") || (err != nil && err.Error() != tt.want) {
+				t.Fatalf("BuildConfig error = %v, want %q", err, tt.want)
+			}
+		})
+	}
+}
+
 func TestParseBaseRejectsSystemSections(t *testing.T) {
 	if _, err := ParseBase(`{"api":{}}`); err == nil {
 		t.Fatal("api in base must be rejected")

@@ -12,11 +12,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +29,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/vyto4ka/vynel/internal/certs"
+	"github.com/vyto4ka/vynel/internal/nginxconf"
 	"github.com/vyto4ka/vynel/internal/node/caddy"
 	"github.com/vyto4ka/vynel/internal/node/firewall"
 	"github.com/vyto4ka/vynel/internal/node/inventory"
@@ -919,38 +923,110 @@ func (a *Agent) ApplySnapshot(ctx context.Context, s *nodev1.Snapshot) error {
 	return commit()
 }
 
-// webTakesXrayPort reports whether the next web config binds a public TCP port that the current
+// webTakesXrayPort reports whether the next web config binds a TCP socket that the current
 // Xray config holds and the next Xray config gives up.
 func webTakesXrayPort(curXray, nextXray, nextCaddy []byte, nextNginx string) bool {
 	if bytes.Equal(curXray, nextXray) {
 		return false
 	}
-	nextXrayTCP := map[int]bool{}
-	for _, p := range firewall.XrayPorts(nextXray) {
-		if p.Proto == "tcp" {
-			nextXrayTCP[p.Port] = true
-		}
-	}
-	freed := map[int]bool{}
-	for _, p := range firewall.XrayPorts(curXray) {
-		if p.Proto == "tcp" && !nextXrayTCP[p.Port] {
-			freed[p.Port] = true
-		}
-	}
-	if len(freed) == 0 {
+	curTCP := xrayTCPListeners(curXray)
+	if len(curTCP) == 0 {
 		return false
 	}
-	for _, p := range firewall.NginxPorts(nextNginx) {
-		if p.Proto == "tcp" && freed[p.Port] {
-			return true
-		}
+	nextTCP := xrayTCPListeners(nextXray)
+	webTCP := nginxconf.TCPListeners(nextNginx)
+	if nextNginx == "" {
+		webTCP = caddyTCPListeners(nextCaddy)
 	}
-	for _, p := range firewall.CaddyPorts(nextCaddy) {
-		if p.Proto == "tcp" && freed[p.Port] {
+	for _, web := range webTCP {
+		overlaps := func(x nginxconf.Listener) bool {
+			if x.Port != web.Port {
+				return false
+			}
+			// Generated nginx wildcard directives bind one address family each.
+			if nextNginx != "" && (web.IP == "0.0.0.0" || web.IP == "::") {
+				ip, _ := netip.ParseAddr(x.IP)
+				ip = ip.Unmap()
+				if ip.IsValid() && !ip.IsUnspecified() {
+					return ip.Is4() == (web.IP == "0.0.0.0")
+				}
+			}
+			return xrayconf.ListenAddressesOverlap(x.IP, web.IP)
+		}
+		if slices.ContainsFunc(curTCP, overlaps) && !slices.ContainsFunc(nextTCP, overlaps) {
 			return true
 		}
 	}
 	return false
+}
+
+func xrayTCPListeners(cfg []byte) []nginxconf.Listener {
+	var c struct {
+		API struct {
+			Listen string `json:"listen"`
+		} `json:"api"`
+		Inbounds []map[string]any `json:"inbounds"`
+	}
+	if json.Unmarshal(cfg, &c) != nil {
+		return nil
+	}
+	var out []nginxconf.Listener
+	if listener, ok := parseTCPListener(c.API.Listen); ok {
+		out = append(out, listener)
+	}
+	for _, in := range c.Inbounds {
+		if xrayconf.Transport(in) != "tcp" {
+			continue
+		}
+		var port int
+		switch p := in["port"].(type) {
+		case float64:
+			port = int(p)
+		case string:
+			port, _ = strconv.Atoi(p)
+		}
+		if port > 0 {
+			host, _ := in["listen"].(string)
+			if host == "localhost" {
+				host = "127.0.0.1"
+			}
+			out = append(out, nginxconf.Listener{IP: host, Port: port})
+		}
+	}
+	return out
+}
+
+func caddyTCPListeners(cfg []byte) []nginxconf.Listener {
+	var c struct {
+		Apps struct {
+			HTTP struct {
+				Servers map[string]struct {
+					Listen []string `json:"listen"`
+				} `json:"servers"`
+			} `json:"http"`
+		} `json:"apps"`
+	}
+	if json.Unmarshal(cfg, &c) != nil {
+		return nil
+	}
+	var out []nginxconf.Listener
+	for _, server := range c.Apps.HTTP.Servers {
+		for _, addr := range server.Listen {
+			if listener, ok := parseTCPListener(addr); ok {
+				out = append(out, listener)
+			}
+		}
+	}
+	return out
+}
+
+func parseTCPListener(addr string) (nginxconf.Listener, bool) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nginxconf.Listener{}, false
+	}
+	n, err := strconv.Atoi(port)
+	return nginxconf.Listener{IP: host, Port: n}, err == nil && n > 0
 }
 
 // FirewallPorts is what this node serves: public Xray inbounds, nginx (or Caddy) sites and the extras.

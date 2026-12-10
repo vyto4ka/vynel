@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -163,6 +164,9 @@ func (s *Service) nginxSpecWithRules(ctx context.Context, n *store.Node, inbound
 	if hp, _ := s.Setting(ctx, SettingCaddyHTTPPort, "80"); hp != "" {
 		spec.HTTPPort, _ = strconv.Atoi(hp)
 	}
+	if spec.HTTPPort == 0 {
+		spec.HTTPPort = 80
+	}
 
 	var fronts []*nginxFront
 	var xrayTCP []*xrayTCPListener
@@ -298,7 +302,7 @@ func (s *Service) nginxSpecWithRules(ctx context.Context, n *store.Node, inbound
 	}
 	xrayPortOwner := func(listen string, port int, excludeTag string) (string, bool) {
 		for _, x := range xrayTCP {
-			if x.tag != excludeTag && x.port == port && listenersOverlap(x.listen, listen) {
+			if x.tag != excludeTag && x.port == port && xrayconf.ListenAddressesOverlap(x.listen, listen) {
 				return x.tag, true
 			}
 		}
@@ -325,7 +329,7 @@ func (s *Service) nginxSpecWithRules(ctx context.Context, n *store.Node, inbound
 		if p, ok := httpsDefaults[k]; ok {
 			return p
 		}
-		if _, busy := xrayPortOwner("127.0.0.1", 8443, ""); !busy && spec.HTTPPort != 8443 {
+		if _, busy := xrayPortOwner("127.0.0.1", 8443, ""); len(httpsDefaults) == 0 && !busy && spec.HTTPPort != 8443 {
 			localPorts[8443] = true
 			httpsDefaults[k] = 8443
 			return 8443
@@ -357,14 +361,14 @@ func (s *Service) nginxSpecWithRules(ctx context.Context, n *store.Node, inbound
 			if sp == 0 {
 				sp = 443
 			}
-			if sp == tc.port && listenersOverlap(tc.listen, site.Bind) {
+			if sp == tc.port && xrayconf.ListenAddressesOverlap(tc.listen, site.Bind) {
 				return true
 			}
 		}
 		_, busy := xrayPortOwner(tc.listen, tc.port, tc.tag)
 		return busy
 	}
-	offloadedPaths := map[string]string{}
+	offloadedPaths := map[nginxRouteKey]string{}
 	var remainingTLS []*xrayTCPListener
 	for _, tc := range tlsCandidates {
 		if !isPortShared(tc) {
@@ -388,14 +392,22 @@ func (s *Service) nginxSpecWithRules(ctx context.Context, n *store.Node, inbound
 			tc.listen = "127.0.0.1"
 			tc.port = internal
 
-			normPath := strings.TrimRight(httpPath, "/")
+			// XHTTP treats trailing slashes as equivalent and may answer on multiple names.
+			key := nginxRouteKey{bind: nginxRouteBind(origBind), port: origPort, path: strings.TrimRight(httpPath, "/")}
+			duplicate := false
 			for _, dom := range domains {
-				pk := dom + "\x00" + strconv.Itoa(origPort) + "\x00" + normPath
-				if prev, dup := offloadedPaths[pk]; dup && prev != tc.tag {
+				key.domain = dom
+				if prev, dup := offloadedPaths[key]; dup {
 					problems = append(problems, fmt.Sprintf("%s shares port %d, domain %s and path %s with %s: use different paths, domains or ports", tc.tag, origPort, dom, httpPath, prev))
-				} else {
-					offloadedPaths[pk] = tc.tag
+					duplicate = true
 				}
+			}
+			if duplicate {
+				continue
+			}
+			for _, dom := range domains {
+				key.domain = dom
+				offloadedPaths[key] = tc.tag
 			}
 			decoyRoute, hasDecoy := certDecoys[domains[0]]
 			if !hasDecoy {
@@ -499,7 +511,7 @@ func (s *Service) nginxSpecWithRules(ctx context.Context, n *store.Node, inbound
 			}
 			lp := front.localPort
 			if lp == 0 {
-				lp = defaultHTTPSPort(site.Bind, port)
+				lp = defaultHTTPSPort(front.listen, port)
 			}
 			front.routed = true
 			site.Bind, site.Port, site.LocalPort, site.ProxyProtocol = "", 0, lp, true
@@ -609,11 +621,67 @@ func (s *Service) nginxSpecWithRules(ctx context.Context, n *store.Node, inbound
 		}
 	}
 	for _, x := range xrayTCP {
-		if spec.HTTPPort != 0 && x.port == spec.HTTPPort && (len(spec.Sites) > 0 || len(spec.Streams) > 0) {
+		if x.port == spec.HTTPPort && (len(spec.Sites) > 0 || len(spec.Streams) > 0) {
 			problems = append(problems, fmt.Sprintf("inbound %s listens on port %d which nginx needs for certificates", x.tag, x.port))
 		}
 	}
+	problems = append(problems, dropDuplicateNginxRoutes(spec.Sites)...)
 	return spec, problems, nil
+}
+
+type nginxRouteKey struct {
+	bind, domain string
+	port         int
+	path         string
+}
+
+func nginxRouteBind(bind string) string {
+	ip, _ := netip.ParseAddr(bind)
+	if ip.Unmap().IsUnspecified() {
+		return ""
+	}
+	return bind
+}
+
+// Match nginxconf.Build's site and route order on the final HTTPS listeners.
+func dropDuplicateNginxRoutes(sites []nginxconf.Site) []string {
+	var problems []string
+	seen := map[nginxRouteKey]string{}
+	for i := range sites {
+		site := &sites[i]
+		bind, port := site.Bind, site.Port
+		if site.LocalPort > 0 {
+			bind, port = "127.0.0.1", site.LocalPort
+		} else if port == 0 {
+			port = 443
+		}
+		key := nginxRouteKey{bind: nginxRouteBind(bind), domain: strings.ToLower(strings.TrimSpace(site.Domain)), port: port}
+		routes := site.Routes[:0]
+		decoyBind := site.Bind
+		for _, route := range site.Routes {
+			if route.Kind != nginxconf.KindDecoy {
+				key.path = route.PathPrefix
+				if key.path == "" {
+					key.path = "/"
+				}
+				if firstBind, dup := seen[key]; dup {
+					problems = append(problems, fmt.Sprintf("%s shares port %d and path %s with another nginx route", key.domain, port, key.path))
+					if key.bind == "" {
+						decoyBind = firstBind
+					}
+					continue
+				}
+				seen[key] = site.Bind
+			}
+			routes = append(routes, route)
+		}
+		// Keep the fallback with the winning route when wildcard binds used different spellings.
+		if decoyBind != site.Bind && !slices.ContainsFunc(routes, func(r nginxconf.Route) bool { return r.Kind != nginxconf.KindDecoy }) {
+			site.Bind = decoyBind
+		}
+		site.Routes = routes
+	}
+	return problems
 }
 
 // nginxSites converts the panel's sites (shared with the Caddy layout) to nginx sites.

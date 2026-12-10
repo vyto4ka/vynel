@@ -136,7 +136,7 @@ func CertDomains(conf string) []string {
 
 var listenRe = regexp.MustCompile(`(?m)^\s*(?:` + regexp.QuoteMeta(TokIPv6) + `)?listen (\S+?)[ ;]`)
 
-// Listener is a public TCP port of a config.
+// Listener is a TCP bind address and port.
 type Listener struct {
 	IP   string // "" = all addresses
 	Port int
@@ -144,26 +144,35 @@ type Listener struct {
 
 // PublicListeners lists the TCP ports a config (before or after Finalize) opens to the world.
 func PublicListeners(conf string) []Listener {
+	return listeners(conf, true)
+}
+
+// TCPListeners lists the TCP listeners of a generated config, including loopback.
+func TCPListeners(conf string) []Listener {
+	return listeners(conf, false)
+}
+
+func listeners(conf string, publicOnly bool) []Listener {
 	seen := map[Listener]bool{}
 	var out []Listener
 	for _, m := range listenRe.FindAllStringSubmatch(conf, -1) {
 		addr := m[1]
 		var l Listener
 		if n, err := strconv.Atoi(addr); err == nil {
-			l = Listener{Port: n}
+			l = Listener{IP: "0.0.0.0", Port: n}
 		} else {
 			host, port, err := net.SplitHostPort(addr)
 			if err != nil {
 				continue
 			}
 			n, _ := strconv.Atoi(port)
-			if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			if ip := net.ParseIP(host); publicOnly && ip != nil && ip.IsLoopback() {
 				continue
 			}
-			if host == "::" || host == "0.0.0.0" {
-				host = ""
-			}
 			l = Listener{IP: host, Port: n}
+		}
+		if publicOnly && (l.IP == "::" || l.IP == "0.0.0.0") {
+			l.IP = ""
 		}
 		if l.Port > 0 && !seen[l] {
 			seen[l] = true

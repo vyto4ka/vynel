@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"strings"
 
 	"github.com/vyto4ka/vynel/internal/panel/store"
@@ -75,6 +76,7 @@ func (s *Service) migrateLegacyTx(ctx context.Context, q store.DBTX) error {
 		nisByNode[ni.NodeID] = append(nisByNode[ni.NodeID], ni)
 	}
 
+nodeLoop:
 	for _, n := range nodes {
 		if nc := cfgByNode[n.ID]; nc != nil {
 			// Reconcile any orphaned node_inbounds rows whose tags do not exist in node_configs.
@@ -83,6 +85,10 @@ func (s *Service) migrateLegacyTx(ctx context.Context, q store.DBTX) error {
 				if len(validTags) > 0 {
 					for _, ni := range nisByNode[n.ID] {
 						if !validTags[ni.Tag] {
+							if ni.ProfileID != 0 {
+								slog.WarnContext(ctx, "legacy inbound missing from node config", "node", n.Code, "inbound", ni.Tag)
+								continue
+							}
 							if err := store.DeleteNodeInbound(ctx, q, ni.ID); err != nil {
 								return err
 							}
@@ -106,6 +112,7 @@ func (s *Service) migrateLegacyTx(ctx context.Context, q store.DBTX) error {
 		}
 		baseMap, err := xrayconf.ParseBase(base.JSON)
 		if err != nil {
+			slog.WarnContext(ctx, "legacy node config migration deferred", "node", n.Code, "error", err)
 			continue
 		}
 
@@ -114,19 +121,24 @@ func (s *Service) migrateLegacyTx(ctx context.Context, q store.DBTX) error {
 		var clientJSON string
 		singleTplID := ""
 		multiTpl := false
-		migratedIDs := map[int64]bool{}
-
+		// Defer the whole node so a failed sibling stays on the legacy render path.
 		for _, ni := range nis {
 			if ni.ProfileID == 0 {
-				continue
+				slog.WarnContext(ctx, "legacy node config migration deferred", "node", n.Code, "inbound", ni.Tag, "error", "missing legacy profile")
+				continue nodeLoop
 			}
 			p, pErr := store.GetProfile(ctx, q, ni.ProfileID)
 			if pErr != nil {
-				continue
+				if !errors.Is(pErr, store.ErrNotFound) {
+					return pErr
+				}
+				slog.WarnContext(ctx, "legacy node config migration deferred", "node", n.Code, "inbound", ni.Tag, "error", pErr)
+				continue nodeLoop
 			}
 			r, rErr := s.renderLegacyNodeInbound(ctx, q, n, ni, p)
 			if rErr != nil {
-				continue
+				slog.WarnContext(ctx, "legacy node config migration deferred", "node", n.Code, "inbound", ni.Tag, "error", rErr)
+				continue nodeLoop
 			}
 
 			// Capture exact legacy Host fields into ni.Host so HostFor after migration is identical
@@ -143,28 +155,16 @@ func (s *Service) migrateLegacyTx(ctx context.Context, q store.DBTX) error {
 					multiTpl = true
 				}
 			}
-			// Clear ListenAddressID only in the rendered JSON? No: keep ni.ListenAddressID as-is!
-			// renderLegacyNodeInbound already wrote LISTEN_IP into r.Inbound["listen"].
-			if err := store.UpdateNodeInbound(ctx, q, ni); err != nil {
-				return err
-			}
 			if clientJSON == "" && p.Client != "" {
 				clientJSON = p.Client
 			}
 			inboundsJSON = append(inboundsJSON, r.Inbound)
 			allRenderedForRules = append(allRenderedForRules, r)
-			migratedIDs[ni.ID] = true
 		}
 
-		if len(inboundsJSON) == 0 && len(nis) > 0 {
-			// Inbounds still missing required variables (e.g. unconfigured wizard node): skip until configured.
-			continue
-		}
 		for _, ni := range nis {
-			if !migratedIDs[ni.ID] {
-				if err := store.DeleteNodeInbound(ctx, q, ni.ID); err != nil {
-					return err
-				}
+			if err := store.UpdateNodeInbound(ctx, q, ni); err != nil {
+				return err
 			}
 		}
 
