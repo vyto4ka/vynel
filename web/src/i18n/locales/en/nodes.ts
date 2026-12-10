@@ -249,7 +249,7 @@ export default {
   copy_ip: 'Copy IP',
   more_ips: '+{n} more',
   stats_7d_title: '7-day statistics',
-  stats_7d_uptime: '7d uptime: {v}%',
+  stats_7d_uptime: '7d uptime: {v}',
   stats_7d_outages: 'outages: {n}',
   stats_7d_open_servers: 'All servers',
   disk_usage_col: 'Usage',

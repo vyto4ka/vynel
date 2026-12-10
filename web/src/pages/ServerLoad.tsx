@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { AvailabilityEvent, AvailabilityReport, get, NodeAvailability } from '../api'
+import { fmtUptime, uptimeColor } from '../availability'
 import { BarList, Legend, Segmented, SERIES, TimeChart } from '../charts'
 import { ago, dateTime, duration, GiB } from '../format'
 import { Badge, Empty, Icon, Info, Loading, Select, useLoad } from '../ui'
@@ -93,7 +94,7 @@ export function ServerLoad() {
 
   return (
     <>
-      <div className="toolbar">
+      <div className="toolbar server-load-toolbar">
         <div className="seg">
           {modes.map(([m, label]) => (
             <button key={m} type="button" className={mode === m ? 'on' : ''} onClick={() => openMode(m)}>
@@ -123,7 +124,7 @@ function LoadView() {
   )
   return (
     <>
-      <div className="stats-head">
+      <div className="stats-head server-load-period">
         <div className="muted small">
           {data ? (
             <>
@@ -312,17 +313,6 @@ function NodeLoadCard({ n, d }: { n: LoadNodeSeries; d: LoadT }) {
 
 // ---------- режим «Доступность» ----------
 
-function uptimeColor(u: number): 'green' | 'amber' | 'pink' {
-  if (u >= 99.5) return 'green'
-  if (u >= 98) return 'amber'
-  return 'pink'
-}
-
-function fmtUptime(u: number): string {
-  if (u >= 100) return '100%'
-  return `${u.toFixed(u >= 99 ? 2 : 1)}%`
-}
-
 function kindBadge(ev: Pick<AvailabilityEvent, 'kind' | 'ongoing'>) {
   if (ev.ongoing || ev.kind === 'unknown') {
     return <Badge color="red" dot>{t('serverload.avail_kind_ongoing')}</Badge>
@@ -391,9 +381,11 @@ function AvailabilityView() {
     })
   }, [data])
 
+  const summaryColor = data ? uptimeColor(data.summary.uptimePct) : 'green'
+
   return (
     <>
-      <div className="stats-head">
+      <div className="stats-head server-load-period">
         <div className="muted small">
           {t('serverload.avail_caption')}{' '}
           <Info>{t('serverload.avail_info')}</Info>
@@ -411,12 +403,12 @@ function AvailabilityView() {
           <div className="stats">
             <div className="card stat kpi">
               <div className="k">{t('serverload.avail_uptime')}</div>
-              <div className={'v num ' + (data.summary.uptimePct < 98 ? 'pink-text' : '')}>
-                {fmtUptime(data.summary.uptimePct)}
+              <div className={summaryColor === 'green' ? 'v num' : `v num ${summaryColor}-text`}>
+                {fmtUptime(data.summary)}
               </div>
               <div className="s">
-                {data.summary.ongoingOutages > 0 ? (
-                  <span className="pink-text">{t('serverload.avail_now_offline', { n: data.summary.ongoingOutages })}</span>
+                {data.summary.watchedOngoingOutages > 0 ? (
+                  <span className="pink-text">{t('serverload.avail_now_offline', { n: data.summary.watchedOngoingOutages })}</span>
                 ) : (
                   t('serverload.avail_watched_nodes', { n: data.summary.watchedNodes })
                 )}
@@ -567,7 +559,7 @@ function AvailabilityView() {
                           </div>
                         </td>
                         <td className="nowrap num">
-                          <Badge color={uptimeColor(n.uptimePct)} dot>{fmtUptime(n.uptimePct)}</Badge>
+                          <Badge color={uptimeColor(n.uptimePct)} dot>{fmtUptime(n)}</Badge>
                         </td>
                         <td className="num" style={{ textAlign: 'right' }}>
                           <b>{n.totalOutages}</b>
@@ -615,7 +607,7 @@ function AvailabilityView() {
 
           {/* Filterable incident log */}
           <div className="card">
-            <div className="card-head nowrap">
+            <div className="card-head avail-events-head">
               <div>
                 <h3>{t('serverload.avail_events_title')}</h3>
                 <div className="card-sub">{t('serverload.avail_events_sub')}</div>
@@ -623,7 +615,6 @@ function AvailabilityView() {
               <div className="avail-filters">
                 <Select
                   className="input sm"
-                  style={{ width: 'auto', minWidth: 156 }}
                   value={nodeFilter}
                   onChange={(e) => setNodeFilter(Number(e.target.value))}
                 >
@@ -636,7 +627,6 @@ function AvailabilityView() {
                 </Select>
                 <Select
                   className="input sm"
-                  style={{ width: 'auto', minWidth: 156 }}
                   value={kindFilter}
                   onChange={(e) => setKindFilter(e.target.value)}
                 >
