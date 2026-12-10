@@ -1027,6 +1027,12 @@ func (s *Service) resolveApplySource(ctx context.Context, q store.DBTX, prev *st
 		if err != nil {
 			return nil, invalid("%v", err)
 		}
+		// Every merged part gets the base sections it omits, or its inbounds lose the base rules.
+		fallback, err := s.defaultBaseMap(ctx, q)
+		if err != nil {
+			return nil, err
+		}
+		xrayconf.FillNodeDocumentFallback(doc, fallback)
 		out.inboundSources = map[string]inboundTemplateSource{}
 		if out.templateID != "" {
 			for tag := range xrayconf.InboundByTagMap(doc) {
@@ -1042,6 +1048,7 @@ func (s *Service) resolveApplySource(ctx context.Context, q store.DBTX, prev *st
 			if err != nil {
 				return nil, invalid("%v", err)
 			}
+			xrayconf.FillNodeDocumentFallback(src, fallback)
 			var renamed map[string]string
 			doc, out.ports, renamed = xrayconf.MergeConfigs(doc, out.ports, src, tpl.Ports)
 			for tag, inbound := range xrayconf.InboundByTagMap(src) {
@@ -1063,10 +1070,6 @@ func (s *Service) resolveApplySource(ctx context.Context, q store.DBTX, prev *st
 				dst, err := xrayconf.ParseConfigJSON(prev.ConfigJSON)
 				if err != nil {
 					return nil, invalid("%v", err)
-				}
-				fallback, err := s.defaultBaseMap(ctx, q)
-				if err != nil {
-					return nil, err
 				}
 				xrayconf.FillNodeDocumentFallback(dst, fallback)
 				var renamed map[string]string

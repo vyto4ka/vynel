@@ -173,6 +173,7 @@ func MergeConfigsWithPortRuleIndexes(dst map[string]any, dstRules []PortRule, sr
 			} else {
 				routing["rules"] = append(srcRoutes, routes...)
 			}
+			uniqueRuleTags(routing["rules"].([]any))
 		}
 	}
 

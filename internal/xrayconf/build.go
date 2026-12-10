@@ -204,6 +204,11 @@ func BuildConfig(nc NodeConfig) (map[string]any, error) {
 		cfg["outbounds"] = append(obs, map[string]any{"tag": IPBlockTag, "protocol": "blackhole"})
 	}
 
+	if routing, ok := cfg["routing"].(map[string]any); ok {
+		rules, _ := routing["rules"].([]any)
+		uniqueRuleTags(rules)
+	}
+
 	// Without a routing section Xray runs a stub router that refuses rules added through the API
 	// (the blocks of addresses over the limit): there is always one.
 	if _, ok := cfg["routing"].(map[string]any); !ok {
@@ -679,10 +684,51 @@ func insertBeforeDirectRules(routing map[string]any, directTag string, rules []a
 	routing["rules"] = merged
 }
 
+// uniqueRuleTags renames repeated ruleTags (Xray refuses duplicates); the first occurrence keeps its name.
+func uniqueRuleTags(rules []any) {
+	taken := map[string]bool{}
+	for _, raw := range rules {
+		if rule, ok := raw.(map[string]any); ok {
+			if tag, _ := rule["ruleTag"].(string); tag != "" {
+				taken[tag] = true
+			}
+		}
+	}
+	seen := map[string]bool{}
+	for i, raw := range rules {
+		rule, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		tag, _ := rule["ruleTag"].(string)
+		if tag == "" {
+			continue
+		}
+		if !seen[tag] {
+			seen[tag] = true
+			continue
+		}
+		next := tag
+		for n := 2; taken[next]; n++ {
+			next = fmt.Sprintf("%s-%d", tag, n)
+		}
+		taken[next], seen[next] = true, true
+		rule = maps.Clone(rule)
+		rule["ruleTag"] = next
+		rules[i] = rule
+	}
+}
+
 func routingInboundTags(rule map[string]any) []string {
 	switch tags := rule["inboundTag"].(type) {
 	case string:
-		return strings.Split(tags, ",")
+		var out []string
+		for _, tag := range strings.Split(tags, ",") {
+			if tag = strings.TrimSpace(tag); tag != "" {
+				out = append(out, tag)
+			}
+		}
+		return out
 	case []any:
 		out := make([]string, 0, len(tags))
 		for _, tag := range tags {
