@@ -61,9 +61,10 @@ type PreviewInboundEndpoint struct {
 
 // RemovedInboundWarning warns when applying a new config will drop an existing inbound on the node.
 type RemovedInboundWarning struct {
-	ID       int64    `json:"id"`
-	Tag      string   `json:"tag"`
-	Cascades []string `json:"cascades,omitempty"`
+	ID        int64    `json:"id"`
+	Tag       string   `json:"tag"`
+	Cascades  []string `json:"cascades,omitempty"`
+	Balancers []string `json:"balancers,omitempty"`
 }
 
 // NodeConfigPreviewResult is the "what will happen on the node" preview before applying.
@@ -699,12 +700,21 @@ func (s *Service) PreviewNodeConfigApply(
 		}
 	}
 
+	balancers, _ := store.ListBalancers(ctx, q)
 	for _, oldNI := range existingNIs {
 		if !newTagSet[oldNI.Tag] {
 			w := RemovedInboundWarning{ID: oldNI.ID, Tag: oldNI.Tag}
 			for _, c := range cascades {
 				if c.EntryInboundID == oldNI.ID || c.ExitInboundID == oldNI.ID {
 					w.Cascades = append(w.Cascades, c.Name)
+				}
+			}
+			for _, b := range balancers {
+				for _, m := range b.Members {
+					if m.NodeInboundID != nil && *m.NodeInboundID == oldNI.ID {
+						w.Balancers = append(w.Balancers, b.Name)
+						break
+					}
 				}
 			}
 			res.RemovedInbounds = append(res.RemovedInbounds, w)

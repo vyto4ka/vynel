@@ -1,5 +1,5 @@
 import { FormEvent, useState } from 'react'
-import { Cascade, del, ExternalSub, FetchIdentity, get, GrantRow, Group, Node, patch, post, TemplateGrant, UserGrant } from './api'
+import { Balancer, BalancerMember, Cascade, del, ExternalSub, FetchIdentity, get, GrantRow, Group, Node, patch, post, SubConfig, TemplateGrant, UserGrant } from './api'
 import { ago, date, fromDateInput } from './format'
 import { Badge, DatePicker, Empty, Field, Icon, Info, Loading, Modal, Select, Switch, useAction, useConfirm, useLoad } from './ui'
 import { t, Trans } from './i18n'
@@ -102,6 +102,340 @@ function CascadeForm({ c, nodes, onClose, onSaved }: { c: Cascade | null; nodes:
         <Field label={t('common.server_name_in_apps')} help={t('extras.empty_entry_flag_exit_flag')}>
           <input className="input" value={remark} onChange={(e) => setRemark(e.target.value)} placeholder={t('extras.netherlands_germany_2')} />
         </Field>
+      </form>
+    </Modal>
+  )
+}
+
+// ================================================================ балансировщики
+
+const balancerStrategyLabels: Record<Balancer['strategy'], string> = {
+  leastPing: t('extras.balancer_mode_least_ping'),
+  leastLoad: t('extras.balancer_mode_least_load'),
+  roundRobin: t('extras.balancer_mode_round_robin'),
+  random: t('extras.balancer_mode_random'),
+}
+
+const balancerStrategyHelps: Record<Balancer['strategy'], string> = {
+  leastPing: t('extras.balancer_mode_least_ping_help'),
+  leastLoad: t('extras.balancer_mode_least_load_help'),
+  roundRobin: t('extras.balancer_mode_round_robin_help'),
+  random: t('extras.balancer_mode_random_help'),
+}
+
+export function BalancerList() {
+  const balancers = useLoad(() => get<Balancer[]>('balancers'), [], 0, { cacheKey: 'balancers', staleTimeMs: 30000 })
+  const nodes = useLoad(() => get<Node[]>('nodes'), [], 0, { cacheKey: 'nodes', staleTimeMs: 10000 })
+  const cascades = useLoad(() => get<Cascade[]>('cascades'), [], 0, { cacheKey: 'cascades', staleTimeMs: 30000 })
+  const sub = useLoad(() => get<SubConfig>('subscription'), [], 0, { cacheKey: 'subscription', staleTimeMs: 30000 })
+  const [edit, setEdit] = useState<Balancer | 'new' | null>(null)
+  const act = useAction()
+  const confirm = useConfirm()
+
+  const xrayUsesBase64 = !!sub.data?.rules?.some(
+    (r) => r.enabled && r.format === 'base64' && /keqdroid|happ|v2raytun|incy|v2rayn/i.test(r.pattern),
+  )
+
+  return (
+    <>
+      <div className="toolbar">
+        <div className="muted small">{t('extras.balancers_intro')}</div>
+        <div className="grow" />
+        <button className="btn primary" onClick={() => setEdit('new')}><Icon name="plus" />{' '}{t('extras.balancer')}</button>
+      </div>
+      {xrayUsesBase64 && (
+        <div className="card card-pad small text-2" style={{ marginBottom: 14 }}>
+          {t('extras.balancer_xray_base64_hint')}{' '}
+          <a href="#/subscription/rules" className="miku-text">{t('extras.open_sub_clients')}</a>
+        </div>
+      )}
+      {!balancers.data ? <Loading error={balancers.error} /> : balancers.data.length === 0 ? (
+        <div className="card">
+          <Empty action={<button className="btn primary" onClick={() => setEdit('new')}><Icon name="plus" />{' '}{t('extras.balancer')}</button>}>
+            {t('extras.no_balancers')}
+          </Empty>
+        </div>
+      ) : (
+        <div className="card">
+          <div className="table-wrap">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th />
+                  <th>{t('extras.balancer')}</th>
+                  <th className="hide-sm">{t('extras.balancer_mode')}</th>
+                  <th className="hide-sm">{t('extras.balancer_members')}</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {balancers.data.map((b) => (
+                  <tr key={b.id}>
+                    <td style={{ width: 50 }}>
+                      <Switch
+                        checked={b.enabled}
+                        onChange={(v) =>
+                          act(
+                            () => patch(`balancers/${b.id}`, { ...b, enabled: v }),
+                            v ? t('extras.balancer_turned_on') : t('extras.balancer_turned_off'),
+                          ).then(() => balancers.reload())
+                        }
+                      />
+                    </td>
+                    <td>
+                      <div>{b.name}</div>
+                      <div className="muted small">{b.title}</div>
+                      {b.problem && <div className={'small ' + (b.enabled ? 'pink-text' : 'muted')}>⚠ {b.problem}</div>}
+                    </td>
+                    <td className="small hide-sm nowrap">
+                      <Badge>{balancerStrategyLabels[b.strategy] || b.strategy}</Badge>
+                    </td>
+                    <td className="small hide-sm">
+                      <div className="ellipsis" style={{ maxWidth: 360 }}>
+                        {b.members.map((m) => m.label || `#${m.refId}`).join(' · ')}
+                      </div>
+                      <div className="muted small" style={{ fontVariantNumeric: 'tabular-nums' }}>
+                        {t('extras.balancer_members_count', { count: b.members.length })}
+                      </div>
+                    </td>
+                    <td className="nowrap" style={{ width: 90 }}>
+                      <button className="btn ghost icon sm" title={t('common.edit')} onClick={() => setEdit(b)}><Icon name="edit" /></button>
+                      <button className="btn ghost icon sm" title={t('common.delete')} onClick={async () => {
+                        if (await confirm(<><Trans k="extras.delete_the_balancer" v={{ name: b.name }} /></>, t('common.delete')))
+                          act(() => del(`balancers/${b.id}`), t('extras.balancer_deleted')).then(() => balancers.reload())
+                      }}><Icon name="trash" /></button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+      {edit && (
+        <BalancerForm
+          b={edit === 'new' ? null : edit}
+          nodes={nodes.data || []}
+          cascades={cascades.data || []}
+          onClose={() => setEdit(null)}
+          onSaved={() => { setEdit(null); balancers.reload() }}
+        />
+      )}
+    </>
+  )
+}
+
+function BalancerForm({
+  b,
+  nodes,
+  cascades,
+  onClose,
+  onSaved,
+}: {
+  b: Balancer | null
+  nodes: Node[]
+  cascades: Cascade[]
+  onClose: () => void
+  onSaved: () => void
+}) {
+  const [name, setName] = useState(b?.name || '')
+  const [remark, setRemark] = useState(b?.remark || '')
+  const [strategy, setStrategy] = useState<Balancer['strategy']>(b?.strategy || 'leastPing')
+  const [expected, setExpected] = useState(b?.expected || 1)
+  const [probeUrl, setProbeUrl] = useState(b?.probeUrl || '')
+  const [probeInterval, setProbeInterval] = useState(b?.probeInterval || '')
+  const [probeSampling, setProbeSampling] = useState(b?.probeSampling ? String(b.probeSampling) : '')
+  const [members, setMembers] = useState<BalancerMember[]>(() => b?.members?.map((m) => ({ ...m })) || [])
+  const act = useAction()
+
+  const inboundChoices = nodes.flatMap((n) =>
+    n.inbounds.map((i) => ({
+      kind: 'node_inbound' as const,
+      refId: i.id,
+      label: `${n.flag} ${n.name} · ${i.tag}`,
+      disabled: !n.enabled || !i.enabled,
+    })),
+  )
+  const cascadeChoices = cascades.map((c) => ({
+    kind: 'cascade' as const,
+    refId: c.id,
+    label: c.title || c.name,
+    disabled: !c.enabled,
+  }))
+  const labelOf = (kind: 'node_inbound' | 'cascade', refId: number) =>
+    (kind === 'node_inbound' ? inboundChoices : cascadeChoices).find((x) => x.refId === refId)?.label || `#${refId}`
+
+  const hasMember = (kind: 'node_inbound' | 'cascade', refId: number) =>
+    members.some((m) => m.kind === kind && m.refId === refId)
+
+  const toggleMember = (kind: 'node_inbound' | 'cascade', refId: number) => {
+    if (hasMember(kind, refId)) {
+      setMembers(members.filter((m) => !(m.kind === kind && m.refId === refId)))
+    } else {
+      setMembers([...members, { kind, refId, label: labelOf(kind, refId), weight: 1 }])
+    }
+  }
+
+  const moveMember = (idx: number, dir: -1 | 1) => {
+    const nextIdx = idx + dir
+    if (nextIdx < 0 || nextIdx >= members.length) return
+    const copy = [...members]
+    ;[copy[idx], copy[nextIdx]] = [copy[nextIdx], copy[idx]]
+    setMembers(copy)
+  }
+
+  const setWeight = (idx: number, raw: string) => {
+    const val = Number(raw)
+    setMembers(members.map((m, i) => (i === idx ? { ...m, weight: Number.isFinite(val) && val > 0 ? val : 1 } : m)))
+  }
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault()
+    const body = {
+      name: name.trim(),
+      remark: remark.trim(),
+      strategy,
+      expected: Number(expected) || 1,
+      probeUrl: probeUrl.trim(),
+      probeInterval: probeInterval.trim(),
+      probeSampling: probeSampling.trim() ? Number(probeSampling) || 0 : 0,
+      enabled: b ? b.enabled : true,
+      members: members.map((m) => ({ kind: m.kind, refId: m.refId, weight: m.weight || 1 })),
+    }
+    const r = await act(
+      () => (b ? patch(`balancers/${b.id}`, body) : post('balancers', body)),
+      t('extras.saved_nodes_get_the_changes'),
+    )
+    if (r !== undefined) onSaved()
+  }
+
+  const showAdvanced = !!(b?.probeUrl || b?.probeInterval || b?.probeSampling || (b?.strategy === 'leastLoad' && b?.expected > 1))
+
+  return (
+    <Modal
+      title={b ? t('extras.balancer') : t('extras.new_balancer')}
+      onClose={onClose}
+      footer={
+        <>
+          <button className="btn ghost" onClick={onClose}>{t('common.cancel')}</button>
+          <button className="btn primary" form="balancer-form" disabled={!name.trim() || members.length < 2}>
+            {t('common.save')}
+          </button>
+        </>
+      }
+    >
+      <form id="balancer-form" onSubmit={submit}>
+        <div className="grid2">
+          <Field label={t('extras.name_in_the_panel')}>
+            <input className="input" autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder={t('extras.balancer_name_placeholder')} />
+          </Field>
+          <Field label={t('common.server_name_in_apps')} help={t('extras.balancer_remark_help')}>
+            <input className="input" value={remark} onChange={(e) => setRemark(e.target.value)} placeholder={name.trim() || t('extras.balancer_remark_placeholder')} />
+          </Field>
+        </div>
+
+        <Field label={t('extras.balancer_mode')} help={balancerStrategyHelps[strategy]}>
+          <Select className="input" value={strategy} onChange={(e) => setStrategy(e.target.value as Balancer['strategy'])}>
+            <option value="leastPing">{balancerStrategyLabels.leastPing}</option>
+            <option value="leastLoad">{balancerStrategyLabels.leastLoad}</option>
+            <option value="roundRobin">{balancerStrategyLabels.roundRobin}</option>
+            <option value="random">{balancerStrategyLabels.random}</option>
+          </Select>
+        </Field>
+
+        <Field label={t('extras.balancer_selected_members', { count: members.length })} help={t('extras.balancer_members_help')}>
+          {members.length === 0 ? (
+            <div className="muted small" style={{ marginBottom: 8 }}>{t('extras.balancer_pick_two')}</div>
+          ) : (
+            <div className="bal-member-list">
+              {members.map((m, idx) => (
+                <div key={`${m.kind}:${m.refId}`} className="bal-member-row">
+                  <span className="muted small mono" style={{ width: 20, textAlign: 'right' }}>{idx + 1}.</span>
+                  <span className="grow ellipsis small">
+                    {m.kind === 'cascade' && <span className="muted">{t('common.cascade')} · </span>}
+                    {m.label || labelOf(m.kind, m.refId)}
+                  </span>
+                  {idx === 0 && <Badge color="green">{t('extras.balancer_fallback')}</Badge>}
+                  {strategy === 'leastLoad' && (
+                    <input
+                      className="input sm mono"
+                      style={{ width: 64 }}
+                      type="number"
+                      step="0.1"
+                      min="0.1"
+                      max="100"
+                      title={t('extras.balancer_weight_help')}
+                      value={m.weight}
+                      onChange={(e) => setWeight(idx, e.target.value)}
+                    />
+                  )}
+                  <button type="button" className="btn ghost icon sm" disabled={idx === 0} onClick={() => moveMember(idx, -1)} title={t('subscription.up')}>
+                    <Icon name="arrow-up" />
+                  </button>
+                  <button type="button" className="btn ghost icon sm" disabled={idx === members.length - 1} onClick={() => moveMember(idx, 1)} title={t('subscription.down')}>
+                    <Icon name="arrow-down" />
+                  </button>
+                  <button type="button" className="btn ghost icon sm" onClick={() => toggleMember(m.kind, m.refId)} title={t('common.remove')}>
+                    <Icon name="close" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="bal-picker">
+            {inboundChoices.length > 0 && (
+              <div>
+                <div className="muted small" style={{ marginBottom: 6 }}>{t('extras.balancer_node_inbounds')}</div>
+                <div className="check-list">
+                  {inboundChoices.map((ch) => (
+                    <label key={`ni-${ch.refId}`} className={'check' + (ch.disabled ? ' muted' : '')}>
+                      <input type="checkbox" checked={hasMember('node_inbound', ch.refId)} onChange={() => toggleMember('node_inbound', ch.refId)} />
+                      {' '}{ch.label}
+                      {ch.disabled && <span className="muted small"> ({t('extras.off')})</span>}
+                    </label>
+                  ))}
+                </div>
+              </div>
+            )}
+            {cascadeChoices.length > 0 && (
+              <div style={{ marginTop: 8 }}>
+                <div className="muted small" style={{ marginBottom: 6 }}>{t('profiles.cascades')}</div>
+                <div className="check-list">
+                  {cascadeChoices.map((ch) => (
+                    <label key={`c-${ch.refId}`} className={'check' + (ch.disabled ? ' muted' : '')}>
+                      <input type="checkbox" checked={hasMember('cascade', ch.refId)} onChange={() => toggleMember('cascade', ch.refId)} />
+                      {' '}{ch.label}
+                      {ch.disabled && <span className="muted small"> ({t('extras.off')})</span>}
+                    </label>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </Field>
+
+        <details className="form-section" open={showAdvanced}>
+          <summary>{t('extras.balancer_advanced')}<span className="muted small">{t('extras.balancer_advanced_hint')}</span></summary>
+          <div className="form-section-body">
+            {strategy === 'leastLoad' && (
+              <Field label={t('extras.balancer_expected')} help={t('extras.balancer_expected_help')}>
+                <input className="input mono" type="number" min={1} max={32} value={expected} onChange={(e) => setExpected(Number(e.target.value) || 1)} />
+              </Field>
+            )}
+            <Field label={t('extras.balancer_probe_url')} help={t('extras.balancer_probe_url_help')}>
+              <input className="input mono" value={probeUrl} onChange={(e) => setProbeUrl(e.target.value)} placeholder="https://connectivitycheck.gstatic.com/generate_204" />
+            </Field>
+            <div className="grid2">
+              <Field label={t('extras.balancer_probe_interval')} help={t('extras.balancer_probe_interval_help')}>
+                <input className="input mono" value={probeInterval} onChange={(e) => setProbeInterval(e.target.value)} placeholder="20s" />
+              </Field>
+              <Field label={t('extras.balancer_probe_sampling')} help={t('extras.balancer_probe_sampling_help')}>
+                <input className="input mono" type="number" min={0} max={20} value={probeSampling} onChange={(e) => setProbeSampling(e.target.value)} placeholder="3" />
+              </Field>
+            </div>
+          </div>
+        </details>
       </form>
     </Modal>
   )
@@ -381,26 +715,37 @@ export function TemplateExtras({ value, onChange }: { value: TemplateGrant[]; on
 
 export type ExtrasInfo = {
   cascades: Cascade[]
+  balancers: Balancer[]
   externals: ExternalSub[]
   name: (kind: string, id: number) => string
-  options: { kind: 'cascade' | 'external'; refId: number; label: string }[]
+  options: { kind: 'cascade' | 'balancer' | 'external'; refId: number; label: string }[]
   reload: () => Promise<void>
 }
 
 export function useExtras(): ExtrasInfo {
   const cascades = useLoad(() => get<Cascade[]>('cascades'), [], 0, { cacheKey: 'cascades', staleTimeMs: 30000 })
+  const balancers = useLoad(() => get<Balancer[]>('balancers'), [], 0, { cacheKey: 'balancers', staleTimeMs: 30000 })
   const externals = useLoad(() => get<ExternalSub[]>('externals'), [], 0, { cacheKey: 'externals', staleTimeMs: 30000 })
   const name = (kind: string, id: number) =>
-    kind === 'cascade' ? cascades.data?.find((c) => c.id === id)?.title || t('extras.cascade_2', { id }) : externals.data?.find((x) => x.id === id)?.name || t('extras.subscription', { id })
+    kind === 'cascade'
+      ? cascades.data?.find((c) => c.id === id)?.title || t('extras.cascade_2', { id })
+      : kind === 'balancer'
+        ? balancers.data?.find((b) => b.id === id)?.title || t('extras.balancer_id', { id })
+        : externals.data?.find((x) => x.id === id)?.name || t('extras.subscription', { id })
   const options = [
     ...(cascades.data || []).map((c) => ({ kind: 'cascade' as const, refId: c.id, label: t('extras.cascade_3', { title: c.title }) })),
+    ...(balancers.data || []).map((b) => ({ kind: 'balancer' as const, refId: b.id, label: t('extras.balancer_option', { title: b.title }) })),
     ...(externals.data || []).map((x) => ({ kind: 'external' as const, refId: x.id, label: t('extras.subscription_2', { name: x.name }) })),
   ]
-  const reload = async () => { await Promise.all([cascades.reload(), externals.reload()]) }
-  return { cascades: cascades.data || [], externals: externals.data || [], name, options, reload }
+  const reload = async () => { await Promise.all([cascades.reload(), balancers.reload(), externals.reload()]) }
+  return { cascades: cascades.data || [], balancers: balancers.data || [], externals: externals.data || [], name, options, reload }
 }
 
-const kindText = { cascade: t('common.cascade'), external: t('extras.subscription_3') }
+const kindText: Record<string, string> = {
+  cascade: t('common.cascade'),
+  balancer: t('extras.balancer_short'),
+  external: t('extras.subscription_3'),
+}
 
 // GroupExtras — внешние подписки в карточке группы: все внешние подписки панели видны списком,
 // тумблер в один клик выдаёт или забирает доступ для группы.
@@ -470,13 +815,13 @@ export function GroupExtras({ group, grants, extras, onChanged }: { group: Group
   )
 }
 
-// UserExtras — каскады и внешние подписки пользователя: свои (со своим сроком) и через группы.
+// UserExtras — каскады, балансировщики и внешние подписки пользователя: свои (со своим сроком) и через группы.
 export function UserExtras({ userId, grants, groups, onChanged }: { userId: number; grants: UserGrant[]; groups: Group[]; onChanged: () => void }) {
   const { name, options, reload } = useExtras()
   const [adding, setAdding] = useState<number | ''>('')
   const [until, setUntil] = useState('')
   const act = useAction()
-  const extraGrants = grants.filter((g) => g.kind === 'cascade' || g.kind === 'external')
+  const extraGrants = grants.filter((g) => g.kind === 'cascade' || g.kind === 'balancer' || g.kind === 'external')
   const add = async () => {
     const o = options[Number(adding)]
     if (!o) return
@@ -492,7 +837,7 @@ export function UserExtras({ userId, grants, groups, onChanged }: { userId: numb
         {extraGrants.length === 0 ? <div className="muted small">{t('extras.none')}</div> : extraGrants.map((g) => (
           <div key={g.kind + g.refId} className="row between" style={{ marginBottom: 8 }}>
             <div>
-              <span className="muted small">{kindText[g.kind as 'cascade' | 'external']}</span> {name(g.kind, g.refId)}{' '}
+              <span className="muted small">{kindText[g.kind]}</span> {name(g.kind, g.refId)}{' '}
               {g.problem && <div className="pink-text small">⚠ {g.problem}</div>}
               {!g.active ? <Badge color="pink"><Trans k="extras.ended" v={{ v: date(g.expireAt) }} /></Badge> : g.expireAt ? <Badge><Trans k="extras.until" v={{ v: date(g.expireAt) }} /></Badge> : null}
               {g.groups.length > 0 && <span className="muted small">{' '}<Trans k="extras.via" v={{ join: g.groups.map((id) => groups.find((x) => x.id === id)?.name || id).join(', ') }} /></span>}

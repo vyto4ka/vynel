@@ -54,6 +54,19 @@ func field(outbound string, kv ...any) map[string]any {
 	return m
 }
 
+func targetField(outbound, balancer string, kv ...any) map[string]any {
+	m := map[string]any{"type": "field"}
+	if balancer != "" {
+		m["balancerTag"] = balancer
+	} else {
+		m["outboundTag"] = outbound
+	}
+	for i := 0; i+1 < len(kv); i += 2 {
+		m[kv[i].(string)] = kv[i+1]
+	}
+	return m
+}
+
 // directNames are the names resolved by the direct DNS: Russian sites and the direct list.
 func directNames(r service.ClientRouting) []string {
 	var names []string
@@ -91,6 +104,12 @@ func xrayDNS(r service.ClientRouting) map[string]any {
 
 // xrayRules builds the routing rules; the last one sends everything else to the proxy.
 func xrayRules(r service.ClientRouting) []any {
+	return xrayRulesTarget(r, "proxy", "")
+}
+
+// xrayRulesTarget builds the routing rules sending proxy traffic either to proxyOutbound or
+// to proxyBalancer (balancerTag without outboundTag).
+func xrayRulesTarget(r service.ClientRouting, proxyOutbound, proxyBalancer string) []any {
 	var rules []any
 	var dnsIPs []string
 	for _, d := range r.DNSDirect {
@@ -101,44 +120,47 @@ func xrayRules(r service.ClientRouting) []any {
 	if len(dnsIPs) > 0 {
 		rules = append(rules, field("direct", "inboundTag", []string{"dns-in"}, "ip", dnsIPs))
 	}
-	rules = append(rules, field("proxy", "inboundTag", []string{"dns-in"}))
+	rules = append(rules, targetField(proxyOutbound, proxyBalancer, "inboundTag", []string{"dns-in"}))
 	rules = append(rules, field("dns-out", "port", "53"))
-	add := func(out string, domains, ips []string, apps ...string) {
+	add := func(out, bal string, domains, ips []string, apps ...string) {
 		if len(domains) > 0 {
-			rules = append(rules, field(out, "domain", domains))
+			rules = append(rules, targetField(out, bal, "domain", domains))
 		}
 		if len(ips) > 0 {
-			rules = append(rules, field(out, "ip", ips))
+			rules = append(rules, targetField(out, bal, "ip", ips))
 		}
 		if len(apps) > 0 {
 			// Xray 26.1.23 and newer; an older core refuses the whole config.
-			rules = append(rules, field(out, "process", apps))
+			rules = append(rules, targetField(out, bal, "process", apps))
 		}
 	}
 	bd, bi := split(r.Block)
 	if r.BlockAds {
 		bd = append([]string{"geosite:category-ads-all"}, bd...)
 	}
-	add("block", bd, bi, processes(r.Block)...)
+	add("block", "", bd, bi, processes(r.Block)...)
 	if r.Torrent == "direct" || r.Torrent == "block" {
 		rules = append(rules, field(r.Torrent, "protocol", []string{"bittorrent"}))
 	}
 	pd, pi := split(r.Proxy)
-	add("proxy", pd, pi, processes(r.Proxy)...)
+	add(proxyOutbound, proxyBalancer, pd, pi, processes(r.Proxy)...)
 	rules = append(rules, field("direct", "ip", []string{"geoip:private"}))
 	if r.RUDirect {
-		add("direct", ruDomains, []string{"geoip:ru"})
+		add("direct", "", ruDomains, []string{"geoip:ru"})
 	}
 	dd, di := split(r.Direct)
-	add("direct", dd, di, processes(r.Direct)...)
+	add("direct", "", dd, di, processes(r.Direct)...)
 	// A network catch-all would match a domain on the first pass and prevent
 	// IPIfNonMatch from resolving it. An IP catch-all runs after the IP rules on
 	// the second pass, so geoip and explicit CIDRs also work for domain requests.
-	return append(rules, field("proxy", "ip", []string{"0.0.0.0/0", "::/0"}))
+	return append(rules, targetField(proxyOutbound, proxyBalancer, "ip", []string{"0.0.0.0/0", "::/0"}))
 }
 
-// xrayClient is the full Xray client config of one server.
+// xrayClient is the full Xray client config of one server or client-side balancer.
 func xrayClient(h service.Host, uuid string, r service.ClientRouting) map[string]any {
+	if h.Balancer != nil {
+		return xrayBalancerClient(h, uuid, r)
+	}
 	proxy := XrayOutbound(h, uuid)
 	if c := h.Client; c != nil {
 		if c.Mode == "json" {

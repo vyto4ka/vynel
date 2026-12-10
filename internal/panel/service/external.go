@@ -434,5 +434,6 @@ func (s *Service) subscriptionHosts(ctx context.Context, u *store.User, depth in
 		}
 	}
 	own := snap.userHosts(u.ID, groups, s.now().Unix())
-	return append(own, s.extraHosts(snap, u, groups, own, withExternal)...), nil
+	all := append(own, s.extraHosts(snap, u, groups, own, withExternal)...)
+	return sortSubscriptionHosts(all, snap.serverOrder), nil
 }

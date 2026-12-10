@@ -2,6 +2,7 @@ export default {
   a_full_xray_client_config: 'A full Xray client config',
   built_in: 'built-in',
   cascades: 'Cascades',
+  balancers: 'Balancers',
   paste_an_xray_config: 'Paste an Xray config (JSON) — the panel builds a template from it: the node domain, generated REALITY keys, the connection point.',
   template_title: 'Template title',
   copy: 'Copy',

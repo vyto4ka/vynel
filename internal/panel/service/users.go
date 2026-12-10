@@ -157,9 +157,9 @@ func ResolveAccess(rules []*store.AccessRule, inbounds []*store.NodeInbound) map
 }
 
 // withAllGrants adds what groups with access to everything get on top of their grants: every
-// cascade, without an end date. The subscriptions and the nodes both read grants through it, so
-// they always agree.
-func withAllGrants(grants []*store.Grant, rules []*store.AccessRule, cascades []*store.Cascade) []*store.Grant {
+// cascade and balancer, without an end date. The subscriptions and the nodes both read grants
+// through it, so they always agree.
+func withAllGrants(grants []*store.Grant, rules []*store.AccessRule, cascades []*store.Cascade, balancers []*store.Balancer) []*store.Grant {
 	out := grants
 	for _, r := range rules {
 		if r.Kind != store.AccessAll {
@@ -169,19 +169,25 @@ func withAllGrants(grants []*store.Grant, rules []*store.AccessRule, cascades []
 			g := r.GroupID
 			out = append(out, &store.Grant{GroupID: &g, Kind: store.GrantCascade, RefID: c.ID})
 		}
+		for _, b := range balancers {
+			g := r.GroupID
+			out = append(out, &store.Grant{GroupID: &g, Kind: store.GrantBalancer, RefID: b.ID})
+		}
 	}
 	return out
 }
 
 // ---- user templates ----
 
-// checkTemplateGrants makes sure a template gives cascades and subscriptions that exist.
+// checkTemplateGrants makes sure a template gives cascades, balancers and subscriptions that exist.
 func checkTemplateGrants(ctx context.Context, q store.DBTX, gs []store.TemplateGrant) error {
 	for _, g := range gs {
 		var err error
 		switch g.Kind {
 		case store.GrantCascade:
 			_, err = store.GetCascade(ctx, q, g.RefID)
+		case store.GrantBalancer:
+			_, err = store.GetBalancer(ctx, q, g.RefID)
 		case store.GrantExternal:
 			_, err = store.GetExternalSub(ctx, q, g.RefID)
 		default:

@@ -323,6 +323,8 @@ func (s *Service) PutGrant(ctx context.Context, actor Actor, in GrantInput) (*st
 			switch in.Kind {
 			case store.GrantCascade:
 				_, err = store.GetCascade(ctx, q, in.RefID)
+			case store.GrantBalancer:
+				_, err = store.GetBalancer(ctx, q, in.RefID)
 			case store.GrantExternal:
 				_, err = store.GetExternalSub(ctx, q, in.RefID)
 			case store.GrantNode:
@@ -331,7 +333,7 @@ func (s *Service) PutGrant(ctx context.Context, actor Actor, in GrantInput) (*st
 				}
 				_, err = store.GetNode(ctx, q, in.RefID)
 			default:
-				return invalid("kind must be cascade, external or node")
+				return invalid("kind must be cascade, balancer, external or node")
 			}
 			if err != nil {
 				return err
@@ -369,7 +371,7 @@ type UserGrant struct {
 	GrantID  int64   `json:"grantId"`  // the user's own grant (0 = only through groups)
 	Groups   []int64 `json:"groups"`   // groups that give it
 	Active   bool    `json:"active"`
-	Problem  string  `json:"problem,omitempty"` // why a cascade is not (fully) in the subscription
+	Problem  string  `json:"problem,omitempty"` // why a cascade or balancer is not (fully) in the subscription
 }
 
 type grantKey struct {
@@ -463,6 +465,8 @@ func (s *Service) grantsOf(snap *configSnapshot, userID int64, groups []int64) [
 	for i := range ug {
 		if cs := snap.cascades[ug[i].RefID]; ug[i].Kind == store.GrantCascade && cs != nil {
 			ug[i].Problem = cs.problem
+		} else if bs := snap.balancers[ug[i].RefID]; ug[i].Kind == store.GrantBalancer && bs != nil {
+			ug[i].Problem = bs.problem
 		}
 	}
 	return ug
@@ -497,9 +501,10 @@ type cascadePlan struct {
 	problems  map[int64][]string          // by node id
 }
 
-// planCascades works out the cascade users, outbounds and rules.
+// planCascades works out the cascade users, outbounds and rules. extraUsers optionally lists
+// users who access a cascade indirectly through an active client-side balancer grant.
 func (s *Service) planCascades(ctx context.Context, q store.DBTX, groupsOf map[int64][]int64,
-	inbounds map[int64]*store.NodeInbound, nodeOn map[int64]bool) (*cascadePlan, error) {
+	inbounds map[int64]*store.NodeInbound, nodeOn map[int64]bool, extraUsers map[int64]map[int64]bool) (*cascadePlan, error) {
 	p := &cascadePlan{clients: map[int64][]xrayconf.Client{}, outbounds: map[int64][]any{}, rules: map[int64][]any{}, problems: map[int64][]string{}}
 	cascades, err := store.ListCascades(ctx, q)
 	if err != nil || len(cascades) == 0 {
@@ -517,7 +522,11 @@ func (s *Service) planCascades(ctx context.Context, q store.DBTX, groupsOf map[i
 	if err != nil {
 		return nil, err
 	}
-	grants = withAllGrants(grants, rules, cascades)
+	balancers, err := store.ListBalancers(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	grants = withAllGrants(grants, rules, cascades, balancers)
 	users := make([]int64, 0, len(active))
 	for u := range active {
 		users = append(users, u)
@@ -541,17 +550,24 @@ func (s *Service) planCascades(ctx context.Context, q store.DBTX, groupsOf map[i
 		})
 		p.clients[exit.ID] = append(p.clients[exit.ID], xrayconf.Client{Email: cascadeServiceEmail(c.ID), ID: c.ServiceUUID})
 		for _, u := range users {
-			for _, g := range has[u] {
-				if g.Kind == store.GrantCascade && g.RefID == c.ID && g.Active {
-					p.clients[entry.ID] = append(p.clients[entry.ID], xrayconf.Client{Email: CascadeEmail(u, c.ID), ID: CascadeUUID(active[u], c.ID)})
+			allowed := extraUsers[c.ID][u]
+			if !allowed {
+				for _, g := range has[u] {
+					if g.Kind == store.GrantCascade && g.RefID == c.ID && g.Active {
+						allowed = true
+						break
+					}
 				}
+			}
+			if allowed {
+				p.clients[entry.ID] = append(p.clients[entry.ID], xrayconf.Client{Email: CascadeEmail(u, c.ID), ID: CascadeUUID(active[u], c.ID)})
 			}
 		}
 	}
 	return p, nil
 }
 
-// extraHosts are a user's cascades and servers from other subscriptions, after the own ones.
+// extraHosts are a user's balancers, cascades and servers from other subscriptions, after the own ones.
 func (s *Service) extraHosts(snap *configSnapshot, u *store.User, groups []int64, own []Host, withExternal bool) []Host {
 	grants := s.grantsOf(snap, u.ID, groups)
 	if len(grants) == 0 {
@@ -571,6 +587,41 @@ func (s *Service) extraHosts(snap *configSnapshot, u *store.User, groups []int64
 		out = append(out, h)
 	}
 	for _, g := range grants {
+		if !g.Active || g.Kind != store.GrantBalancer {
+			continue
+		}
+		bs := snap.balancers[g.RefID]
+		if bs == nil || !bs.ok || len(bs.members) == 0 {
+			continue
+		}
+		members := make([]BalancerMemberHost, 0, len(bs.members))
+		for _, ms := range bs.members {
+			mh := ms.host
+			mh.Hidden = false
+			if ms.cascadeID > 0 {
+				mh.UUID = CascadeUUID(u.UUID, ms.cascadeID)
+			}
+			members = append(members, BalancerMemberHost{Host: mh, Weight: ms.weight})
+		}
+		add(Host{
+			Tag:      "balancer-" + strconv.FormatInt(bs.b.ID, 10),
+			NodeCode: "balancer",
+			Remark:   bs.remark,
+			Protocol: "balancer",
+			Network:  bs.b.Strategy,
+			SubKey:   SubKeyBalancer(bs.b.ID),
+			Balancer: &BalancerSpec{
+				ID:            bs.b.ID,
+				Strategy:      bs.b.Strategy,
+				Expected:      bs.b.Expected,
+				ProbeURL:      bs.b.ProbeURL,
+				ProbeInterval: bs.b.ProbeInterval,
+				ProbeSampling: bs.b.ProbeSampling,
+				Members:       members,
+			},
+		})
+	}
+	for _, g := range grants {
 		if !g.Active || g.Kind != store.GrantCascade {
 			continue
 		}
@@ -579,7 +630,7 @@ func (s *Service) extraHosts(snap *configSnapshot, u *store.User, groups []int64
 			continue
 		}
 		h := cs.entry
-		h.Tag, h.Remark, h.UUID, h.Hidden = "cascade-"+strconv.FormatInt(cs.c.ID, 10), cs.c.Remark, CascadeUUID(u.UUID, cs.c.ID), false
+		h.Tag, h.Remark, h.UUID, h.Hidden, h.SubKey = "cascade-"+strconv.FormatInt(cs.c.ID, 10), cs.c.Remark, CascadeUUID(u.UUID, cs.c.ID), false, SubKeyCascade(cs.c.ID)
 		add(h)
 	}
 	for _, g := range grants {
@@ -588,6 +639,7 @@ func (s *Service) extraHosts(snap *configSnapshot, u *store.User, groups []int64
 		}
 		for _, h := range snap.external[g.RefID] {
 			h.Tag = "external-" + strconv.FormatInt(g.RefID, 10)
+			h.SubKey = SubKeyExternal(g.RefID)
 			add(h)
 		}
 	}
@@ -596,6 +648,9 @@ func (s *Service) extraHosts(snap *configSnapshot, u *store.User, groups []int64
 
 // hostKey identifies a server for dedup: the same server with the same secret is listed once.
 func hostKey(h Host, userUUID string) string {
+	if h.Balancer != nil {
+		return "balancer|" + strconv.FormatInt(h.Balancer.ID, 10)
+	}
 	if h.Raw != "" {
 		return "raw|" + h.Raw
 	}

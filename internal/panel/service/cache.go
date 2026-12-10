@@ -2,6 +2,10 @@ package service
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -9,8 +13,8 @@ import (
 )
 
 // The configuration a subscription reads (settings, the servers of every inbound, who may use
-// which, cascades and merged subscriptions) changes rarely but is read on every request: it is
-// kept in memory. Every change made through the service drops it at once; changes made around
+// which, cascades, balancers and merged subscriptions) changes rarely but is read on every request:
+// it is kept in memory. Every change made through the service drops it at once; changes made around
 // it (the CLI in another process, reports of nodes) are picked up within cacheTTL, and the
 // reconciler drops it too when it sees another process's change.
 const cacheTTL = 10 * time.Second
@@ -47,8 +51,10 @@ type configSnapshot struct {
 	userGrants  map[int64][]*store.Grant // by user
 	groupGrants map[int64][]*store.Grant // by group
 	cascades    map[int64]*cascadeSnap   // by id
+	balancers   map[int64]*balancerSnap  // by id
 	external    map[int64][]Host         // merged subscription id → its servers (enabled ones)
 	externalAt  map[int64]int64          // merged subscription id → when it was last fetched (subscription links only)
+	serverOrder []string                 // global order from sub.server_order
 }
 
 type cascadeSnap struct {
@@ -56,6 +62,20 @@ type cascadeSnap struct {
 	entry   Host // the entry's connection point; ok = it is usable
 	ok      bool
 	problem string // why it is not usable, for the panel
+}
+
+type balancerMemberSnap struct {
+	host      Host  // resolved connection point (Hidden always false inside balancer)
+	cascadeID int64 // >0 when member is a cascade
+	weight    float64
+}
+
+type balancerSnap struct {
+	b       *store.Balancer
+	remark  string
+	members []balancerMemberSnap
+	ok      bool
+	problem string
 }
 
 // Invalidate drops the cached configuration (after a change, or one made by another process).
@@ -132,7 +152,13 @@ func (s *Service) buildSnapshot(ctx context.Context) (*configSnapshot, error) {
 	for _, n := range nodes {
 		on[n.ID] = n.Enabled
 	}
-	snap := &configSnapshot{hosts: map[int64]Host{}, cascades: map[int64]*cascadeSnap{}, external: map[int64][]Host{}, externalAt: map[int64]int64{}}
+	snap := &configSnapshot{
+		hosts:      map[int64]Host{},
+		cascades:   map[int64]*cascadeSnap{},
+		balancers:  map[int64]*balancerSnap{},
+		external:   map[int64][]Host{},
+		externalAt: map[int64]int64{},
+	}
 	byID := map[int64]*store.NodeInbound{}
 	for _, ni := range inbounds {
 		byID[ni.ID] = ni
@@ -141,6 +167,7 @@ func (s *Service) buildSnapshot(ctx context.Context) (*configSnapshot, error) {
 		}
 		snap.inbounds = append(snap.inbounds, ni)
 		if h, err := s.HostFor(ctx, ni); err == nil {
+			h.SubKey = SubKeyNodeInbound(ni.ID)
 			snap.hosts[ni.ID] = h
 		}
 	}
@@ -153,7 +180,11 @@ func (s *Service) buildSnapshot(ctx context.Context) (*configSnapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	grants = withAllGrants(grants, rules, cascades)
+	balancers, err := store.ListBalancers(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	grants = withAllGrants(grants, rules, cascades, balancers)
 	snap.userGrants, snap.groupGrants = map[int64][]*store.Grant{}, map[int64][]*store.Grant{}
 	for _, g := range grants {
 		if g.UserID != nil {
@@ -191,6 +222,52 @@ func (s *Service) buildSnapshot(ctx context.Context) (*configSnapshot, error) {
 		}
 		snap.cascades[c.ID] = cs
 	}
+	for _, b := range balancers {
+		bs := &balancerSnap{b: b, remark: BalancerRemark(b)}
+		for _, m := range b.Members {
+			if m.NodeInboundID != nil {
+				if h, ok := snap.hosts[*m.NodeInboundID]; ok {
+					h.Hidden = false
+					bs.members = append(bs.members, balancerMemberSnap{host: h, weight: m.Weight})
+				}
+			} else if m.CascadeID != nil {
+				if cs := snap.cascades[*m.CascadeID]; cs != nil && cs.ok {
+					h := cs.entry
+					h.Tag = "cascade-" + strconv.FormatInt(cs.c.ID, 10)
+					h.Remark = cs.c.Remark
+					h.Hidden = false
+					bs.members = append(bs.members, balancerMemberSnap{host: h, cascadeID: cs.c.ID, weight: m.Weight})
+				}
+			}
+		}
+		switch {
+		case !b.Enabled:
+			bs.problem = "балансировщик выключен"
+		case len(b.Members) == 0:
+			bs.problem = "нет участников"
+		case len(bs.members) == 0:
+			bs.problem = "ни один участник не доступен для подписки"
+		default:
+			bs.ok = true
+			if len(bs.members) == 1 {
+				bs.problem = fmt.Sprintf("доступен только 1 участник из %d — работает как одиночный сервер", len(b.Members))
+			} else if len(bs.members) < len(b.Members) {
+				bs.problem = fmt.Sprintf("доступны %d из %d участников", len(bs.members), len(b.Members))
+			} else {
+				allXHTTP := true
+				for _, ms := range bs.members {
+					if ms.host.Network != "xhttp" {
+						allXHTTP = false
+						break
+					}
+				}
+				if allXHTTP {
+					bs.problem = "все участники по XHTTP: в sing-box балансировщик не попадёт"
+				}
+			}
+		}
+		snap.balancers[b.ID] = bs
+	}
 	externals, err := store.ListExternalSubs(ctx, q)
 	if err != nil {
 		return nil, err
@@ -206,6 +283,9 @@ func (s *Service) buildSnapshot(ctx context.Context) (*configSnapshot, error) {
 				snap.externalAt[e.ID] = at
 			}
 		}
+	}
+	if rawOrder, ok, err := store.GetSetting(ctx, q, SettingSubServerOrder); err == nil && ok && strings.TrimSpace(rawOrder) != "" {
+		_ = json.Unmarshal([]byte(rawOrder), &snap.serverOrder)
 	}
 	return snap, nil
 }

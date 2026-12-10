@@ -1,18 +1,19 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
-import { ClientFragment, ClientRouting, ExternalSub, get, post, Profile, put, SubApp, SubBasics, SubConfig, SubHeader, SubPage, SubRule, TemplateInfo, User } from '../api'
+import { ClientFragment, ClientRouting, ExternalSub, get, post, Profile, put, SubApp, SubBasics, SubConfig, SubHeader, SubPage, SubRule, SubServerItem, TemplateInfo, User } from '../api'
 import { getUIState, prefetch, setUIState } from '../cache'
 import { CodeEditor } from '../code'
 import { ExternalList } from '../extras'
 import { RoutingChain, RoutingForm } from '../routing'
-import { Badge, ComboInput, Field, Icon, Info, Loading, Modal, Select, Switch, Tabs, useAction, useConfirm, useLoad } from '../ui'
+import { Badge, ComboInput, Empty, Field, Icon, Info, Loading, Modal, Select, Switch, Tabs, useAction, useConfirm, useLoad } from '../ui'
 import { lang, t, Trans } from '../i18n'
 import { useUnsavedChanges } from '../unsaved'
 import { useEngineer } from '../mode'
 
-// Вкладки по режимам: Обычный — общие, страница, приложения, маршруты, внешние;
+// Вкладки по режимам: Обычный — общие, серверы, страница, приложения, маршруты, внешние;
 // Инженерный — + симулятор выдачи, заголовки и клиентские конфиги (YAML/JSON).
 const allTabs: [string, string, 'basic' | 'engineer'][] = [
   ['basics', t('subscription.general'), 'basic'],
+  ['servers', t('common.servers'), 'basic'],
   ['page', t('subscription.page'), 'basic'],
   ['apps', t('common.apps'), 'basic'],
   ['routing', t('subscription.routes'), 'basic'],
@@ -26,6 +27,10 @@ const platformNames: Record<string, string> = { android: 'Android', ios: 'iOS', 
 
 const formatNames: Record<string, string> = {
   base64: t('subscription.vless_links_base64'), mihomo: 'Clash / Mihomo YAML', singbox: 'sing-box JSON', karing: 'Karing (sing-box)', xray: 'Xray JSON', html: t('subscription.browser_page'),
+}
+
+function toServerEdits(list: SubServerItem[]) {
+  return list.map((s) => ({ key: s.key, remark: s.remark, defaultRemark: s.defaultRemark, hidden: s.hidden }))
 }
 
 // base64url для черновика в адресе предпросмотра
@@ -82,6 +87,7 @@ export function Subscription({ initialTab, onSubChange }: { initialTab?: string;
   const [headers, setHeaders] = useState<SubHeader[] | null>(() => cfg.data?.headers ?? null)
   const [rules, setRules] = useState<SubRule[] | null>(() => cfg.data?.rules ?? null)
   const [routing, setRouting] = useState<ClientRouting | null>(() => cfg.data?.routing ?? null)
+  const [servers, setServers] = useState<SubServerItem[] | null>(() => cfg.data?.servers ?? null)
   const [userId, setUserId] = useState(0)
   const act = useAction()
   const confirm = useConfirm()
@@ -93,20 +99,22 @@ export function Subscription({ initialTab, onSubChange }: { initialTab?: string;
       setHeaders(cfg.data.headers)
       setRules(cfg.data.rules)
       setRouting(cfg.data.routing)
+      setServers(cfg.data.servers || [])
     }
   }, [cfg.data, basics])
 
   const dirty = useMemo(() => {
-    if (!cfg.data || !basics || !page || !headers || !rules || !routing) return false
+    if (!cfg.data || !basics || !page || !headers || !rules || !routing || !servers) return false
     return JSON.stringify(basics) !== JSON.stringify(cfg.data.basics) || JSON.stringify(page) !== JSON.stringify(cfg.data.page) ||
       JSON.stringify(headers) !== JSON.stringify(cfg.data.headers) || JSON.stringify(rules) !== JSON.stringify(cfg.data.rules) ||
-      JSON.stringify(routing) !== JSON.stringify(cfg.data.routing)
-  }, [cfg.data, basics, page, headers, rules, routing])
+      JSON.stringify(routing) !== JSON.stringify(cfg.data.routing) ||
+      JSON.stringify(toServerEdits(servers)) !== JSON.stringify(toServerEdits(cfg.data.servers || []))
+  }, [cfg.data, basics, page, headers, rules, routing, servers])
 
   useUnsavedChanges(dirty)
   const [saving, setSaving] = useState(false)
   const draftRef = useRef('')
-  draftRef.current = JSON.stringify({ basics, page, headers, rules, routing })
+  draftRef.current = JSON.stringify({ basics, page, headers, rules, routing, servers: servers ? toServerEdits(servers) : undefined })
 
   // Первый рендер предпросмотра — сразу без задержки (чтобы карточка не схлопывалась),
   // дальнейшие правки черновика — с паузой 400 мс.
@@ -125,7 +133,7 @@ export function Subscription({ initialTab, onSubChange }: { initialTab?: string;
     return () => clearTimeout(timer)
   }, [basics, page, userId])
 
-  if (!cfg.data || !basics || !page || !headers || !rules || !routing) return <Loading error={cfg.error} />
+  if (!cfg.data || !basics || !page || !headers || !rules || !routing || !servers) return <Loading error={cfg.error} />
   const c = cfg.data
 
   const save = async () => {
@@ -136,14 +144,14 @@ export function Subscription({ initialTab, onSubChange }: { initialTab?: string;
       if (r) {
         cfg.setData(r)
         if (draftRef.current === submitted) {
-          setBasics(r.basics); setPage(r.page); setHeaders(r.headers); setRules(r.rules); setRouting(r.routing)
+          setBasics(r.basics); setPage(r.page); setHeaders(r.headers); setRules(r.rules); setRouting(r.routing); setServers(r.servers || [])
         }
       }
     } finally { setSaving(false) }
   }
-  const reset = async (part: 'headers' | 'page' | 'rules' | 'routing') => {
+  const reset = async (part: 'headers' | 'page' | 'rules' | 'routing' | 'servers') => {
     const q = { headers: t('subscription.reset_the_headers_to_the'), page: t('subscription.reset_the_page_and_apps'), rules: t('subscription.reset_the_format_rules_to'),
-      routing: t('subscription.reset_the_routes_to_the') }
+      routing: t('subscription.reset_the_routes_to_the'), servers: t('subscription.reset_servers_order_confirm') }
     if (!(await confirm(q[part], t('subscription.reset')))) return
     const r = await act(() => post<SubConfig>('subscription/reset', { part }), t('subscription.reset_to_defaults'))
     if (r) {
@@ -152,6 +160,7 @@ export function Subscription({ initialTab, onSubChange }: { initialTab?: string;
       if (part === 'page') setPage(r.page)
       if (part === 'rules') setRules(r.rules)
       if (part === 'routing') setRouting(r.routing)
+      if (part === 'servers') setServers(r.servers || [])
     }
   }
   const showPreview = tab === 'basics' || tab === 'page' || tab === 'apps'
@@ -170,7 +179,7 @@ export function Subscription({ initialTab, onSubChange }: { initialTab?: string;
           <>
             {dirty && <span className="amber-text small">{t('subscription.there_are_unsaved_changes')}</span>}
             {dirty && (
-              <button className="btn ghost sm" onClick={() => { setBasics(c.basics); setPage(c.page); setHeaders(c.headers); setRules(c.rules); setRouting(c.routing) }}>
+              <button className="btn ghost sm" onClick={() => { setBasics(c.basics); setPage(c.page); setHeaders(c.headers); setRules(c.rules); setRouting(c.routing); setServers(c.servers || []) }}>
                 {t('common.revert')}
               </button>
             )}
@@ -183,12 +192,13 @@ export function Subscription({ initialTab, onSubChange }: { initialTab?: string;
         <div className={showPreview ? 'sub-split' : ''}>
           <div className="cards">
             {tab === 'basics' && <BasicsTab b={basics} set={setBasics} />}
+            {tab === 'servers' && <ServersTab items={servers} set={setServers} onReset={() => reset('servers')} />}
             {tab === 'page' && <PageTab p={page} set={setPage} onReset={() => reset('page')} />}
             {tab === 'apps' && <AppsTab p={page} set={setPage} catalog={c.appCatalog} />}
             {tab === 'headers' && <HeadersTab hs={headers} set={setHeaders} cfg={c} onReset={() => reset('headers')} />}
             {tab === 'rules' && <ClientsTab rules={rules} set={setRules} routing={routing} setRouting={setRouting} onReset={() => reset('rules')} />}
             {tab === 'routing' && <RoutingTab r={routing} set={setRouting} onReset={() => reset('routing')} onTest={eng ? () => setTab('test') : undefined} />}
-            {tab === 'test' && <TestTab routing={routing} page={page} headers={headers} basics={basics} users={users.data || []} rules={rules} dirty={dirty} />}
+            {tab === 'test' && <TestTab routing={routing} page={page} headers={headers} basics={basics} users={users.data || []} rules={rules} servers={servers} dirty={dirty} />}
           </div>
           {showPreview && (
             <div className="card sub-preview">
@@ -215,6 +225,156 @@ export function Subscription({ initialTab, onSubChange }: { initialTab?: string;
           )}
         </div>
       )}
+    </>
+  )
+}
+
+const serverKindBadge: Record<SubServerItem['kind'], { label: string; color?: 'green' | 'amber' | 'pink' }> = {
+  node_inbound: { label: t('subscription.server_kind_node') },
+  balancer: { label: t('extras.balancer'), color: 'green' },
+  cascade: { label: t('extras.cascade') },
+  external: { label: t('subscription.external') },
+}
+
+function ServersTab({ items, set, onReset }: { items: SubServerItem[]; set: (next: SubServerItem[]) => void; onReset: () => void }) {
+  const [dragArmed, setDragArmed] = useState<number | null>(null)
+  const [dragIdx, setDragIdx] = useState<number | null>(null)
+  const [overIdx, setOverIdx] = useState<number | null>(null)
+
+  const move = (from: number, to: number) => {
+    if (from === to || to < 0 || to >= items.length) return
+    const next = [...items]
+    const [moved] = next.splice(from, 1)
+    next.splice(to, 0, moved)
+    set(next)
+  }
+
+  const update = (idx: number, patch: Partial<SubServerItem>) => {
+    set(items.map((item, i) => (i === idx ? { ...item, ...patch } : item)))
+  }
+
+  return (
+    <>
+      <div className="card">
+        <div className="card-head">
+          <div>
+            <h3>{t('subscription.servers_tab_title')}</h3>
+            <div className="card-sub">{t('subscription.servers_tab_help')}</div>
+          </div>
+          {items.length > 1 && (
+            <button className="btn ghost sm" onClick={onReset}>{t('subscription.reset_servers_order')}</button>
+          )}
+        </div>
+        {items.length === 0 ? (
+          <Empty>{t('subscription.no_sub_servers')}</Empty>
+        ) : (
+          <div className="sub-server-list">
+            {items.map((item, idx) => {
+              const kb = serverKindBadge[item.kind]
+              const isDragging = dragIdx === idx
+              const isOver = overIdx === idx && dragIdx !== null && dragIdx !== idx
+              return (
+                <div
+                  key={item.key}
+                  className={'sub-server-row' + (item.hidden ? ' is-hidden' : '') + (isDragging ? ' dragging' : '') + (isOver ? ' drop-over' : '')}
+                  draggable={dragArmed === idx || isDragging}
+                  onDragStart={(e) => {
+                    setDragIdx(idx)
+                    e.dataTransfer.effectAllowed = 'move'
+                    e.dataTransfer.setData('text/plain', item.key)
+                  }}
+                  onDragOver={(e) => {
+                    e.preventDefault()
+                    e.dataTransfer.dropEffect = 'move'
+                    if (overIdx !== idx) setOverIdx(idx)
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault()
+                    if (dragIdx !== null) move(dragIdx, idx)
+                    setDragArmed(null)
+                    setDragIdx(null)
+                    setOverIdx(null)
+                  }}
+                  onDragEnd={() => {
+                    setDragArmed(null)
+                    setDragIdx(null)
+                    setOverIdx(null)
+                  }}
+                >
+                  <span
+                    className="sub-server-grip"
+                    title={t('subscription.drag_to_reorder')}
+                    onMouseEnter={() => setDragArmed(idx)}
+                    onMouseLeave={() => { if (dragIdx !== idx) setDragArmed(null) }}
+                    onPointerDown={() => setDragArmed(idx)}
+                  >
+                    <Icon name="grip" size={16} />
+                  </span>
+                  <span className="sub-server-idx mono muted small">{idx + 1}</span>
+                  <div className="sub-server-meta">
+                    <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                      <Badge color={kb.color}>{kb.label}</Badge>
+                      {!item.enabled && <Badge>{t('extras.off')}</Badge>}
+                      {item.hidden && <Badge color="amber">{t('subscription.server_hidden_badge')}</Badge>}
+                    </div>
+                    <div className="small muted ellipsis" title={item.label}>
+                      {item.label}
+                      {item.kind === 'balancer' && item.count ? ` · ${t('extras.balancer_members_count', { count: item.count })}` : ''}
+                      {item.kind === 'external' && item.count !== undefined ? ` · ${t('extras.servers', { length: item.count })}` : ''}
+                    </div>
+                  </div>
+                  <div className="sub-server-name">
+                    {item.kind === 'external' ? (
+                      <div className="small muted">{t('subscription.external_names_from_source')}</div>
+                    ) : (
+                      <div className="row" style={{ gap: 4, flexWrap: 'nowrap' }}>
+                        <input
+                          className="input sm"
+                          value={item.remark}
+                          onChange={(e) => update(idx, { remark: e.target.value })}
+                          placeholder={item.defaultRemark}
+                          aria-label={t('common.server_name_in_apps')}
+                        />
+                        {item.remark && (
+                          <button
+                            type="button"
+                            className="btn ghost icon sm"
+                            title={t('subscription.reset_server_name')}
+                            onClick={() => update(idx, { remark: '' })}
+                          >
+                            <Icon name="close" size={14} />
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                  <div className="sub-server-actions">
+                    {item.kind === 'node_inbound' && (
+                      <button
+                        type="button"
+                        className={'btn ghost icon sm' + (item.hidden ? ' amber-text' : '')}
+                        title={item.hidden ? t('subscription.show_in_sub') : t('subscription.hide_in_sub')}
+                        onClick={() => update(idx, { hidden: !item.hidden })}
+                      >
+                        <Icon name={item.hidden ? 'eye-off' : 'eye'} />
+                      </button>
+                    )}
+                    <button type="button" className="btn ghost icon sm" disabled={idx === 0} title={t('subscription.up')} onClick={() => move(idx, idx - 1)}>
+                      <Icon name="arrow-up" />
+                    </button>
+                    <button type="button" className="btn ghost icon sm" disabled={idx === items.length - 1} title={t('subscription.down')} onClick={() => move(idx, idx + 1)}>
+                      <Icon name="arrow-down" />
+                    </button>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </div>
+      <div className="card card-pad small text-2">
+        {t('subscription.servers_hidden_balancer_note')}
+      </div>
     </>
   )
 }
@@ -552,18 +712,23 @@ function HeaderForm({ h, onClose, onSave }: { h: SubHeader; onClose: () => void;
   )
 }
 
-function TestTab({ headers, basics, users, rules, dirty, routing, page }: { routing: ClientRouting; page: SubPage; headers: SubHeader[]; basics: SubBasics; users: User[]; rules: SubRule[]; dirty: boolean }) {
-  const uas = ['keqdroid/0.34.1', 'Happ/4.1.0', 'karing/1.2.25.2802', 'v2RayTun/5.25.82', 'Hiddify/4.1.1 (android)', 'INCY/3.6.5', 'clash-verge/v2.2.3', 'FlClashX/0.4.2', 'SFA/1.14.0', 'Streisand/1.6.76', 'v2rayNG/2.2.6']
+function TestTab({ headers, basics, users, rules, servers, dirty, routing, page }: { routing: ClientRouting; page: SubPage; headers: SubHeader[]; basics: SubBasics; users: User[]; rules: SubRule[]; servers: SubServerItem[]; dirty: boolean }) {
+  const uas = ['keqdroid/0.39.3', 'Happ/4.8.0', 'INCY/3.6.5', 'v2RayTun/5.25.82', 'karing/1.2.26.2934', 'Hiddify/4.1.1 (android)', 'clash-verge/v2.2.3', 'FlClashX/0.5.8 core/1.19.34', 'SFA/1.14.0', 'Streisand/1.6.76', 'v2rayNG/2.2.6', 'v2rayN/7.19.3']
   const [ua, setUa] = useState(uas[0])
   const [userId, setUserId] = useState(0)
   const [hwid, setHwid] = useState('')
   const [requestIP, setRequestIP] = useState('')
   const [explicitFormat, setExplicitFormat] = useState('')
-  const { data: result, error, loading } = useLoad(() => post<{ user: string; format: string; client: string; ownTemplate: boolean; body?: string; decodedUris?: string; selection: { allowed: boolean; reason: string; hwid: { off: boolean; noHwid: boolean; count: number; limit: number }; servers: { name: string; node: string; protocol: string; network: string; excluded?: string }[] }; routingProfile: unknown; appLinks: { name: string; value: string }[]; headers: { name: string; value: string }[] }>('subscription/test', { userId, userAgent: ua, hwid, ip: requestIP, format: explicitFormat, headers, basics, rules, routing, page }),
-    [ua, userId, hwid, requestIP, explicitFormat, JSON.stringify(headers), JSON.stringify(basics), JSON.stringify(rules), JSON.stringify(routing), JSON.stringify(page)])
+  const serverEdits = toServerEdits(servers)
+  const { data: result, error, loading } = useLoad(() => post<{ user: string; format: string; client: string; ownTemplate: boolean; body?: string; decodedUris?: string; selection: { allowed: boolean; reason: string; hwid: { off: boolean; noHwid: boolean; count: number; limit: number }; servers: { name: string; node: string; protocol: string; network: string; excluded?: string }[] }; routingProfile: unknown; routingProfileFormat?: string; appLinks: { name: string; value: string }[]; headers: { name: string; value: string }[] }>('subscription/test', { userId, userAgent: ua, hwid, ip: requestIP, format: explicitFormat, headers, basics, rules, routing, page, servers: serverEdits }),
+    [ua, userId, hwid, requestIP, explicitFormat, JSON.stringify(headers), JSON.stringify(basics), JSON.stringify(rules), JSON.stringify(routing), JSON.stringify(page), JSON.stringify(serverEdits)])
   const data = loading || error ? null : result
   const bodyLang: 'yaml' | 'json' = data?.format === 'mihomo' ? 'yaml' : 'json'
   const renderedBody = data?.decodedUris || data?.body || ''
+  const routingProfileApp: Record<string, string> = { happ: 'Happ', incy: 'INCY', keqdroid: 'KeqDroid', v2raytun: 'v2RayTun' }
+  const routingHeading = data?.routingProfileFormat && routingProfileApp[data.routingProfileFormat]
+    ? t('subscription.routing_profile_title', { app: routingProfileApp[data.routingProfileFormat] })
+    : t('subscription.happ_routing_profile')
   return (
     <>
       <div className="card card-pad">
@@ -616,7 +781,7 @@ function TestTab({ headers, basics, users, rules, dirty, routing, page }: { rout
             <div className="table-wrap"><table className="table"><tbody>
               {data.selection.servers.map((s, i) => <tr key={i}>
                 <td>{s.name}<div className="small muted">{s.node} · {s.protocol} · {s.network}</div></td>
-                <td>{s.excluded ? ({ hidden: t('subscription.excluded_hidden'), xhttp: t('subscription.excluded_xhttp'), raw: t('subscription.excluded_raw'), format: t('subscription.excluded_format') }[s.excluded as 'hidden' | 'xhttp' | 'raw' | 'format'] || s.excluded) : t('subscription.server_included')}</td>
+                <td>{s.excluded ? ({ hidden: t('subscription.excluded_hidden'), balancer: t('subscription.excluded_balancer'), xhttp: t('subscription.excluded_xhttp'), raw: t('subscription.excluded_raw'), format: t('subscription.excluded_format') }[s.excluded as 'hidden' | 'balancer' | 'xhttp' | 'raw' | 'format'] || s.excluded) : t('subscription.server_included')}</td>
               </tr>)}
             </tbody></table></div>
           </div>}
@@ -644,7 +809,7 @@ function TestTab({ headers, basics, users, rules, dirty, routing, page }: { rout
         <pre className="code">{data.appLinks.map((a) => `${a.name}: ${a.value}`).join('\n')}</pre>
       </div>}
       {data?.routingProfile != null && <div className="card card-pad">
-        <h3>{t('subscription.happ_routing_profile')}</h3>
+        <h3>{routingHeading}</h3>
         <pre className="code">{JSON.stringify(data.routingProfile, null, 2)}</pre>
       </div>}
       <div className="card">

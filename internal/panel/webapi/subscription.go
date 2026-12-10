@@ -44,9 +44,13 @@ func (s *Server) subConfig(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	servers, err := s.svc.SubServers(ctx)
+	if err != nil {
+		return nil, err
+	}
 	return localize(r, map[string]any{
 		"routing": routing, "defaultRouting": service.DefaultClientRouting(),
-		"basics": s.svc.SubBasicsGet(ctx), "headers": hs, "page": page,
+		"basics": s.svc.SubBasicsGet(ctx), "headers": hs, "page": page, "servers": servers,
 		"headerCatalog": service.SubHeaderCatalog, "appCatalog": service.SubAppCatalog,
 		"defaultHeaders": service.DefaultSubHeaders(), "defaultPage": service.DefaultSubPage(),
 		"variables": service.SubVariables, "rules": rules, "defaultRules": service.DefaultSubRules(), "formats": service.SubFormats,
@@ -54,11 +58,12 @@ func (s *Server) subConfig(r *http.Request) (any, error) {
 }
 
 type subDraft struct {
-	Basics  *service.SubBasics     `json:"basics"`
-	Headers *[]service.SubHeader   `json:"headers"`
-	Page    *service.SubPage       `json:"page"`
-	Rules   *[]service.SubRule     `json:"rules"`
-	Routing *service.ClientRouting `json:"routing"`
+	Basics  *service.SubBasics       `json:"basics"`
+	Headers *[]service.SubHeader     `json:"headers"`
+	Page    *service.SubPage         `json:"page"`
+	Rules   *[]service.SubRule       `json:"rules"`
+	Routing *service.ClientRouting   `json:"routing"`
+	Servers *[]service.SubServerEdit `json:"servers"`
 }
 
 func (s *Server) subSave(r *http.Request) (any, error) {
@@ -105,6 +110,15 @@ func (s *Server) subSave(r *http.Request) (any, error) {
 			return nil, err
 		}
 	}
+	if in.Servers != nil {
+		ss := *in.Servers
+		if ss == nil {
+			ss = []service.SubServerEdit{}
+		}
+		if err := s.svc.SetSubServers(ctx, a, ss); err != nil {
+			return nil, err
+		}
+	}
 	return s.subConfig(r)
 }
 
@@ -131,8 +145,12 @@ func (s *Server) subReset(r *http.Request) (any, error) {
 		if err := s.svc.SetClientRouting(ctx, a, nil); err != nil {
 			return nil, err
 		}
+	case "servers":
+		if err := s.svc.SetSubServers(ctx, a, nil); err != nil {
+			return nil, err
+		}
 	default:
-		return nil, badRequest("part must be headers, page, rules or routing")
+		return nil, badRequest("part must be headers, page, rules, routing or servers")
 	}
 	return s.subConfig(r)
 }
@@ -164,16 +182,17 @@ func (s *Server) subURLFor(r *http.Request, u *store.User) string {
 // subTest shows what a client gets: format and headers (no device is registered).
 func (s *Server) subTest(r *http.Request) (any, error) {
 	var in struct {
-		UserID    int64                  `json:"userId"`
-		UserAgent string                 `json:"userAgent"`
-		HWID      string                 `json:"hwid"`
-		IP        string                 `json:"ip"`
-		Format    string                 `json:"format"`
-		Headers   *[]service.SubHeader   `json:"headers"` // unsaved draft
-		Basics    *service.SubBasics     `json:"basics"`
-		Rules     *[]service.SubRule     `json:"rules"`
-		Routing   *service.ClientRouting `json:"routing"`
-		Page      *service.SubPage       `json:"page"`
+		UserID    int64                    `json:"userId"`
+		UserAgent string                   `json:"userAgent"`
+		HWID      string                   `json:"hwid"`
+		IP        string                   `json:"ip"`
+		Format    string                   `json:"format"`
+		Headers   *[]service.SubHeader     `json:"headers"` // unsaved draft
+		Basics    *service.SubBasics       `json:"basics"`
+		Rules     *[]service.SubRule       `json:"rules"`
+		Routing   *service.ClientRouting   `json:"routing"`
+		Page      *service.SubPage         `json:"page"`
+		Servers   *[]service.SubServerEdit `json:"servers"`
 	}
 	if err := decode(r, &in); err != nil {
 		return nil, err
@@ -201,6 +220,13 @@ func (s *Server) subTest(r *http.Request) (any, error) {
 			return nil, service.InField("«Форматы»", err)
 		}
 	}
+	var serverDraft []service.SubServerEdit
+	if in.Servers != nil {
+		serverDraft = *in.Servers
+		if err := service.CheckSubServers(serverDraft); err != nil {
+			return nil, service.InField("«Серверы»", err)
+		}
+	}
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
 	req.Header.Set("User-Agent", in.UserAgent)
 	if in.IP != "" && net.ParseIP(in.IP) == nil {
@@ -217,7 +243,7 @@ func (s *Server) subTest(r *http.Request) (any, error) {
 	selection := subscription.Selection{Format: format, Allowed: true, Servers: []subscription.ServerSummary{}}
 	if format != subscription.FormatHTML {
 		var err error
-		selection, err = subscription.Inspect(ctx, s.svc, u, req, in.Format, format)
+		selection, err = subscription.InspectWithDraft(ctx, s.svc, u, req, in.Format, format, serverDraft)
 		if err != nil {
 			return nil, err
 		}
@@ -256,14 +282,11 @@ func (s *Server) subTest(r *http.Request) (any, error) {
 		}
 	}
 	var routingProfile any
+	var routingProfileFormat string
 	for _, h := range headers {
 		if strings.EqualFold(h.Name, "Routing") {
-			for _, prefix := range []string{"happ://routing/onadd/", "happ://routing/add/"} {
-				if raw, ok := strings.CutPrefix(h.Value, prefix); ok {
-					if data, err := base64.StdEncoding.DecodeString(raw); err == nil {
-						_ = json.Unmarshal(data, &routingProfile)
-					}
-				}
+			if p, kind, ok := subscription.DecodeRoutingHeader(h.Value); ok {
+				routingProfile, routingProfileFormat = p, kind
 			}
 		}
 	}
@@ -291,8 +314,8 @@ func (s *Server) subTest(r *http.Request) (any, error) {
 	}
 	return localize(r, map[string]any{
 		"user": u.Username, "format": format, "headers": headers, "client": client,
-		"ownTemplate": ownTemplate, "routingProfile": routingProfile, "appLinks": appLinks,
-		"selection": selection, "body": renderedBody, "decodedUris": decodedUris,
+		"ownTemplate": ownTemplate, "routingProfile": routingProfile, "routingProfileFormat": routingProfileFormat,
+		"appLinks": appLinks, "selection": selection, "body": renderedBody, "decodedUris": decodedUris,
 	}, "reason"), nil
 }
 
@@ -432,6 +455,11 @@ func checkDraft(in *subDraft) error {
 	if in.Routing != nil {
 		if err := service.CheckClientRouting(in.Routing); err != nil {
 			return service.InField("«Маршруты»", err)
+		}
+	}
+	if in.Servers != nil {
+		if err := service.CheckSubServers(*in.Servers); err != nil {
+			return service.InField("«Серверы»", err)
 		}
 	}
 	return nil

@@ -77,7 +77,20 @@ func WithFragment(hosts []Host, f ClientFragment) []Host {
 	}
 	out := slices.Clone(hosts)
 	for i := range out {
-		if h := &out[i]; h.FinalMask == nil && h.Raw == "" && h.Protocol != "hysteria" {
+		h := &out[i]
+		if h.Balancer != nil {
+			bc := *h.Balancer
+			bc.Members = slices.Clone(h.Balancer.Members)
+			for j := range bc.Members {
+				mh := &bc.Members[j].Host
+				if mh.FinalMask == nil && mh.Raw == "" && mh.Protocol != "hysteria" {
+					mh.FinalMask = f.FinalMask()
+				}
+			}
+			h.Balancer = &bc
+			continue
+		}
+		if h.FinalMask == nil && h.Raw == "" && h.Protocol != "hysteria" {
 			h.FinalMask = f.FinalMask()
 		}
 	}

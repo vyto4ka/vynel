@@ -186,7 +186,7 @@ export interface Template {
 }
 
 export interface TemplateGrant {
-  kind: 'cascade' | 'external'
+  kind: 'cascade' | 'balancer' | 'external'
   refId: number
 }
 
@@ -749,10 +749,25 @@ export interface SubBasics {
   pageUrl: string
 }
 
+export interface SubServerItem {
+  key: string
+  kind: 'node_inbound' | 'balancer' | 'cascade' | 'external'
+  refId: number
+  label: string
+  defaultRemark: string
+  remark: string
+  hidden: boolean
+  enabled: boolean
+  protocol?: string
+  network?: string
+  count?: number
+}
+
 export interface SubConfig {
   basics: SubBasics
   headers: SubHeader[]
   page: SubPage
+  servers: SubServerItem[]
   headerCatalog: SubHeaderPreset[]
   appCatalog: SubApp[]
   defaultHeaders: SubHeader[]
@@ -854,6 +869,29 @@ export interface Cascade {
   problem?: string // почему его нет в подписках (или есть не везде)
 }
 
+export interface BalancerMember {
+  kind: 'node_inbound' | 'cascade'
+  refId: number
+  label?: string
+  weight: number
+}
+
+// Клиентский балансировщик: объединяет несколько инбаундов и/или каскадов на стороне ядра приложения.
+export interface Balancer {
+  id: number
+  name: string
+  remark: string
+  title: string
+  strategy: 'leastPing' | 'leastLoad' | 'roundRobin' | 'random'
+  expected: number
+  probeUrl: string
+  probeInterval: string
+  probeSampling: number
+  enabled: boolean
+  members: BalancerMember[]
+  problem?: string
+}
+
 // Кем панель представляется, скачивая внешнюю подписку ('' — значение панели по умолчанию).
 export interface FetchIdentity {
   userAgent: string
@@ -878,14 +916,14 @@ export interface GrantRow {
   id: number
   userId: number | null
   groupId: number | null
-  kind: 'cascade' | 'external' | 'node'
+  kind: 'cascade' | 'balancer' | 'external' | 'node'
   refId: number
   expireAt: number | null
 }
 
 // Что есть у пользователя: своя выдача и/или через группы; одно и то же — один раз.
 export interface UserGrant {
-  kind: 'cascade' | 'external' | 'node'
+  kind: 'cascade' | 'balancer' | 'external' | 'node'
   refId: number
   expireAt: number | null
   grantId: number

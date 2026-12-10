@@ -177,6 +177,7 @@ func DeleteExternalSub(ctx context.Context, q DBTX, id int64) error {
 // Grant kinds.
 const (
 	GrantCascade  = "cascade"
+	GrantBalancer = "balancer"
 	GrantExternal = "external"
 	GrantNode     = "node"
 )

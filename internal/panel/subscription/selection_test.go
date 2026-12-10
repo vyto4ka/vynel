@@ -47,7 +47,7 @@ func TestInspectionMatchesDeliveryAndDoesNotRegister(t *testing.T) {
 		if len(after) != len(before) {
 			t.Fatal("inspection registered a device")
 		}
-		actual, err := selectHosts(e.ctx, e.svc, e.user, req, FormatMihomo, true, true)
+		actual, err := selectHosts(e.ctx, e.svc, e.user, req, FormatMihomo, true, true, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

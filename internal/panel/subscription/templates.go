@@ -49,7 +49,7 @@ func MihomoFromTemplate(hosts []service.Host, uuid, tpl string) ([]byte, error) 
 			}
 		}
 	}
-	proxies, names := mihomoProxies(hosts, uuid, reserved...)
+	proxies, balancerGroups, names, _ := buildMihomoEntries(hosts, uuid, reserved...)
 	delete(doc, "remnawave")
 	own, _ := doc["proxies"].([]any)
 	all := append([]any(nil), own...)
@@ -74,6 +74,16 @@ func MihomoFromTemplate(hosts []service.Host, uuid, tpl string) ([]byte, error) 
 			}
 			groups[i] = m
 		}
+		for _, bg := range balancerGroups {
+			groups = append(groups, bg)
+		}
+		doc["proxy-groups"] = groups
+	} else if len(balancerGroups) > 0 {
+		groups := make([]any, 0, len(balancerGroups))
+		for _, bg := range balancerGroups {
+			groups = append(groups, bg)
+		}
+		doc["proxy-groups"] = groups
 	}
 	if providers, ok := doc["proxy-providers"].(map[string]any); ok {
 		for k, p := range providers {
@@ -117,14 +127,25 @@ func SingBoxFromTemplate(hosts []service.Host, uuid, tpl string) ([]byte, error)
 		return nil, err
 	}
 	delete(doc, "remnawave")
-	servers, _ := singBoxOutbounds(hosts, uuid)
 	own, _ := doc["outbounds"].([]any)
+	reserved := []string{"direct", "dns-direct", "dns-proxy"}
+	for _, o := range own {
+		if m, ok := o.(map[string]any); ok {
+			if tag, ok := m["tag"].(string); ok && tag != "" {
+				reserved = append(reserved, tag)
+			}
+		}
+	}
+	servers, balancers, topTags := buildSingBoxEntries(hosts, uuid, reserved...)
 	all := append([]any(nil), own...)
+	for _, b := range balancers {
+		all = append(all, b)
+	}
 	for _, o := range servers {
 		all = append(all, o)
 	}
 	var proxyTags, selectTags []any
-	for _, o := range all {
+	for _, o := range own {
 		m, _ := o.(map[string]any)
 		t, _ := m["type"].(string)
 		if singBoxProxyTypes[t] {
@@ -134,8 +155,14 @@ func SingBoxFromTemplate(hosts []service.Host, uuid, tpl string) ([]byte, error)
 			selectTags = append(selectTags, m["tag"])
 		}
 	}
-	for i, o := range all {
-		m, ok := o.(map[string]any)
+	for _, o := range servers {
+		proxyTags = append(proxyTags, o["tag"])
+	}
+	for _, tag := range topTags {
+		selectTags = append(selectTags, tag)
+	}
+	for i := 0; i < len(own); i++ {
+		m, ok := all[i].(map[string]any)
 		if !ok {
 			continue
 		}
@@ -156,7 +183,7 @@ func SingBoxFromTemplate(hosts []service.Host, uuid, tpl string) ([]byte, error)
 	return json.MarshalIndent(doc, "", "  ")
 }
 
-// XrayJSONFromTemplate makes one config per server from an Xray template.
+// XrayJSONFromTemplate makes one config per server or balancer from an Xray template.
 func XrayJSONFromTemplate(hosts []service.Host, uuid, tpl string) ([]byte, error) {
 	cfg, err := service.ParseClientConfig(tpl)
 	if err != nil {
@@ -165,11 +192,15 @@ func XrayJSONFromTemplate(hosts []service.Host, uuid, tpl string) ([]byte, error
 	delete(cfg, "remnawave")
 	configs := make([]map[string]any, 0, len(hosts))
 	for _, h := range hosts {
-		// A fresh copy per server: withProxy changes the outbounds.
+		// A fresh copy per server: withProxy/withBalancer changes the outbounds.
 		var c map[string]any
 		raw, _ := json.Marshal(cfg)
 		_ = json.Unmarshal(raw, &c)
-		configs = append(configs, withProxy(c, XrayOutbound(h, uuid), h.Remark))
+		if h.Balancer != nil {
+			configs = append(configs, withBalancer(c, h, uuid))
+		} else {
+			configs = append(configs, withProxy(c, XrayOutbound(h, uuid), h.Remark))
+		}
 	}
 	return json.MarshalIndent(configs, "", "  ")
 }
