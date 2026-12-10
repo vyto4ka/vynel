@@ -109,7 +109,8 @@ func RenderNodeDocument(
 		in, _ := raw.(map[string]any)
 		tag, _ := in["tag"].(string)
 		tag = strings.TrimSpace(tag)
-		if tag != "" && !(in["protocol"] == "dokodemo-door" && (tag == "api" || tag == "API")) {
+		isAPI := in["protocol"] == "dokodemo-door" && (tag == "api" || tag == "API")
+		if tag != "" && !isAPI {
 			usedTags[tag] = true
 		}
 	}
