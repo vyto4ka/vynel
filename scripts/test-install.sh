@@ -261,8 +261,8 @@ cert_summary_fn="$(sed -n '/^cert_summary_text()/,/^}/p' scripts/install.sh)"
 [[ -n "$port_fns" ]] || bad "port check functions not found in install.sh"
 [[ -n "$cert_summary_fn" ]] || bad "cert_summary_text not found in install.sh"
 
-run_port_test() { # tcp_ss_output mode gw_listen [udp_ss_output [panel_installed [node_installed]]]
-  SS_MOCK="$1" SS_UDP_MOCK="${4:-}" PANEL_INSTALLED="${5:-0}" NODE_INSTALLED="${6:-0}" bash -c "
+run_port_test() { # tcp_ss_output mode gw_listen [udp_ss_output [panel_installed [node_installed [panel_with_node]]]]
+  SS_MOCK="$1" SS_UDP_MOCK="${4:-}" PANEL_INSTALLED="${5:-0}" NODE_INSTALLED="${6:-0}" PANEL_WITH_NODE="${7:-0}" bash -c "
     set -euo pipefail
     red() { printf '%s\n' \"\$*\"; }
     ss() {
@@ -278,6 +278,8 @@ run_port_test() { # tcp_ss_output mode gw_listen [udp_ss_output [panel_installed
 
 got_gw="$(bash -c "$port_fns; printf '%s|%s' \"\$(gateway_port_spec ':9443')\" \"\$(gateway_port_spec '127.0.0.1:19443')\"")"
 expect "gateway_port_spec" "9443:any|19443:loopback" "$got_gw"
+expect "localhost gateway bind" "19443:loopback" "$(bash -c "$port_fns; gateway_port_spec localhost:19443")"
+expect "empty gateway listen port" "9443" "$(bash -c "$port_fns; gateway_port ''")"
 expect "IPv6 gateway bind" "19443:loopback6" "$(bash -c "$port_fns; gateway_port_spec '[::1]:19443'")"
 
 aio_ports="$(bash -c "$port_fns; mode_ports aio ':9443' | cut -d: -f1 | paste -sd, -")"
@@ -298,23 +300,25 @@ rc=0; out="$(run_port_test "" node ":9443" "$ss_udp_443" 2>&1)" || rc=$?
 [[ "$out" == *"443/udp"* && "$out" == *"hysteria (pid 4242, 0.0.0.0:443)"* ]] || bad "unexpected UDP conflict output: $out"
 [[ "$out" != *"443/tcp"* ]] || bad "UDP 443 owner also reported as TCP"
 run_port_test "" node ":9443" "$ss_udp_443" 0 1 >/dev/null || bad "existing node flagged busy 443/udp"
-run_port_test "" aio ":9443" "$ss_udp_443" 1 0 >/dev/null || bad "existing aio flagged busy 443/udp"
+run_port_test "" aio ":9443" "$ss_udp_443" 1 0 1 >/dev/null || bad "existing aio flagged busy 443/udp"
+rc=0; out="$(run_port_test "" aio ":9443" "$ss_udp_443" 1 0 0 2>&1)" || rc=$?
+[[ "$rc" -ne 0 && "$out" == *"443/udp"* ]] || bad "panel to aio upgrade missed busy 443/udp: $out"
 run_port_test "" panel ":9443" "$ss_udp_443" >/dev/null || bad "panel falsely flagged UDP 443"
 run_port_test "" restore ":9443" "$ss_udp_443" >/dev/null || bad "restore falsely flagged UDP 443 before reading mode"
 ss_tcp_443='LISTEN 0 128 0.0.0.0:443 0.0.0.0:* users:(("haproxy",pid=707,fd=7))'
 rc=0; out="$(run_port_test "$ss_tcp_443" aio ":9443" "$ss_udp_443" 2>&1)" || rc=$?
 [[ "$rc" -ne 0 && "$out" == *"443/tcp (VPN и HTTPS) — haproxy (pid 707, 0.0.0.0:443)"* && "$out" == *"443/udp (Hysteria2) — hysteria (pid 4242, 0.0.0.0:443)"* ]] || bad "shared port owners mixed: $out"
-rc=0; out="$(run_port_test "$ss_tcp_443" aio ":9443" "$ss_udp_443" 1 0 2>&1)" || rc=$?
+rc=0; out="$(run_port_test "$ss_tcp_443" aio ":9443" "$ss_udp_443" 1 0 1 2>&1)" || rc=$?
 [[ "$rc" -ne 0 && "$out" == *"443/tcp"* && "$out" != *"443/udp"* ]] || bad "existing aio did not report only the TCP conflict: $out"
 
 # UFW translates its status on non-English hosts.
 open_ports_fn="$(sed -n '/^open_ports()/,/^}/p' scripts/install.sh)"
-ufw_rules="$(LC_ALL='' bash -c "
+ufw_rules="$(LC_ALL='' LANGUAGE=ru_RU:ru bash -c "
   set -euo pipefail
   info() { :; }
   ufw() {
     case \$1 in
-      status) if [[ \$LC_ALL == C ]]; then echo 'Status: active'; else echo 'Статус: активен'; fi ;;
+      status) if [[ \$LC_ALL == C && \$LANGUAGE == C ]]; then echo 'Status: active'; else echo 'Статус: активен'; fi ;;
       allow) printf '%s\n' \"\$2\" >>\"\$rules_file\" ;;
     esac
   }

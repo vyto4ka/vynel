@@ -975,7 +975,7 @@ func xrayTCPListeners(cfg []byte) []nginxconf.Listener {
 		out = append(out, listener)
 	}
 	for _, in := range c.Inbounds {
-		if xrayconf.Transport(in) != "tcp" {
+		if !slices.Contains(xrayconf.Transports(in), "tcp") {
 			continue
 		}
 		var port int
@@ -987,8 +987,9 @@ func xrayTCPListeners(cfg []byte) []nginxconf.Listener {
 		}
 		if port > 0 {
 			host, _ := in["listen"].(string)
-			if host == "localhost" {
-				host = "127.0.0.1"
+			host = xrayconf.NormalizeListenAddress(host)
+			if xrayconf.IsUnixListenAddress(host) {
+				continue
 			}
 			out = append(out, nginxconf.Listener{IP: host, Port: port})
 		}
@@ -1021,12 +1022,13 @@ func caddyTCPListeners(cfg []byte) []nginxconf.Listener {
 }
 
 func parseTCPListener(addr string) (nginxconf.Listener, bool) {
-	host, port, err := net.SplitHostPort(addr)
+	host, port, err := net.SplitHostPort(strings.TrimSpace(addr))
 	if err != nil {
 		return nginxconf.Listener{}, false
 	}
-	n, err := strconv.Atoi(port)
-	return nginxconf.Listener{IP: host, Port: n}, err == nil && n > 0
+	n, err := strconv.Atoi(strings.TrimSpace(port))
+	host = xrayconf.NormalizeListenAddress(host)
+	return nginxconf.Listener{IP: host, Port: n}, err == nil && n > 0 && n <= 65535 && !xrayconf.IsUnixListenAddress(host)
 }
 
 // FirewallPorts is what this node serves: public Xray inbounds, nginx (or Caddy) sites and the extras.

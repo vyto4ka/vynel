@@ -59,11 +59,9 @@ func EmailRef(email string) string {
 }
 
 func (s *Service) nodeXrayAPIAddr(ctx context.Context, code string) (string, error) {
-	port, err := s.Setting(ctx, SettingXrayAPIPort, strconv.Itoa(DefaultXrayAPIPort))
-	if err == nil {
-		// Per-node override for several nodes sharing one host.
-		port, err = s.Setting(ctx, SettingXrayAPIPort+"."+code, port)
-	}
+	defaultPort := strconv.Itoa(DefaultXrayAPIPort)
+	port, err := s.nodeSetting(ctx, SettingXrayAPIPort, code, defaultPort)
+	port = firstNonEmpty(strings.TrimSpace(port), defaultPort)
 	return "127.0.0.1:" + port, err
 }
 
@@ -286,16 +284,6 @@ func (s *Service) desiredStatesWithOverrides(ctx context.Context, baseJSON *stri
 				if n.Enabled {
 					rendered = compiled.Inbounds
 					activeRules = compiled.Ports
-					for _, pr := range activeRules {
-						if pr.Kind == xrayconf.RuleOpenPort && pr.Port > 0 {
-							proto := strings.ToLower(strings.TrimSpace(pr.Proto))
-							if proto == "" {
-								proto = "tcp"
-							}
-							ds.OpenPorts = append(ds.OpenPorts, strconv.Itoa(pr.Port)+"/"+proto)
-						}
-					}
-					sort.Strings(ds.OpenPorts)
 					for _, r := range rendered {
 						if !xrayconf.AcceptsClients(r.Protocol) {
 							continue
@@ -368,9 +356,9 @@ func (s *Service) desiredStatesWithOverrides(ctx context.Context, baseJSON *stri
 		var caddySpec caddyconf.Spec
 		var nginxSpec nginxconf.Spec
 		var problems []string
-		useNginx := !n.Manual && n.Can(CapNginx)
+		useNginx := !n.Manual && useNginxForNodeConfig(n)
 		useCaddy := !n.Manual && !useNginx
-		prepareInbounds := func(inbounds []*xrayconf.RenderedInbound) ([]*xrayconf.RenderedInbound, error) {
+		prepareInbounds := func(inbounds []*xrayconf.RenderedInbound, rules []xrayconf.PortRule) ([]*xrayconf.RenderedInbound, error) {
 			if !useNginx && !useCaddy {
 				return inbounds, nil
 			}
@@ -384,20 +372,20 @@ func (s *Service) desiredStatesWithOverrides(ctx context.Context, baseJSON *stri
 			var err error
 			if useNginx {
 				if hasNodeConfig {
-					nginxSpec, problems, err = s.nginxSpecWithRules(ctx, n, prepared, activeRules)
+					nginxSpec, problems, err = s.nginxSpecWithRules(ctx, n, prepared, rules)
 				} else {
 					nginxSpec, problems, err = s.nginxSpec(ctx, n, prepared)
 				}
 			} else {
 				if hasNodeConfig {
-					caddySpec, problems, err = s.caddySpecWithRules(ctx, n, prepared, activeRules)
+					caddySpec, problems, err = s.caddySpecWithRules(ctx, n, prepared, rules)
 				} else {
 					caddySpec, problems, err = s.caddySpec(ctx, n, prepared)
 				}
 			}
 			return prepared, err
 		}
-		prepared, err := prepareInbounds(rendered)
+		prepared, err := prepareInbounds(rendered, activeRules)
 		if err != nil {
 			return nil, err
 		}
@@ -407,63 +395,61 @@ func (s *Service) desiredStatesWithOverrides(ctx context.Context, baseJSON *stri
 			Outbounds: casc.outbounds[n.ID], FrontRules: casc.rules[n.ID], Warp: wp.configs[n.ID]}
 		cfg, err := xrayconf.BuildConfig(build)
 		if err != nil && build.Warp != nil {
-			withoutWarp := build
-			withoutWarp.Warp = nil
-			if next, buildErr := xrayconf.BuildConfig(withoutWarp); buildErr == nil {
-				ds.Problems = append(ds.Problems, "warp: "+err.Error())
-				cfg, err = next, nil
+			warpOnly := xrayconf.NodeConfig{Base: baseMap, APIAddr: apiAddr, Warp: build.Warp}
+			if _, warpErr := xrayconf.BuildConfig(warpOnly); warpErr != nil {
+				warpOnly.Warp = nil
+				if _, baseErr := xrayconf.BuildConfig(warpOnly); baseErr != nil {
+					return nil, baseErr
+				}
+				ds.Problems = append(ds.Problems, "warp: "+strings.TrimPrefix(warpErr.Error(), "warp: "))
+				build.Warp = nil
+				cfg, err = xrayconf.BuildConfig(build)
 			}
 		}
 		if err != nil {
 			var kept []*xrayconf.RenderedInbound
-			keptTags := map[string]bool{}
-			for {
-				var inboundProblems []string
-				var firstBuildErr error
-				for _, r := range rendered {
-					candidate := append(kept, r)
-					build.Inbounds, err = prepareInbounds(candidate)
-					if err != nil {
-						return nil, err
-					}
-					next, buildErr := xrayconf.BuildConfig(build)
-					if buildErr != nil {
-						if firstBuildErr == nil {
-							firstBuildErr = buildErr
-						}
-						inboundProblems = append(inboundProblems, fmt.Sprintf("%s: %v", r.Tag, buildErr))
-						continue
-					}
-					kept, cfg = candidate, next
-					if !hasNodeConfig || xrayconf.AcceptsClients(r.Protocol) {
-						keptTags[r.Tag] = true
-					}
+			for _, r := range rendered {
+				candidate := append(kept, r)
+				build.Inbounds, err = prepareInbounds(candidate, rulesForInbounds(activeRules, candidate))
+				if err != nil {
+					return nil, err
 				}
-				if len(kept) > 0 || build.Warp == nil || firstBuildErr == nil {
-					ds.Problems = append(ds.Problems, inboundProblems...)
-					break
+				next, buildErr := xrayconf.BuildConfig(build)
+				if buildErr != nil {
+					ds.Problems = append(ds.Problems, fmt.Sprintf("%s: %v", r.Tag, buildErr))
+					continue
 				}
-				// Retry without WARP when every inbound failed with it enabled.
-				ds.Problems = append(ds.Problems, "warp: "+firstBuildErr.Error())
-				build.Warp = nil
+				kept, cfg = candidate, next
+			}
+			activeRules = rulesForInbounds(activeRules, kept)
+			build.Inbounds, err = prepareInbounds(kept, activeRules)
+			if err != nil {
+				return nil, err
+			}
+			if len(kept) == 0 {
+				cfg, err = xrayconf.BuildConfig(build)
+				if err != nil {
+					return nil, err
+				}
+			}
+			keptTags := make(map[string]bool, len(kept))
+			for _, r := range kept {
+				keptTags[r.Tag] = true
 			}
 			for tag := range ds.Users {
 				if !keptTags[tag] {
 					delete(ds.Users, tag)
 				}
 			}
-			if len(kept) == 0 {
-				cfg, err = xrayconf.BuildConfig(xrayconf.NodeConfig{Base: baseMap, APIAddr: apiAddr})
-				if err != nil {
-					return nil, err
-				}
-				activeRules = nil
-			}
-			if _, err := prepareInbounds(kept); err != nil {
-				return nil, err
-			}
 			rendered = kept
 		}
+		for _, pr := range activeRules {
+			if pr.Kind == xrayconf.RuleOpenPort && pr.Port > 0 {
+				proto := strings.ToLower(strings.TrimSpace(pr.Proto))
+				ds.OpenPorts = append(ds.OpenPorts, strconv.Itoa(pr.Port)+"/"+firstNonEmpty(proto, "tcp"))
+			}
+		}
+		sort.Strings(ds.OpenPorts)
 		for _, r := range rendered {
 			if !hasNodeConfig || xrayconf.AcceptsClients(r.Protocol) {
 				ds.Inbounds = append(ds.Inbounds, DesiredInbound{Tag: r.Tag, Protocol: r.Protocol, Flow: r.Flow})
@@ -488,6 +474,24 @@ func (s *Service) desiredStatesWithOverrides(ctx context.Context, baseJSON *stri
 		out[n.ID] = ds
 	}
 	return out, nil
+}
+
+func rulesForInbounds(rules []xrayconf.PortRule, inbounds []*xrayconf.RenderedInbound) []xrayconf.PortRule {
+	if len(inbounds) == 0 || len(rules) == 0 {
+		return nil
+	}
+	tags := make(map[string]bool, len(inbounds))
+	for _, r := range inbounds {
+		tags[r.Tag] = true
+	}
+	var kept []xrayconf.PortRule
+	for _, rule := range rules {
+		tag := strings.TrimSpace(rule.InboundTag)
+		if tag == "" || tags[tag] {
+			kept = append(kept, rule)
+		}
+	}
+	return kept
 }
 
 // Xray log on nodes: the agent passes Xray's output to the journal (journalctl -u vynel-node).

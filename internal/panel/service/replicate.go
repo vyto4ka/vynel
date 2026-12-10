@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -55,7 +56,7 @@ func (s *Service) DuplicateInbound(ctx context.Context, actor Actor, id int64) (
 				delete(values, xrayconf.TokRealityShortID)
 			}
 			var pattern string
-			if src.ProfileID != 0 || nc == nil {
+			if nc == nil {
 				p, err := store.GetProfile(ctx, q, src.ProfileID)
 				if err != nil {
 					return err
@@ -85,8 +86,10 @@ func (s *Service) DuplicateInbound(ctx context.Context, actor Actor, id int64) (
 			if ni.Tag, err = pickTagWithReserved(ctx, q, tagBase(src.Tag), pattern, node, byTag); err != nil {
 				return err
 			}
+			if src.TemplateID != "" {
+				ni.TemplateID, ni.TemplateTag = src.TemplateID, firstNonEmpty(src.TemplateTag, src.Tag)
+			}
 			if nc != nil {
-				ni.TemplateID, ni.TemplateTag = src.TemplateID, ni.Tag
 				inbound["tag"] = ni.Tag
 				// A document can contain literal Reality credentials. Tokenize the copy so it gets its own.
 				ss, _ := inbound["streamSettings"].(map[string]any)
@@ -99,6 +102,18 @@ func (s *Service) DuplicateInbound(ctx context.Context, actor Actor, id int64) (
 					return err
 				}
 				doc["inbounds"] = append(anyList(doc["inbounds"]), inbound)
+				routing, _ := doc["routing"].(map[string]any)
+				for _, raw := range anyList(routing["rules"]) {
+					rule, _ := raw.(map[string]any)
+					if rule["inboundTag"] == src.Tag {
+						rule["inboundTag"] = []any{src.Tag, ni.Tag}
+						continue
+					}
+					tags := anyList(rule["inboundTag"])
+					if i := slices.Index(tags, any(src.Tag)); i >= 0 && !slices.Contains(tags, any(ni.Tag)) {
+						rule["inboundTag"] = slices.Insert(tags, i+1, any(ni.Tag))
+					}
+				}
 				for _, rule := range nc.Ports {
 					if strings.TrimSpace(rule.InboundTag) == src.Tag {
 						rule.InboundTag = ni.Tag

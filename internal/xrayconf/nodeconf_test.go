@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -20,6 +21,7 @@ func TestDetectPortRulesRealityTargetOwnership(t *testing.T) {
 		{"TCP public address", "vless", "203.0.113.1", true},
 		{"TCP wildcard", "vless", "0.0.0.0", false},
 		{"TCP loopback", "vless", "127.0.0.1", false},
+		{"TCP IPv6 loopback", "vless", "::1", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			doc, err := ParseConfigJSON(fmt.Sprintf(`{"inbounds":[
@@ -41,6 +43,42 @@ func TestDetectPortRulesRealityTargetOwnership(t *testing.T) {
 				t.Fatalf("Reality fallback = %t, want %t; rules: %+v", found, tc.wantFallback, rules)
 			}
 		})
+	}
+}
+
+func TestDetectPortRulesFallbackAddress(t *testing.T) {
+	for _, dest := range []string{"127.0.0.1:8443", "[::1]:8443"} {
+		t.Run(dest, func(t *testing.T) {
+			doc, err := ParseConfigJSON(fmt.Sprintf(`{"inbounds":[
+				{"tag":"front","protocol":"vless","port":443,"settings":{"fallbacks":[{"dest":%q}]}},
+				{"tag":"v4","port":8443,"listen":"127.0.0.1","streamSettings":{"network":"xhttp"}},
+				{"tag":"v6","port":8443,"listen":"::1","streamSettings":{"network":"xhttp"}}
+			]}`, dest))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "v6"
+			if dest[0] == '[' {
+				want = "v4"
+			}
+			rules, _ := DetectPortRules(doc)
+			if len(rules) != 2 || rules[1].Kind != RuleNginxTLS || rules[1].InboundTag != want {
+				t.Fatalf("expected nginx TLS rule for %s, got %+v", want, rules)
+			}
+		})
+	}
+}
+
+func TestComputeNodeNeedsDualTransport(t *testing.T) {
+	doc, err := ParseConfigJSON(`{"inbounds":[
+		{"tag":"both","port":2443,"protocol":"shadowsocks","settings":{"network":"tcp,udp"}}
+	]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	needs := ComputeNodeNeeds(doc, []PortRule{{Kind: RuleDirect, InboundTag: "both"}})
+	if len(needs.Ports) != 2 || needs.Ports[0].Proto != "tcp" || needs.Ports[1].Proto != "udp" {
+		t.Fatalf("expected both protocols, got %+v", needs.Ports)
 	}
 }
 
@@ -404,5 +442,20 @@ func TestTemplateBlockRuTrafficRouting(t *testing.T) {
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("xray -test with RU block rules failed: %v\n%s", err, out)
 		}
+	}
+}
+
+func TestRenderNodeDocumentReservesExplicitTags(t *testing.T) {
+	const raw = `{"inbounds":[
+		{"port":443,"protocol":"vless"},
+		{"tag":" vless-1 ","port":444,"protocol":"vless"},
+		{"tag":"vless-2","port":445,"protocol":"vless"}
+	]}`
+	cfg, err := RenderNodeDocument(raw, nil, nil, NodeContext{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"vless-3", "vless-1", "vless-2"}; !slices.Equal(cfg.AllTags, want) {
+		t.Fatalf("rendered tags = %v, want %v", cfg.AllTags, want)
 	}
 }

@@ -38,6 +38,23 @@ func TestPortsFromConfigs(t *testing.T) {
 	}
 }
 
+func TestXrayPortsByTransport(t *testing.T) {
+	cfg := []byte(`{"inbounds":[
+		{"tag":"both","port":1443,"protocol":"shadowsocks","settings":{"network":"tcp,udp"}},
+		{"tag":"udp","port":2443,"protocol":"dokodemo-door","settings":{"network":"udp"}},
+		{"tag":"wg","port":3443,"protocol":"wireguard"},
+		{"tag":"local","listen":" localhost ","port":4443,"protocol":"vless"},
+		{"tag":"socket","listen":"/dev/shm/vless.sock","port":5443,"protocol":"vless"}
+	]}`)
+	got := map[string]bool{}
+	for _, p := range XrayPorts(cfg) {
+		got[p.String()] = true
+	}
+	if len(got) != 4 || !got["1443/tcp"] || !got["1443/udp"] || !got["2443/udp"] || !got["3443/udp"] {
+		t.Fatalf("Xray ports = %v", got)
+	}
+}
+
 func TestRender(t *testing.T) {
 	s := Render(Spec{SSH: []int{2222}, Ports: []Port{{Port: 443, Proto: "tcp", Why: "a"}, {Port: 443, Proto: "tcp", Why: "b"}, {Port: 443, Proto: "udp"}, {Port: 2222, Proto: "tcp"}}})
 	for _, want := range []string{

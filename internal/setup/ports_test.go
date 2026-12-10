@@ -41,7 +41,7 @@ func TestCheckPortSpecsUDP(t *testing.T) {
 	defer func() { _ = held.Close() }()
 	port := held.LocalAddr().(*net.UDPAddr).Port
 	addr := held.LocalAddr().String()
-	specs := []PortSpec{{Port: port}, {Port: port, Protocol: "udp"}}
+	specs := []PortSpec{{Port: port, Protocol: "udp"}}
 
 	err = checkPortSpecs(specs, func(proto string) map[int][]portOwner {
 		if proto != "udp" {

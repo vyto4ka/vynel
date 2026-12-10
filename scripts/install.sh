@@ -846,10 +846,16 @@ gateway_port_spec() {
   port="${addr##*:}"
   [[ "$port" =~ ^[0-9]+$ ]] || port=9443
   case "$addr" in
-    127.0.0.1:*) bind="loopback" ;;
+    127.0.0.1:*|localhost:*) bind="loopback" ;;
     '[::1]:'*) bind="loopback6" ;;
   esac
   printf '%s:%s\n' "$port" "$bind"
+}
+
+gateway_port() {
+  local spec
+  spec="$(gateway_port_spec "$1")"
+  printf '%s\n' "${spec%%:*}"
 }
 
 # mode_ports MODE [GATEWAY_LISTEN] -> prints "PORT[/udp]:BIND:ROLE" lines required by MODE.
@@ -904,7 +910,7 @@ check_busy_ports() {
   [[ -n "$specs" ]] || return 0
   ss_tcp="$(ss -Hltnp 2>/dev/null || true)"
   # An existing installation can still have Xray listening on UDP.
-  if [[ $PANEL_INSTALLED -eq 0 && $NODE_INSTALLED -eq 0 && "$specs" == *'/udp:'* ]]; then
+  if [[ $PANEL_WITH_NODE -eq 0 && $NODE_INSTALLED -eq 0 && "$specs" == *'/udp:'* ]]; then
     ss_udp="$(ss -Hlunp 2>/dev/null || true)"
   fi
 
@@ -1716,7 +1722,7 @@ drop_temp_swap() {
 
 # open_ports PORT[/PROTO]...: only when ufw is active; a bare port means TCP.
 open_ports() {
-  if command -v ufw >/dev/null && [[ "$(LC_ALL=C ufw status 2>/dev/null || true)" == *"Status: active"* ]]; then
+  if command -v ufw >/dev/null && [[ "$(LC_ALL=C LANGUAGE=C ufw status 2>/dev/null || true)" == *"Status: active"* ]]; then
     info "opening ports in ufw: $*"
     local p
     for p in "$@"; do
@@ -1779,7 +1785,7 @@ After=network-online.target time-sync.target
 Wants=network-online.target time-sync.target
 
 [Service]
-ExecStart=/usr/local/bin/vynel panel --data-dir $DATA --gateway-listen $GATEWAY_LISTEN --public-addr $PUBLIC_IP:${GATEWAY_LISTEN##*:}$extra
+ExecStart=/usr/local/bin/vynel panel --data-dir $DATA --gateway-listen ${GATEWAY_LISTEN:-:9443} --public-addr $PUBLIC_IP:$(gateway_port "$GATEWAY_LISTEN")$extra
 Restart=always
 RestartSec=3
 LimitNOFILE=1048576
@@ -2074,7 +2080,7 @@ print_bot_block() {
     pink "  Восстановлено из бэкапа"
     echo "  $RESTORED"
     if [[ "${BACKUP_REMOTE_NODES:-0}" =~ ^[1-9][0-9]*$ ]]; then
-      echo "  Если у панели новый IP, на каждой внешней ноде: vynel node set-panel ${PUBLIC_IP}:${GATEWAY_LISTEN##*:}"
+      echo "  Если у панели новый IP, на каждой внешней ноде: vynel node set-panel ${PUBLIC_IP}:$(gateway_port "$GATEWAY_LISTEN")"
     fi
     echo
   fi
@@ -2171,7 +2177,7 @@ do_aio() {
     echo "  Подписки:  https://$SUB_DOMAIN/s/…"
     echo "  Клиенты:   ${NAME} (${COUNTRY:-без флага})"
     echo "  Email:     ${EMAIL:-—}"
-    echo "  Ноды:      $([[ "$(gateway_port_spec "$GATEWAY_LISTEN")" != *:any ]] && echo "только этот сервер" || echo "порт ${GATEWAY_LISTEN##*:} открыт")"
+    echo "  Ноды:      $([[ "$(gateway_port_spec "$GATEWAY_LISTEN")" != *:any ]] && echo "только этот сервер" || echo "порт $(gateway_port "$GATEWAY_LISTEN") открыт")"
     echo "  Панель:    логин $ADMIN_LOGIN, пароль будет показан в конце"
     echo "  Защита:    файрвол $([[ "$FIREWALL" == on ]] && echo "включён" || echo "выключен")$([[ "$SSH_KEYS_ONLY" == yes ]] && echo ", SSH только по ключу")$([[ -n "$SSH_PORT" ]] && echo ", SSH на другой порт")"
     echo
@@ -2203,7 +2209,7 @@ do_aio() {
   drop_temp_swap
   # 443/udp: Hysteria2 inbounds (docs/PROFILES.md §9).
   if [[ "$(gateway_port_spec "$GATEWAY_LISTEN")" == *:any ]]; then
-    open_ports 80 443 443/udp "${GATEWAY_LISTEN##*:}"
+    open_ports 80 443 443/udp "$(gateway_port "$GATEWAY_LISTEN")"
   else
     open_ports 80 443 443/udp
   fi
@@ -2277,7 +2283,7 @@ do_aio() {
   line "Сертификат" "$(cert_summary_text)"
   line "Сайт-заглушка" "https://$DOMAIN/"
   line "Подписки" "https://$SUB_DOMAIN${sub_prefix:-/s/}<токен>"
-  line "Подключение других нод" "$([[ "$(gateway_port_spec "$GATEWAY_LISTEN")" != *:any ]] && echo "закрыто (только этот сервер)" || echo "порт ${GATEWAY_LISTEN##*:} открыт")"
+  line "Подключение других нод" "$([[ "$(gateway_port_spec "$GATEWAY_LISTEN")" != *:any ]] && echo "закрыто (только этот сервер)" || echo "порт $(gateway_port "$GATEWAY_LISTEN") открыт")"
   line "Данные" "$DATA  (бэкап: скопировать папку)"
   echo
   print_web_block
@@ -2324,7 +2330,7 @@ do_panel() {
     ask_security
     SUB_DOMAIN="${SUB_DOMAIN:-$DOMAIN}"
     echo
-    echo "  Сервер:    $PUBLIC_IP, ноды подключаются на порт ${GATEWAY_LISTEN##*:}"
+    echo "  Сервер:    $PUBLIC_IP, ноды подключаются на порт $(gateway_port "$GATEWAY_LISTEN")"
     echo "  Домен:     $DOMAIN (панель по секретному пути, сайт-заглушка)"
     echo "  Подписки:  https://$SUB_DOMAIN/s/…"
     echo "  Email:     ${EMAIL:-—}"
@@ -2347,7 +2353,7 @@ do_panel() {
   install_vynel
   install_nginx
   drop_temp_swap
-  open_ports 80 443 "${GATEWAY_LISTEN##*:}"
+  open_ports 80 443 "$(gateway_port "$GATEWAY_LISTEN")"
 
   restore_backup
   import_users
@@ -2395,7 +2401,7 @@ do_panel() {
   local sub_prefix
   sub_prefix="$(admin setting sub.prefix 2>/dev/null || true)"
   line "Подписки" "https://$SUB_DOMAIN${sub_prefix:-/s/}<токен>"
-  line "Ноды подключаются" "$PUBLIC_IP:${GATEWAY_LISTEN##*:}"
+  line "Ноды подключаются" "$PUBLIC_IP:$(gateway_port "$GATEWAY_LISTEN")"
   line "Данные" "$DATA  (бэкап: скопировать папку)"
   echo
   print_web_block

@@ -50,9 +50,16 @@ func layout(t *testing.T, raw []byte) map[string]string {
 	return out
 }
 
+// oldAgent marks a node as connected without CapNginx, so it gets the Caddy layout.
+func (f *fixture) oldAgent(t *testing.T, id int64) {
+	t.Helper()
+	must0(t, store.SetNodeRuntime(f.ctx, f.s.st.DB, id, store.NodeRuntime{}))
+}
+
 func (f *fixture) aio(t *testing.T, subDomain string) (*store.Node, *store.Profile) {
 	t.Helper()
 	n := must(f.s.EnsureLocalNode(f.ctx, NodeInput{Name: "NL", Country: "nl", Domain: "nl.example.com"}))
+	f.oldAgent(t, n.ID)
 	prof := must(f.s.CreateProfile(f.ctx, ActorCLI, ProfileInput{Name: "Reality", TemplateID: "vless-reality-selfsteal"}))
 	must(f.s.AttachProfile(f.ctx, ActorCLI, AttachInput{NodeID: n.ID, ProfileID: prof.ID}))
 	if subDomain != "" {
@@ -66,6 +73,7 @@ func (f *fixture) aio(t *testing.T, subDomain string) (*store.Node, *store.Profi
 func TestCaddyKeepsFirstXHTTPRouteWhenPathsConflict(t *testing.T) {
 	f := newFixture(t)
 	n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl", Domain: "nl.example.com"}))
+	f.oldAgent(t, n.ID)
 	nc := &store.NodeXrayConfig{
 		NodeID: n.ID,
 		ConfigJSON: `{"inbounds":[
@@ -109,14 +117,49 @@ func TestCaddyAllInOneOneIP(t *testing.T) {
 func TestCaddyNodeConfigChecksDefaultHTTPPort(t *testing.T) {
 	f := newFixture(t)
 	n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl", Domain: "nl.example.com"}))
+	f.oldAgent(t, n.ID)
 	must0(t, store.SetNodeRuntime(f.ctx, f.s.st.DB, n.ID, store.NodeRuntime{}))
-	must0(t, f.s.SetSetting(f.ctx, ActorCLI, SettingCaddyHTTPPort, "0"))
 	in := NodeConfigApplyInput{
 		ConfigJSON: `{"inbounds":[{"tag":"vpn","port":80,"protocol":"vless","settings":{"decryption":"none"}}]}`,
 		Ports:      []xrayconf.PortRule{{Kind: xrayconf.RuleCert, Domain: "$NODE_DOMAIN"}},
 	}
-	if _, err := f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, in); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "port 80 which Caddy needs for certificates") {
-		t.Errorf("Caddy should reserve its default port 80 for certificates, got %v", err)
+	for _, port := range []string{"0", "-1", "65536"} {
+		must0(t, f.s.SetSetting(f.ctx, ActorCLI, SettingCaddyHTTPPort, port))
+		if _, err := f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, in); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "port 80 which Caddy needs for certificates") {
+			t.Errorf("caddy.http_port %q should reserve the default port 80 for certificates, got %v", port, err)
+		}
+	}
+}
+
+func TestCaddyDuplicateXHTTPRouteWithSubscription(t *testing.T) {
+	f := newFixture(t)
+	must0(t, f.s.SetSetting(f.ctx, ActorCLI, SettingSubDomain, "node.example.com"))
+	in := &xrayconf.RenderedInbound{Tag: "xhttp", Values: map[string]any{"LISTEN_IP": "::"},
+		Inbound: map[string]any{"listen": "127.0.0.1", "port": 10443}}
+	rules := []xrayconf.PortRule{{Kind: xrayconf.RuleNginxTLS, InboundTag: "xhttp", Domain: " Node.Example.COM ", Path: "/s"}}
+	spec, problems, err := f.s.caddySpecWithRules(f.ctx, &store.Node{Code: "NL", Local: true}, []*xrayconf.RenderedInbound{in}, rules)
+	if err != nil || len(problems) != 1 || spec.Sites[0].Bind != "" {
+		t.Fatalf("Caddy layout error = %v, problems = %v, sites = %+v", err, problems, spec.Sites)
+	}
+	contains(t, problems[0], "shares port 443", "/s")
+	cfg := string(must(caddyconf.Build(spec)))
+	contains(t, cfg, `"host":["node.example.com"]`, "127.0.0.1:10443")
+	if strings.Contains(cfg, DefaultSubListen) {
+		t.Fatalf("duplicate subscription route in Caddy config: %s", cfg)
+	}
+}
+
+func TestCaddyIPv6WildcardRealityWithSubscription(t *testing.T) {
+	f := newFixture(t)
+	must0(t, f.s.SetSetting(f.ctx, ActorCLI, SettingSubDomain, "sub.example.com"))
+	must0(t, f.s.SetSetting(f.ctx, ActorCLI, SettingSubAddress, "192.0.2.1"))
+	in := testRealityInbound("reality", "::", 443, "node.example.com")
+	spec, problems, err := f.s.caddySpecWithRules(f.ctx, &store.Node{Code: "NL", Local: true}, []*xrayconf.RenderedInbound{in}, nil)
+	if err != nil || len(problems) != 0 {
+		t.Fatalf("Caddy layout error = %v, problems = %v", err, problems)
+	}
+	if got := layout(t, must(caddyconf.Build(spec)))["sub.example.com"]; got != "127.0.0.1:8443" {
+		t.Fatalf("subscription listener = %q, want Reality target", got)
 	}
 }
 
@@ -136,6 +179,7 @@ func TestCaddyAllInOneSingleDomain(t *testing.T) {
 func TestCaddyPanelAndSubsOnOneIPVLESSOnAnother(t *testing.T) {
 	f := newFixture(t)
 	n := must(f.s.EnsureLocalNode(f.ctx, NodeInput{Name: "NL", Country: "nl", Domain: "nl.example.com"}))
+	f.oldAgent(t, n.ID)
 	ip1 := must(f.s.AddAddress(f.ctx, ActorCLI, n.ID, "203.0.113.10", ""))
 	ip2 := must(f.s.AddAddress(f.ctx, ActorCLI, n.ID, "203.0.113.12", ""))
 	prof := must(f.s.CreateProfile(f.ctx, ActorCLI, ProfileInput{Name: "Reality", TemplateID: "vless-reality-selfsteal"}))
@@ -160,6 +204,7 @@ func TestCaddyPanelAndSubsOnOneIPVLESSOnAnother(t *testing.T) {
 func TestCaddyForeignRealityTargetConflicts(t *testing.T) {
 	f := newFixture(t)
 	n := must(f.s.EnsureLocalNode(f.ctx, NodeInput{Name: "NL", Country: "nl", Domain: "nl.example.com"}))
+	f.oldAgent(t, n.ID)
 	prof := must(f.s.CreateProfile(f.ctx, ActorCLI, ProfileInput{Name: "R", TemplateID: "vless-reality-selfsteal",
 		Override: map[string]any{"streamSettings": map[string]any{"realitySettings": map[string]any{"target": "www.microsoft.com:443"}}}}))
 	must(f.s.AttachProfile(f.ctx, ActorCLI, AttachInput{NodeID: n.ID, ProfileID: prof.ID}))
@@ -242,6 +287,7 @@ func TestCaddyPanelOnOwnPort(t *testing.T) {
 func TestSetupTwoIPs(t *testing.T) {
 	f := newFixture(t)
 	res := must(f.s.SetupAllInOne(f.ctx, ActorCLI, SetupInput{Domain: "nl.example.com", SubDomain: "sub.example.com", VPNIP: "203.0.113.12", SubIP: "203.0.113.10"}))
+	f.oldAgent(t, res.Node.ID)
 	if err := f.s.EnsureWebDefaults(f.ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -323,6 +369,7 @@ func dialsByHost(t *testing.T, raw []byte) map[string][]string {
 func TestSetupSeparateSubDomain(t *testing.T) {
 	f := newFixture(t)
 	res := must(f.s.SetupAllInOne(f.ctx, ActorCLI, SetupInput{Domain: "nl.example.com", SubDomain: "sub.example.com"}))
+	f.oldAgent(t, res.Node.ID)
 	if err := f.s.EnsureWebDefaults(f.ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -354,6 +401,7 @@ func TestSetupSeparateSubDomain(t *testing.T) {
 	// A dedicated subscription IP keeps the panel on the subscription domain.
 	f = newFixture(t)
 	must(f.s.SetupAllInOne(f.ctx, ActorCLI, SetupInput{Domain: "nl.example.com", SubDomain: "sub.example.com", VPNIP: "203.0.113.12", SubIP: "203.0.113.10"}))
+	f.oldAgent(t, res.Node.ID)
 	if d, _ := f.s.Setting(f.ctx, SettingWebDomain, ""); d != "" {
 		t.Fatalf("dedicated sub IP, web.domain %q", d)
 	}
@@ -390,6 +438,7 @@ func TestCaddyRootPrefixPanelFirst(t *testing.T) {
 func TestCaddyNodeCustomDecoy(t *testing.T) {
 	f := newFixture(t)
 	n := must(f.s.EnsureLocalNode(f.ctx, NodeInput{Name: "NL", Country: "nl", Domain: "nl.example.com"}))
+	f.oldAgent(t, n.ID)
 	prof := must(f.s.CreateProfile(f.ctx, ActorCLI, ProfileInput{Name: "Reality", TemplateID: "vless-reality-selfsteal"}))
 	must(f.s.AttachProfile(f.ctx, ActorCLI, AttachInput{NodeID: n.ID, ProfileID: prof.ID, Values: map[string]any{"DECOY_PATH": "/var/www/site"}}))
 	ds := must(f.s.DesiredState(f.ctx, n.ID))
@@ -402,6 +451,7 @@ func TestCaddyNodeCustomDecoy(t *testing.T) {
 func TestCaddyMergedSiteCustomDecoyWins(t *testing.T) {
 	f := newFixture(t)
 	n := must(f.s.EnsureLocalNode(f.ctx, NodeInput{Name: "NL", Country: "nl", Domain: "nl.example.com"}))
+	f.oldAgent(t, n.ID)
 	hy := must(f.s.CreateProfile(f.ctx, ActorCLI, ProfileInput{Name: "Hy", TemplateID: "hysteria2"}))
 	must(f.s.AttachProfile(f.ctx, ActorCLI, AttachInput{NodeID: n.ID, ProfileID: hy.ID}))
 	re := must(f.s.CreateProfile(f.ctx, ActorCLI, ProfileInput{Name: "Reality", TemplateID: "vless-reality-selfsteal"}))
@@ -470,6 +520,7 @@ func TestCaddyNodeLevelDecoyPathAndPanelSites(t *testing.T) {
 		t.Fatal(err)
 	}
 	n := must(f.s.EnsureLocalNode(f.ctx, NodeInput{Name: "Panel", Country: "nl", Domain: "panel.example.com", DecoyPath: &dir}))
+	f.oldAgent(t, n.ID)
 	if err := f.s.SetSetting(f.ctx, ActorCLI, SettingSubDomain, "sub.example.com"); err != nil {
 		t.Fatal(err)
 	}

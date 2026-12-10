@@ -38,6 +38,34 @@ func TestBuildMergesRoutesOfOneDomain(t *testing.T) {
 	}
 }
 
+func TestBuildIPv6WildcardSite(t *testing.T) {
+	for _, bind := range []string{"::", "0:0:0:0:0:0:0:0"} {
+		t.Run(bind, func(t *testing.T) {
+			site := Site{Domain: "vpn.example.com", Bind: bind, Routes: []Route{
+				{Kind: KindStream, PathPrefix: "/x", Upstream: "127.0.0.1:10443"},
+			}}
+			for _, sites := range [][]Site{{site}, {{Domain: "sub.example.com"}, site}} {
+				spec := Spec{Sites: sites, HTTPPort: -1, HTTPBinds: []string{"", bind}}
+				conf, err := Build(spec)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, line := range []string{"listen 80 default_server;", "#ipv6#listen [::]:80 default_server;",
+					"listen 443 ssl http2 default_server;", "listen [::]:443 ssl http2 default_server;"} {
+					if got := strings.Count(conf, line); got != 1 {
+						t.Fatalf("want one %q, got %d:\n%s", line, got, conf)
+					}
+				}
+				for _, line := range []string{"listen 443 ssl http2;", "#ipv6#listen [::]:443 ssl http2;"} {
+					if got := strings.Count(conf, line); got != len(sites) {
+						t.Fatalf("want %d lines %q, got %d:\n%s", len(sites), line, got, conf)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestNamesAndConflicts(t *testing.T) {
 	_, err := Build(Spec{Sites: []Site{
 		{Domain: "a.example.com", Names: []string{"cdn.example.com"}, Routes: []Route{{Kind: KindDecoy, Decoy: "cloud"}}},

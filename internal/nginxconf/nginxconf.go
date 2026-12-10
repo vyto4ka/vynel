@@ -24,6 +24,7 @@ import (
 	"strings"
 
 	"github.com/vyto4ka/vynel/internal/decoy"
+	"github.com/vyto4ka/vynel/internal/xrayconf"
 )
 
 // Route kinds.
@@ -335,20 +336,22 @@ func Build(spec Spec) (string, error) {
 	// :80: ACME HTTP-01 and the redirect to HTTPS. With strict SNI, bare-IP or unknown-Host
 	// probes on :80 are dropped silently (444) instead of leaking a 301 / Server: nginx banner.
 	httpPort := spec.HTTPPort
-	if httpPort == 0 {
+	if httpPort < 1 || httpPort > 65535 {
 		httpPort = 80
 	}
 	w(1, "server {")
-	if len(spec.HTTPBinds) == 0 {
-		for _, l := range listenLines("", httpPort, "default_server") {
-			w(2, "%s", l)
+	httpBinds := spec.HTTPBinds
+	if len(httpBinds) == 0 {
+		httpBinds = []string{""}
+	}
+	var httpListens []string
+	for _, bind := range httpBinds {
+		for _, l := range listenLines(bind, httpPort, "default_server") {
+			httpListens = appendUnique(httpListens, l)
 		}
-	} else {
-		for _, bind := range spec.HTTPBinds {
-			for _, l := range listenLines(bind, httpPort, "default_server") {
-				w(2, "%s", l)
-			}
-		}
+	}
+	for _, l := range httpListens {
+		w(2, "%s", l)
 	}
 	w(2, "server_name _;")
 	w(2, "limit_req zone=vynel_decoy burst=20 nodelay;")
@@ -447,10 +450,7 @@ func listener(s Site) (key, bind string, port int, local bool) {
 	if port == 0 {
 		port = 443
 	}
-	bind = s.Bind
-	if bind == "0.0.0.0" {
-		bind = ""
-	}
+	bind = xrayconf.NormalizeBind(s.Bind)
 	return net.JoinHostPort(bind, strconv.Itoa(port)), bind, port, false
 }
 
@@ -461,7 +461,8 @@ func listenLines(bind string, port int, opts string) []string {
 	if opts != "" {
 		suffix = " " + opts
 	}
-	if bind == "" || bind == "0.0.0.0" {
+	bind = xrayconf.NormalizeBind(bind)
+	if bind == "" {
 		return []string{
 			fmt.Sprintf("listen %d%s;", port, suffix),
 			fmt.Sprintf("%slisten [::]:%d%s;", TokIPv6, port, suffix),

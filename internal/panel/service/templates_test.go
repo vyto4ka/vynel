@@ -16,14 +16,23 @@ import (
 func TestExtractTemplateInboundsKeepsMatchingOpenPorts(t *testing.T) {
 	doc := must(xrayconf.ParseConfigJSON(`{"inbounds":[
 		{"tag":"vless","port":443,"protocol":"vless"},
-		{"tag":"hysteria","port":443,"protocol":"hysteria"}
+		{"tag":"hysteria","port":443,"protocol":"hysteria"},
+		{"tag":"loopback","listen":"127.0.0.1","port":443,"protocol":"vless"},
+		{"tag":"zero","port":0,"protocol":"vless"}
 	]}`))
 	tcp := xrayconf.PortRule{Kind: xrayconf.RuleOpenPort, Port: 443}
 	udp := xrayconf.PortRule{Kind: xrayconf.RuleOpenPort, Port: 443, Proto: "udp"}
 	other := xrayconf.PortRule{Kind: xrayconf.RuleOpenPort, Port: 8443, Proto: "udp"}
-	got := extractTemplateInbounds(doc, []xrayconf.PortRule{tcp, udp, other})
-	if len(got) != 2 || !reflect.DeepEqual(got[0].Ports, []xrayconf.PortRule{tcp}) || !reflect.DeepEqual(got[1].Ports, []xrayconf.PortRule{udp}) {
+	zero := xrayconf.PortRule{Kind: xrayconf.RuleOpenPort, Port: 0}
+	got := extractTemplateInbounds(doc, []xrayconf.PortRule{tcp, udp, other, zero})
+	if len(got) != 4 || !reflect.DeepEqual(got[0].Ports, []xrayconf.PortRule{tcp}) ||
+		!reflect.DeepEqual(got[1].Ports, []xrayconf.PortRule{udp}) || len(got[2].Ports) != 0 || len(got[3].Ports) != 0 {
 		t.Fatalf("picker rules: %+v", got)
+	}
+
+	dual := must(xrayconf.ParseConfigJSON(`{"inbounds":[{"tag":"door","port":443,"protocol":"dokodemo-door","settings":{"network":"tcp,udp"}}]}`))
+	if got := extractTemplateInbounds(dual, []xrayconf.PortRule{tcp, udp}); len(got) != 1 || !reflect.DeepEqual(got[0].Ports, []xrayconf.PortRule{tcp, udp}) {
+		t.Fatalf("tcp,udp inbound picker rules: %+v", got)
 	}
 }
 

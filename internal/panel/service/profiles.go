@@ -407,7 +407,10 @@ func (s *Service) applyNodeInbound(ctx context.Context, q store.DBTX, id int64, 
 		return nil, nil, err
 	}
 	var tpl *xrayconf.Template
-	if ni.ProfileID != 0 || in.Values != nil || in.RegenerateKeys {
+	if ni.ProfileID == 0 && (in.Values != nil || in.RegenerateKeys) {
+		return nil, nil, invalid("this inbound has no legacy profile for editing values or regenerating keys")
+	}
+	if ni.ProfileID != 0 && (in.Values != nil || in.RegenerateKeys) {
 		p, err := store.GetProfile(ctx, q, ni.ProfileID)
 		if err != nil {
 			return nil, nil, err
@@ -464,6 +467,10 @@ func (s *Service) applyNodeInbound(ctx context.Context, q store.DBTX, id int64, 
 	if in.Enabled != nil {
 		ni.Enabled = *in.Enabled
 	}
+	in.Tag = strings.TrimSpace(in.Tag)
+	if strings.EqualFold(in.Tag, "api") {
+		return nil, nil, invalid("tag %q is reserved", in.Tag)
+	}
 	if in.Tag != "" && in.Tag != ni.Tag {
 		if exists, err := store.TagExistsOnNode(ctx, q, ni.NodeID, in.Tag); err != nil {
 			return nil, nil, err
@@ -473,7 +480,7 @@ func (s *Service) applyNodeInbound(ctx context.Context, q store.DBTX, id int64, 
 		if err := renameNodeConfigInbound(ctx, q, ni, in.Tag); err != nil {
 			return nil, nil, err
 		}
-		if ni.TemplateTag == "" {
+		if ni.TemplateID != "" && ni.TemplateTag == "" {
 			ni.TemplateTag = ni.Tag
 		}
 		ni.Tag = in.Tag
@@ -517,6 +524,9 @@ func renameNodeConfigInbound(ctx context.Context, q store.DBTX, ni *store.NodeIn
 	routing, _ := doc["routing"].(map[string]any)
 	for _, raw := range anyList(routing["rules"]) {
 		rule, _ := raw.(map[string]any)
+		if rule["inboundTag"] == ni.Tag {
+			rule["inboundTag"] = tag
+		}
 		inboundTags := anyList(rule["inboundTag"])
 		for i, oldTag := range inboundTags {
 			if oldTag == ni.Tag {
@@ -886,8 +896,12 @@ func (s *Service) pickTag(ctx context.Context, q store.DBTX, want string, p *sto
 }
 
 func pickTagWithReserved(ctx context.Context, q store.DBTX, want, pattern string, node *store.Node, reserved map[string]map[string]any) (string, error) {
+	want = strings.TrimSpace(want)
 	if want == "" {
-		want = strings.NewReplacer("${NODE_CODE}", node.Code, "${NODE_COUNTRY}", node.Country).Replace(pattern)
+		want = strings.TrimSpace(strings.NewReplacer("${NODE_CODE}", node.Code, "${NODE_COUNTRY}", node.Country).Replace(pattern))
+	}
+	if strings.EqualFold(want, "api") {
+		return "", invalid("tag %q is reserved", want)
 	}
 	if strings.Contains(want, "${") || want == "" {
 		return "", invalid("tag pattern %q can only use ${NODE_CODE} and ${NODE_COUNTRY}", pattern)

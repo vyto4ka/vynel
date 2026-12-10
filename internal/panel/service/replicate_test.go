@@ -64,7 +64,11 @@ func (f *fixture) storeRealityInbound(t *testing.T, n *store.Node) (*store.NodeX
 		      "privateKey":"$REALITY_PRIVATE_KEY","shortIds":["$REALITY_SHORT_ID"],"serverNames":["$NODE_DOMAIN"]}}},
 		    {"tag":"internal","port":8443,"listen":"127.0.0.1","protocol":"dokodemo-door"}
 		  ],
-		  "routing":{"rules":[{"inboundTag":["reality","internal"],"outboundTag":"DIRECT"}]}
+		  "routing":{"rules":[
+		    {"inboundTag":["reality","internal"],"outboundTag":"DIRECT"},
+		    {"inboundTag":"reality","outboundTag":"DIRECT"},
+		    {"inboundTag":"internal","outboundTag":"DIRECT"}
+		  ]}
 		}`,
 		Ports: []xrayconf.PortRule{
 			{Kind: xrayconf.RuleDirect, InboundTag: "reality"},
@@ -114,6 +118,9 @@ func TestDuplicateInboundInStoredConfig(t *testing.T) {
 	before := must(f.s.RenderNodeInbound(f.ctx, orig.ID))
 
 	dup := must(f.s.DuplicateInbound(f.ctx, ActorCLI, orig.ID))
+	if dup.TemplateID != "" || dup.TemplateTag != "" {
+		t.Fatalf("duplicate has unexpected template provenance: %+v", dup)
+	}
 	if dup.Tag != "reality_2" || must(f.s.RenderNodeInbound(f.ctx, dup.ID)).Tag != dup.Tag {
 		t.Fatalf("duplicate did not render with its own tag: %+v", dup)
 	}
@@ -136,6 +143,42 @@ func TestDuplicateInboundInStoredConfig(t *testing.T) {
 	}
 }
 
+func TestDuplicateMigratedInboundPreservesRoutingAndAccess(t *testing.T) {
+	for _, templateTag := range []string{"original-template-tag", ""} {
+		t.Run(firstNonEmpty(templateTag, "fallback to source tag"), func(t *testing.T) {
+			f := newFixture(t)
+			n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl", Domain: "nl.example.com"}))
+			_, orig := f.storeRealityInbound(t, n)
+			profile := must(f.s.CreateProfile(f.ctx, ActorCLI, ProfileInput{Name: "Legacy", TemplateID: "vless-reality-selfsteal"}))
+			profile.TemplateID = "missing-legacy-template"
+			must0(t, store.UpdateProfile(f.ctx, f.s.st.DB, profile))
+			orig.ProfileID, orig.TemplateID, orig.TemplateTag = profile.ID, "vless-reality-selfsteal", templateTag
+			must0(t, store.UpdateNodeInbound(f.ctx, f.s.st.DB, orig))
+
+			dup := must(f.s.DuplicateInbound(f.ctx, ActorCLI, orig.ID))
+			wantTag := firstNonEmpty(templateTag, orig.Tag)
+			if dup.TemplateID != orig.TemplateID || dup.TemplateTag != wantTag {
+				t.Fatalf("duplicate provenance = %q:%q, want %q:%q", dup.TemplateID, dup.TemplateTag, orig.TemplateID, wantTag)
+			}
+			access := ResolveAccess([]*store.AccessRule{
+				{GroupID: 1, Kind: store.AccessTemplateInbound, RefKey: orig.TemplateID + ":" + wantTag},
+			}, []*store.NodeInbound{orig, dup})
+			if !access[1][orig.ID] || !access[1][dup.ID] {
+				t.Fatalf("template grant did not cover both inbounds: %v", access)
+			}
+
+			stored := must(store.GetNodeConfig(f.ctx, f.s.st.DB, n.ID))
+			doc := must(xrayconf.ParseConfigJSON(stored.ConfigJSON))
+			rules := doc["routing"].(map[string]any)["rules"].([]any)
+			for i, want := range []any{[]string{orig.Tag, dup.Tag, "internal"}, []string{orig.Tag, dup.Tag}, "internal"} {
+				if got := rules[i].(map[string]any)["inboundTag"]; !equalJSON(got, want) {
+					t.Errorf("routing rule %d inboundTag = %v, want %v", i, got, want)
+				}
+			}
+		})
+	}
+}
+
 func TestRenameInboundInStoredConfig(t *testing.T) {
 	f := newFixture(t)
 	n, other, _, _ := f.setup(t)
@@ -144,7 +187,15 @@ func TestRenameInboundInStoredConfig(t *testing.T) {
 	if _, err := f.s.UpdateNodeInbound(f.ctx, ActorCLI, orig.ID, NodeInboundInput{Tag: "internal"}); !errors.Is(err, ErrConflict) {
 		t.Fatalf("rename to document-only tag: want conflict, got %v", err)
 	}
-	updated := must(f.s.UpdateNodeInbound(f.ctx, ActorCLI, orig.ID, NodeInboundInput{Tag: otherTag}))
+	if _, err := f.s.UpdateNodeInbound(f.ctx, ActorCLI, orig.ID, NodeInboundInput{Tag: " Api "}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("rename to reserved API tag: want ErrInvalid, got %v", err)
+	}
+	for _, input := range []NodeInboundInput{{Values: map[string]any{}}, {RegenerateKeys: true}} {
+		if _, err := f.s.UpdateNodeInbound(f.ctx, ActorCLI, orig.ID, input); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("edit legacy values on document inbound: want ErrInvalid, got %v", err)
+		}
+	}
+	updated := must(f.s.UpdateNodeInbound(f.ctx, ActorCLI, orig.ID, NodeInboundInput{Tag: " " + otherTag + " "}))
 	if updated.Tag != otherTag || must(f.s.RenderNodeInbound(f.ctx, orig.ID)).Tag != otherTag {
 		t.Fatalf("renamed inbound did not render: %+v", updated)
 	}
@@ -164,6 +215,9 @@ func TestRenameInboundInStoredConfig(t *testing.T) {
 	rules := doc["routing"].(map[string]any)["rules"].([]any)
 	if tags := rules[0].(map[string]any)["inboundTag"]; !equalJSON(tags, []string{otherTag, "internal"}) {
 		t.Fatalf("routing inbound tags after rename: %v", tags)
+	}
+	if tag := rules[1].(map[string]any)["inboundTag"]; tag != otherTag {
+		t.Fatalf("scalar inboundTag after rename = %v, want %q", tag, otherTag)
 	}
 }
 

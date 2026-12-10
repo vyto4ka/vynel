@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/vyto4ka/vynel/internal/decoy"
+	"github.com/vyto4ka/vynel/internal/xrayconf"
 )
 
 // Route kinds.
@@ -75,7 +77,7 @@ func Build(spec Spec) ([]byte, error) {
 	var domains []string
 	seenDomain := map[string]string{}
 	for _, s := range spec.Sites {
-		s.Domain = strings.ToLower(s.Domain)
+		s.Domain = strings.ToLower(strings.TrimSpace(s.Domain))
 		if s.Domain == "" {
 			return nil, fmt.Errorf("site without domain")
 		}
@@ -155,14 +157,17 @@ func Build(spec Spec) ([]byte, error) {
 
 	// :80 answers ACME HTTP-01 challenges (every Caddy server does) and redirects to HTTPS.
 	httpPort := spec.HTTPPort
-	if httpPort == 0 {
+	if httpPort < 1 || httpPort > 65535 {
 		httpPort = 80
 	}
 	binds := []string{":" + strconv.Itoa(httpPort)}
 	if len(spec.HTTPBinds) > 0 {
 		binds = binds[:0]
 		for _, b := range spec.HTTPBinds {
-			binds = append(binds, net.JoinHostPort(b, strconv.Itoa(httpPort)))
+			addr := net.JoinHostPort(xrayconf.NormalizeBind(b), strconv.Itoa(httpPort))
+			if !slices.Contains(binds, addr) {
+				binds = append(binds, addr)
+			}
 		}
 	}
 	httpServers["http"] = map[string]any{
@@ -210,7 +215,7 @@ func listenAddr(s Site) string {
 	if port == 0 {
 		port = 443
 	}
-	return net.JoinHostPort(s.Bind, strconv.Itoa(port))
+	return net.JoinHostPort(xrayconf.NormalizeBind(s.Bind), strconv.Itoa(port))
 }
 
 func hideServer() map[string]any {

@@ -3,6 +3,7 @@ package xrayconf
 import (
 	"fmt"
 	"net"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -80,7 +81,7 @@ type NodeNeeds struct {
 
 // IsLoopbackHost reports whether host is a loopback bind address.
 func IsLoopbackHost(host string) bool {
-	h := strings.TrimSpace(host)
+	h := NormalizeListenAddress(host)
 	if h == "localhost" {
 		return true
 	}
@@ -102,20 +103,63 @@ func RealityTarget(rs map[string]any) string {
 	return ""
 }
 
-// LocalTargetPort returns port > 0 if target is 127.0.0.1:<port> or localhost:<port>.
+// LocalTargetPort returns the port of a loopback target, or zero.
 func LocalTargetPort(target string) int {
+	_, port := localTarget(target)
+	return port
+}
+
+func localTarget(target string) (string, int) {
 	host, p, err := net.SplitHostPort(strings.TrimSpace(target))
 	if err != nil {
-		return 0
+		return "", 0
 	}
+	host = NormalizeBind(host)
 	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
-		return 0
+		return "", 0
 	}
 	n, _ := strconv.Atoi(p)
 	if n < 1 || n > 65535 {
-		return 0
+		return "", 0
 	}
-	return n
+	return host, n
+}
+
+type portRange struct {
+	first, last int
+}
+
+func listenPortRanges(value any) []portRange {
+	if p, err := toInt(value); err == nil && p > 0 && p <= 65535 {
+		return []portRange{{p, p}}
+	}
+	spec, ok := value.(string)
+	if !ok {
+		return nil
+	}
+	var ranges []portRange
+	for _, part := range strings.Split(spec, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		start, end, hasRange := strings.Cut(part, "-")
+		first, err := strconv.Atoi(start)
+		if err != nil || first < 0 || first > 65535 {
+			return nil
+		}
+		last := first
+		if hasRange {
+			last, err = strconv.Atoi(end)
+			if err != nil || last < first || last > 65535 {
+				return nil
+			}
+		}
+		if last > 0 {
+			ranges = append(ranges, portRange{max(1, first), last})
+		}
+	}
+	return ranges
 }
 
 // InboundHTTPPath extracts the URL path prefix used by HTTP-like Xray transports.
@@ -200,8 +244,9 @@ func DetectPortRules(doc map[string]any) ([]PortRule, []string) {
 	var notes []string
 
 	list, _ := doc["inbounds"].([]any)
-	portOwner := map[int]string{}
-	fallbackTargets := map[int]string{}
+	type endpoint struct{ host, tag string }
+	portOwners := map[int][]endpoint{}
+	fallbackTargets := map[int][]endpoint{}
 
 	for _, raw := range list {
 		in, ok := raw.(map[string]any)
@@ -213,14 +258,14 @@ func DetectPortRules(doc map[string]any) ([]PortRule, []string) {
 		if proto == "dokodemo-door" && tag == "api" {
 			continue
 		}
-		if Transport(in) != "tcp" {
+		if !slices.Contains(Transports(in), "tcp") {
 			continue
 		}
 		listen, _ := in["listen"].(string)
-		listen = strings.TrimSpace(listen)
-		if listen == "" || IsLoopbackHost(listen) || net.ParseIP(listen).IsUnspecified() {
+		listen = NormalizeBind(listen)
+		if listen == "" || IsLoopbackHost(listen) {
 			if p, err := toInt(in["port"]); err == nil && p > 0 {
-				portOwner[p] = strings.TrimSpace(tag)
+				portOwners[p] = append(portOwners[p], endpoint{listen, strings.TrimSpace(tag)})
 			}
 		}
 		if settings, _ := in["settings"].(map[string]any); settings != nil {
@@ -230,8 +275,8 @@ func DetectPortRules(doc map[string]any) ([]PortRule, []string) {
 					if !ok {
 						continue
 					}
-					if destPort := fallbackDestPort(fb["dest"]); destPort > 0 {
-						fallbackTargets[destPort] = tag
+					if host, port := fallbackDest(fb["dest"]); port > 0 {
+						fallbackTargets[port] = append(fallbackTargets[port], endpoint{host, tag})
 					}
 				}
 			}
@@ -294,9 +339,13 @@ func DetectPortRules(doc map[string]any) ([]PortRule, []string) {
 			if sec == "reality" && ss != nil {
 				rs, _ := ss["realitySettings"].(map[string]any)
 				target := RealityTarget(rs)
-				if lp := LocalTargetPort(target); lp > 0 {
-					if otherTag, isInbound := portOwner[lp]; isInbound && otherTag != tag {
-						notes = append(notes, fmt.Sprintf("%s: Reality target points to inbound %s on 127.0.0.1:%d", tag, otherTag, lp))
+				if host, port := localTarget(target); port > 0 {
+					owners := portOwners[port]
+					idx := slices.IndexFunc(owners, func(owner endpoint) bool {
+						return owner.tag != tag && ListenAddressesOverlap(owner.host, host)
+					})
+					if idx >= 0 {
+						notes = append(notes, fmt.Sprintf("%s: Reality target points to inbound %s on %s", tag, owners[idx].tag, net.JoinHostPort(host, strconv.Itoa(port))))
 					} else {
 						rules = append(rules, PortRule{Kind: RuleRealityFallback, InboundTag: tag})
 					}
@@ -308,9 +357,15 @@ func DetectPortRules(doc map[string]any) ([]PortRule, []string) {
 		}
 
 		// Loopback listener (127.0.0.1 / ::1).
-		if fromTag, isFallback := fallbackTargets[port]; isFallback && Transport(in) == "tcp" {
-			notes = append(notes, fmt.Sprintf("%s: internal fallback target from %s on 127.0.0.1:%d", tag, fromTag, port))
-			continue
+		if slices.Contains(Transports(in), "tcp") {
+			targets := fallbackTargets[port]
+			idx := slices.IndexFunc(targets, func(target endpoint) bool {
+				return ListenAddressesOverlap(target.host, listen)
+			})
+			if idx >= 0 {
+				notes = append(notes, fmt.Sprintf("%s: internal fallback target from %s on %s", tag, targets[idx].tag, net.JoinHostPort(NormalizeBind(listen), strconv.Itoa(port))))
+				continue
+			}
 		}
 		if (sec == "" || sec == "none") && isHTTPProxyableTransport(netw) {
 			rules = append(rules, PortRule{
@@ -327,22 +382,15 @@ func DetectPortRules(doc map[string]any) ([]PortRule, []string) {
 	return rules, notes
 }
 
-func fallbackDestPort(dest any) int {
+func fallbackDest(dest any) (string, int) {
+	if s, ok := dest.(string); ok {
+		dest = strings.TrimSpace(s)
+	}
 	if p, err := toInt(dest); err == nil && p > 0 && p <= 65535 {
-		return p
+		return "localhost", p
 	}
 	s, _ := dest.(string)
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return 0
-	}
-	if n, err := strconv.Atoi(s); err == nil && n > 0 && n <= 65535 {
-		return n
-	}
-	if lp := LocalTargetPort(s); lp > 0 {
-		return lp
-	}
-	return 0
+	return localTarget(s)
 }
 
 // ValidatePortRules checks every PortRule against doc["inbounds"] and returns per-rule problems.
@@ -503,7 +551,9 @@ func ComputeNodeNeeds(doc map[string]any, rules []PortRule) NodeNeeds {
 		case RuleDirect:
 			if in, ok := byTag[r.InboundTag]; ok {
 				if p, _ := toInt(in["port"]); p > 0 {
-					addPort(p, Transport(in), "Xray "+r.InboundTag, false)
+					for _, transport := range Transports(in) {
+						addPort(p, transport, "Xray "+r.InboundTag, false)
+					}
 				}
 			}
 		case RuleNginxTLS:

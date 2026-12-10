@@ -757,12 +757,11 @@ func TestNginxDuplicateXHTTPRouteWithSubscription(t *testing.T) {
 		}
 	}
 	in := testTLSInbound("xhttp", "0.0.0.0", "xhttp", "node.example.com")
-	in.Inbound["streamSettings"].(map[string]any)["xhttpSettings"].(map[string]any)["path"] = "/api/stream/"
 	spec, problems, err := f.s.nginxSpecWithRules(f.ctx, &store.Node{Code: "NL", Local: true}, []*xrayconf.RenderedInbound{in}, nil)
 	if err != nil || len(problems) != 1 {
 		t.Fatalf("nginx layout error = %v, problems = %v", err, problems)
 	}
-	contains(t, problems[0], "shares port 443", "/api/stream/")
+	contains(t, problems[0], "shares port 443", "/api/stream")
 	conf := must(nginxconf.Build(spec))
 	contains(t, conf, "proxy_pass http://"+DefaultSubListen+";", "root @@DECOY@@/")
 	if strings.Contains(conf, "127.0.0.1:10443") {
@@ -786,12 +785,17 @@ func TestNginxXHTTPTLSDuplicateWildcardRoutes(t *testing.T) {
 			if len(spec.Sites) != 1 || spec.Sites[0].Routes[0].Upstream != "127.0.0.1:10443" {
 				t.Fatalf("expected the first XHTTP site, got %+v", spec.Sites)
 			}
+			conf := must(nginxconf.Build(spec))
+			contains(t, conf, "listen 443 ssl http2;", "#ipv6#listen [::]:443 ssl http2;")
+			if spec.Sites[0].Bind != "" {
+				t.Fatalf("XHTTP site bind = %q, want wildcard", spec.Sites[0].Bind)
+			}
 		})
 	}
 }
 
 func TestNginxDefaultHTTPPortConflicts(t *testing.T) {
-	for _, httpPort := range []string{"0", "junk"} {
+	for _, httpPort := range []string{"0", "junk", "-1", "65536"} {
 		t.Run(httpPort, func(t *testing.T) {
 			f := newFixture(t)
 			for key, value := range map[string]string{SettingSubDomain: "node.example.com", SettingCaddyHTTPPort: httpPort} {
@@ -807,6 +811,84 @@ func TestNginxDefaultHTTPPortConflicts(t *testing.T) {
 			contains(t, problems[0], "inbound tcp-80 listens on port 80 which nginx needs for certificates")
 		})
 	}
+}
+
+func TestNginxIPv6WildcardXHTTPWithSubscription(t *testing.T) {
+	for _, bind := range []string{"::", "0:0:0:0:0:0:0:0"} {
+		t.Run(bind, func(t *testing.T) {
+			f := newFixture(t)
+			must0(t, f.s.SetSetting(f.ctx, ActorCLI, SettingSubDomain, "sub.example.com"))
+			in := testTLSInbound("xhttp", bind, "xhttp", "node.example.com")
+			spec, problems, err := f.s.nginxSpecWithRules(f.ctx, &store.Node{Code: "NL", Local: true}, []*xrayconf.RenderedInbound{in}, nil)
+			if err != nil || len(problems) != 0 || len(spec.Sites) != 2 || spec.Sites[1].Bind != "" {
+				t.Fatalf("nginx layout error = %v, problems = %v, sites = %+v", err, problems, spec.Sites)
+			}
+			conf := must(nginxconf.Build(spec))
+			contains(t, conf, "listen 443 ssl http2;", "server_name sub.example.com;", "server_name node.example.com;", "location ^~ /api/stream {")
+			if got := strings.Count(conf, "#ipv6#listen [::]:443 ssl http2 default_server;"); got != 1 {
+				t.Fatalf("expected one IPv6 default server, got %d:\n%s", got, conf)
+			}
+		})
+	}
+}
+
+func TestNginxDuplicateRoutesOnEquivalentIPs(t *testing.T) {
+	for _, binds := range [][2]string{{"2001:db8::0:1", "2001:db8::1"}, {"::ffff:192.0.2.1", "192.0.2.1"}} {
+		sites := []nginxconf.Site{
+			{Domain: "node.example.com", Bind: binds[0], Routes: []nginxconf.Route{{Kind: nginxconf.KindStream, PathPrefix: "/x", Upstream: "127.0.0.1:10443"}}},
+			{Domain: "node.example.com", Bind: binds[1], Routes: []nginxconf.Route{{Kind: nginxconf.KindStream, PathPrefix: "/x", Upstream: "127.0.0.1:10444"}}},
+		}
+		if problems := dropDuplicateNginxRoutes(sites); len(problems) != 1 || len(sites[1].Routes) != 0 {
+			t.Fatalf("binds %v: duplicate routes not detected, problems = %v", binds, problems)
+		}
+		conf := must(nginxconf.Build(nginxconf.Spec{Sites: sites}))
+		if got := strings.Count(conf, "server_name node.example.com;"); got != 1 {
+			t.Fatalf("binds %v: expected one site, got %d", binds, got)
+		}
+	}
+}
+
+func testRealityInbound(tag, bind string, port int, domain string) *xrayconf.RenderedInbound {
+	return &xrayconf.RenderedInbound{Tag: tag, Protocol: "vless", Inbound: map[string]any{
+		"tag": tag, "listen": bind, "port": port, "protocol": "vless",
+		"streamSettings": map[string]any{"security": "reality", "realitySettings": map[string]any{
+			"target": "127.0.0.1:8443", "serverNames": []any{domain},
+		}},
+	}}
+}
+
+func TestNginxWildcardRealitySharesPort(t *testing.T) {
+	f := newFixture(t)
+	must0(t, f.s.SetSetting(f.ctx, ActorCLI, SettingSubDomain, "sub.example.com"))
+	must0(t, f.s.SetSetting(f.ctx, ActorCLI, SettingSubAddress, "192.0.2.1"))
+	for _, twoFronts := range []bool{false, true} {
+		inbounds := []*xrayconf.RenderedInbound{testRealityInbound("first", "::", 443, "first.example.com")}
+		if twoFronts {
+			inbounds = append(inbounds, testRealityInbound("second", "0.0.0.0", 443, "second.example.com"))
+		}
+		spec, problems, err := f.s.nginxSpecWithRules(f.ctx, &store.Node{Code: "NL", Local: true}, inbounds, nil)
+		if err != nil || len(problems) != 0 || len(spec.Streams) != 1 || len(spec.Streams[0].Backends) != len(inbounds) {
+			t.Fatalf("nginx layout error = %v, problems = %v, streams = %+v", err, problems, spec.Streams)
+		}
+		conf := must(nginxconf.Build(spec))
+		contains(t, conf, "listen 443 reuseport;", "#ipv6#listen [::]:443 reuseport;", "server_name sub.example.com;")
+	}
+}
+
+func TestNginxDefaultHTTPSPortSkipsRealityTarget(t *testing.T) {
+	f := newFixture(t)
+	must0(t, f.s.SetSetting(f.ctx, ActorCLI, SettingSubDomain, "sub.example.com"))
+	inbounds := []*xrayconf.RenderedInbound{
+		testRealityInbound("reality", "::", 8444, "reality.example.com"),
+		testTLSInbound("tls", "", "tcp", "tls.example.com"),
+	}
+	spec, problems, err := f.s.nginxSpecWithRules(f.ctx, &store.Node{Code: "NL", Local: true}, inbounds,
+		[]xrayconf.PortRule{{Kind: xrayconf.RuleRealityFallback, InboundTag: "reality"}})
+	if err != nil || len(problems) != 0 || len(spec.Streams) != 1 || spec.Streams[0].Default != "127.0.0.1:18443" {
+		t.Fatalf("nginx layout error = %v, problems = %v, streams = %+v", err, problems, spec.Streams)
+	}
+	conf := must(nginxconf.Build(spec))
+	contains(t, conf, "listen 127.0.0.1:8443 ssl proxy_protocol http2;", "listen 127.0.0.1:18443 ssl proxy_protocol http2;")
 }
 
 func testTLSInbound(tag, ip, network, domain string) *xrayconf.RenderedInbound {
@@ -1198,16 +1280,18 @@ func TestDesiredFallbackKeepsWorkingInbounds(t *testing.T) {
 	if err := syncNodeInboundsTx(f.ctx, f.s.st.DB, n.ID, doc, "", nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SaveNodeConfig(f.ctx, f.s.st.DB, &store.NodeXrayConfig{
+	nc := &store.NodeXrayConfig{
 		NodeID:     n.ID,
 		ConfigJSON: brokenCfg,
 		Ports: []xrayconf.PortRule{
 			{Kind: xrayconf.RuleDirect, InboundTag: "vless-reality"},
 			{Kind: xrayconf.RuleRealityFallback, InboundTag: "vless-reality"},
+			{Kind: xrayconf.RuleOpenPort, InboundTag: "dup-a", Port: 9000},
+			{Kind: xrayconf.RuleOpenPort, InboundTag: "dup-b", Port: 9001},
+			{Kind: xrayconf.RuleCert, InboundTag: "dup-b", Domain: "skipped.example.com"},
 		},
-	}); err != nil {
-		t.Fatal(err)
 	}
+	must0(t, store.SaveNodeConfig(f.ctx, f.s.st.DB, nc))
 	group := must(f.s.GroupByName(f.ctx, "Основная"))
 	must0(t, f.s.GrantAccess(f.ctx, ActorCLI, group.ID, store.AccessNode, n.ID))
 	user := must(f.s.CreateUser(f.ctx, ActorCLI, CreateUserInput{Username: "fallback-user"}))
@@ -1215,6 +1299,9 @@ func TestDesiredFallbackKeepsWorkingInbounds(t *testing.T) {
 	ds := must(f.s.DesiredState(f.ctx, n.ID))
 	if len(ds.Problems) != 1 || !strings.Contains(ds.Problems[0], "dup-b: inbounds dup-a and dup-b both listen on") {
 		t.Fatalf("expected one problem for the skipped inbound, got %v", ds.Problems)
+	}
+	if !equalJSON(ds.OpenPorts, []string{"9000/tcp"}) || strings.Contains(ds.Nginx, "skipped.example.com") {
+		t.Fatalf("skipped inbound left port or cert rules: %v, %s", ds.OpenPorts, ds.Nginx)
 	}
 	want := []string{"vless-reality", "dup-a", "hysteria"}
 	if len(ds.Inbounds) != len(want) || len(ds.Users) != len(want) {
@@ -1258,6 +1345,19 @@ func TestDesiredFallbackKeepsWorkingInbounds(t *testing.T) {
 			inboundByTag(t, withWarp.Config, tag)
 		}
 		contains(t, string(withWarp.Config), `"tag":"`+xrayconf.WarpTag+`"`)
+	})
+
+	t.Run("all inbounds fail", func(t *testing.T) {
+		nc.ConfigJSON = `{"inbounds":[{"tag":"dup-a","port":10085,"listen":"127.0.0.1","protocol":"vless"}]}`
+		must0(t, store.SaveNodeConfig(f.ctx, f.s.st.DB, nc))
+		empty := must(f.s.DesiredState(f.ctx, n.ID))
+		if len(empty.Inbounds) != 0 || len(empty.Users) != 0 || len(empty.OpenPorts) != 0 {
+			t.Fatalf("skipped inbounds left users or ports: %+v", empty)
+		}
+		contains(t, empty.Nginx, "listen 443 ssl http2;", "location ^~ "+webPath+" {")
+		if strings.Contains(empty.Nginx, "skipped.example.com") {
+			t.Fatal("skipped inbound left its cert rule")
+		}
 	})
 }
 

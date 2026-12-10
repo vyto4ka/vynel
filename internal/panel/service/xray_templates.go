@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -278,12 +279,13 @@ func extractTemplateInbounds(doc map[string]any, ports []xrayconf.PortRule) []Te
 			netw = "tcp"
 		}
 		sec := str(ss["security"])
-		transport := xrayconf.Transport(in)
+		transports := xrayconf.Transports(in)
 		var matchedPorts []xrayconf.PortRule
 		for _, r := range ports {
-			if r.Kind == xrayconf.RuleOpenPort && r.InboundTag == "" && r.Port == inboundPort {
+			if r.Kind == xrayconf.RuleOpenPort && r.InboundTag == "" && inboundPort > 0 &&
+				r.Port == inboundPort && !xrayconf.IsLoopbackHost(listen) {
 				proto := strings.ToLower(strings.TrimSpace(r.Proto))
-				if firstNonEmpty(proto, "tcp") == transport {
+				if slices.Contains(transports, firstNonEmpty(proto, "tcp")) {
 					matchedPorts = append(matchedPorts, r)
 				}
 			}

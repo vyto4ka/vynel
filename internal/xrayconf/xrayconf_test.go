@@ -389,6 +389,9 @@ func TestBuildConfigListenerOverlap(t *testing.T) {
 		{"separate addresses", "192.0.2.1", "192.0.2.2", "vless", "127.0.0.1:10085", ""},
 		{"separate transports", "::", "0.0.0.0", "hysteria", "127.0.0.1:10085", ""},
 		{"api exact address", "192.0.2.1", "127.0.0.1", "vless", "127.0.0.1:443", "inbounds api and second both listen on tcp 127.0.0.1:443"},
+		{"api IPv4 with localhost inbound", "192.0.2.1", " localhost ", "vless", " 127.0.0.1:443 ", "inbounds api and second both listen on tcp localhost:443"},
+		{"api IPv6 with localhost inbound", "192.0.2.1", "localhost", "vless", "[::1]:443", "inbounds api and second both listen on tcp localhost:443"},
+		{"api localhost with IPv6 inbound", "192.0.2.1", " ::1 ", "vless", " localhost :443 ", "inbounds api and second both listen on tcp [::1]:443"},
 		{"api and wildcard", "::", "192.0.2.2", "hysteria", "127.0.0.1:443", "inbounds api and first both listen on tcp [::]:443"},
 		{"api and udp", "192.0.2.1", "0.0.0.0", "hysteria", "127.0.0.1:443", ""},
 	} {
@@ -400,6 +403,81 @@ func TestBuildConfigListenerOverlap(t *testing.T) {
 				t.Fatalf("BuildConfig error = %v, want %q", err, tt.want)
 			}
 		})
+	}
+}
+
+func TestBuildConfigUnixListeners(t *testing.T) {
+	inbound := func(tag, address string, port int) *RenderedInbound {
+		return &RenderedInbound{Tag: tag, Inbound: map[string]any{"listen": address, "port": port}}
+	}
+	for _, path := range []string{"/dev/shm/vless.sock", "@vless"} {
+		for _, wildcard := range []string{"", "0.0.0.0", "0:0:0:0:0:0:0:0"} {
+			if ListenAddressesOverlap(path, wildcard) || ListenAddressesOverlap(wildcard, path) {
+				t.Fatalf("Unix socket %q overlaps wildcard %q", path, wildcard)
+			}
+		}
+		first := inbound("socket", " "+path+" ", 443)
+		nc := NodeConfig{APIAddr: " localhost :10085 ", Inbounds: []*RenderedInbound{first, inbound("public", " ", 443)}}
+		cfg, err := BuildConfig(nc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inbounds := cfg["inbounds"].([]any)
+		if got := inbounds[0].(map[string]any)["listen"]; got != path || first.Inbound["listen"] == path {
+			t.Fatalf("compiled listen = %q, original listen = %q", got, first.Inbound["listen"])
+		}
+		if got := inbounds[1].(map[string]any)["listen"]; got != "0.0.0.0" {
+			t.Fatalf("compiled wildcard listen = %q", got)
+		}
+		if got := cfg["api"].(map[string]any)["listen"]; got != "localhost:10085" {
+			t.Fatalf("compiled API listen = %q", got)
+		}
+		nc.Inbounds[1] = inbound("duplicate", path, 0)
+		if _, err := BuildConfig(nc); err == nil || !strings.Contains(err.Error(), "both listen on Unix socket "+path) {
+			t.Fatalf("expected Unix socket conflict, got %v", err)
+		}
+	}
+}
+
+func TestBuildConfigPortRangesAndTransports(t *testing.T) {
+	for _, tt := range []struct {
+		name                string
+		first, second       any
+		protocol, network   string
+		otherHost, otherNet string
+		want                string
+	}{
+		{name: "disjoint ranges", first: "10000-10010", second: "20000-20010"},
+		{name: "range overlaps a single port", first: "440-450", second: 443, want: "tcp 0.0.0.0:443"},
+		{name: "list overlaps a range boundary", first: "443,8443", second: "8440-8443", want: "tcp 0.0.0.0:8443"},
+		{name: "mixed list overlaps a single port", first: "440-450,500", second: 500, want: "tcp 0.0.0.0:500"},
+		{name: "port zero does not mask a fixed port", first: "0,443", second: 443, want: "tcp 0.0.0.0:443"},
+		{name: "overlap across distinct addresses", first: "440-450", second: 443, otherHost: "192.0.2.2"},
+		{name: "overlap across distinct transports", first: "440-450", second: 443, protocol: "dokodemo-door", network: "udp"},
+		{name: "dual transport overlaps TCP", first: "440-450", second: 443, protocol: "shadowsocks", network: "tcp,udp", want: "tcp 0.0.0.0:443"},
+		{name: "dual transport overlaps UDP", first: "440-450,500", second: 443, protocol: "dokodemo-door", network: "tcp,udp", otherNet: "hysteria", want: "udp 0.0.0.0:443"},
+		{name: "wireguard overlaps UDP", first: 443, second: 443, protocol: "wireguard", otherNet: "kcp", want: "udp 0.0.0.0:443"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			firstHost, secondHost := "0.0.0.0", "0.0.0.0"
+			if tt.otherHost != "" {
+				firstHost, secondHost = "192.0.2.1", tt.otherHost
+			}
+			nc := NodeConfig{APIAddr: "127.0.0.1:10085", Inbounds: []*RenderedInbound{
+				{Tag: "first", Inbound: map[string]any{"port": tt.first, "listen": firstHost, "protocol": tt.protocol, "settings": map[string]any{"network": tt.network}}},
+				{Tag: "second", Inbound: map[string]any{"port": tt.second, "listen": secondHost, "streamSettings": map[string]any{"network": tt.otherNet}}},
+			}}
+			_, err := BuildConfig(nc)
+			if tt.want == "" && err != nil || tt.want != "" && (err == nil || !strings.Contains(err.Error(), "both listen on "+tt.want)) {
+				t.Fatalf("BuildConfig error = %v, want conflict on %q", err, tt.want)
+			}
+		})
+	}
+	_, err := BuildConfig(NodeConfig{APIAddr: "127.0.0.1:10085", Inbounds: []*RenderedInbound{
+		{Tag: "in", Inbound: map[string]any{"port": "10080-10090"}},
+	}})
+	if err == nil || !strings.Contains(err.Error(), "inbounds api and in both listen on") {
+		t.Fatalf("expected API listener conflict, got %v", err)
 	}
 }
 

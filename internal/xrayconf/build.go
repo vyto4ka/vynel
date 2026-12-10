@@ -103,10 +103,11 @@ func BuildConfig(nc NodeConfig) (map[string]any, error) {
 	if nc.APIAddr == "" {
 		return nil, fmt.Errorf("api address is required")
 	}
-	apiHost, apiPort, err := net.SplitHostPort(nc.APIAddr)
+	apiHost, apiPort, err := net.SplitHostPort(strings.TrimSpace(nc.APIAddr))
 	if err != nil {
 		return nil, fmt.Errorf("api address: %w", err)
 	}
+	apiHost, apiPort = NormalizeListenAddress(apiHost), strings.TrimSpace(apiPort)
 	cfg := deepCopy(nc.Base)
 	if cfg == nil {
 		cfg = map[string]any{}
@@ -115,10 +116,12 @@ func BuildConfig(nc NodeConfig) (map[string]any, error) {
 	seenTags := map[string]bool{}
 	type listener struct {
 		address, transport, tag string
+		ports                   portRange
 	}
-	seenListen := map[int][]listener{}
+	var seenListen []listener
+	seenSockets := map[string]string{}
 	if port, err := net.LookupPort("tcp", apiPort); err == nil && port > 0 {
-		seenListen[port] = []listener{{apiHost, "tcp", "api"}}
+		seenListen = append(seenListen, listener{apiHost, "tcp", "api", portRange{port, port}})
 	}
 	inbounds := make([]any, 0, len(nc.Inbounds))
 	for _, r := range nc.Inbounds {
@@ -126,19 +129,33 @@ func BuildConfig(nc NodeConfig) (map[string]any, error) {
 			return nil, fmt.Errorf("duplicate inbound tag %s", r.Tag)
 		}
 		seenTags[r.Tag] = true
-		address, _ := r.Inbound["listen"].(string)
-		if address == "" {
-			address = "0.0.0.0"
+		in := deepCopy(r.Inbound)
+		address, hasListen := in["listen"].(string)
+		address = nonEmpty(NormalizeListenAddress(address), "0.0.0.0")
+		if hasListen {
+			in["listen"] = address
 		}
-		port, _ := toInt(r.Inbound["port"])
-		transport := Transport(r.Inbound)
-		for _, other := range seenListen[port] {
-			if other.transport == transport && (address == other.address || port > 0 && ListenAddressesOverlap(address, other.address)) {
-				return nil, fmt.Errorf("inbounds %s and %s both listen on %s %s", other.tag, r.Tag, transport, net.JoinHostPort(address, strconv.Itoa(port)))
+		if IsUnixListenAddress(address) {
+			if other, ok := seenSockets[address]; ok {
+				return nil, fmt.Errorf("inbounds %s and %s both listen on Unix socket %s", other, r.Tag, address)
+			}
+			seenSockets[address] = r.Tag
+		} else {
+			ranges := listenPortRanges(r.Inbound["port"])
+			previous := seenListen
+			for _, transport := range Transports(r.Inbound) {
+				for _, ports := range ranges {
+					for _, other := range previous {
+						port := max(ports.first, other.ports.first)
+						if other.transport == transport && port <= min(ports.last, other.ports.last) &&
+							ListenAddressesOverlap(address, other.address) {
+							return nil, fmt.Errorf("inbounds %s and %s both listen on %s %s", other.tag, r.Tag, transport, net.JoinHostPort(address, strconv.Itoa(port)))
+						}
+					}
+					seenListen = append(seenListen, listener{address, transport, r.Tag, ports})
+				}
 			}
 		}
-		seenListen[port] = append(seenListen[port], listener{address, transport, r.Tag})
-		in := deepCopy(r.Inbound)
 		if AcceptsClients(r.Protocol) {
 			settings, ok := in["settings"].(map[string]any)
 			if !ok {
@@ -193,7 +210,7 @@ func BuildConfig(nc NodeConfig) (map[string]any, error) {
 
 	cfg["api"] = map[string]any{
 		"tag":      "api",
-		"listen":   nc.APIAddr,
+		"listen":   net.JoinHostPort(apiHost, apiPort),
 		"services": []any{"HandlerService", "StatsService", "LoggerService", "RoutingService"},
 	}
 	cfg["stats"] = map[string]any{}
@@ -255,28 +272,91 @@ func clientsJSON(cs []Client, protocol, flow string) []any {
 	return out
 }
 
-// ListenAddressesOverlap compares IP binds. Xray's wildcard listeners are dual-stack by default.
-func ListenAddressesOverlap(a, b string) bool {
-	if a == b || a == "" || b == "" {
-		return true
+// NormalizeListenAddress trims a listen address and normalizes the spelling of localhost.
+func NormalizeListenAddress(address string) string {
+	address = strings.TrimSpace(address)
+	if strings.EqualFold(address, "localhost") {
+		return "localhost"
 	}
-	ipA, _ := netip.ParseAddr(a)
-	ipB, _ := netip.ParseAddr(b)
-	ipA, ipB = ipA.Unmap(), ipB.Unmap()
-	return ipA.IsUnspecified() || ipB.IsUnspecified() || ipA.IsValid() && ipA == ipB
+	return address
 }
 
-// Transport is "udp" for inbounds that listen on UDP (Hysteria, KCP) and "tcp" otherwise.
+// NormalizeBind canonicalizes a web server bind. All wildcard spellings bind both families.
+func NormalizeBind(bind string) string {
+	bind = NormalizeListenAddress(bind)
+	ip, err := netip.ParseAddr(bind)
+	if err != nil {
+		return bind
+	}
+	ip = ip.Unmap()
+	if ip.IsUnspecified() {
+		return ""
+	}
+	return ip.String()
+}
+
+// IsUnixListenAddress reports whether the address names a filesystem or abstract socket.
+func IsUnixListenAddress(address string) bool {
+	return strings.HasPrefix(address, "/") || strings.HasPrefix(address, "@")
+}
+
+// ListenAddressesOverlap compares binds. Wildcards are dual-stack and localhost covers both loopbacks.
+func ListenAddressesOverlap(a, b string) bool {
+	a, b = NormalizeBind(a), NormalizeBind(b)
+	switch {
+	case a == b:
+		return true
+	case IsUnixListenAddress(a) || IsUnixListenAddress(b):
+		return false
+	case a == "" || b == "":
+		return true
+	case a == "localhost":
+		return b == "127.0.0.1" || b == "::1"
+	case b == "localhost":
+		return a == "127.0.0.1" || a == "::1"
+	}
+	return false
+}
+
+// Transport returns the first transport, preferring TCP for inbounds that also listen on UDP.
 func Transport(in map[string]any) string {
-	if proto, _ := in["protocol"].(string); proto == "hysteria" {
-		return "udp"
+	return Transports(in)[0]
+}
+
+// Transports returns the socket protocols an inbound listens on.
+func Transports(in map[string]any) []string {
+	proto, _ := in["protocol"].(string)
+	if proto == "hysteria" || proto == "wireguard" {
+		return []string{"udp"}
 	}
 	ss, _ := in["streamSettings"].(map[string]any)
 	switch ss["network"] {
 	case "hysteria", "kcp", "mkcp":
-		return "udp"
+		return []string{"udp"}
 	}
-	return "tcp"
+	if proto == "dokodemo-door" || proto == "shadowsocks" {
+		settings, _ := in["settings"].(map[string]any)
+		networks := stringSlice(settings["network"])
+		if network, ok := settings["network"].(string); ok {
+			networks = strings.Split(network, ",")
+		}
+		var tcp, udp bool
+		for _, name := range networks {
+			switch strings.ToLower(strings.TrimSpace(name)) {
+			case "tcp":
+				tcp = true
+			case "udp":
+				udp = true
+			}
+		}
+		if udp {
+			if tcp {
+				return []string{"tcp", "udp"}
+			}
+			return []string{"udp"}
+		}
+	}
+	return []string{"tcp"}
 }
 
 // findDirectOutbound locates the primary direct outbound in cfg["outbounds"]: matching tag

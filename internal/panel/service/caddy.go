@@ -56,12 +56,7 @@ func (s *Service) caddySpecWithRules(ctx context.Context, n *store.Node, inbound
 	spec := caddyconf.Spec{AdminAddr: "127.0.0.1:" + adminPort}
 	spec.Email, _ = s.Setting(ctx, SettingCaddyEmail, "")
 	spec.Issuer, _ = s.Setting(ctx, SettingCaddyIssuer, "acme")
-	if hp, _ := s.Setting(ctx, SettingCaddyHTTPPort, "80"); hp != "" {
-		spec.HTTPPort, _ = strconv.Atoi(hp)
-	}
-	if spec.HTTPPort == 0 {
-		spec.HTTPPort = 80
-	}
+	spec.HTTPPort = s.webHTTPPort(ctx)
 
 	var fronts []realityFront
 	var xrayTCP []*xrayTCPListener
@@ -71,7 +66,7 @@ func (s *Service) caddySpecWithRules(ctx context.Context, n *store.Node, inbound
 		byTag[r.Tag] = r
 		listen := normListen(str(r.Inbound["listen"]))
 		port, _ := r.Inbound["port"].(int)
-		if xrayconf.Transport(r.Inbound) == "udp" {
+		if !slices.Contains(xrayconf.Transports(r.Inbound), "tcp") || xrayconf.IsUnixListenAddress(listen) {
 			continue // Hysteria on UDP 443 does not compete with Caddy or Reality on TCP 443
 		}
 		tl := &xrayTCPListener{listen: listen, port: port, tag: r.Tag, inbound: r.Inbound}
@@ -144,10 +139,7 @@ func (s *Service) caddySpecWithRules(ctx context.Context, n *store.Node, inbound
 			if r == nil {
 				continue
 			}
-			bind := str(r.Values["LISTEN_IP"])
-			if bind == "0.0.0.0" {
-				bind = ""
-			}
+			bind := xrayconf.NormalizeBind(str(r.Values["LISTEN_IP"]))
 			inPort, _ := r.Inbound["port"].(int)
 			upstream := fmt.Sprintf("127.0.0.1:%d", inPort)
 			pathPrefix := strings.TrimSpace(rule.Path)
@@ -187,7 +179,7 @@ func (s *Service) caddySpecWithRules(ctx context.Context, n *store.Node, inbound
 	}
 	xrayPortOwner := func(listen string, port int, excludeTag string) (string, bool) {
 		for _, x := range xrayTCP {
-			if x.tag != excludeTag && x.port == port && listenersOverlap(x.listen, listen) {
+			if x.tag != excludeTag && x.port == port && xrayconf.ListenAddressesOverlap(x.listen, listen) {
 				return x.tag, true
 			}
 		}
@@ -203,7 +195,7 @@ func (s *Service) caddySpecWithRules(ctx context.Context, n *store.Node, inbound
 			if sp == 0 {
 				sp = 443
 			}
-			if sp == tc.port && listenersOverlap(tc.listen, site.Bind) {
+			if sp == tc.port && xrayconf.ListenAddressesOverlap(tc.listen, site.Bind) {
 				shared = true
 				break
 			}
@@ -220,10 +212,7 @@ func (s *Service) caddySpecWithRules(ctx context.Context, n *store.Node, inbound
 		if !ok {
 			continue
 		}
-		origBind := tc.listen
-		if origBind == "0.0.0.0" {
-			origBind = ""
-		}
+		origBind := xrayconf.NormalizeBind(tc.listen)
 		origPort := tc.port
 		internal := 10000 + origPort
 		for {
@@ -285,7 +274,7 @@ func (s *Service) caddySpecWithRules(ctx context.Context, n *store.Node, inbound
 		var front *realityFront
 		for i := range fronts {
 			f := &fronts[i]
-			if f.port == port && listenersOverlap(f.listen, site.Bind) {
+			if f.port == port && xrayconf.ListenAddressesOverlap(f.listen, site.Bind) {
 				front = f
 				break
 			}
@@ -312,7 +301,7 @@ func (s *Service) caddySpecWithRules(ctx context.Context, n *store.Node, inbound
 		domain, bind, path string
 		port               int
 	}
-	streamRoutes := map[routeKey]string{}
+	proxyRoutes := map[routeKey]caddyconf.Route{}
 	for i := range spec.Sites {
 		site := &spec.Sites[i]
 		bind, port := site.Bind, site.Port
@@ -322,15 +311,17 @@ func (s *Service) caddySpecWithRules(ctx context.Context, n *store.Node, inbound
 			port = 443
 		}
 		site.Routes = slices.DeleteFunc(site.Routes, func(route caddyconf.Route) bool {
-			if route.Kind != caddyconf.KindStream {
+			if route.Kind != caddyconf.KindStream && route.Kind != caddyconf.KindProxy {
 				return false
 			}
-			key := routeKey{strings.ToLower(site.Domain), bind, route.PathPrefix, port}
-			if prev := streamRoutes[key]; prev != "" && prev != route.Upstream {
-				problems = append(problems, fmt.Sprintf("%s: Caddy upstream %s shares port %d and path %q with %s", site.Domain, route.Upstream, port, route.PathPrefix, prev))
+			key := routeKey{strings.ToLower(strings.TrimSpace(site.Domain)), xrayconf.NormalizeBind(bind), routePath(route.PathPrefix), port}
+			if prev, dup := proxyRoutes[key]; dup {
+				if prev.Kind != route.Kind || prev.Upstream != route.Upstream {
+					problems = append(problems, fmt.Sprintf("%s: Caddy upstream %s shares port %d and path %q with %s", key.domain, route.Upstream, port, key.path, prev.Upstream))
+				}
 				return true
 			}
-			streamRoutes[key] = route.Upstream
+			proxyRoutes[key] = route
 			return false
 		})
 	}
@@ -340,6 +331,15 @@ func (s *Service) caddySpecWithRules(ctx context.Context, n *store.Node, inbound
 		}
 	}
 	return spec, problems, nil
+}
+
+func (s *Service) webHTTPPort(ctx context.Context) int {
+	value, _ := s.Setting(ctx, SettingCaddyHTTPPort, "80")
+	port, _ := strconv.Atoi(value)
+	if port < 1 || port > 65535 {
+		return 80
+	}
+	return port
 }
 
 // nodeSetting reads key.CODE, falling back to key, then def.
@@ -361,6 +361,7 @@ func (s *Service) panelSites(ctx context.Context) ([]caddyconf.Site, []string, e
 	if err != nil {
 		return nil, nil, err
 	}
+	domain = strings.ToLower(strings.TrimSpace(domain))
 	webDomain, _ := s.Setting(ctx, SettingWebDomain, "")
 	webDomain = strings.ToLower(strings.TrimSpace(webDomain))
 	if domain == "" && webDomain == "" {
@@ -380,6 +381,7 @@ func (s *Service) panelSites(ctx context.Context) ([]caddyconf.Site, []string, e
 	if webBind == "" {
 		webBind = bind
 	}
+	bind, webBind = xrayconf.NormalizeBind(bind), xrayconf.NormalizeBind(webBind)
 	d, _ := s.Setting(ctx, SettingSubDecoy, "docs")
 	dp := s.EffectiveSubDecoyPath(ctx)
 	decoyRoute := caddyconf.Route{Kind: caddyconf.KindDecoy, Decoy: decoyName(d), DecoyPath: dp}

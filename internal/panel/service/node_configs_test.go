@@ -26,7 +26,13 @@ func TestCaddyNodeConfigRejectsLayoutRequiringSNIRouter(t *testing.T) {
 	if !strings.Contains(preview.CompiledNginx, "ssl_preread on;") || strings.Contains(preview.CompiledNginx, "uses Caddy") {
 		t.Fatalf("expected an nginx SNI router for a new node, got %q", preview.CompiledNginx)
 	}
-	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, input))
+	detail := must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, input))
+	if len(detail.Problems) != 0 || !strings.Contains(detail.CompiledNginx, "ssl_preread on;") {
+		t.Fatalf("new node apply did not return the validated SNI router: %v, %q", detail.Problems, detail.CompiledNginx)
+	}
+	for _, tag := range []string{"vless-reality", "vless-xhttp-reality"} {
+		inboundByTag(t, []byte(detail.CompiledXray), tag)
+	}
 
 	must0(t, store.SetNodeFacts(f.ctx, f.s.st.DB, n.ID, store.NodeFacts{Capabilities: []string{"inventory"}}))
 	if p := must(f.s.PreviewNodeConfigApply(f.ctx, n.ID, input, false)); !slices.ContainsFunc(p.Problems, func(s string) bool { return strings.Contains(s, "both listen") }) {
@@ -134,14 +140,26 @@ func TestFleetTemplateUpdateSkipsConflictingBinding(t *testing.T) {
 	}
 }
 
-func TestFleetTemplateUpdateSkipsNodeConfigChangedDuringValidation(t *testing.T) {
+func TestFleetTemplateUpdateRechecksLayout(t *testing.T) {
+	for _, change := range []string{"config", "domain", "capabilities", "address", "API port"} {
+		t.Run(change, func(t *testing.T) {
+			testFleetTemplateUpdateRechecksLayout(t, change)
+		})
+	}
+}
+
+func testFleetTemplateUpdateRechecksLayout(t *testing.T, change string) {
+	t.Helper()
 	f := newFixture(t)
 	n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl", Domain: "nl.example.com"}))
 	f.nginxNode(t, n)
 	const template = "vless-reality-selfsteal"
 	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{TemplateID: template}))
-	changed := must(store.GetNodeConfig(f.ctx, f.s.st.DB, n.ID))
-	changed.TemplateID = ""
+	expected := must(store.GetNodeConfig(f.ctx, f.s.st.DB, n.ID))
+	audit := must(store.ListAudit(f.ctx, f.s.st.DB, 100))
+	event := must(store.LastEventID(f.ctx, f.s.st.DB))
+	wakeups := 0
+	f.s.OnChange = func() { wakeups++ }
 
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "nginx")
@@ -184,17 +202,91 @@ while [ ! -f "$dir/release" ]; do sleep 0.01; done
 		case <-ticker.C:
 		}
 	}
-	if err := store.SaveNodeConfig(ctx, f.s.st.DB, changed); err != nil {
-		t.Fatalf("could not edit node config while nginx was running: %v", err)
+	reason := " (node layout or settings changed during update)"
+	switch change {
+	case "config":
+		expected.TemplateID = ""
+		must0(t, store.SaveNodeConfig(ctx, f.s.st.DB, expected))
+		reason = " (changed during update)"
+	case "domain":
+		n.Domain = "new.example.com"
+		must0(t, store.UpdateNode(ctx, f.s.st.DB, n))
+	case "capabilities":
+		must0(t, store.SetNodeFacts(ctx, f.s.st.DB, n.ID, store.NodeFacts{Capabilities: []string{"inventory"}}))
+	case "address":
+		must0(t, store.UpsertAddress(ctx, f.s.st.DB, &store.Address{
+			NodeID: n.ID, IP: "192.0.2.10", Family: "ipv4", OnInterface: true, IsPrimary: true,
+		}))
+	case "API port":
+		must0(t, store.SetSetting(ctx, f.s.st.DB, SettingXrayAPIPort, "443"))
 	}
 	must0(t, os.WriteFile(release, nil, 0600))
 	<-done
 	must0(t, updateErr)
-	if len(result.Updated) != 0 || !slices.Equal(result.Skipped, []string{n.Code + " (changed during update)"}) {
+	if len(result.Updated) != 0 || !slices.Equal(result.Skipped, []string{n.Code + reason}) {
 		t.Errorf("fleet update should skip the changed node, got %+v", result)
 	}
-	if after := must(store.GetNodeConfig(f.ctx, f.s.st.DB, n.ID)); !reflect.DeepEqual(after, changed) {
+	if after := must(store.GetNodeConfig(f.ctx, f.s.st.DB, n.ID)); !reflect.DeepEqual(after, expected) {
 		t.Error("fleet update overwrote the edited node config")
+	}
+	if wakeups != 0 || !reflect.DeepEqual(audit, must(store.ListAudit(f.ctx, f.s.st.DB, 100))) ||
+		event != must(store.LastEventID(f.ctx, f.s.st.DB)) {
+		t.Fatal("fleet update with only skipped nodes published a change")
+	}
+}
+
+func TestFleetTemplateUpdateWithoutMatchingNodes(t *testing.T) {
+	f := newFixture(t)
+	audit := must(store.ListAudit(f.ctx, f.s.st.DB, 100))
+	event := must(store.LastEventID(f.ctx, f.s.st.DB))
+	f.s.OnChange = func() { t.Error("fleet update with no matching nodes woke the reconciler") }
+
+	result := must(f.s.UpdateNodesFromTemplate(f.ctx, ActorCLI, "vless-reality-selfsteal", nil, nil))
+	if len(result.Updated) != 0 || len(result.Skipped) != 0 ||
+		!reflect.DeepEqual(audit, must(store.ListAudit(f.ctx, f.s.st.DB, 100))) ||
+		event != must(store.LastEventID(f.ctx, f.s.st.DB)) {
+		t.Fatalf("fleet update with no matching nodes published a change: %+v", result)
+	}
+}
+
+func TestFleetTemplateUpdateReturnsPreviewStoreError(t *testing.T) {
+	f := newFixture(t)
+	n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl", Domain: "nl.example.com"}))
+	const template = "vless-reality-selfsteal"
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{TemplateID: template}))
+	must(f.s.st.DB.ExecContext(f.ctx, "DROP TABLE geo_files"))
+
+	result, err := f.s.UpdateNodesFromTemplate(f.ctx, ActorCLI, template, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "geo_files") || len(result.Skipped) != 0 || len(result.Updated) != 0 {
+		t.Fatalf("expected the preview database error, got %+v, %v", result, err)
+	}
+}
+
+func TestFleetTemplateUpdateReportsOnlyCommittedNodes(t *testing.T) {
+	f := newFixture(t)
+	const template = "vless-reality-selfsteal"
+	var before []*store.NodeXrayConfig
+	for _, country := range []string{"nl", "de"} {
+		n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: country, Country: country, Domain: country + ".example.com"}))
+		must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{TemplateID: template}))
+		nc := must(store.GetNodeConfig(f.ctx, f.s.st.DB, n.ID))
+		nc.TemplateVersion = 0
+		must0(t, store.SaveNodeConfig(f.ctx, f.s.st.DB, nc))
+		before = append(before, nc)
+	}
+	must(f.s.st.DB.ExecContext(f.ctx, `CREATE TRIGGER reject_second_fleet_update BEFORE UPDATE ON node_configs
+		WHEN OLD.node_id > (SELECT MIN(node_id) FROM node_configs)
+		BEGIN SELECT RAISE(ABORT, 'fleet update rejected'); END;`))
+	f.s.OnChange = func() { t.Error("rolled-back fleet update woke the reconciler") }
+
+	result, err := f.s.UpdateNodesFromTemplate(f.ctx, ActorCLI, template, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "fleet update rejected") || len(result.Updated) != 0 {
+		t.Fatalf("expected the transaction error with no updated nodes, got %+v, %v", result, err)
+	}
+	for _, expected := range before {
+		if got := must(store.GetNodeConfig(f.ctx, f.s.st.DB, expected.NodeID)); !reflect.DeepEqual(got, expected) {
+			t.Fatalf("failed transaction saved config for node %d", expected.NodeID)
+		}
 	}
 }
 
@@ -244,6 +336,20 @@ func TestNodeConfigUsesGlobalXrayAPIPort(t *testing.T) {
 	contains(t, preview.CompiledXray, "127.0.0.1:12086")
 	desired := must(f.s.DesiredState(f.ctx, n.ID))
 	contains(t, string(desired.Config), "127.0.0.1:12086")
+}
+
+func TestNodeXrayAPIAddrFallsBackFromEmptySettings(t *testing.T) {
+	f := newFixture(t)
+	const code = "NL"
+	must0(t, f.s.SetSetting(f.ctx, ActorCLI, SettingXrayAPIPort, "12085"))
+	must0(t, f.s.SetSetting(f.ctx, ActorCLI, SettingXrayAPIPort+"."+code, ""))
+	if got := must(f.s.nodeXrayAPIAddr(f.ctx, code)); got != "127.0.0.1:12085" {
+		t.Fatalf("empty node setting: got %q", got)
+	}
+	must0(t, f.s.SetSetting(f.ctx, ActorCLI, SettingXrayAPIPort, ""))
+	if got := must(f.s.nodeXrayAPIAddr(f.ctx, code)); got != "127.0.0.1:10085" {
+		t.Fatalf("empty global setting: got %q", got)
+	}
 }
 
 func TestNodeConfigChecksGeneratedNginx(t *testing.T) {

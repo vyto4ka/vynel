@@ -221,6 +221,9 @@ func TestWebTakesXrayBind(t *testing.T) {
 	local := `{"listen":"127.0.0.1","port":443,"protocol":"vless"}`
 	udp := `{"listen":"192.0.2.1","port":443,"protocol":"hysteria"}`
 	kcp := `{"listen":"192.0.2.1","port":443,"protocol":"vless","streamSettings":{"network":"mkcp"}}`
+	udpOnly := `{"listen":"192.0.2.1","port":443,"protocol":"dokodemo-door","settings":{"network":"udp"}}`
+	dual := `{"listen":"192.0.2.1","port":443,"protocol":"shadowsocks","settings":{"network":"tcp,udp"}}`
+	unix := `{"listen":" /dev/shm/vless.sock ","port":443,"protocol":"vless"}`
 	config := func(inbounds ...string) []byte {
 		return []byte(`{"inbounds":[` + strings.Join(inbounds, ",") + `]}`)
 	}
@@ -240,10 +243,15 @@ func TestWebTakesXrayBind(t *testing.T) {
 		{name: "ipv4 wildcard only", cur: config(v6, a), next: config(v6), nginx: "listen 443 ssl;", want: true},
 		{name: "loopback moves to nginx", cur: config(local), next: config(), nginx: "listen 127.0.0.1:443 ssl;", want: true},
 		{name: "api moves to nginx", cur: []byte(`{"api":{"listen":"127.0.0.1:8443"}}`), next: []byte(`{"api":{"listen":"127.0.0.1:10085"}}`), nginx: "listen 127.0.0.1:8443 ssl;", want: true},
+		{name: "localhost API moves to nginx IPv6", cur: []byte(`{"api":{"listen":" Localhost : 8443 "}}`), next: config(), nginx: "listen [::1]:8443 ssl;", want: true},
+		{name: "IPv6 loopback moves to Caddy localhost", cur: config(`{"listen":" ::1 ","port":443,"protocol":"vless"}`), next: config(), caddy: []byte(`{"apps":{"http":{"servers":{"https":{"listen":[" localhost : 443 "]}}}}}`), want: true},
 		{name: "xray retains bind", cur: config(a, b), next: config(a), nginx: "listen 192.0.2.1:443 ssl;"},
 		{name: "only udp remains", cur: config(a), next: config(udp), nginx: "listen 192.0.2.1:443 ssl;", want: true},
 		{name: "udp released", cur: config(udp), next: config(), nginx: "listen 192.0.2.1:443 ssl;"},
 		{name: "mkcp released", cur: config(kcp), next: config(), nginx: "listen 192.0.2.1:443 ssl;"},
+		{name: "UDP dokodemo released", cur: config(udpOnly), next: config(), nginx: "listen 192.0.2.1:443 ssl;"},
+		{name: "dual transport releases TCP", cur: config(dual), next: config(udpOnly), nginx: "listen 192.0.2.1:443 ssl;", want: true},
+		{name: "Unix socket and nginx wildcard", cur: config(unix), next: config(), nginx: "listen 443 ssl;"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := webTakesXrayPort(tt.cur, tt.next, tt.caddy, tt.nginx); got != tt.want {

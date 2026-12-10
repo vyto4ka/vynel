@@ -35,6 +35,7 @@ import (
 	"time"
 
 	"github.com/vyto4ka/vynel/internal/nginxconf"
+	"github.com/vyto4ka/vynel/internal/xrayconf"
 )
 
 // Table is the nftables table vynel owns; nothing else is touched.
@@ -216,11 +217,8 @@ func collapsePrefixes(entries []string) (v4, v6 []string) {
 // ---- what the server serves ----
 
 func public(host string) bool {
-	if host == "" || host == "0.0.0.0" || host == "::" {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip == nil || !ip.IsLoopback()
+	host = xrayconf.NormalizeListenAddress(host)
+	return !xrayconf.IsLoopbackHost(host) && !xrayconf.IsUnixListenAddress(host)
 }
 
 func portOf(v any) int {
@@ -239,29 +237,22 @@ func portOf(v any) int {
 // XrayPorts lists the public inbounds of an Xray config.
 func XrayPorts(cfg []byte) []Port {
 	var c struct {
-		Inbounds []struct {
-			Tag            string         `json:"tag"`
-			Listen         string         `json:"listen"`
-			Port           any            `json:"port"`
-			Protocol       string         `json:"protocol"`
-			StreamSettings map[string]any `json:"streamSettings"`
-		} `json:"inbounds"`
+		Inbounds []map[string]any `json:"inbounds"`
 	}
 	if json.Unmarshal(cfg, &c) != nil {
 		return nil
 	}
 	var out []Port
 	for _, in := range c.Inbounds {
-		p := portOf(in.Port)
-		if p == 0 || !public(in.Listen) {
+		p := portOf(in["port"])
+		listen, _ := in["listen"].(string)
+		if p == 0 || !public(listen) {
 			continue
 		}
-		proto := "tcp"
-		network := in.StreamSettings["network"]
-		if in.Protocol == "hysteria" || network == "hysteria" || network == "kcp" || network == "mkcp" {
-			proto = "udp"
+		tag, _ := in["tag"].(string)
+		for _, proto := range xrayconf.Transports(in) {
+			out = append(out, Port{Port: p, Proto: proto, Why: "Xray " + tag})
 		}
-		out = append(out, Port{Port: p, Proto: proto, Why: "Xray " + in.Tag})
 	}
 	return out
 }

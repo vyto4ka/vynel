@@ -114,6 +114,16 @@ func RenderNodeDocument(
 	var allTags []string
 	disabledTags := map[string]bool{}
 
+	usedTags := map[string]bool{}
+	for _, raw := range rawInbounds {
+		in, _ := raw.(map[string]any)
+		tag, _ := in["tag"].(string)
+		tag = strings.TrimSpace(tag)
+		if tag != "" && !(in["protocol"] == "dokodemo-door" && (tag == "api" || tag == "API")) {
+			usedTags[tag] = true
+		}
+	}
+
 	for idx, raw := range rawInbounds {
 		inMap, ok := raw.(map[string]any)
 		if !ok {
@@ -126,7 +136,12 @@ func RenderNodeDocument(
 			continue
 		}
 		if tag == "" {
-			tag = fmt.Sprintf("%s-%d", nonEmpty(proto, "inbound"), idx+1)
+			base := nonEmpty(proto, "inbound")
+			tag = fmt.Sprintf("%s-%d", base, idx+1)
+			for i := idx + 2; usedTags[tag]; i++ {
+				tag = fmt.Sprintf("%s-%d", base, i)
+			}
+			usedTags[tag] = true
 		}
 
 		bind, hasBind := bindings[tag]
