@@ -68,7 +68,7 @@ export default {
   download_now: 'Скачать сейчас',
   empty_by_address_or_by: 'Пусто — по адресу или по первому серверу',
   empty_entry_flag_exit_flag: 'Заполняется автоматически («флаг вход → флаг выход»); можно изменить',
-  empty_from_the_entry_and: 'Пусто — из нод входа и выхода',
+  empty_from_the_entry_and: 'Заполняется автоматически из нод входа и выхода; можно изменить',
   ended: 'закончился {v}',
   entry: 'Вход',
   entry_node_1: 'Вход (нода 1)',

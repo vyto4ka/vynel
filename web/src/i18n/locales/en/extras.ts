@@ -68,7 +68,7 @@ export default {
   download_now: 'Download now',
   empty_by_address_or_by: 'Empty — by address or by the first server',
   empty_entry_flag_exit_flag: 'Filled automatically (“entry flag → exit flag”); editable',
-  empty_from_the_entry_and: 'Empty — from the entry and exit nodes',
+  empty_from_the_entry_and: 'Filled automatically from the entry and exit nodes; editable',
   ended: 'ended {v}',
   entry: 'Entry',
   entry_node_1: 'Entry (node 1)',
