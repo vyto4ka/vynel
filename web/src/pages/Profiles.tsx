@@ -15,6 +15,7 @@ import {
   XrayTemplateCheckResult,
   XrayTemplateInfo,
 } from '../api'
+import { invalidateCache } from '../cache'
 import { CodeEditor, parseObject, pretty } from '../code'
 import { InboundPickerModal, mergeInboundIntoConfig, NodeConfigApplyModal } from '../components/NodeConfigApplyModal'
 import { extractInboundTagsFromJson, NodeNeedsSummary, PortRulesEditor, TokenBar } from '../components/PortRulesEditor'
@@ -45,6 +46,7 @@ export function XrayTemplatesPage() {
   const confirm = useConfirm()
 
   const reloadAll = () => {
+    invalidateCache(['xray/templates', 'nodes', 'groups'])
     templates.reload()
     nodes.reload()
   }
@@ -143,10 +145,12 @@ export function XrayTemplatesPage() {
                             client: tpl.client,
                           }),
                       },
-                      ...(tpl.nodesTotal > 0
+                      ...(tpl.nodes.some((ns) => !ns.combined)
                         ? [
                             {
-                              label: t('profiles.update_nodes_btn', { n: tpl.nodesOutdated || tpl.nodesTotal }),
+                              label: t('profiles.update_nodes_btn', {
+                                n: tpl.nodesOutdated || tpl.nodes.filter((ns) => !ns.combined).length,
+                              }),
                               icon: 'refresh',
                               onClick: () => setFleetTplId(tpl.id),
                             },
@@ -220,11 +224,15 @@ export function XrayTemplatesPage() {
                             href={`#/nodes/${ns.nodeId}`}
                             className="chip mono"
                             title={
-                              ns.modified
-                                ? t('nodes.config_modified_badge')
-                                : ns.outdated
-                                  ? `v${ns.appliedVersion} → v${ns.latestVersion}`
-                                  : `v${ns.appliedVersion}`
+                              ns.combined
+                                ? t('profiles.combined_node_config_hint')
+                                : ns.modified
+                                  ? t('nodes.config_modified_badge')
+                                  : ns.outdated
+                                    ? `v${ns.appliedVersion} → v${ns.latestVersion}`
+                                    : ns.appliedVersion > 0
+                                      ? `v${ns.appliedVersion}`
+                                      : ns.nodeName
                             }
                           >
                             {ns.flag} {ns.nodeCode}

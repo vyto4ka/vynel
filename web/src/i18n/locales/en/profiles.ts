@@ -73,4 +73,5 @@ export default {
   block_ru_title: 'Drop RU traffic',
   block_ru_desc: 'Russian domains (geosite:category-ru, .ru, .su, .xn--p1ai) and IPs (geoip:ru) are dropped to BLOCK. Applies only to this template.',
   block_ru_badge: 'Drop RU',
+  combined_node_config_hint: 'Part of a combined node config',
 }

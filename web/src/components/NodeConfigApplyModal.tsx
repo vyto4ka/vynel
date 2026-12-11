@@ -535,7 +535,7 @@ export function InboundPickerModal({
   onPick,
 }: {
   onClose: () => void
-  onPick: (inboundObj: Record<string, any>, ports: PortRule[]) => void
+  onPick: (inboundObj: Record<string, any>, ports: PortRule[], source?: { templateId: string; templateTag: string }) => void
 }) {
   const templates = useLoad(() => get<XrayTemplateInfo[]>('xray/templates'), [], 0, {
     cacheKey: 'xray/templates',
@@ -543,10 +543,10 @@ export function InboundPickerModal({
   })
   const toast = useToast()
 
-  const pick = (inb: TemplateInboundSummary) => {
+  const pick = (templateId: string, inb: TemplateInboundSummary) => {
     try {
       const parsed = JSON.parse(inb.inboundJson)
-      onPick(parsed, inb.ports || [])
+      onPick(parsed, inb.ports || [], { templateId, templateTag: inb.tag })
       onClose()
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e), true)
@@ -575,7 +575,7 @@ export function InboundPickerModal({
                         {inb.security ? ` / ${inb.security}` : ''} · {inb.port}
                       </span>
                     </div>
-                    <button type="button" className="btn sm primary" onClick={() => pick(inb)}>
+                    <button type="button" className="btn sm primary" onClick={() => pick(tpl.id, inb)}>
                       <Icon name="plus" /> {t('common.add')}
                     </button>
                   </div>
@@ -594,7 +594,7 @@ export function mergeInboundIntoConfig(
   currentPorts: PortRule[],
   inboundObj: Record<string, any>,
   inboundPorts: PortRule[],
-): { configJson: string; ports: PortRule[] } {
+): { configJson: string; ports: PortRule[]; tag: string } {
   const { value, error } = parseObject(currentConfigJson)
   if (error) throw new Error(error)
   const doc = value ?? { inbounds: [] }
@@ -626,5 +626,5 @@ export function mergeInboundIntoConfig(
     seen.add(key)
     return true
   })
-  return { configJson: pretty(doc), ports: nextPorts }
+  return { configJson: pretty(doc), ports: nextPorts, tag: newTag }
 }
