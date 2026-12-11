@@ -926,3 +926,122 @@ func TestApplyNodeConfigPreservesInboundProvenanceAndInboundTemplates(t *testing
 		}
 	}
 }
+
+func TestResolveApplySourceValidationAndDetachedBackfill(t *testing.T) {
+	f := newFixture(t)
+	n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Code: "NL", Country: "nl", Domain: "nl.example.com", Manual: true}))
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{TemplateID: "vless-xhttp-tls"}))
+
+	// Clear existing inbound TemplateID to simulate legacy/partial provenance on a single-template node.
+	nis := must(f.s.NodeInbounds(f.ctx, n.ID))
+	if len(nis) != 1 {
+		t.Fatalf("expected 1 inbound, got %d", len(nis))
+	}
+	origTag := nis[0].Tag
+	nis[0].TemplateID = ""
+	nis[0].TemplateTag = ""
+	must0(t, store.UpdateNodeInbound(f.ctx, f.s.st.DB, nis[0]))
+
+	// Re-appending the node's own template must still be rejected even when ni.TemplateID was empty.
+	if _, err := f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{
+		TemplateID: "vless-xhttp-tls",
+		Append:     true,
+	}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid when re-appending prev.TemplateID, got %v", err)
+	}
+
+	det := must(f.s.GetNodeXrayConfig(f.ctx, n.ID, true))
+	hyPreset, _ := xrayconf.GetBuiltinPreset("hysteria2")
+	doc := must(xrayconf.ParseConfigJSON(det.ConfigJSON))
+	hyDoc := must(xrayconf.ParseConfigJSON(hyPreset.ConfigJSON))
+	hyIn := anyList(hyDoc["inbounds"])[0].(map[string]any)
+	hyIn["tag"] = "hysteria2-alt"
+	doc["inbounds"] = append(anyList(doc["inbounds"]), hyIn)
+	merged := must(xrayconf.MarshalIndent(doc))
+	ports := append([]xrayconf.PortRule(nil), det.Ports...)
+	for _, r := range hyPreset.Ports {
+		if r.InboundTag == "hysteria2" {
+			r.InboundTag = "hysteria2-alt"
+		}
+		ports = append(ports, r)
+	}
+
+	// Bogus TemplateTag must be rejected with ErrInvalid.
+	if _, err := f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{
+		ConfigJSON: string(merged),
+		Ports:      ports,
+		InboundTemplates: map[string]InboundTemplateRef{
+			"hysteria2-alt": {TemplateID: "hysteria2", TemplateTag: "nonexistent"},
+		},
+	}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for bogus templateTag, got %v", err)
+	}
+
+	// Ambiguous multi-inbound template with renamed tag and empty TemplateTag must be rejected.
+	const multiID = "multi-vless"
+	must(f.s.SaveXrayTemplate(f.ctx, ActorCLI, multiID, XrayTemplateInput{
+		Title: "Multi VLESS",
+		ConfigJSON: `{
+  "inbounds": [
+    {"tag":"vless-a","port":8445,"listen":"0.0.0.0","protocol":"vless","settings":{"clients":[],"decryption":"none"}},
+    {"tag":"vless-b","port":8446,"listen":"0.0.0.0","protocol":"vless","settings":{"clients":[],"decryption":"none"}}
+  ]
+}`,
+	}, true))
+	if _, err := f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{
+		ConfigJSON: string(merged),
+		Ports:      ports,
+		InboundTemplates: map[string]InboundTemplateRef{
+			"hysteria2-alt": {TemplateID: multiID},
+		},
+	}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid when templateTag is omitted for renamed multi-inbound template, got %v", err)
+	}
+
+	// Renamed single-inbound template with empty TemplateTag resolves the template's single tag
+	// and backfills the original TemplateID on the retained inbound when detaching.
+	res := must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{
+		ConfigJSON: string(merged),
+		Ports:      ports,
+		InboundTemplates: map[string]InboundTemplateRef{
+			"hysteria2-alt": {TemplateID: "hysteria2"},
+		},
+	}))
+	if res.TemplateID != "" {
+		t.Fatalf("expected detached TemplateID, got %q", res.TemplateID)
+	}
+	afterNIs := must(f.s.NodeInbounds(f.ctx, n.ID))
+	if len(afterNIs) != 2 {
+		t.Fatalf("expected 2 inbounds, got %d", len(afterNIs))
+	}
+	byTag := map[string]*store.NodeInbound{}
+	for _, ni := range afterNIs {
+		byTag[ni.Tag] = ni
+	}
+	if byTag[origTag] == nil || byTag[origTag].TemplateID != "vless-xhttp-tls" {
+		t.Fatalf("expected retained inbound %s to keep vless-xhttp-tls provenance, got %+v", origTag, byTag[origTag])
+	}
+	if byTag["hysteria2-alt"] == nil || byTag["hysteria2-alt"].TemplateID != "hysteria2" || byTag["hysteria2-alt"].TemplateTag != "hysteria2" {
+		t.Fatalf("expected renamed inbound to resolve TemplateTag=hysteria2, got %+v", byTag["hysteria2-alt"])
+	}
+
+	// Same backfill must preserve prev.TemplateID when detaching via Append=true.
+	n2, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "DE", Code: "DE", Country: "de", Domain: "de.example.com", Manual: true}))
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n2.ID, NodeConfigApplyInput{TemplateID: "vless-xhttp-tls"}))
+	nis2 := must(f.s.NodeInbounds(f.ctx, n2.ID))
+	nis2[0].TemplateID = ""
+	nis2[0].TemplateTag = ""
+	must0(t, store.UpdateNodeInbound(f.ctx, f.s.st.DB, nis2[0]))
+
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n2.ID, NodeConfigApplyInput{TemplateID: "hysteria2", Append: true}))
+	afterAppendNIs := must(f.s.NodeInbounds(f.ctx, n2.ID))
+	if len(afterAppendNIs) != 2 || afterAppendNIs[0].TemplateID != "vless-xhttp-tls" || afterAppendNIs[1].TemplateID != "hysteria2" {
+		t.Fatalf("expected Append detach to backfill prev.TemplateID, got %+v", afterAppendNIs)
+	}
+	for _, tplID := range []string{"vless-xhttp-tls", "hysteria2"} {
+		info := must(f.s.GetXrayTemplate(f.ctx, tplID))
+		if info.NodesTotal != 2 || len(info.Nodes) != 2 {
+			t.Fatalf("template %s missing combined nodes after backfill: %+v", tplID, info.Nodes)
+		}
+	}
+}

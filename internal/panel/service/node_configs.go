@@ -987,6 +987,9 @@ func (s *Service) resolveApplySource(ctx context.Context, q store.DBTX, prev *st
 	}
 	out.templateIDs = templateIDs
 	if in.Append {
+		if prev != nil && prev.TemplateID != "" && seen[prev.TemplateID] {
+			return nil, invalid("template %s is already applied to this node", prev.TemplateID)
+		}
 		for _, ni := range existingNIs {
 			if seen[ni.TemplateID] {
 				return nil, invalid("template %s is already applied to this node", ni.TemplateID)
@@ -1097,6 +1100,7 @@ func (s *Service) resolveApplySource(ctx context.Context, q store.DBTX, prev *st
 				if prev.ClientJSON != "" {
 					out.clientJSON = prev.ClientJSON
 				}
+				backfillDetachedTemplateSources(doc, prev, existingNIs, out.inboundSources)
 			}
 		}
 		raw, err := xrayconf.MarshalIndent(doc)
@@ -1122,16 +1126,20 @@ func (s *Service) resolveApplySource(ctx context.Context, q store.DBTX, prev *st
 			if tplID == "" {
 				continue
 			}
-			if _, _, err := s.resolveXrayTemplateTx(ctx, q, tplID); err != nil {
+			tpl, _, err := s.resolveXrayTemplateTx(ctx, q, tplID)
+			if err != nil {
+				return nil, err
+			}
+			tplTag, err := resolveTemplateInboundTag(tpl, ref.TemplateTag, tag)
+			if err != nil {
 				return nil, err
 			}
 			picked[tag] = inboundTemplateSource{
 				id:  tplID,
-				tag: firstNonEmpty(strings.TrimSpace(ref.TemplateTag), tag),
+				tag: tplTag,
 			}
 		}
 		if len(picked) > 0 {
-			out.inboundSources = picked
 			if prev != nil && prev.TemplateID != "" {
 				for _, src := range picked {
 					if src.id != prev.TemplateID {
@@ -1140,6 +1148,10 @@ func (s *Service) resolveApplySource(ctx context.Context, q store.DBTX, prev *st
 					}
 				}
 			}
+			if out.detached {
+				backfillDetachedTemplateSources(doc, prev, existingNIs, picked)
+			}
+			out.inboundSources = picked
 		}
 	}
 	if in.Client != nil {
@@ -1150,6 +1162,69 @@ func (s *Service) resolveApplySource(ctx context.Context, q store.DBTX, prev *st
 		out.clientJSON = raw
 	}
 	return out, nil
+}
+
+func resolveTemplateInboundTag(tpl *store.XrayTemplate, requestedTag, fallbackTag string) (string, error) {
+	doc, err := xrayconf.ParseConfigJSON(tpl.ConfigJSON)
+	if err != nil {
+		return "", invalid("%v", err)
+	}
+	var tags []string
+	tagSet := map[string]bool{}
+	for _, raw := range anyList(doc["inbounds"]) {
+		inMap, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		proto := str(inMap["protocol"])
+		tag := strings.TrimSpace(str(inMap["tag"]))
+		if proto == "dokodemo-door" && (tag == "api" || tag == "API") {
+			continue
+		}
+		if tag == "" || !xrayconf.AcceptsClients(proto) || tagSet[tag] {
+			continue
+		}
+		tagSet[tag] = true
+		tags = append(tags, tag)
+	}
+	if req := strings.TrimSpace(requestedTag); req != "" {
+		if !tagSet[req] {
+			return "", invalid("inbound %s not found in template %s", req, tpl.ID)
+		}
+		return req, nil
+	}
+	if tagSet[fallbackTag] {
+		return fallbackTag, nil
+	}
+	if len(tags) == 1 {
+		return tags[0], nil
+	}
+	return "", invalid("templateTag is required for template %s", tpl.ID)
+}
+
+func backfillDetachedTemplateSources(
+	doc map[string]any,
+	prev *store.NodeXrayConfig,
+	existingNIs []*store.NodeInbound,
+	sources map[string]inboundTemplateSource,
+) {
+	if prev == nil || prev.TemplateID == "" || len(existingNIs) == 0 {
+		return
+	}
+	inboundsByTag := xrayconf.InboundByTagMap(doc)
+	for _, ni := range existingNIs {
+		if ni.TemplateID != "" || ni.Tag == "" || sources[ni.Tag].id != "" {
+			continue
+		}
+		inb := inboundsByTag[ni.Tag]
+		if inb == nil || !xrayconf.AcceptsClients(str(inb["protocol"])) {
+			continue
+		}
+		sources[ni.Tag] = inboundTemplateSource{
+			id:  prev.TemplateID,
+			tag: firstNonEmpty(ni.TemplateTag, ni.Tag),
+		}
+	}
 }
 
 func (preview *NodeConfigPreviewResult) blockingProblem() error {

@@ -1347,11 +1347,13 @@ function NodeXrayConfigTab({
                             className="btn sm ghost"
                             onClick={async () => {
                               if (await confirm(<><Trans k="nodes.delete_inbound_confirm" v={{ tag: ep.tag }} /></>, t('common.delete'))) {
-                                act(() => del(`inbounds/${ep.nodeInboundId}`), t('nodes.inbound_deleted')).then(() => {
-                                  setPickedTemplates({})
-                                  setDirty(false)
-                                  detail.reload()
-                                  onReload()
+                                act(() => del(`inbounds/${ep.nodeInboundId}`), t('nodes.inbound_deleted')).then((r) => {
+                                  if (r !== undefined) {
+                                    setPickedTemplates({})
+                                    setDirty(false)
+                                    detail.reload()
+                                    onReload()
+                                  }
                                 })
                               }
                             }}
