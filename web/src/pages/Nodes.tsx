@@ -1,6 +1,6 @@
 import { FormEvent, useEffect, useRef, useState } from 'react'
 import { del, get, Inbound, JoinInfo, Node, NodeWizard, patch, post, SelfHost, XrayTemplateInfo } from '../api'
-import { prefetch } from '../cache'
+import { invalidateCache, prefetch } from '../cache'
 import { CodeEditor, parseObject, pretty } from '../code'
 import { NodeConfigApplyModal } from '../components/NodeConfigApplyModal'
 import { NodeNeedsSummary } from '../components/PortRulesEditor'
@@ -34,6 +34,7 @@ export function Nodes() {
   const act = useAction()
   const confirm = useConfirm()
   const reload = () => {
+    invalidateCache(['nodes', 'xray/templates', 'groups'])
     nodes.reload()
     selfHost.reload()
     templates.reload()
@@ -810,7 +811,10 @@ function NodeWizardModal({
       t('nodes.config_applied_ok'),
     )
     setBusy(false)
-    if (r !== undefined) setStep(3)
+    if (r !== undefined) {
+      invalidateCache(['nodes', 'xray/templates', 'groups'])
+      setStep(3)
+    }
   }
 
   const confirmChecks = async () => {

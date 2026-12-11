@@ -709,3 +709,220 @@ func TestApplyNodeConfigRejectsSaveAsTemplateWithAppend(t *testing.T) {
 		t.Fatalf("apply error = %v, want %q", err, want)
 	}
 }
+
+func TestXrayTemplatesIncludesCombinedNodes(t *testing.T) {
+	const xhttp = "vless-xhttp-tls"
+	const hysteria = "hysteria2"
+
+	for _, tc := range []struct {
+		name string
+		run  func(t *testing.T, f *fixture, nodeID int64)
+	}{
+		{
+			name: "multiple templates",
+			run: func(t *testing.T, f *fixture, nodeID int64) {
+				must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, nodeID, NodeConfigApplyInput{TemplateIDs: []string{xhttp, hysteria}}))
+			},
+		},
+		{
+			name: "append template",
+			run: func(t *testing.T, f *fixture, nodeID int64) {
+				must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, nodeID, NodeConfigApplyInput{TemplateID: xhttp}))
+				must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, nodeID, NodeConfigApplyInput{TemplateID: hysteria, Append: true}))
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Code: "NL", Country: "nl", Domain: "nl.example.com", Manual: true}))
+			tc.run(t, f, n.ID)
+
+			all := must(f.s.XrayTemplates(f.ctx))
+			for _, tplID := range []string{xhttp, hysteria} {
+				var info *XrayTemplateInfo
+				for _, item := range all {
+					if item.ID == tplID {
+						info = item
+						break
+					}
+				}
+				if info == nil {
+					t.Fatalf("template %s missing from XrayTemplates()", tplID)
+				}
+				if info.NodesTotal != 1 || info.NodesOutdated != 0 || info.NodesModified != 0 || len(info.Nodes) != 1 {
+					t.Fatalf("%s unexpected fleet summary: %+v", tplID, info)
+				}
+				ns := info.Nodes[0]
+				if ns.NodeID != n.ID || ns.NodeCode != n.Code || !ns.Combined || ns.AppliedVersion != 0 || ns.Outdated || ns.Modified {
+					t.Fatalf("%s unexpected node status: %+v", tplID, ns)
+				}
+				single := must(f.s.GetXrayTemplate(f.ctx, tplID))
+				if single.NodesTotal != 1 || len(single.Nodes) != 1 || !single.Nodes[0].Combined {
+					t.Fatalf("%s GetXrayTemplate mismatch: %+v", tplID, single)
+				}
+			}
+		})
+	}
+}
+
+func TestXrayTemplatesMixedFleetAndDetach(t *testing.T) {
+	f := newFixture(t)
+	n1, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Code: "NL", Country: "nl", Domain: "nl.example.com", Manual: true}))
+	n2, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "DE", Code: "DE", Country: "de", Domain: "de.example.com", Manual: true}))
+
+	// Create a multi-inbound template so we also verify node deduplication when multiple inbounds share one template.
+	const multiID = "multi-xhttp"
+	must(f.s.SaveXrayTemplate(f.ctx, ActorCLI, multiID, XrayTemplateInput{
+		Title: "Multi XHTTP",
+		ConfigJSON: `{
+  "inbounds": [
+    {"tag":"xhttp-a","port":8443,"listen":"0.0.0.0","protocol":"vless","settings":{"clients":[],"decryption":"none"}},
+    {"tag":"xhttp-b","port":8444,"listen":"0.0.0.0","protocol":"vless","settings":{"clients":[],"decryption":"none"}}
+  ]
+}`,
+	}, true))
+
+	// n1 combines multi-xhttp + hysteria2; n2 uses multi-xhttp standalone.
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n1.ID, NodeConfigApplyInput{TemplateIDs: []string{multiID, "hysteria2"}}))
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n2.ID, NodeConfigApplyInput{TemplateID: multiID}))
+
+	// Bump multi-xhttp to v2 so n2 becomes outdated while n1 remains combined.
+	tplV1 := must(f.s.GetXrayTemplate(f.ctx, multiID))
+	must(f.s.SaveXrayTemplate(f.ctx, ActorCLI, multiID, XrayTemplateInput{
+		Title: tplV1.Title,
+		ConfigJSON: `{
+  "inbounds": [
+    {"tag":"xhttp-a","port":8445,"listen":"0.0.0.0","protocol":"vless","settings":{"clients":[],"decryption":"none"}},
+    {"tag":"xhttp-b","port":8444,"listen":"0.0.0.0","protocol":"vless","settings":{"clients":[],"decryption":"none"}}
+  ]
+}`,
+	}, false))
+
+	info := must(f.s.GetXrayTemplate(f.ctx, multiID))
+	if info.NodesTotal != 2 || info.NodesOutdated != 1 || info.NodesModified != 0 || len(info.Nodes) != 2 {
+		t.Fatalf("unexpected mixed fleet stats: total=%d outdated=%d modified=%d nodes=%+v",
+			info.NodesTotal, info.NodesOutdated, info.NodesModified, info.Nodes)
+	}
+	if info.Nodes[0].NodeID != n1.ID || !info.Nodes[0].Combined || info.Nodes[0].Outdated {
+		t.Fatalf("expected n1 combined and not outdated, got %+v", info.Nodes[0])
+	}
+	if info.Nodes[1].NodeID != n2.ID || info.Nodes[1].Combined || !info.Nodes[1].Outdated {
+		t.Fatalf("expected n2 standalone and outdated, got %+v", info.Nodes[1])
+	}
+
+	// Fleet update updates only standalone n2, leaving combined n1 untouched.
+	res := must(f.s.UpdateNodesFromTemplate(f.ctx, ActorCLI, multiID, nil, nil))
+	if !slices.Equal(res.Updated, []string{n2.Code}) {
+		t.Fatalf("expected fleet update to update only %s, got %+v", n2.Code, res)
+	}
+
+	// Detach hysteria2 inbound from n1: hysteria2 no longer lists n1, multi-xhttp still lists n1.
+	nis := must(f.s.NodeInbounds(f.ctx, n1.ID))
+	var hyID int64
+	for _, ni := range nis {
+		if ni.TemplateID == "hysteria2" {
+			hyID = ni.ID
+			break
+		}
+	}
+	if hyID == 0 {
+		t.Fatal("hysteria2 inbound not found on n1")
+	}
+	must0(t, f.s.DetachInbound(f.ctx, ActorCLI, hyID))
+
+	hyInfo := must(f.s.GetXrayTemplate(f.ctx, "hysteria2"))
+	if hyInfo.NodesTotal != 0 || len(hyInfo.Nodes) != 0 {
+		t.Fatalf("detached template still lists node: %+v", hyInfo.Nodes)
+	}
+	multiAfter := must(f.s.GetXrayTemplate(f.ctx, multiID))
+	if multiAfter.NodesTotal != 2 || len(multiAfter.Nodes) != 2 {
+		t.Fatalf("remaining template lost combined node after detach: %+v", multiAfter.Nodes)
+	}
+}
+
+func TestApplyNodeConfigPreservesInboundProvenanceAndInboundTemplates(t *testing.T) {
+	f := newFixture(t)
+	n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Code: "NL", Country: "nl", Domain: "nl.example.com", Manual: true}))
+
+	// 1. Combined config with ClientJSON preserves inbound provenance and ClientJSON on in-place edit.
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{
+		TemplateIDs: []string{"vless-xhttp-tls", "hysteria2"},
+		Client:      &ProfileClient{Custom: true, Mode: "json", Config: `{"outbounds":[{"tag":"proxy"}]}`},
+	}))
+	cur := must(f.s.GetNodeXrayConfig(f.ctx, n.ID, true))
+	editedJSON := strings.Replace(cur.ConfigJSON, `"/api/stream"`, `"/api/stream-edited"`, 1)
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{
+		ConfigJSON: editedJSON,
+		Ports:      cur.Ports,
+	}))
+	afterEdit := must(store.GetNodeConfig(f.ctx, f.s.st.DB, n.ID))
+	if afterEdit.ClientJSON == "" {
+		t.Fatal("in-place edit dropped previous ClientJSON on combined node")
+	}
+	for _, ni := range must(f.s.NodeInbounds(f.ctx, n.ID)) {
+		if ni.TemplateID == "" {
+			t.Fatalf("in-place edit wiped TemplateID on retained inbound %s", ni.Tag)
+		}
+	}
+	for _, tplID := range []string{"vless-xhttp-tls", "hysteria2"} {
+		info := must(f.s.GetXrayTemplate(f.ctx, tplID))
+		if info.NodesTotal != 1 || len(info.Nodes) != 1 || !info.Nodes[0].Combined {
+			t.Fatalf("template %s lost combined node after in-place edit: %+v", tplID, info.Nodes)
+		}
+	}
+
+	// Explicit DetachTemplate=true clears TemplateID from node_inbounds.
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{
+		ConfigJSON:     editedJSON,
+		Ports:          cur.Ports,
+		DetachTemplate: true,
+	}))
+	for _, ni := range must(f.s.NodeInbounds(f.ctx, n.ID)) {
+		if ni.TemplateID != "" {
+			t.Fatalf("DetachTemplate=true did not clear TemplateID on %s: %q", ni.Tag, ni.TemplateID)
+		}
+	}
+
+	// 2. Single-template node gains a second inbound picked from another template via InboundTemplates.
+	n2, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "DE", Code: "DE", Country: "de", Domain: "de.example.com", Manual: true}))
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n2.ID, NodeConfigApplyInput{TemplateID: "vless-xhttp-tls"}))
+	det2 := must(f.s.GetNodeXrayConfig(f.ctx, n2.ID, true))
+	hyPreset, _ := xrayconf.GetBuiltinPreset("hysteria2")
+	doc2 := must(xrayconf.ParseConfigJSON(det2.ConfigJSON))
+	hyDoc := must(xrayconf.ParseConfigJSON(hyPreset.ConfigJSON))
+	doc2["inbounds"] = append(anyList(doc2["inbounds"]), anyList(hyDoc["inbounds"])...)
+	merged2 := must(xrayconf.MarshalIndent(doc2))
+	ports2 := append(append([]xrayconf.PortRule(nil), det2.Ports...), hyPreset.Ports...)
+
+	// Unknown template ID must fail with ErrNotFound.
+	if _, err := f.s.ApplyNodeConfig(f.ctx, ActorCLI, n2.ID, NodeConfigApplyInput{
+		ConfigJSON: string(merged2),
+		Ports:      ports2,
+		InboundTemplates: map[string]InboundTemplateRef{
+			"hysteria2": {TemplateID: "does-not-exist"},
+		},
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for unknown template in InboundTemplates, got %v", err)
+	}
+
+	res2 := must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n2.ID, NodeConfigApplyInput{
+		ConfigJSON: string(merged2),
+		Ports:      ports2,
+		InboundTemplates: map[string]InboundTemplateRef{
+			"hysteria2": {TemplateID: "hysteria2", TemplateTag: "hysteria2"},
+		},
+	}))
+	if res2.TemplateID != "" {
+		t.Fatalf("expected single-template link to detach when adding inbound from another template, got %q", res2.TemplateID)
+	}
+	nis2 := must(f.s.NodeInbounds(f.ctx, n2.ID))
+	if len(nis2) != 2 || nis2[0].TemplateID != "vless-xhttp-tls" || nis2[1].TemplateID != "hysteria2" || nis2[1].TemplateTag != "hysteria2" {
+		t.Fatalf("unexpected inbound provenance on n2: %+v", nis2)
+	}
+	for _, tplID := range []string{"vless-xhttp-tls", "hysteria2"} {
+		info := must(f.s.GetXrayTemplate(f.ctx, tplID))
+		if info.NodesTotal != 1 || info.Nodes[0].NodeID != n2.ID || !info.Nodes[0].Combined {
+			t.Fatalf("template %s missing n2 after InboundTemplates apply: %+v", tplID, info.Nodes)
+		}
+	}
+}

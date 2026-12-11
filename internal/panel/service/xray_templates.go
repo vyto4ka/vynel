@@ -34,7 +34,8 @@ type TemplateInboundSummary struct {
 	Ports       []xrayconf.PortRule `json:"ports"`
 }
 
-// TemplateNodeStatus describes one node whose config was applied from an XrayTemplate.
+// TemplateNodeStatus describes one node using an XrayTemplate, either directly as its single
+// node config or as one of multiple templates combined in a node config.
 type TemplateNodeStatus struct {
 	NodeID         int64  `json:"nodeId"`
 	NodeCode       string `json:"nodeCode"`
@@ -44,6 +45,7 @@ type TemplateNodeStatus struct {
 	LatestVersion  int    `json:"latestVersion"`
 	Outdated       bool   `json:"outdated"`
 	Modified       bool   `json:"modified"`
+	Combined       bool   `json:"combined,omitempty"`
 }
 
 // XrayTemplateInfo is a full Xray template (plain config.json + sidecar PortRule list + fleet usage).
@@ -105,6 +107,27 @@ func (s *Service) XrayTemplates(ctx context.Context) ([]*XrayTemplateInfo, error
 	if err != nil {
 		return nil, err
 	}
+	nodeInbounds, err := store.ListNodeInbounds(ctx, q, 0, 0)
+	if err != nil {
+		return nil, err
+	}
+	inboundNodesByTemplate := map[string][]int64{}
+	seenTplNode := map[string]map[int64]bool{}
+	for _, ni := range nodeInbounds {
+		if ni.TemplateID == "" {
+			continue
+		}
+		seen := seenTplNode[ni.TemplateID]
+		if seen == nil {
+			seen = map[int64]bool{}
+			seenTplNode[ni.TemplateID] = seen
+		}
+		if seen[ni.NodeID] {
+			continue
+		}
+		seen[ni.NodeID] = true
+		inboundNodesByTemplate[ni.TemplateID] = append(inboundNodesByTemplate[ni.TemplateID], ni.NodeID)
+	}
 	nodes, err := store.ListNodes(ctx, q)
 	if err != nil {
 		return nil, err
@@ -119,7 +142,7 @@ func (s *Service) XrayTemplates(ctx context.Context) ([]*XrayTemplateInfo, error
 	for _, preset := range xrayconf.BuiltinPresets() {
 		seen[preset.ID] = true
 		if ov, ok := byID[preset.ID]; ok {
-			out = append(out, buildXrayTemplateInfo(ov, true, true, nodeConfigs, nodeByID))
+			out = append(out, buildXrayTemplateInfo(ov, true, true, nodeConfigs, inboundNodesByTemplate[preset.ID], nodeByID))
 		} else {
 			base := &store.XrayTemplate{
 				ID:         preset.ID,
@@ -129,7 +152,7 @@ func (s *Service) XrayTemplates(ctx context.Context) ([]*XrayTemplateInfo, error
 				Ports:      preset.Ports,
 				Version:    1,
 			}
-			out = append(out, buildXrayTemplateInfo(base, true, false, nodeConfigs, nodeByID))
+			out = append(out, buildXrayTemplateInfo(base, true, false, nodeConfigs, inboundNodesByTemplate[preset.ID], nodeByID))
 		}
 	}
 
@@ -141,7 +164,7 @@ func (s *Service) XrayTemplates(ctx context.Context) ([]*XrayTemplateInfo, error
 	}
 	sort.Slice(custom, func(i, j int) bool { return custom[i].ID < custom[j].ID })
 	for _, t := range custom {
-		out = append(out, buildXrayTemplateInfo(t, false, false, nodeConfigs, nodeByID))
+		out = append(out, buildXrayTemplateInfo(t, false, false, nodeConfigs, inboundNodesByTemplate[t.ID], nodeByID))
 	}
 	return out, nil
 }
@@ -183,6 +206,7 @@ func buildXrayTemplateInfo(
 	t *store.XrayTemplate,
 	builtin, overridden bool,
 	nodeConfigs []*store.NodeXrayConfig,
+	inboundNodeIDs []int64,
 	nodeByID map[int64]*store.Node,
 ) *XrayTemplateInfo {
 	portsBytes, _ := json.Marshal(t.Ports)
@@ -220,6 +244,7 @@ func buildXrayTemplateInfo(
 		UpdatedAt:  t.UpdatedAt,
 	}
 
+	addedNodes := map[int64]bool{}
 	for _, nc := range nodeConfigs {
 		if nc.TemplateID != t.ID {
 			continue
@@ -228,6 +253,7 @@ func buildXrayTemplateInfo(
 		if n == nil {
 			continue
 		}
+		addedNodes[n.ID] = true
 		curHash := xrayconf.ConfigContentHash(nc.ConfigJSON, nc.Ports)
 		modified := nc.AppliedHash != "" && curHash != nc.AppliedHash
 		outdated := nc.TemplateVersion > 0 && nc.TemplateVersion < t.Version
@@ -249,6 +275,26 @@ func buildXrayTemplateInfo(
 			Modified:       modified,
 		})
 	}
+	for _, nodeID := range inboundNodeIDs {
+		if addedNodes[nodeID] {
+			continue
+		}
+		n := nodeByID[nodeID]
+		if n == nil {
+			continue
+		}
+		addedNodes[n.ID] = true
+		info.NodesTotal++
+		info.Nodes = append(info.Nodes, TemplateNodeStatus{
+			NodeID:        n.ID,
+			NodeCode:      n.Code,
+			NodeName:      n.Name,
+			Flag:          xrayconf.CountryFlag(n.Country),
+			LatestVersion: t.Version,
+			Combined:      true,
+		})
+	}
+	sort.Slice(info.Nodes, func(i, j int) bool { return info.Nodes[i].NodeID < info.Nodes[j].NodeID })
 	return info
 }
 

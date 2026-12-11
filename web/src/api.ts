@@ -1135,6 +1135,7 @@ export interface TemplateNodeStatus {
   latestVersion: number
   outdated: boolean
   modified: boolean
+  combined?: boolean
 }
 
 export interface XrayTemplateInfo {

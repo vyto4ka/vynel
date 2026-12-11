@@ -30,19 +30,26 @@ type SaveAsTemplateSpec struct {
 	Summary string `json:"summary"`
 }
 
+// InboundTemplateRef identifies which XrayTemplate an inbound in a manually edited config came from.
+type InboundTemplateRef struct {
+	TemplateID  string `json:"templateId"`
+	TemplateTag string `json:"templateTag,omitempty"`
+}
+
 // NodeConfigApplyInput applies a template or raw config.json + PortRule list onto one node.
 type NodeConfigApplyInput struct {
-	TemplateID        string              `json:"templateId,omitempty"`
-	TemplateIDs       []string            `json:"templateIds,omitempty"`
-	Append            bool                `json:"append,omitempty"`
-	ConfigJSON        string              `json:"configJson,omitempty"`
-	Ports             []xrayconf.PortRule `json:"ports,omitempty"`
-	Client            *ProfileClient      `json:"client,omitempty"`
-	Domain            *string             `json:"domain,omitempty"`
-	SaveAsTemplate    *SaveAsTemplateSpec `json:"saveAsTemplate,omitempty"`
-	ImportClients     bool                `json:"importClients,omitempty"`
-	GrantDefaultGroup bool                `json:"grantDefaultGroup,omitempty"`
-	DetachTemplate    bool                `json:"detachTemplate,omitempty"`
+	TemplateID        string                        `json:"templateId,omitempty"`
+	TemplateIDs       []string                      `json:"templateIds,omitempty"`
+	Append            bool                          `json:"append,omitempty"`
+	ConfigJSON        string                        `json:"configJson,omitempty"`
+	Ports             []xrayconf.PortRule           `json:"ports,omitempty"`
+	Client            *ProfileClient                `json:"client,omitempty"`
+	Domain            *string                       `json:"domain,omitempty"`
+	SaveAsTemplate    *SaveAsTemplateSpec           `json:"saveAsTemplate,omitempty"`
+	ImportClients     bool                          `json:"importClients,omitempty"`
+	GrantDefaultGroup bool                          `json:"grantDefaultGroup,omitempty"`
+	DetachTemplate    bool                          `json:"detachTemplate,omitempty"`
+	InboundTemplates  map[string]InboundTemplateRef `json:"inboundTemplates,omitempty"`
 }
 
 // PreviewInboundEndpoint shows one subscription endpoint that will be produced by a node config.
@@ -1099,6 +1106,42 @@ func (s *Service) resolveApplySource(ctx context.Context, q store.DBTX, prev *st
 		out.configJSON = string(raw)
 		out.templateID, out.templateTitle, out.templateVersion = "", "", 0
 	}
+	if len(templateIDs) == 0 && !in.DetachTemplate && !in.Append && len(in.InboundTemplates) > 0 {
+		doc, err := xrayconf.ParseConfigJSON(out.configJSON)
+		if err != nil {
+			return nil, invalid("%v", err)
+		}
+		inboundsByTag := xrayconf.InboundByTagMap(doc)
+		picked := map[string]inboundTemplateSource{}
+		for rawTag, ref := range in.InboundTemplates {
+			tag := strings.TrimSpace(rawTag)
+			if tag == "" || inboundsByTag[tag] == nil || !xrayconf.AcceptsClients(str(inboundsByTag[tag]["protocol"])) {
+				continue
+			}
+			tplID := strings.TrimSpace(ref.TemplateID)
+			if tplID == "" {
+				continue
+			}
+			if _, _, err := s.resolveXrayTemplateTx(ctx, q, tplID); err != nil {
+				return nil, err
+			}
+			picked[tag] = inboundTemplateSource{
+				id:  tplID,
+				tag: firstNonEmpty(strings.TrimSpace(ref.TemplateTag), tag),
+			}
+		}
+		if len(picked) > 0 {
+			out.inboundSources = picked
+			if prev != nil && prev.TemplateID != "" {
+				for _, src := range picked {
+					if src.id != prev.TemplateID {
+						out.detached = true
+						break
+					}
+				}
+			}
+		}
+	}
 	if in.Client != nil {
 		raw, err := encodeClient(*in.Client)
 		if err != nil {
@@ -1231,13 +1274,18 @@ func (s *Service) ApplyNodeConfig(ctx context.Context, actor Actor, nodeID int64
 					tplVer = tpl.Version
 				}
 			}
-		} else if !in.DetachTemplate && !resolved.detached {
-			if prevNC, pErr := store.GetNodeConfig(ctx, q, node.ID); pErr == nil && prevNC.TemplateID != "" {
-				tplID = prevNC.TemplateID
-				tplVer = prevNC.TemplateVersion
-				appliedHash = prevNC.AppliedHash
+		} else if !in.DetachTemplate && len(resolved.templateIDs) == 0 && !in.Append {
+			if prevNC, pErr := store.GetNodeConfig(ctx, q, node.ID); pErr == nil {
 				if in.Client == nil && resolved.clientJSON == "" {
 					resolved.clientJSON = prevNC.ClientJSON
+				}
+				if !resolved.detached && prevNC.TemplateID != "" {
+					tplID = prevNC.TemplateID
+					tplVer = prevNC.TemplateVersion
+					appliedHash = prevNC.AppliedHash
+				} else if sources == nil {
+					// Keep per-inbound template provenance when editing a merged/multi-template node config in place.
+					sources = map[string]inboundTemplateSource{}
 				}
 			}
 		}
