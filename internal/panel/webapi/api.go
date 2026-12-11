@@ -183,6 +183,8 @@ type Node struct {
 	HasConfig        bool                     `json:"hasConfig"`
 	TemplateID       string                   `json:"templateId,omitempty"`
 	TemplateTitle    string                   `json:"templateTitle,omitempty"`
+	TemplateIDs      []string                 `json:"templateIds,omitempty"`
+	TemplateTitles   []string                 `json:"templateTitles,omitempty"`
 	TemplateOutdated bool                     `json:"templateOutdated,omitempty"`
 	ConfigModified   bool                     `json:"configModified,omitempty"`
 	Provider         *Provider                `json:"provider"` // where the node is rented, nil = not set
@@ -727,7 +729,10 @@ func (s *Server) groups(r *http.Request) (any, error) {
 func (s *Server) refLabels(r *http.Request) (map[string]string, error) {
 	ctx := r.Context()
 	lang := i18n.FromRequest(r)
-	out := map[string]string{store.AccessAll + ":0": "все серверы и каскады, и новые тоже"}
+	out := map[string]string{
+		store.AccessAll + ":0":        "все серверы, каскады и балансировщики, и новые тоже",
+		store.AccessEverything + ":0": "все серверы, каскады, балансировщики и внешние подписки, и новые тоже",
+	}
 	if xtpls, err := s.svc.XrayTemplates(ctx); err == nil {
 		for _, xt := range xtpls {
 			title := i18n.T(lang, xt.Title)
@@ -1087,11 +1092,25 @@ func (s *Server) nodeList(r *http.Request, details bool) ([]Node, error) {
 		if tplTitle != "" {
 			tplTitle = i18n.T(lang, tplTitle)
 		}
+		var tplTitles []string
+		var nodeTplTitles map[string]string
+		if len(cs.TemplateTitles) > 0 {
+			tplTitles = make([]string, len(cs.TemplateTitles))
+			nodeTplTitles = make(map[string]string, len(cs.TemplateIDs))
+			for i, t := range cs.TemplateTitles {
+				loc := i18n.T(lang, t)
+				tplTitles[i] = loc
+				if i < len(cs.TemplateIDs) {
+					nodeTplTitles[cs.TemplateIDs[i]] = loc
+				}
+			}
+		}
 		d := Node{ID: n.ID, Code: n.Code, Name: n.Name, Country: n.Country, Flag: xrayconf.CountryFlag(n.Country), Domain: n.Domain, DecoyPath: n.DecoyPath,
 			Local: n.Local, Manual: n.Manual, Enabled: n.Enabled, State: ns.State(), LastSeenAt: n.LastSeenAt, XrayVersion: n.XrayVersion,
 			AgentVersion: n.AgentVersion, CaddyVersion: n.CaddyVersion, NginxVersion: n.NginxVersion, TodayBytes: ns.TodayBytes, Problems: []string{},
 			Inbounds: []Inbound{}, Addresses: []Address{}, SetupStep: -1, Warp: warps[n.ID],
 			HasConfig: cs.HasConfig, TemplateID: cs.TemplateID, TemplateTitle: tplTitle,
+			TemplateIDs: cs.TemplateIDs, TemplateTitles: tplTitles,
 			TemplateOutdated: cs.TemplateOutdated, ConfigModified: cs.ConfigModified}
 		if details {
 			if step, err := s.svc.NodeSetupStep(ctx, n.ID); err == nil {
@@ -1116,7 +1135,7 @@ func (s *Server) nodeList(r *http.Request, details bool) ([]Node, error) {
 				return nil, err
 			}
 			for _, ni := range nis {
-				d.Inbounds = append(d.Inbounds, s.inboundDTO(r, ni, profiles, profSecrets[ni.ProfileID], tplTitle))
+				d.Inbounds = append(d.Inbounds, s.inboundDTO(r, ni, profiles, profSecrets[ni.ProfileID], tplTitle, nodeTplTitles))
 			}
 			addrs, err := s.svc.Addresses(ctx, n.ID)
 			if err != nil {
@@ -1142,13 +1161,19 @@ func (s *Server) nodeList(r *http.Request, details bool) ([]Node, error) {
 	return out, nil
 }
 
-func (s *Server) inboundDTO(r *http.Request, ni *store.NodeInbound, profiles map[int64]string, secret map[string]bool, tplTitle string) Inbound {
+func (s *Server) inboundDTO(r *http.Request, ni *store.NodeInbound, profiles map[int64]string, secret map[string]bool, tplTitle string, tplTitles map[string]string) Inbound {
 	pname := profiles[ni.ProfileID]
 	if pname == "" {
 		if tplTitle != "" {
 			pname = tplTitle
 		} else if ni.TemplateID != "" {
-			pname = ni.TemplateID
+			if t := tplTitles[ni.TemplateID]; t != "" {
+				pname = t
+			} else if p, ok := xrayconf.GetBuiltinPreset(ni.TemplateID); ok {
+				pname = i18n.T(i18n.FromRequest(r), p.Title)
+			} else {
+				pname = ni.TemplateID
+			}
 		} else {
 			pname = ni.Tag
 		}

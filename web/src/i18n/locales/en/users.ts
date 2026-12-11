@@ -3,7 +3,7 @@ export default {
   and_days: 'and days {v}',
   auto_picks_the_format_by: '“Auto” picks the format by the app that requests the subscription (the “Clients” tab on the “Subscription” page).',
   being_checked_short_connections: 'being checked (short connections are not counted)',
-  cascades_and_subscriptions: 'cascades and subscriptions: {length}',
+  cascades_and_subscriptions: 'cascades, balancers and subscriptions: {length}',
   change_the_uuid_all_devices: 'Change the UUID: all devices disconnect until they refresh the subscription. Needed if the key leaked.',
   change_uuid: 'Change UUID',
   check_hwid: 'Check HWID',

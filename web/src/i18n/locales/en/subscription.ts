@@ -23,7 +23,7 @@ export default {
   server_included: "Included in subscription",
   server_kind_node: "Server",
   servers_tab_title: "Servers & subscription order",
-  servers_tab_help: "Drag rows or use arrows to set the order. Leaving a name blank restores the automatic name.",
+  servers_tab_help: "Drag rows or use arrows to set the order. Edit a name directly or click × to restore the automatic name.",
   reset_servers_order: "Reset order",
   reset_servers_order_confirm: "Reset server order to default? Custom names and visibility settings will be kept.",
   no_sub_servers: "No servers, balancers, cascades, or external subscriptions yet",

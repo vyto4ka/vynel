@@ -3,7 +3,7 @@ export default {
   and_days: 'и дней {v}',
   auto_picks_the_format_by: '«Авто» определяет формат по приложению, которое запрашивает подписку (вкладка «Клиенты» в разделе «Подписка»).',
   being_checked_short_connections: 'проверяется (короткие подключения не считаются)',
-  cascades_and_subscriptions: 'каскадов и подписок: {length}',
+  cascades_and_subscriptions: 'каскадов, балансировщиков и подписок: {length}',
   change_the_uuid_all_devices: 'Сменить UUID: все устройства отключатся, пока не обновят подписку. Нужно, если ключ утёк.',
   change_uuid: 'Сменить UUID',
   check_hwid: 'Проверять HWID',

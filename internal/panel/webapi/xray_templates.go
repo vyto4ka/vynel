@@ -162,7 +162,7 @@ func (s *Server) nodeXrayConfigGet(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return localize(r, res, "templateTitle"), nil
+	return localize(r, res, "templateTitle", "templateTitles"), nil
 }
 
 func (s *Server) nodeXrayConfigPreview(r *http.Request) (any, error) {
@@ -208,7 +208,7 @@ func (s *Server) nodeXrayConfigApply(r *http.Request) (any, error) {
 	if s.cfg.NodeAction != nil {
 		_, _ = s.cfg.NodeAction(r.Context(), id, "resync")
 	}
-	return localize(r, res, "templateTitle"), nil
+	return localize(r, res, "templateTitle", "templateTitles"), nil
 }
 
 func (s *Server) inboundRekey(r *http.Request) (any, error) {

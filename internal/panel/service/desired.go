@@ -186,7 +186,7 @@ func (s *Service) desiredStatesWithOverrides(ctx context.Context, baseJSON *stri
 			}
 		}
 		if len(balancers) > 0 {
-			allGrants := withAllGrants(grants, rules, nil, balancers)
+			allGrants := withAllGrants(grants, rules, nil, balancers, nil)
 			users := make([]int64, 0, len(activeUUIDs))
 			for u := range activeUUIDs {
 				users = append(users, u)

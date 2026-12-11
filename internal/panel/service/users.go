@@ -70,7 +70,7 @@ func (s *Service) GrantAccessFull(ctx context.Context, actor Actor, groupID int6
 			case store.AccessNode:
 				refKey = ""
 				_, err = store.GetNode(ctx, q, refID)
-			case store.AccessAll:
+			case store.AccessAll, store.AccessEverything:
 				refID, refKey = 0, ""
 			case store.AccessXrayTemplate:
 				refID = 0
@@ -143,7 +143,7 @@ func ResolveAccess(rules []*store.AccessRule, inbounds []*store.NodeInbound) map
 				tTag = ni.Tag
 			}
 			switch {
-			case r.Kind == store.AccessAll,
+			case r.Kind == store.AccessAll || r.Kind == store.AccessEverything,
 				r.Kind == store.AccessNodeInbound && ni.ID == r.RefID,
 				r.Kind == store.AccessProfile && ni.ProfileID > 0 && ni.ProfileID == r.RefID,
 				r.Kind == store.AccessNode && ni.NodeID == r.RefID,
@@ -156,13 +156,13 @@ func ResolveAccess(rules []*store.AccessRule, inbounds []*store.NodeInbound) map
 	return out
 }
 
-// withAllGrants adds what groups with access to everything get on top of their grants: every
-// cascade and balancer, without an end date. The subscriptions and the nodes both read grants
-// through it, so they always agree.
-func withAllGrants(grants []*store.Grant, rules []*store.AccessRule, cascades []*store.Cascade, balancers []*store.Balancer) []*store.Grant {
+// withAllGrants adds what groups with broad access get on top of their grants: every cascade and
+// balancer for AccessAll, plus every external subscription for AccessEverything, without an end
+// date. The subscriptions and the nodes both read grants through it, so they always agree.
+func withAllGrants(grants []*store.Grant, rules []*store.AccessRule, cascades []*store.Cascade, balancers []*store.Balancer, externals []*store.ExternalSub) []*store.Grant {
 	out := grants
 	for _, r := range rules {
-		if r.Kind != store.AccessAll {
+		if r.Kind != store.AccessAll && r.Kind != store.AccessEverything {
 			continue
 		}
 		for _, c := range cascades {
@@ -172,6 +172,12 @@ func withAllGrants(grants []*store.Grant, rules []*store.AccessRule, cascades []
 		for _, b := range balancers {
 			g := r.GroupID
 			out = append(out, &store.Grant{GroupID: &g, Kind: store.GrantBalancer, RefID: b.ID})
+		}
+		if r.Kind == store.AccessEverything {
+			for _, e := range externals {
+				g := r.GroupID
+				out = append(out, &store.Grant{GroupID: &g, Kind: store.GrantExternal, RefID: e.ID})
+			}
 		}
 	}
 	return out

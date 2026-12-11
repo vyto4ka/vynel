@@ -128,8 +128,18 @@ func (s *Service) NodeAccess(ctx context.Context, nodeID int64, search string, l
 		}
 	}
 	cs := cfgSummaries[nodeID]
+	tplTitleByID := map[string]string{}
 	if cs.TemplateID != "" {
 		nodeTemplates[cs.TemplateID] = true
+		if cs.TemplateTitle != "" {
+			tplTitleByID[cs.TemplateID] = cs.TemplateTitle
+		}
+	}
+	for i, id := range cs.TemplateIDs {
+		nodeTemplates[id] = true
+		if i < len(cs.TemplateTitles) && cs.TemplateTitles[i] != "" {
+			tplTitleByID[id] = cs.TemplateTitles[i]
+		}
 	}
 
 	rulesByGroup := map[int64][]*store.AccessRule{}
@@ -158,7 +168,7 @@ func (s *Service) NodeAccess(ctx context.Context, nodeID int64, search string, l
 		}
 		for _, r := range rulesByGroup[g.ID] {
 			switch r.Kind {
-			case store.AccessAll:
+			case store.AccessAll, store.AccessEverything:
 				gv.ViaAll = true
 			case store.AccessNode:
 				if r.RefID == nodeID {
@@ -179,8 +189,8 @@ func (s *Service) NodeAccess(ctx context.Context, nodeID int64, search string, l
 			case store.AccessXrayTemplate:
 				if nodeTemplates[r.RefKey] {
 					lbl := r.RefKey
-					if cs.TemplateID == r.RefKey && cs.TemplateTitle != "" {
-						lbl = cs.TemplateTitle
+					if title := tplTitleByID[r.RefKey]; title != "" {
+						lbl = title
 					}
 					addInh(store.AccessXrayTemplate, lbl)
 				}

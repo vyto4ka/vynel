@@ -92,6 +92,210 @@ type XrayTemplateCheckResult struct {
 	RawXrayTest  []byte                   `json:"-"`
 }
 
+type templateTagMatch struct {
+	templateID string
+	protocol   string
+}
+
+type xrayTemplateMeta struct {
+	title   string
+	version int
+}
+
+// allEffectiveXrayTemplates merges built-in presets with DB overrides and custom templates in canonical order.
+func allEffectiveXrayTemplates(stored []*store.XrayTemplate) []*store.XrayTemplate {
+	byID := make(map[string]*store.XrayTemplate, len(stored))
+	for _, t := range stored {
+		byID[t.ID] = t
+	}
+	presets := xrayconf.BuiltinPresets()
+	out := make([]*store.XrayTemplate, 0, len(presets)+len(stored))
+	seen := make(map[string]bool, len(presets))
+	for _, preset := range presets {
+		seen[preset.ID] = true
+		if ov, ok := byID[preset.ID]; ok {
+			out = append(out, ov)
+		} else {
+			out = append(out, &store.XrayTemplate{
+				ID:         preset.ID,
+				Title:      preset.Title,
+				Summary:    preset.Summary,
+				ConfigJSON: preset.ConfigJSON,
+				Ports:      preset.Ports,
+				Version:    1,
+			})
+		}
+	}
+	var custom []*store.XrayTemplate
+	for _, t := range stored {
+		if !seen[t.ID] {
+			custom = append(custom, t)
+		}
+	}
+	sort.Slice(custom, func(i, j int) bool { return custom[i].ID < custom[j].ID })
+	return append(out, custom...)
+}
+
+func xrayTemplateMetaMap(templates []*store.XrayTemplate) map[string]xrayTemplateMeta {
+	out := make(map[string]xrayTemplateMeta, len(templates))
+	for _, t := range templates {
+		out[t.ID] = xrayTemplateMeta{title: t.Title, version: t.Version}
+	}
+	return out
+}
+
+// uniqueTemplateInboundTags maps client inbound tags that uniquely belong to one template to (templateID, protocol).
+func uniqueTemplateInboundTags(templates []*store.XrayTemplate) map[string]templateTagMatch {
+	type entry struct {
+		match     templateTagMatch
+		ambiguous bool
+	}
+	idx := map[string]entry{}
+	for _, t := range templates {
+		doc, err := xrayconf.ParseConfigJSON(t.ConfigJSON)
+		if err != nil {
+			continue
+		}
+		seenInTpl := map[string]bool{}
+		for _, raw := range anyList(doc["inbounds"]) {
+			inMap, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			tag := strings.TrimSpace(str(inMap["tag"]))
+			proto := strings.ToLower(strings.TrimSpace(str(inMap["protocol"])))
+			if proto == "dokodemo-door" && (tag == "api" || tag == "API") {
+				continue
+			}
+			if tag == "" || !xrayconf.AcceptsClients(proto) || seenInTpl[tag] {
+				continue
+			}
+			seenInTpl[tag] = true
+			if cur, exists := idx[tag]; !exists {
+				idx[tag] = entry{match: templateTagMatch{templateID: t.ID, protocol: proto}}
+			} else if cur.match.templateID != t.ID {
+				cur.ambiguous = true
+				idx[tag] = cur
+			}
+		}
+	}
+	out := make(map[string]templateTagMatch, len(idx))
+	for tag, e := range idx {
+		if !e.ambiguous {
+			out[tag] = e.match
+		}
+	}
+	return out
+}
+
+func configClientInboundProtocols(configJSON string) map[string]string {
+	doc, err := xrayconf.ParseConfigJSON(configJSON)
+	if err != nil {
+		return nil
+	}
+	out := map[string]string{}
+	for _, raw := range anyList(doc["inbounds"]) {
+		inMap, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		tag := strings.TrimSpace(str(inMap["tag"]))
+		proto := strings.ToLower(strings.TrimSpace(str(inMap["protocol"])))
+		if proto == "dokodemo-door" && (tag == "api" || tag == "API") {
+			continue
+		}
+		if tag == "" || !xrayconf.AcceptsClients(proto) {
+			continue
+		}
+		out[tag] = proto
+	}
+	return out
+}
+
+// resolveInboundTemplateIDs resolves each node_inbound's effective Xray template ID.
+// Explicit ni.TemplateID always wins; when it is empty on a node with a NodeXrayConfig,
+// single-template configs use nc.TemplateID, and combined configs match tags+protocols
+// that uniquely belong to a single template.
+func resolveInboundTemplateIDs(
+	templates []*store.XrayTemplate,
+	nodeConfigs []*store.NodeXrayConfig,
+	nodeInbounds []*store.NodeInbound,
+) map[int64]string {
+	resolved := make(map[int64]string, len(nodeInbounds))
+	var missing []*store.NodeInbound
+	for _, ni := range nodeInbounds {
+		if id := strings.TrimSpace(ni.TemplateID); id != "" {
+			resolved[ni.ID] = id
+		} else {
+			missing = append(missing, ni)
+		}
+	}
+	if len(missing) == 0 || len(nodeConfigs) == 0 {
+		return resolved
+	}
+	cfgByNode := make(map[int64]*store.NodeXrayConfig, len(nodeConfigs))
+	for _, nc := range nodeConfigs {
+		if nc != nil {
+			cfgByNode[nc.NodeID] = nc
+		}
+	}
+	var uniqueTags map[string]templateTagMatch
+	nodeProtos := map[int64]map[string]string{}
+	for _, ni := range missing {
+		nc := cfgByNode[ni.NodeID]
+		if nc == nil {
+			continue
+		}
+		if nc.TemplateID != "" {
+			resolved[ni.ID] = nc.TemplateID
+			continue
+		}
+		if uniqueTags == nil {
+			uniqueTags = uniqueTemplateInboundTags(templates)
+		}
+		tag := strings.TrimSpace(ni.Tag)
+		match, ok := uniqueTags[tag]
+		if !ok {
+			continue
+		}
+		protos, loaded := nodeProtos[ni.NodeID]
+		if !loaded {
+			protos = configClientInboundProtocols(nc.ConfigJSON)
+			nodeProtos[ni.NodeID] = protos
+		}
+		if protos[tag] == match.protocol {
+			resolved[ni.ID] = match.templateID
+		}
+	}
+	return resolved
+}
+
+func resolveNodeTemplateList(
+	nc *store.NodeXrayConfig,
+	nis []*store.NodeInbound,
+	resolvedTpls map[int64]string,
+	tplMeta map[string]xrayTemplateMeta,
+) ([]string, []string) {
+	if nc == nil {
+		return nil, nil
+	}
+	if nc.TemplateID != "" {
+		return []string{nc.TemplateID}, []string{firstNonEmpty(tplMeta[nc.TemplateID].title, nc.TemplateID)}
+	}
+	var ids, titles []string
+	seen := map[string]bool{}
+	for _, ni := range nis {
+		id := resolvedTpls[ni.ID]
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+		titles = append(titles, firstNonEmpty(tplMeta[id].title, id))
+	}
+	return ids, titles
+}
+
 // XrayTemplates lists all built-in and custom Xray templates with live node fleet status.
 func (s *Service) XrayTemplates(ctx context.Context) ([]*XrayTemplateInfo, error) {
 	q := s.st.DB
@@ -111,22 +315,25 @@ func (s *Service) XrayTemplates(ctx context.Context) ([]*XrayTemplateInfo, error
 	if err != nil {
 		return nil, err
 	}
+	effective := allEffectiveXrayTemplates(stored)
+	resolvedTpls := resolveInboundTemplateIDs(effective, nodeConfigs, nodeInbounds)
 	inboundNodesByTemplate := map[string][]int64{}
 	seenTplNode := map[string]map[int64]bool{}
 	for _, ni := range nodeInbounds {
-		if ni.TemplateID == "" {
+		tplID := resolvedTpls[ni.ID]
+		if tplID == "" {
 			continue
 		}
-		seen := seenTplNode[ni.TemplateID]
+		seen := seenTplNode[tplID]
 		if seen == nil {
 			seen = map[int64]bool{}
-			seenTplNode[ni.TemplateID] = seen
+			seenTplNode[tplID] = seen
 		}
 		if seen[ni.NodeID] {
 			continue
 		}
 		seen[ni.NodeID] = true
-		inboundNodesByTemplate[ni.TemplateID] = append(inboundNodesByTemplate[ni.TemplateID], ni.NodeID)
+		inboundNodesByTemplate[tplID] = append(inboundNodesByTemplate[tplID], ni.NodeID)
 	}
 	nodes, err := store.ListNodes(ctx, q)
 	if err != nil {
@@ -137,34 +344,11 @@ func (s *Service) XrayTemplates(ctx context.Context) ([]*XrayTemplateInfo, error
 		nodeByID[n.ID] = n
 	}
 
-	var out []*XrayTemplateInfo
-	seen := map[string]bool{}
-	for _, preset := range xrayconf.BuiltinPresets() {
-		seen[preset.ID] = true
-		if ov, ok := byID[preset.ID]; ok {
-			out = append(out, buildXrayTemplateInfo(ov, true, true, nodeConfigs, inboundNodesByTemplate[preset.ID], nodeByID))
-		} else {
-			base := &store.XrayTemplate{
-				ID:         preset.ID,
-				Title:      preset.Title,
-				Summary:    preset.Summary,
-				ConfigJSON: preset.ConfigJSON,
-				Ports:      preset.Ports,
-				Version:    1,
-			}
-			out = append(out, buildXrayTemplateInfo(base, true, false, nodeConfigs, inboundNodesByTemplate[preset.ID], nodeByID))
-		}
-	}
-
-	var custom []*store.XrayTemplate
-	for _, t := range stored {
-		if !seen[t.ID] {
-			custom = append(custom, t)
-		}
-	}
-	sort.Slice(custom, func(i, j int) bool { return custom[i].ID < custom[j].ID })
-	for _, t := range custom {
-		out = append(out, buildXrayTemplateInfo(t, false, false, nodeConfigs, inboundNodesByTemplate[t.ID], nodeByID))
+	out := make([]*XrayTemplateInfo, 0, len(effective))
+	for _, t := range effective {
+		builtin := xrayconf.IsBuiltinPreset(t.ID)
+		_, overridden := byID[t.ID]
+		out = append(out, buildXrayTemplateInfo(t, builtin, builtin && overridden, nodeConfigs, inboundNodesByTemplate[t.ID], nodeByID))
 	}
 	return out, nil
 }

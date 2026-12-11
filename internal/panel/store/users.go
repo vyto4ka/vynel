@@ -21,7 +21,8 @@ const (
 	AccessNodeInbound     = "node_inbound"
 	AccessProfile         = "profile"
 	AccessNode            = "node"
-	AccessAll             = "all"              // every inbound and every cascade, those added later too (ref 0)
+	AccessAll             = "all"              // every inbound, cascade and balancer, those added later too (ref 0)
+	AccessEverything      = "all_everything"   // every inbound, cascade, balancer and external subscription, those added later too (ref 0)
 	AccessXrayTemplate    = "xray_template"    // all inbounds of nodes applied from template (RefKey = templateId)
 	AccessTemplateInbound = "template_inbound" // one inbound tag across nodes applied from template (RefKey = templateId:tag)
 )

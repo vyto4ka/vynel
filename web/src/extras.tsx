@@ -1,8 +1,8 @@
-import { FormEvent, useState } from 'react'
+import { FormEvent, useEffect, useState } from 'react'
 import { Balancer, BalancerMember, Cascade, del, ExternalSub, FetchIdentity, get, GrantRow, Group, Node, patch, post, SubConfig, TemplateGrant, UserGrant } from './api'
 import { invalidateCache } from './cache'
 import { ago, date, fromDateInput } from './format'
-import { Badge, DatePicker, Empty, Field, Icon, Info, Loading, Modal, Select, Switch, useAction, useConfirm, useLoad } from './ui'
+import { Badge, DatePicker, Empty, Field, Icon, Info, Loading, Modal, Select, Switch, useAction, useConfirm, useLoad, useToast } from './ui'
 import { t, Trans } from './i18n'
 import { modelPresets, osPresets, osVersionPresets, PresetGroup, uaPresets } from './identityPresets'
 
@@ -64,8 +64,6 @@ function CascadeForm({ c, nodes, onClose, onSaved }: { c: Cascade | null; nodes:
   const [name, setName] = useState(c?.name || '')
   const [entry, setEntry] = useState(c?.entryInboundId || 0)
   const [exit, setExit] = useState(c?.exitInboundId || 0)
-  const [remark, setRemark] = useState(c?.remark || '')
-  const act = useAction()
   const inbounds = nodes.flatMap((n) => n.inbounds.map((i) => ({ id: i.id, nodeId: n.id, label: `${n.flag} ${n.name} · ${i.tag}` })))
   const entryNode = inbounds.find((i) => i.id === entry)?.nodeId
   const exitNode = inbounds.find((i) => i.id === exit)?.nodeId
@@ -73,9 +71,29 @@ function CascadeForm({ c, nodes, onClose, onSaved }: { c: Cascade | null; nodes:
   const nodeFlag = (id?: number) => nodes.find((n) => n.id === id)?.flag || ''
   // Название по умолчанию — из выбранных нод: «Нидерланды → Германия».
   const auto = entryNode && exitNode ? `${nodeName(entryNode)} → ${nodeName(exitNode)}` : ''
+  const autoRemark = entryNode && exitNode
+    ? `${[nodeFlag(entryNode), nodeName(entryNode)].filter(Boolean).join(' ')} → ${[nodeFlag(exitNode), nodeName(exitNode)].filter(Boolean).join(' ')}`
+    : ''
+  const [remarkTouched, setRemarkTouched] = useState(!!c?.remark)
+  const [remark, setRemark] = useState(c ? (c.remark || c.title || autoRemark) : '')
+  const act = useAction()
+
+  useEffect(() => {
+    if (!remarkTouched && (autoRemark || !c?.title)) {
+      setRemark(autoRemark)
+    }
+  }, [autoRemark, remarkTouched, c?.title])
+
   const submit = async (e: FormEvent) => {
     e.preventDefault()
-    const body = { name: name.trim() || auto, entryInboundId: entry, exitInboundId: exit, remark, enabled: c ? c.enabled : true }
+    const trimmedRemark = remark.trim()
+    const body = {
+      name: name.trim() || auto,
+      entryInboundId: entry,
+      exitInboundId: exit,
+      remark: trimmedRemark === autoRemark.trim() ? '' : trimmedRemark,
+      enabled: c ? c.enabled : true,
+    }
     const r = await act(() => (c ? patch(`cascades/${c.id}`, body) : post('cascades', body)), t('extras.saved_nodes_get_the_changes'))
     if (r !== undefined) onSaved()
   }
@@ -105,7 +123,15 @@ function CascadeForm({ c, nodes, onClose, onSaved }: { c: Cascade | null; nodes:
           <input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder={auto || t('extras.netherlands_germany')} />
         </Field>
         <Field label={t('common.server_name_in_apps')} help={t('extras.empty_entry_flag_exit_flag')}>
-          <input className="input" value={remark} onChange={(e) => setRemark(e.target.value)} placeholder={t('extras.netherlands_germany_2')} />
+          <input
+            className="input"
+            value={remark}
+            onChange={(e) => {
+              setRemarkTouched(true)
+              setRemark(e.target.value)
+            }}
+            placeholder={autoRemark || t('extras.netherlands_germany_2')}
+          />
         </Field>
       </form>
     </Modal>
@@ -132,6 +158,8 @@ export function BalancerList() {
   const balancers = useLoad(() => get<Balancer[]>('balancers'), [], 0, { cacheKey: 'balancers', staleTimeMs: 30000 })
   const nodes = useLoad(() => get<Node[]>('nodes'), [], 0, { cacheKey: 'nodes', staleTimeMs: 10000 })
   const cascades = useLoad(() => get<Cascade[]>('cascades'), [], 0, { cacheKey: 'cascades', staleTimeMs: 30000 })
+  const groups = useLoad(() => get<Group[]>('groups'), [], 0, { cacheKey: 'groups', staleTimeMs: 20000 })
+  const grants = useLoad(() => get<GrantRow[]>('grants'), [], 0, { cacheKey: 'grants', staleTimeMs: 20000 })
   const sub = useLoad(() => get<SubConfig>('subscription'), [], 0, { cacheKey: 'subscription', staleTimeMs: 30000 })
   const [edit, setEdit] = useState<Balancer | 'new' | null>(null)
   const act = useAction()
@@ -139,7 +167,14 @@ export function BalancerList() {
   const reloadAll = () => {
     invalidateCache(['subscription', 'grants'])
     balancers.reload()
+    grants.reload()
   }
+
+  const allGroupSet = new Set(
+    (groups.data || [])
+      .filter((grp) => grp.rules.some((r) => r.kind === 'all' || r.kind === 'all_everything'))
+      .map((grp) => grp.id),
+  )
 
   const xrayUsesBase64 = !!sub.data?.rules?.some(
     (r) => r.enabled && r.format === 'base64' && /keqdroid|happ|v2raytun|incy|v2rayn/i.test(r.pattern),
@@ -177,44 +212,60 @@ export function BalancerList() {
                 </tr>
               </thead>
               <tbody>
-                {balancers.data.map((b) => (
-                  <tr key={b.id}>
-                    <td style={{ width: 50 }}>
-                      <Switch
-                        checked={b.enabled}
-                        onChange={(v) =>
-                          act(
-                            () => patch(`balancers/${b.id}`, { ...b, enabled: v }),
-                            v ? t('extras.balancer_turned_on') : t('extras.balancer_turned_off'),
-                          ).then((r) => { if (r !== undefined) reloadAll() })
-                        }
-                      />
-                    </td>
-                    <td>
-                      <div>{b.name}</div>
-                      <div className="muted small">{b.title}</div>
-                      {b.problem && <div className={'small ' + (b.enabled ? 'pink-text' : 'muted')}>⚠ {b.problem}</div>}
-                    </td>
-                    <td className="small hide-sm nowrap">
-                      <Badge>{balancerStrategyLabels[b.strategy] || b.strategy}</Badge>
-                    </td>
-                    <td className="small hide-sm">
-                      <div className="ellipsis" style={{ maxWidth: 360 }}>
-                        {b.members.map((m) => m.label || `#${m.refId}`).join(' · ')}
-                      </div>
-                      <div className="muted small" style={{ fontVariantNumeric: 'tabular-nums' }}>
-                        {t('extras.balancer_members_count', { count: b.members.length })}
-                      </div>
-                    </td>
-                    <td className="nowrap" style={{ width: 90 }}>
-                      <button className="btn ghost icon sm" title={t('common.edit')} onClick={() => setEdit(b)}><Icon name="edit" /></button>
-                      <button className="btn ghost icon sm" title={t('common.delete')} onClick={async () => {
-                        if (await confirm(<><Trans k="extras.delete_the_balancer" v={{ name: b.name }} /></>, t('common.delete')))
-                          act(() => del(`balancers/${b.id}`), t('extras.balancer_deleted')).then((r) => { if (r !== undefined) reloadAll() })
-                      }}><Icon name="trash" /></button>
-                    </td>
-                  </tr>
-                ))}
+                {balancers.data.map((b) => {
+                  const explicitGroupIds = new Set(
+                    (grants.data || [])
+                      .filter((g) => g.kind === 'balancer' && g.refId === b.id && g.groupId != null)
+                      .map((g) => g.groupId!),
+                  )
+                  const assignedGroups = (groups.data || []).filter((grp) => allGroupSet.has(grp.id) || explicitGroupIds.has(grp.id))
+                  return (
+                    <tr key={b.id}>
+                      <td style={{ width: 50 }}>
+                        <Switch
+                          checked={b.enabled}
+                          onChange={(v) =>
+                            act(
+                              () => patch(`balancers/${b.id}`, { ...b, enabled: v }),
+                              v ? t('extras.balancer_turned_on') : t('extras.balancer_turned_off'),
+                            ).then((r) => { if (r !== undefined) reloadAll() })
+                          }
+                        />
+                      </td>
+                      <td>
+                        <div>{b.name}</div>
+                        <div className="muted small">{b.title}</div>
+                        {b.problem && <div className={'small ' + (b.enabled ? 'pink-text' : 'muted')}>⚠ {b.problem}</div>}
+                        <div className="row" style={{ gap: 6, flexWrap: 'wrap', marginTop: 4 }}>
+                          {assignedGroups.length > 0 ? assignedGroups.map((grp) => (
+                            <span key={grp.id} className="chip">
+                              <span className="muted">{t('groups.group').toLowerCase()}</span> {grp.name}
+                              {allGroupSet.has(grp.id) && <span className="muted"> · {t('groups.all')}</span>}
+                            </span>
+                          )) : <span className="small muted">{t('extras.balancer_no_groups_assigned')}</span>}
+                        </div>
+                      </td>
+                      <td className="small hide-sm nowrap">
+                        <Badge>{balancerStrategyLabels[b.strategy] || b.strategy}</Badge>
+                      </td>
+                      <td className="small hide-sm">
+                        <div className="ellipsis" style={{ maxWidth: 360 }}>
+                          {b.members.map((m) => m.label || `#${m.refId}`).join(' · ')}
+                        </div>
+                        <div className="muted small" style={{ fontVariantNumeric: 'tabular-nums' }}>
+                          {t('extras.balancer_members_count', { count: b.members.length })}
+                        </div>
+                      </td>
+                      <td className="nowrap" style={{ width: 90 }}>
+                        <button className="btn ghost icon sm" title={t('common.edit')} onClick={() => setEdit(b)}><Icon name="edit" /></button>
+                        <button className="btn ghost icon sm" title={t('common.delete')} onClick={async () => {
+                          if (await confirm(<><Trans k="extras.delete_the_balancer" v={{ name: b.name }} /></>, t('common.delete')))
+                            act(() => del(`balancers/${b.id}`), t('extras.balancer_deleted')).then((r) => { if (r !== undefined) reloadAll() })
+                        }}><Icon name="trash" /></button>
+                      </td>
+                    </tr>
+                  )
+                })}
               </tbody>
             </table>
           </div>
@@ -225,7 +276,10 @@ export function BalancerList() {
           b={edit === 'new' ? null : edit}
           nodes={nodes.data || []}
           cascades={cascades.data || []}
+          groups={groups.data || []}
+          grants={grants.data || []}
           onClose={() => setEdit(null)}
+          onPartialCreate={(created) => { setEdit(created); reloadAll() }}
           onSaved={() => { setEdit(null); reloadAll() }}
         />
       )}
@@ -237,23 +291,39 @@ function BalancerForm({
   b,
   nodes,
   cascades,
+  groups,
+  grants,
   onClose,
+  onPartialCreate,
   onSaved,
 }: {
   b: Balancer | null
   nodes: Node[]
   cascades: Cascade[]
+  groups: Group[]
+  grants: GrantRow[]
   onClose: () => void
+  onPartialCreate: (created: Balancer) => void
   onSaved: () => void
 }) {
   const [name, setName] = useState(b?.name || '')
-  const [remark, setRemark] = useState(b?.remark || '')
+  const [remark, setRemark] = useState(b ? (b.remark || b.name) : '')
+  const [remarkTouched, setRemarkTouched] = useState(!!b?.remark)
   const [strategy, setStrategy] = useState<Balancer['strategy']>(b?.strategy || 'leastPing')
   const [expected, setExpected] = useState(b?.expected || 1)
   const [probeUrl, setProbeUrl] = useState(b?.probeUrl || '')
   const [probeInterval, setProbeInterval] = useState(b?.probeInterval || '')
   const [probeSampling, setProbeSampling] = useState(b?.probeSampling ? String(b.probeSampling) : '')
   const [members, setMembers] = useState<BalancerMember[]>(() => b?.members?.map((m) => ({ ...m })) || [])
+  const allRuleGroupIds = new Set(
+    groups
+      .filter((grp) => grp.rules.some((r) => r.kind === 'all' || r.kind === 'all_everything'))
+      .map((grp) => grp.id),
+  )
+  const [groupIds, setGroupIds] = useState<number[]>(() =>
+    b ? grants.filter((g) => g.kind === 'balancer' && g.refId === b.id && g.groupId != null).map((g) => g.groupId!) : [],
+  )
+  const [saving, setSaving] = useState(false)
   const act = useAction()
 
   const inboundChoices = nodes.flatMap((n) =>
@@ -299,22 +369,70 @@ function BalancerForm({
 
   const submit = async (e: FormEvent) => {
     e.preventDefault()
-    const body = {
-      name: name.trim(),
-      remark: remark.trim(),
-      strategy,
-      expected: Number(expected) || 1,
-      probeUrl: probeUrl.trim(),
-      probeInterval: probeInterval.trim(),
-      probeSampling: probeSampling.trim() ? Number(probeSampling) || 0 : 0,
-      enabled: b ? b.enabled : true,
-      members: members.map((m) => ({ kind: m.kind, refId: m.refId, weight: m.weight || 1 })),
+    if (saving) return
+    setSaving(true)
+    let createdBal: Balancer | null = null
+    try {
+      const trimmedName = name.trim()
+      const finalRemark = remark.trim() || trimmedName
+      const body = {
+        name: trimmedName,
+        remark: finalRemark,
+        strategy,
+        expected: Number(expected) || 1,
+        probeUrl: probeUrl.trim(),
+        probeInterval: probeInterval.trim(),
+        probeSampling: probeSampling.trim() ? Number(probeSampling) || 0 : 0,
+        enabled: b ? b.enabled : true,
+        members: members.map((m) => ({ kind: m.kind, refId: m.refId, weight: m.weight || 1 })),
+      }
+      const r = await act(async () => {
+        const saved = b
+          ? await patch<{ id: number }>(`balancers/${b.id}`, body)
+          : await post<{ id: number }>('balancers', body)
+        const savedId = saved?.id ?? b?.id
+        if (!b && savedId) {
+          createdBal = {
+            id: savedId,
+            name: body.name,
+            remark: body.remark,
+            title: body.remark || body.name,
+            strategy: body.strategy,
+            expected: body.expected,
+            probeUrl: body.probeUrl,
+            probeInterval: body.probeInterval,
+            probeSampling: body.probeSampling,
+            enabled: body.enabled,
+            members,
+          }
+        }
+        if (savedId) {
+          const prevGrants = b ? grants.filter((g) => g.kind === 'balancer' && g.refId === b.id && g.groupId != null) : []
+          const prevSet = new Set(prevGrants.map((g) => g.groupId!))
+          const nextIds = groupIds.filter((gid) => !allRuleGroupIds.has(gid))
+          const nextSet = new Set(nextIds)
+          for (const gid of nextIds) {
+            if (!prevSet.has(gid)) {
+              await post('grants', { groupId: gid, kind: 'balancer', refId: savedId })
+            }
+          }
+          for (const gr of prevGrants) {
+            if (gr.groupId != null && !allRuleGroupIds.has(gr.groupId) && !nextSet.has(gr.groupId)) {
+              await del(`grants/${gr.id}`)
+            }
+          }
+          invalidateCache(['subscription', 'grants'])
+        }
+        return saved
+      }, t('extras.saved_nodes_get_the_changes'))
+      if (r !== undefined) {
+        onSaved()
+      } else if (createdBal) {
+        onPartialCreate(createdBal)
+      }
+    } finally {
+      setSaving(false)
     }
-    const r = await act(
-      () => (b ? patch(`balancers/${b.id}`, body) : post('balancers', body)),
-      t('extras.saved_nodes_get_the_changes'),
-    )
-    if (r !== undefined) onSaved()
   }
 
   const showAdvanced = !!(b?.probeUrl || b?.probeInterval || b?.probeSampling || (b?.strategy === 'leastLoad' && b?.expected > 1))
@@ -326,7 +444,7 @@ function BalancerForm({
       footer={
         <>
           <button className="btn ghost" onClick={onClose}>{t('common.cancel')}</button>
-          <button className="btn primary" form="balancer-form" disabled={!name.trim() || members.length < 2}>
+          <button className="btn primary" form="balancer-form" disabled={saving || !name.trim() || members.length < 2}>
             {t('common.save')}
           </button>
         </>
@@ -335,10 +453,28 @@ function BalancerForm({
       <form id="balancer-form" onSubmit={submit}>
         <div className="grid2">
           <Field label={t('extras.name_in_the_panel')}>
-            <input className="input" autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder={t('extras.balancer_name_placeholder')} />
+            <input
+              className="input"
+              autoFocus
+              value={name}
+              onChange={(e) => {
+                const v = e.target.value
+                setName(v)
+                if (!remarkTouched) setRemark(v)
+              }}
+              placeholder={t('extras.balancer_name_placeholder')}
+            />
           </Field>
           <Field label={t('common.server_name_in_apps')} help={t('extras.balancer_remark_help')}>
-            <input className="input" value={remark} onChange={(e) => setRemark(e.target.value)} placeholder={name.trim() || t('extras.balancer_remark_placeholder')} />
+            <input
+              className="input"
+              value={remark}
+              onChange={(e) => {
+                setRemarkTouched(true)
+                setRemark(e.target.value)
+              }}
+              placeholder={name.trim() || t('extras.balancer_remark_placeholder')}
+            />
           </Field>
         </div>
 
@@ -423,6 +559,34 @@ function BalancerForm({
           </div>
         </Field>
 
+        {groups.length > 0 && (
+          <Field label={t('common.groups')} help={t('extras.balancer_groups_access_help')}>
+            <div className="check-list">
+              {groups.map((grp) => {
+                const viaAll = allRuleGroupIds.has(grp.id)
+                return (
+                  <label key={grp.id} className={'check' + (viaAll ? ' muted' : '')}>
+                    <input
+                      type="checkbox"
+                      checked={viaAll || groupIds.includes(grp.id)}
+                      disabled={viaAll}
+                      onChange={(e) =>
+                        setGroupIds(
+                          e.target.checked
+                            ? [...groupIds, grp.id]
+                            : groupIds.filter((id) => id !== grp.id),
+                        )
+                      }
+                    />
+                    {' '}{grp.name}
+                    {viaAll && <span className="muted small"> ({t('extras.via_all_rule')})</span>}
+                  </label>
+                )
+              })}
+            </div>
+          </Field>
+        )}
+
         <details className="form-section" open={showAdvanced}>
           <summary>{t('extras.balancer_advanced')}<span className="muted small">{t('extras.balancer_advanced_hint')}</span></summary>
           <div className="form-section-body">
@@ -469,6 +633,11 @@ export function ExternalList({ onChanged }: { onChanged?: () => void } = {}) {
     grants.reload()
     onChanged?.()
   }
+  const everythingGroupSet = new Set(
+    (groups.data || [])
+      .filter((grp) => grp.rules.some((r) => r.kind === 'all_everything'))
+      .map((grp) => grp.id),
+  )
   return (
     <>
       <div className="card">
@@ -486,10 +655,12 @@ export function ExternalList({ onChanged }: { onChanged?: () => void } = {}) {
             <table className="table">
               <tbody>
                 {subs.data.map((x) => {
-                  const assignedGroups = (grants.data || [])
-                    .filter((g) => g.kind === 'external' && g.refId === x.id && g.groupId != null)
-                    .map((g) => (groups.data || []).find((grp) => grp.id === g.groupId))
-                    .filter((grp): grp is Group => !!grp)
+                  const explicitGroupIds = new Set(
+                    (grants.data || [])
+                      .filter((g) => g.kind === 'external' && g.refId === x.id && g.groupId != null)
+                      .map((g) => g.groupId!),
+                  )
+                  const assignedGroups = (groups.data || []).filter((grp) => everythingGroupSet.has(grp.id) || explicitGroupIds.has(grp.id))
                   return (
                     <tr key={x.id}>
                       <td style={{ width: 50 }}>
@@ -502,7 +673,10 @@ export function ExternalList({ onChanged }: { onChanged?: () => void } = {}) {
                         {x.servers.length > 0 && <div className="small text-2 ellipsis" style={{ maxWidth: 520 }}>{x.servers.join(' · ')}</div>}
                         <div className="row" style={{ gap: 6, flexWrap: 'wrap', marginTop: 4 }}>
                           {assignedGroups.length > 0 ? assignedGroups.map((grp) => (
-                            <span key={grp.id} className="chip"><span className="muted">{t('groups.group').toLowerCase()}</span> {grp.name}</span>
+                            <span key={grp.id} className="chip">
+                              <span className="muted">{t('groups.group').toLowerCase()}</span> {grp.name}
+                              {everythingGroupSet.has(grp.id) && <span className="muted"> · {t('groups.all_everything')}</span>}
+                            </span>
                           )) : <span className="small muted">{t('extras.no_groups_assigned')}</span>}
                         </div>
                       </td>
@@ -557,6 +731,11 @@ function ExternalForm({
   const [who, setWho] = useState<FetchIdentity>({
     userAgent: x?.userAgent || '', hwid: x?.hwid || '', deviceOs: x?.deviceOs || '', osVersion: x?.osVersion || '', deviceModel: x?.deviceModel || '',
   })
+  const everythingGroupIds = new Set(
+    groups
+      .filter((grp) => grp.rules.some((r) => r.kind === 'all_everything'))
+      .map((grp) => grp.id),
+  )
   const [groupIds, setGroupIds] = useState<number[]>(() =>
     x ? grants.filter((g) => g.kind === 'external' && g.refId === x.id && g.groupId != null).map((g) => g.groupId!) : [],
   )
@@ -575,14 +754,15 @@ function ExternalForm({
         if (!x) createdSub = saved
         const prevGrants = x ? grants.filter((g) => g.kind === 'external' && g.refId === x.id && g.groupId != null) : []
         const prevSet = new Set(prevGrants.map((g) => g.groupId!))
-        const nextSet = new Set(groupIds)
-        for (const gid of groupIds) {
+        const nextIds = groupIds.filter((gid) => !everythingGroupIds.has(gid))
+        const nextSet = new Set(nextIds)
+        for (const gid of nextIds) {
           if (!prevSet.has(gid)) {
             await post('grants', { groupId: gid, kind: 'external', refId: saved.id })
           }
         }
         for (const gr of prevGrants) {
-          if (gr.groupId != null && !nextSet.has(gr.groupId)) {
+          if (gr.groupId != null && !everythingGroupIds.has(gr.groupId) && !nextSet.has(gr.groupId)) {
             await del(`grants/${gr.id}`)
           }
         }
@@ -632,16 +812,21 @@ function ExternalForm({
         {groups.length > 0 && (
           <Field label={t('common.groups')} help={t('extras.groups_access_help')}>
             <div className="check-list">
-              {groups.map((grp) => (
-                <label key={grp.id} className="check">
-                  <input
-                    type="checkbox"
-                    checked={groupIds.includes(grp.id)}
-                    onChange={(e) => setGroupIds(e.target.checked ? [...groupIds, grp.id] : groupIds.filter((id) => id !== grp.id))}
-                  />
-                  {' '}{grp.name}
-                </label>
-              ))}
+              {groups.map((grp) => {
+                const viaEverything = everythingGroupIds.has(grp.id)
+                return (
+                  <label key={grp.id} className={'check' + (viaEverything ? ' muted' : '')}>
+                    <input
+                      type="checkbox"
+                      checked={viaEverything || groupIds.includes(grp.id)}
+                      disabled={viaEverything}
+                      onChange={(e) => setGroupIds(e.target.checked ? [...groupIds, grp.id] : groupIds.filter((id) => id !== grp.id))}
+                    />
+                    {' '}{grp.name}
+                    {viaEverything && <span className="muted small"> ({t('extras.via_everything_rule')})</span>}
+                  </label>
+                )
+              })}
             </div>
           </Field>
         )}
@@ -767,9 +952,22 @@ const kindText: Record<string, string> = {
 
 // GroupExtras — внешние подписки в карточке группы: все внешние подписки панели видны списком,
 // тумблер в один клик выдаёт или забирает доступ для группы.
-export function GroupExtras({ group, grants, extras, onChanged }: { group: Group; grants: GrantRow[]; extras: ExtrasInfo; onChanged: () => unknown }) {
+export function GroupExtras({
+  group,
+  grants,
+  extras,
+  hasEverything,
+  onChanged,
+}: {
+  group: Group
+  grants: GrantRow[]
+  extras: ExtrasInfo
+  hasEverything?: boolean
+  onChanged: () => unknown
+}) {
   const { externals, reload } = extras
   const act = useAction()
+  const toast = useToast()
   const [busyId, setBusyId] = useState<number | null>(null)
   const externalGrants = grants.filter((g) => g.groupId === group.id && g.kind === 'external')
   return (
@@ -778,21 +976,28 @@ export function GroupExtras({ group, grants, extras, onChanged }: { group: Group
         <div className="label" style={{ margin: 0 }}>{t('extras.external_subscriptions')}</div>
         {externals.length > 0 && (
           <span className="muted small" style={{ fontVariantNumeric: 'tabular-nums' }}>
-            {externalGrants.length} / {externals.length}
+            {hasEverything ? externals.length : externalGrants.length} / {externals.length}
           </span>
         )}
       </div>
+      {hasEverything && (
+        <div className="muted small" style={{ marginBottom: 8 }}>
+          {t('extras.externals_included_via_everything')}
+        </div>
+      )}
       {externals.length > 0 && (
         <div className="group-ext-list">
           {externals.map((ext) => {
             const gr = externalGrants.find((g) => g.refId === ext.id)
+            const active = !!hasEverything || !!gr
             return (
-              <div key={ext.id} className={'group-ext-row' + (gr ? ' on' : '')}>
+              <div key={ext.id} className={'group-ext-row' + (active ? ' on' : '')}>
                 <div className="group-ext-main">
                   <Switch
-                    checked={!!gr}
-                    disabled={busyId === ext.id}
+                    checked={active}
+                    disabled={!!hasEverything || busyId === ext.id}
                     onChange={async (on) => {
+                      if (hasEverything) return
                       setBusyId(ext.id)
                       try {
                         if (on) {
@@ -810,8 +1015,9 @@ export function GroupExtras({ group, grants, extras, onChanged }: { group: Group
                   <span className={'group-ext-title' + (!ext.enabled ? ' muted' : '')} title={ext.name}>{ext.name}</span>
                 </div>
                 <div className="group-ext-meta">
+                  {hasEverything && <Badge>{t('extras.via_everything_badge')}</Badge>}
                   {!ext.enabled && <Badge>{t('extras.off')}</Badge>}
-                  <Badge color={ext.error ? 'pink' : gr ? 'green' : undefined}>
+                  <Badge color={ext.error ? 'pink' : active ? 'green' : undefined}>
                     <Trans k="extras.servers" v={{ length: ext.servers.length }} />
                   </Badge>
                 </div>
@@ -823,7 +1029,11 @@ export function GroupExtras({ group, grants, extras, onChanged }: { group: Group
       <div style={{ marginTop: externals.length > 0 ? 8 : 0 }}>
         <PasteExternal
           onAdded={async (id) => {
-            await act(() => post('grants', { groupId: group.id, kind: 'external', refId: id }), t('extras.subscription_added'))
+            if (hasEverything) {
+              toast(t('extras.subscription_added'))
+            } else {
+              await act(() => post('grants', { groupId: group.id, kind: 'external', refId: id }), t('extras.subscription_added'))
+            }
             await reload()
             onChanged()
           }}

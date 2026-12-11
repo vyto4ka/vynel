@@ -312,7 +312,9 @@ export function Nodes() {
                           {!n.enabled && <Badge color="amber">{t('nodes.node_turned_off')}</Badge>}
                           {n.local && <Badge>{t('nodes.on_the_panel_server')}</Badge>}
                           {n.manual && <Badge>{t('nodes.manual_node')}</Badge>}
-                          {n.templateTitle && <Badge>{n.templateTitle}</Badge>}
+                          {(n.templateTitles?.length ? n.templateTitles : n.templateTitle ? [n.templateTitle] : []).map((title) => (
+                            <Badge key={title}>{title}</Badge>
+                          ))}
                           {n.configModified && <Badge>{t('nodes.config_modified_badge')}</Badge>}
                         </h3>
                         <div className="card-sub">
@@ -996,7 +998,10 @@ const fragmentMask = { tcp: [{ type: 'fragment', settings: { packets: 'tlshello'
 function HostForm({ i, onClose, onSaved }: { i: Inbound; onClose: () => void; onSaved: () => void }) {
   const { demo } = useDemo()
   const o = i.hostOverride || {}
-  const [remark, setRemark] = useState(String(o.remark ?? ''))
+  const h = i.host
+  const hasOverrideRemark = typeof o.remark === 'string' && o.remark.trim() !== ''
+  const defaultRemark = demo ? (h?.remark ? scrubDemoText(h.remark) : '') : (h?.remark ?? '')
+  const [remark, setRemark] = useState(hasOverrideRemark ? String(o.remark) : defaultRemark)
   const [address, setAddress] = useState(String(o.address ?? ''))
   const [port, setPort] = useState(o.port != null ? String(o.port) : '')
   const [sni, setSni] = useState(String(o.sni ?? ''))
@@ -1010,8 +1015,13 @@ function HostForm({ i, onClose, onSaved }: { i: Inbound; onClose: () => void; on
     e.preventDefault()
     if (mask.error) return
     const v = (s: string) => (s.trim() === '' ? null : s.trim())
+    const trimmedRemark = remark.trim()
+    const nextRemark =
+      trimmedRemark === '' || (!hasOverrideRemark && (trimmedRemark === (h?.remark || '') || trimmedRemark === defaultRemark))
+        ? null
+        : trimmedRemark
     const host = {
-      remark: v(remark),
+      remark: nextRemark,
       address: v(address),
       port: port ? Number(port) : null,
       sni: v(sni),
@@ -1022,12 +1032,11 @@ function HostForm({ i, onClose, onSaved }: { i: Inbound; onClose: () => void; on
     const r = await act(() => patch(`inbounds/${i.id}/binding`, { host }), t('nodes.connection_point_saved'))
     if (r !== undefined) onSaved()
   }
-  const h = i.host
   return (
     <Modal title={t('nodes.connection_point_2', { tag: i.tag })} onClose={onClose}
       footer={<><button className="btn ghost" onClick={onClose}>{t('common.cancel')}</button><button className="btn primary" form="host-form">{t('common.save')}</button></>}>
       <form id="host-form" onSubmit={submit}>
-        <Field label={t('nodes.name_in_the_app')} info={t('nodes.point_info')}><input className="input" value={remark} onChange={(e) => setRemark(e.target.value)} placeholder={demo ? (h?.remark ? scrubDemoText(h.remark) : '') : h?.remark} /></Field>
+        <Field label={t('nodes.name_in_the_app')} info={t('nodes.point_info')}><input className="input" value={remark} onChange={(e) => setRemark(e.target.value)} placeholder={defaultRemark} /></Field>
         <div className="grid2">
           {!demo && <Field label={t('nodes.address')} help={t('nodes.subscription_address_help')}><input className="input" value={address} onChange={(e) => setAddress(e.target.value)} placeholder={h?.address} /></Field>}
           <Field label={t('nodes.port')} help={t('nodes.subscription_port_help')}><input className="input" inputMode="numeric" value={port} onChange={(e) => setPort(e.target.value.replace(/\D/g, ''))} placeholder={String(h?.port ?? '')} /></Field>

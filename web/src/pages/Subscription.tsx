@@ -29,8 +29,25 @@ const formatNames: Record<string, string> = {
   base64: t('subscription.vless_links_base64'), mihomo: 'Clash / Mihomo YAML', singbox: 'sing-box JSON', karing: 'Karing (sing-box)', xray: 'Xray JSON', html: t('subscription.browser_page'),
 }
 
+function initServerItems(list: SubServerItem[] | undefined): SubServerItem[] {
+  return (list || []).map((s) =>
+    s.kind === 'external' ? s : { ...s, remark: s.remark || s.defaultRemark },
+  )
+}
+
+function normalizeServerRemark(s: SubServerItem): string {
+  const trimmed = s.remark.trim()
+  if (!trimmed || trimmed === s.defaultRemark.trim()) return ''
+  return trimmed
+}
+
 function toServerEdits(list: SubServerItem[]) {
-  return list.map((s) => ({ key: s.key, remark: s.remark, defaultRemark: s.defaultRemark, hidden: s.hidden }))
+  return list.map((s) => ({
+    key: s.key,
+    remark: s.kind === 'external' ? s.remark : normalizeServerRemark(s),
+    defaultRemark: s.defaultRemark,
+    hidden: s.hidden,
+  }))
 }
 
 // base64url для черновика в адресе предпросмотра
@@ -87,7 +104,7 @@ export function Subscription({ initialTab, onSubChange }: { initialTab?: string;
   const [headers, setHeaders] = useState<SubHeader[] | null>(() => cfg.data?.headers ?? null)
   const [rules, setRules] = useState<SubRule[] | null>(() => cfg.data?.rules ?? null)
   const [routing, setRouting] = useState<ClientRouting | null>(() => cfg.data?.routing ?? null)
-  const [servers, setServers] = useState<SubServerItem[] | null>(() => (cfg.data ? cfg.data.servers || [] : null))
+  const [servers, setServers] = useState<SubServerItem[] | null>(() => (cfg.data ? initServerItems(cfg.data.servers) : null))
   const prevCfgRef = useRef<SubConfig | null>(cfg.data ?? null)
   const [userId, setUserId] = useState(0)
   const act = useAction()
@@ -104,7 +121,7 @@ export function Subscription({ initialTab, onSubChange }: { initialTab?: string;
     if (rules === null || (prev && JSON.stringify(rules) === JSON.stringify(prev.rules))) setRules(next.rules)
     if (routing === null || (prev && JSON.stringify(routing) === JSON.stringify(prev.routing))) setRouting(next.routing)
     if (servers === null || (prev && JSON.stringify(toServerEdits(servers)) === JSON.stringify(toServerEdits(prev.servers || [])))) {
-      setServers(next.servers || [])
+      setServers(initServerItems(next.servers))
     }
     prevCfgRef.current = next
   }, [cfg.data]) // eslint-disable-line react-hooks/exhaustive-deps
@@ -152,7 +169,7 @@ export function Subscription({ initialTab, onSubChange }: { initialTab?: string;
         prevCfgRef.current = r
         cfg.setData(r)
         if (draftRef.current === submitted) {
-          setBasics(r.basics); setPage(r.page); setHeaders(r.headers); setRules(r.rules); setRouting(r.routing); setServers(r.servers || [])
+          setBasics(r.basics); setPage(r.page); setHeaders(r.headers); setRules(r.rules); setRouting(r.routing); setServers(initServerItems(r.servers))
         }
       }
     } finally { setSaving(false) }
@@ -170,7 +187,7 @@ export function Subscription({ initialTab, onSubChange }: { initialTab?: string;
       if (part === 'page') setPage(r.page)
       if (part === 'rules') setRules(r.rules)
       if (part === 'routing') setRouting(r.routing)
-      if (part === 'servers') setServers(r.servers || [])
+      if (part === 'servers') setServers(initServerItems(r.servers))
     }
   }
   const showPreview = tab === 'basics' || tab === 'page' || tab === 'apps'
@@ -189,7 +206,7 @@ export function Subscription({ initialTab, onSubChange }: { initialTab?: string;
           <>
             {dirty && <span className="amber-text small">{t('subscription.there_are_unsaved_changes')}</span>}
             {dirty && (
-              <button className="btn ghost sm" onClick={() => { setBasics(c.basics); setPage(c.page); setHeaders(c.headers); setRules(c.rules); setRouting(c.routing); setServers(c.servers || []) }}>
+              <button className="btn ghost sm" onClick={() => { setBasics(c.basics); setPage(c.page); setHeaders(c.headers); setRules(c.rules); setRouting(c.routing); setServers(initServerItems(c.servers)) }}>
                 {t('common.revert')}
               </button>
             )}
@@ -345,12 +362,12 @@ function ServersTab({ items, set, onReset }: { items: SubServerItem[]; set: (nex
                           placeholder={item.defaultRemark}
                           aria-label={t('common.server_name_in_apps')}
                         />
-                        {item.remark && (
+                        {item.remark.trim() !== item.defaultRemark.trim() && (
                           <button
                             type="button"
                             className="btn ghost icon sm"
                             title={t('subscription.reset_server_name')}
-                            onClick={() => update(idx, { remark: '' })}
+                            onClick={() => update(idx, { remark: item.defaultRemark })}
                           >
                             <Icon name="close" size={14} />
                           </button>

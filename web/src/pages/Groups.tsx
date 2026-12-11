@@ -11,6 +11,7 @@ const kindLabel: Record<string, string> = {
   node: t('common.node_2'),
   node_inbound: t('groups.inbound'),
   all: t('groups.all'),
+  all_everything: t('groups.all_everything'),
 }
 
 export function Groups() {
@@ -24,6 +25,7 @@ export function Groups() {
   const confirm = useConfirm()
 
   const options: { kind: string; refId: number; refKey?: string; label: string }[] = [
+    { kind: 'all_everything', refId: 0, label: t('groups.everything_that_exists') },
     { kind: 'all', refId: 0, label: t('groups.everything_on_the_servers_all') },
     ...(templates.data || [])
       .filter((tpl) => tpl.nodesTotal > 0)
@@ -72,7 +74,8 @@ export function Groups() {
             const cascadeGrants = groupGrants.filter((gr) => gr.kind === 'cascade')
             const balancerGrants = groupGrants.filter((gr) => gr.kind === 'balancer')
             const externalGrants = groupGrants.filter((gr) => gr.kind === 'external')
-            const hasAll = g.rules.some((r) => r.kind === 'all')
+            const hasEverything = g.rules.some((r) => r.kind === 'all_everything')
+            const hasAll = hasEverything || g.rules.some((r) => r.kind === 'all')
             const availableRules = options.filter(
               (o) => !g.rules.some((r) => r.kind === o.kind && r.refId === o.refId && (r.refKey || '') === (o.refKey || '')),
             )
@@ -82,7 +85,9 @@ export function Groups() {
             const availableBalancers = hasAll
               ? []
               : extras.balancers.filter((b) => !balancerGrants.some((gr) => gr.refId === b.id))
-            const availableExternals = extras.externals.filter((ext) => !externalGrants.some((gr) => gr.refId === ext.id))
+            const availableExternals = hasEverything
+              ? []
+              : extras.externals.filter((ext) => !externalGrants.some((gr) => gr.refId === ext.id))
             return (
               <div key={g.id} className="card">
                 <div className="card-head">
@@ -184,16 +189,24 @@ export function Groups() {
                           {o.label}
                         </option>
                       ))}
-                      {availableCascades.map((c) => (
-                        <option key={`c-${c.id}`} value={`cascade:${c.id}`}>
-                          {t('extras.cascade_3', { title: c.title })}
-                        </option>
-                      ))}
-                      {availableBalancers.map((b) => (
-                        <option key={`b-${b.id}`} value={`balancer:${b.id}`}>
-                          {t('extras.balancer_option', { title: b.title })}
-                        </option>
-                      ))}
+                      {availableCascades.length > 0 && (
+                        <optgroup label={t('profiles.cascades')}>
+                          {availableCascades.map((c) => (
+                            <option key={`c-${c.id}`} value={`cascade:${c.id}`}>
+                              {t('extras.cascade_3', { title: c.title })}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                      {availableBalancers.length > 0 && (
+                        <optgroup label={t('profiles.balancers')}>
+                          {availableBalancers.map((b) => (
+                            <option key={`b-${b.id}`} value={`balancer:${b.id}`}>
+                              {t('extras.balancer_option', { title: b.title })}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
                       {availableExternals.length > 0 && (
                         <optgroup label={t('extras.external_subscriptions')}>
                           {availableExternals.map((ext) => (
@@ -205,7 +218,7 @@ export function Groups() {
                       )}
                     </Select>
                   )}
-                  <GroupExtras group={g} grants={grants.data || []} extras={extras} onChanged={grants.reload} />
+                  <GroupExtras group={g} grants={grants.data || []} extras={extras} hasEverything={hasEverything} onChanged={grants.reload} />
                 </div>
               </div>
             )
