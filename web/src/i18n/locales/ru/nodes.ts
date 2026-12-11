@@ -235,6 +235,7 @@ export default {
   subscription_endpoints: 'Входы в подписке',
   no_client_inbounds_in_cfg: 'В конфиге нет пользовательских входов (VLESS, Trojan, VMess, Shadowsocks, Hysteria2).',
   update_from_template_btn: 'Обновить до v{v}',
+  templates_label: 'Шаблоны',
   custom_node_config_label: 'Свой конфиг ноды (без привязки к шаблону)',
   no_xray_config_yet: 'Конфиг Xray ещё не применён — выберите шаблон или вставьте свой config.json',
   node_config_json: 'Конфиг ноды',

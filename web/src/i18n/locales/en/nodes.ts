@@ -235,6 +235,7 @@ export default {
   subscription_endpoints: 'Subscription endpoints',
   no_client_inbounds_in_cfg: 'No client-facing inbounds found in config (VLESS, Trojan, VMess, Shadowsocks, Hysteria2).',
   update_from_template_btn: 'Update to v{v}',
+  templates_label: 'Templates',
   custom_node_config_label: 'Custom node config (not linked to a template)',
   no_xray_config_yet: 'No Xray config applied yet — apply a template or paste your config.json',
   node_config_json: 'Node config',

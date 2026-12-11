@@ -12,7 +12,7 @@ const { outputText } = ts.transpileModule(source, {
 })
 const loadModal = new Function('require', 'exports', outputText)
 
-function renderModal({ tab = 'summary', preview = null, paste = false, append = false, node = {}, templates = [] } = {}) {
+function renderModal({ tab = 'summary', preview = null, paste = false, append = false, node = {}, templates = [], initialTemplateId = 'new' } = {}) {
   // Seed the modal between requests so all preview tabs can be rendered without a browser.
   const states = {
     2: append,
@@ -58,7 +58,7 @@ function renderModal({ tab = 'summary', preview = null, paste = false, append = 
   return renderToStaticMarkup(createElement(exports.NodeConfigApplyModal, {
     node: { id: 1, name: 'Test', domain: 'node.example', hasConfig: true, inbounds: [], ...node },
     initialMode: paste ? 'paste' : 'template',
-    initialTemplateId: 'new',
+    initialTemplateId,
   }))
 }
 
@@ -141,4 +141,19 @@ test('removedInbounds lists affected cascades and balancers', () => {
   assert.match(html, /cascade-only \(profiles\.cascades: RU → FI\)/)
   assert.match(html, /<li class="mono">plain-in<\/li>/)
 })
+
+test('multi-template node preselects all applied templates when initialTemplateId is omitted', () => {
+  const html = renderModal({
+    initialTemplateId: '',
+    node: {
+      templateIds: ['xhttp', 'hy2'],
+      inbounds: [{ templateId: 'xhttp', enabled: true }, { templateId: 'hy2', enabled: true }],
+    },
+    templates: ['xhttp', 'hy2', 'vision'].map((id) => ({ id, title: id, inbounds: [], needs: {} })),
+  })
+  assert.match(html, /class="tpl-pick-btn selected"><div[^>]*><b[^>]*>xhttp<\/b>/)
+  assert.match(html, /class="tpl-pick-btn selected"><div[^>]*><b[^>]*>hy2<\/b>/)
+  assert.match(html, /class="tpl-pick-btn"><div[^>]*><b[^>]*>vision<\/b>/)
+})
+
 

@@ -278,7 +278,9 @@ export function NodeInspector({
               {!node.enabled && <Badge color="amber">{t('nodes.node_turned_off')}</Badge>}
               {node.local && <Badge>{t('nodes.on_the_panel_server')}</Badge>}
               {node.manual && <Badge>{t('nodes.manual_node')}</Badge>}
-              {node.templateTitle && <Badge>{node.templateTitle}</Badge>}
+              {(node.templateTitles?.length ? node.templateTitles : node.templateTitle ? [node.templateTitle] : []).map((title) => (
+                <Badge key={title}>{title}</Badge>
+              ))}
               {node.templateOutdated && <Badge color="amber">{t('nodes.template_outdated_badge')}</Badge>}
               {node.configModified && <Badge>{t('nodes.config_modified_badge')}</Badge>}
               {node.warp?.enabled && (
@@ -1059,6 +1061,12 @@ function NodeXrayConfigTab({
                     <Icon name="refresh" /> {t('nodes.update_from_template_btn', { v: d.latestTemplateVersion || '' })}
                   </button>
                 )}
+                {d.modified && <Badge>{t('nodes.config_modified_badge')}</Badge>}
+              </>
+            ) : d.templateTitles?.length ? (
+              <>
+                <span className="muted small">{t('nodes.templates_label')}:</span>
+                {d.templateTitles.map((title) => <Badge key={title}>{title}</Badge>)}
                 {d.modified && <Badge>{t('nodes.config_modified_badge')}</Badge>}
               </>
             ) : d.hasConfig ? (

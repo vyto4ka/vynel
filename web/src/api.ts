@@ -238,6 +238,8 @@ export interface Node {
   hasConfig?: boolean
   templateId?: string
   templateTitle?: string
+  templateIds?: string[]
+  templateTitles?: string[]
   templateOutdated?: boolean
   configModified?: boolean
   lastSeenAt: number | null
@@ -1286,6 +1288,8 @@ export interface NodeXrayConfigDetail {
   client: ProfileClient
   templateId?: string
   templateTitle?: string
+  templateIds?: string[]
+  templateTitles?: string[]
   templateVersion?: number
   latestTemplateVersion?: number
   templateOutdated: boolean

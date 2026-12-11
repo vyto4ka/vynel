@@ -65,12 +65,23 @@ export function NodeConfigApplyModal({
   const [applying, setApplying] = useState(false)
   const act = useAction()
 
-  const defaultId = initialTemplateId || node.templateId || templates.data?.[0]?.id
-  const currentTemplateIds = useMemo(() => new Set(node.inbounds?.map((inbound) => inbound.templateId)), [node.inbounds])
+  const currentTemplateIds = useMemo(
+    () => new Set((node.inbounds ?? []).map((inbound) => inbound.templateId).filter((id): id is string => !!id)),
+    [node.inbounds],
+  )
+  const defaultIds = useMemo(() => {
+    if (initialTemplateId) return [initialTemplateId]
+    const fromNode = node.templateIds?.length
+      ? node.templateIds.filter(Boolean)
+      : Array.from(currentTemplateIds)
+    if (fromNode.length > 0) return fromNode
+    if (node.templateId) return [node.templateId]
+    return templates.data?.[0]?.id ? [templates.data[0].id] : []
+  }, [initialTemplateId, node.templateIds, currentTemplateIds, node.templateId, templates.data])
   const selectedIds = useMemo(() => {
-    const ids = selection ?? (defaultId ? [defaultId] : [])
+    const ids = selection ?? defaultIds
     return append ? ids.filter((id) => !currentTemplateIds.has(id)) : ids
-  }, [selection, defaultId, append, currentTemplateIds])
+  }, [selection, defaultIds, append, currentTemplateIds])
 
   // Debounced analyze when pasting custom config.json
   useEffect(() => {
@@ -293,7 +304,9 @@ export function NodeConfigApplyModal({
                         type="button"
                         className={'tpl-pick-btn' + (active ? ' selected' : '')}
                         disabled={unavailable}
-                        onClick={() => setSelection([tpl.id])}
+                        onClick={() => setSelection(active
+                          ? selectedIds.filter((id) => id !== tpl.id)
+                          : [...selectedIds, tpl.id])}
                       >
                         <div className="row between" style={{ gap: 8, marginBottom: 4 }}>
                           <b style={{ fontSize: 14 }}>{tpl.title}</b>

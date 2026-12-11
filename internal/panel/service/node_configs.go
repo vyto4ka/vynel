@@ -124,6 +124,8 @@ type NodeXrayConfigDetail struct {
 	Client                ProfileClient            `json:"client"`
 	TemplateID            string                   `json:"templateId,omitempty"`
 	TemplateTitle         string                   `json:"templateTitle,omitempty"`
+	TemplateIDs           []string                 `json:"templateIds,omitempty"`
+	TemplateTitles        []string                 `json:"templateTitles,omitempty"`
 	TemplateVersion       int                      `json:"templateVersion,omitempty"`
 	LatestTemplateVersion int                      `json:"latestTemplateVersion,omitempty"`
 	TemplateOutdated      bool                     `json:"templateOutdated"`
@@ -176,6 +178,8 @@ type NodeConfigSummary struct {
 	HasConfig        bool
 	TemplateID       string
 	TemplateTitle    string
+	TemplateIDs      []string
+	TemplateTitles   []string
 	TemplateVersion  int
 	LatestVersion    int
 	TemplateOutdated bool
@@ -189,25 +193,20 @@ func (s *Service) NodeConfigSummaries(ctx context.Context) (map[int64]NodeConfig
 	if err != nil {
 		return nil, err
 	}
-	tplMeta := map[string]struct {
-		title   string
-		version int
-	}{}
-	for _, p := range xrayconf.BuiltinPresets() {
-		tplMeta[p.ID] = struct {
-			title   string
-			version int
-		}{title: p.Title, version: 1}
-	}
 	storedTpls, err := store.ListXrayTemplates(ctx, q)
 	if err != nil {
 		return nil, err
 	}
-	for _, t := range storedTpls {
-		tplMeta[t.ID] = struct {
-			title   string
-			version int
-		}{title: t.Title, version: t.Version}
+	allInbounds, err := store.ListNodeInbounds(ctx, q, 0, 0)
+	if err != nil {
+		return nil, err
+	}
+	effective := allEffectiveXrayTemplates(storedTpls)
+	tplMeta := xrayTemplateMetaMap(effective)
+	resolvedTpls := resolveInboundTemplateIDs(effective, configs, allInbounds)
+	nisByNode := make(map[int64][]*store.NodeInbound, len(configs))
+	for _, ni := range allInbounds {
+		nisByNode[ni.NodeID] = append(nisByNode[ni.NodeID], ni)
 	}
 
 	out := make(map[int64]NodeConfigSummary, len(configs))
@@ -216,10 +215,13 @@ func (s *Service) NodeConfigSummaries(ctx context.Context) (map[int64]NodeConfig
 		curHash := xrayconf.ConfigContentHash(nc.ConfigJSON, nc.Ports)
 		modified := nc.AppliedHash != "" && curHash != nc.AppliedHash
 		outdated := meta.version > 0 && nc.TemplateVersion > 0 && nc.TemplateVersion < meta.version
+		tplIDs, tplTitles := resolveNodeTemplateList(nc, nisByNode[nc.NodeID], resolvedTpls, tplMeta)
 		out[nc.NodeID] = NodeConfigSummary{
 			HasConfig:        true,
 			TemplateID:       nc.TemplateID,
 			TemplateTitle:    meta.title,
+			TemplateIDs:      tplIDs,
+			TemplateTitles:   tplTitles,
 			TemplateVersion:  nc.TemplateVersion,
 			LatestVersion:    meta.version,
 			TemplateOutdated: outdated,
@@ -363,13 +365,21 @@ func (s *Service) GetNodeXrayConfig(ctx context.Context, nodeID int64, includeSe
 		return nil, err
 	}
 
+	storedTpls, err := store.ListXrayTemplates(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	effective := allEffectiveXrayTemplates(storedTpls)
+	tplMeta := xrayTemplateMetaMap(effective)
+	resolvedTpls := resolveInboundTemplateIDs(effective, []*store.NodeXrayConfig{nc}, nis)
+	tplIDs, tplTitles := resolveNodeTemplateList(nc, nis, resolvedTpls, tplMeta)
+
 	var tplTitle string
 	var latestVer int
 	if nc.TemplateID != "" {
-		if tpl, _, tErr := s.resolveXrayTemplateTx(ctx, q, nc.TemplateID); tErr == nil {
-			tplTitle = tpl.Title
-			latestVer = tpl.Version
-		}
+		meta := tplMeta[nc.TemplateID]
+		tplTitle = meta.title
+		latestVer = meta.version
 	}
 	curHash := xrayconf.ConfigContentHash(nc.ConfigJSON, nc.Ports)
 	modified := nc.AppliedHash != "" && curHash != nc.AppliedHash
@@ -410,6 +420,8 @@ func (s *Service) GetNodeXrayConfig(ctx context.Context, nodeID int64, includeSe
 		Client:                client,
 		TemplateID:            nc.TemplateID,
 		TemplateTitle:         tplTitle,
+		TemplateIDs:           tplIDs,
+		TemplateTitles:        tplTitles,
 		TemplateVersion:       nc.TemplateVersion,
 		LatestTemplateVersion: latestVer,
 		TemplateOutdated:      outdated,
@@ -1514,7 +1526,7 @@ func ensureDefaultGroupCoversNodeTx(ctx context.Context, q store.DBTX, nodeID in
 		return err
 	}
 	for _, r := range rules {
-		if r.Kind == store.AccessAll {
+		if r.Kind == store.AccessAll || r.Kind == store.AccessEverything {
 			return nil
 		}
 		if r.Kind == store.AccessNode && r.RefID == nodeID {

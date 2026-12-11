@@ -884,9 +884,10 @@ func TestApplyNodeConfigPreservesInboundProvenanceAndInboundTemplates(t *testing
 	}
 
 	// 2. Single-template node gains a second inbound picked from another template via InboundTemplates.
-	n2, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "DE", Code: "DE", Country: "de", Domain: "de.example.com", Manual: true}))
-	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n2.ID, NodeConfigApplyInput{TemplateID: "vless-xhttp-tls"}))
-	det2 := must(f.s.GetNodeXrayConfig(f.ctx, n2.ID, true))
+	f2 := newFixture(t)
+	n2, _ := must2(f2.s.CreateNode(f2.ctx, ActorCLI, NodeInput{Name: "DE", Code: "DE", Country: "de", Domain: "de.example.com", Manual: true}))
+	must(f2.s.ApplyNodeConfig(f2.ctx, ActorCLI, n2.ID, NodeConfigApplyInput{TemplateID: "vless-xhttp-tls"}))
+	det2 := must(f2.s.GetNodeXrayConfig(f2.ctx, n2.ID, true))
 	hyPreset, _ := xrayconf.GetBuiltinPreset("hysteria2")
 	doc2 := must(xrayconf.ParseConfigJSON(det2.ConfigJSON))
 	hyDoc := must(xrayconf.ParseConfigJSON(hyPreset.ConfigJSON))
@@ -895,7 +896,7 @@ func TestApplyNodeConfigPreservesInboundProvenanceAndInboundTemplates(t *testing
 	ports2 := append(append([]xrayconf.PortRule(nil), det2.Ports...), hyPreset.Ports...)
 
 	// Unknown template ID must fail with ErrNotFound.
-	if _, err := f.s.ApplyNodeConfig(f.ctx, ActorCLI, n2.ID, NodeConfigApplyInput{
+	if _, err := f2.s.ApplyNodeConfig(f2.ctx, ActorCLI, n2.ID, NodeConfigApplyInput{
 		ConfigJSON: string(merged2),
 		Ports:      ports2,
 		InboundTemplates: map[string]InboundTemplateRef{
@@ -905,7 +906,7 @@ func TestApplyNodeConfigPreservesInboundProvenanceAndInboundTemplates(t *testing
 		t.Fatalf("expected ErrNotFound for unknown template in InboundTemplates, got %v", err)
 	}
 
-	res2 := must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n2.ID, NodeConfigApplyInput{
+	res2 := must(f2.s.ApplyNodeConfig(f2.ctx, ActorCLI, n2.ID, NodeConfigApplyInput{
 		ConfigJSON: string(merged2),
 		Ports:      ports2,
 		InboundTemplates: map[string]InboundTemplateRef{
@@ -915,12 +916,12 @@ func TestApplyNodeConfigPreservesInboundProvenanceAndInboundTemplates(t *testing
 	if res2.TemplateID != "" {
 		t.Fatalf("expected single-template link to detach when adding inbound from another template, got %q", res2.TemplateID)
 	}
-	nis2 := must(f.s.NodeInbounds(f.ctx, n2.ID))
+	nis2 := must(f2.s.NodeInbounds(f2.ctx, n2.ID))
 	if len(nis2) != 2 || nis2[0].TemplateID != "vless-xhttp-tls" || nis2[1].TemplateID != "hysteria2" || nis2[1].TemplateTag != "hysteria2" {
 		t.Fatalf("unexpected inbound provenance on n2: %+v", nis2)
 	}
 	for _, tplID := range []string{"vless-xhttp-tls", "hysteria2"} {
-		info := must(f.s.GetXrayTemplate(f.ctx, tplID))
+		info := must(f2.s.GetXrayTemplate(f2.ctx, tplID))
 		if info.NodesTotal != 1 || info.Nodes[0].NodeID != n2.ID || !info.Nodes[0].Combined {
 			t.Fatalf("template %s missing n2 after InboundTemplates apply: %+v", tplID, info.Nodes)
 		}
@@ -1372,5 +1373,219 @@ func TestCreateBalancerRejectsInternalInbounds(t *testing.T) {
 		},
 	}); err != nil {
 		t.Fatalf("CreateBalancer should allow public inbound on node without domain/IP, got %v", err)
+	}
+}
+
+func TestMultiProtocolTemplatesVisibility(t *testing.T) {
+	const xhttp = "vless-xhttp-tls"
+	const hysteria = "hysteria2"
+	xhttpPreset, ok := xrayconf.GetBuiltinPreset(xhttp)
+	if !ok {
+		t.Fatal("vless-xhttp-tls preset not found")
+	}
+	hyPreset, ok := xrayconf.GetBuiltinPreset(hysteria)
+	if !ok {
+		t.Fatal("hysteria2 preset not found")
+	}
+	wantIDs := []string{xhttp, hysteria}
+	wantTitles := []string{xhttpPreset.Title, hyPreset.Title}
+
+	for _, tc := range []struct {
+		name string
+		run  func(t *testing.T, f *fixture, nodeID int64)
+	}{
+		{
+			name: "templateIds",
+			run: func(t *testing.T, f *fixture, nodeID int64) {
+				must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, nodeID, NodeConfigApplyInput{TemplateIDs: []string{xhttp, hysteria}}))
+			},
+		},
+		{
+			name: "append",
+			run: func(t *testing.T, f *fixture, nodeID int64) {
+				must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, nodeID, NodeConfigApplyInput{TemplateID: xhttp}))
+				must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, nodeID, NodeConfigApplyInput{TemplateID: hysteria, Append: true}))
+			},
+		},
+		{
+			name: "legacy empty inbound templateId",
+			run: func(t *testing.T, f *fixture, nodeID int64) {
+				must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, nodeID, NodeConfigApplyInput{TemplateIDs: []string{xhttp, hysteria}}))
+				for _, ni := range must(f.s.NodeInbounds(f.ctx, nodeID)) {
+					ni.TemplateID = ""
+					ni.TemplateTag = ""
+					must0(t, store.UpdateNodeInbound(f.ctx, f.s.st.DB, ni))
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Code: "NL", Country: "nl", Domain: "nl.example.com", Manual: true}))
+			tc.run(t, f, n.ID)
+
+			// XrayTemplates must show the node in both templates.
+			all := must(f.s.XrayTemplates(f.ctx))
+			for _, tplID := range wantIDs {
+				var info *XrayTemplateInfo
+				for _, item := range all {
+					if item.ID == tplID {
+						info = item
+						break
+					}
+				}
+				if info == nil || info.NodesTotal != 1 || len(info.Nodes) != 1 || info.Nodes[0].NodeID != n.ID || !info.Nodes[0].Combined {
+					t.Fatalf("XrayTemplates(%s) mismatch: %+v", tplID, info)
+				}
+			}
+
+			// NodeConfigSummaries and GetNodeXrayConfig must return both TemplateIDs and TemplateTitles.
+			summaries := must(f.s.NodeConfigSummaries(f.ctx))
+			cs := summaries[n.ID]
+			if !cs.HasConfig || cs.TemplateID != "" || !slices.Equal(cs.TemplateIDs, wantIDs) || !slices.Equal(cs.TemplateTitles, wantTitles) {
+				t.Fatalf("NodeConfigSummaries mismatch: %+v", cs)
+			}
+
+			detail := must(f.s.GetNodeXrayConfig(f.ctx, n.ID, false))
+			if detail.TemplateID != "" || !slices.Equal(detail.TemplateIDs, wantIDs) || !slices.Equal(detail.TemplateTitles, wantTitles) {
+				t.Fatalf("GetNodeXrayConfig mismatch: ids=%v titles=%v", detail.TemplateIDs, detail.TemplateTitles)
+			}
+
+			// A wrong-protocol inbound sharing a built-in tag must not be matched by the fallback.
+			wrongProto, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "DE", Code: "DE", Country: "de", Domain: "de.example.com", Manual: true}))
+			must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, wrongProto.ID, NodeConfigApplyInput{
+				ConfigJSON: `{"inbounds":[{"tag":"hysteria2","listen":"0.0.0.0","port":8443,"protocol":"vless","settings":{"clients":[],"decryption":"none"}}]}`,
+			}))
+			wrongSum := must(f.s.NodeConfigSummaries(f.ctx))[wrongProto.ID]
+			if len(wrongSum.TemplateIDs) != 0 || len(wrongSum.TemplateTitles) != 0 {
+				t.Fatalf("wrong-protocol inbound should not match hysteria2 template: %+v", wrongSum)
+			}
+			hyInfo := must(f.s.GetXrayTemplate(f.ctx, hysteria))
+			if hyInfo.NodesTotal != 1 || hyInfo.Nodes[0].NodeID != n.ID {
+				t.Fatalf("wrong-protocol node leaked into hysteria2 template: %+v", hyInfo.Nodes)
+			}
+		})
+	}
+}
+
+func TestAccessEverythingGrantsAllIncludingExternals(t *testing.T) {
+	f := newFixture(t)
+	nl, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Code: "NL", Country: "nl", Domain: "nl.example.com", Manual: true}))
+	de, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "DE", Code: "DE", Country: "de", Domain: "de.example.com", Manual: true}))
+
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, nl.ID, NodeConfigApplyInput{TemplateID: "vless-xhttp-tls"}))
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, de.ID, NodeConfigApplyInput{TemplateID: "hysteria2"}))
+
+	nlNI := must(f.s.NodeInbounds(f.ctx, nl.ID))[0]
+	deNI := must(f.s.NodeInbounds(f.ctx, de.ID))[0]
+
+	casc := must(f.s.CreateCascade(f.ctx, ActorCLI, CascadeInput{
+		Name: "NL-DE", EntryInboundID: nlNI.ID, ExitInboundID: deNI.ID, Enabled: true,
+	}))
+	bal := must(f.s.CreateBalancer(f.ctx, ActorCLI, BalancerInput{
+		Name: "EU Bal", Remark: "EU Bal", Strategy: BalancerLeastPing, Enabled: true,
+		Members: []BalancerMemberInput{
+			{Kind: "node_inbound", RefID: nlNI.ID, Weight: 1},
+			{Kind: "node_inbound", RefID: deNI.ID, Weight: 1},
+		},
+	}))
+	ext := must(f.s.CreateExternalSub(f.ctx, ActorCLI, ExternalSubInput{
+		Name:    "External",
+		URL:     "vless://11111111-1111-4111-8111-111111111111@ext.example.com:443?type=tcp&security=none#ExtServer",
+		Enabled: true,
+	}))
+
+	grpAll := must(f.s.CreateGroup(f.ctx, ActorCLI, "AllStandard", ""))
+	must0(t, f.s.GrantAccess(f.ctx, ActorCLI, grpAll.ID, store.AccessAll, 0))
+
+	grpEverything := must(f.s.CreateGroup(f.ctx, ActorCLI, "AllEverything", ""))
+	must0(t, f.s.GrantAccess(f.ctx, ActorCLI, grpEverything.ID, store.AccessEverything, 0))
+
+	uAll := must(f.s.CreateUser(f.ctx, ActorCLI, CreateUserInput{Username: "u_all", GroupIDs: []int64{grpAll.ID}}))
+	uEverything := must(f.s.CreateUser(f.ctx, ActorCLI, CreateUserInput{Username: "u_everything", GroupIDs: []int64{grpEverything.ID}}))
+
+	hasGrant := func(grants []UserGrant, kind string, refID int64) bool {
+		for _, g := range grants {
+			if g.Kind == kind && g.RefID == refID && g.Active {
+				return true
+			}
+		}
+		return false
+	}
+	grantsAll := must(f.s.UserGrants(f.ctx, uAll.ID))
+	if !hasGrant(grantsAll, store.GrantCascade, casc.ID) || !hasGrant(grantsAll, store.GrantBalancer, bal.ID) || hasGrant(grantsAll, store.GrantExternal, ext.ID) {
+		t.Fatalf("AccessAll user grants mismatch: %+v", grantsAll)
+	}
+	grantsEverything := must(f.s.UserGrants(f.ctx, uEverything.ID))
+	if !hasGrant(grantsEverything, store.GrantCascade, casc.ID) || !hasGrant(grantsEverything, store.GrantBalancer, bal.ID) || !hasGrant(grantsEverything, store.GrantExternal, ext.ID) {
+		t.Fatalf("AccessEverything user grants mismatch: %+v", grantsEverything)
+	}
+
+	hasHostKey := func(hosts []Host, subKey string) bool {
+		for _, h := range hosts {
+			if h.SubKey == subKey {
+				return true
+			}
+		}
+		return false
+	}
+	hostsAll := must(f.s.CurrentHosts(f.ctx, uAll))
+	if !hasHostKey(hostsAll, SubKeyNodeInbound(nlNI.ID)) ||
+		!hasHostKey(hostsAll, SubKeyNodeInbound(deNI.ID)) ||
+		!hasHostKey(hostsAll, SubKeyCascade(casc.ID)) ||
+		!hasHostKey(hostsAll, SubKeyBalancer(bal.ID)) ||
+		hasHostKey(hostsAll, SubKeyExternal(ext.ID)) {
+		t.Fatalf("AccessAll CurrentHosts mismatch: %+v", hostsAll)
+	}
+	hostsEverything := must(f.s.CurrentHosts(f.ctx, uEverything))
+	if !hasHostKey(hostsEverything, SubKeyNodeInbound(nlNI.ID)) ||
+		!hasHostKey(hostsEverything, SubKeyNodeInbound(deNI.ID)) ||
+		!hasHostKey(hostsEverything, SubKeyCascade(casc.ID)) ||
+		!hasHostKey(hostsEverything, SubKeyBalancer(bal.ID)) ||
+		!hasHostKey(hostsEverything, SubKeyExternal(ext.ID)) {
+		t.Fatalf("AccessEverything CurrentHosts mismatch: %+v", hostsEverything)
+	}
+
+	// NodeAccess must mark both AccessAll and AccessEverything groups with ViaAll=true.
+	accessView := must(f.s.NodeAccess(f.ctx, nl.ID, "", 50, 0))
+	var sawAll, sawEverything bool
+	for _, g := range accessView.Groups {
+		if g.ID == grpAll.ID && g.ViaAll && g.HasAccess {
+			sawAll = true
+		}
+		if g.ID == grpEverything.ID && g.ViaAll && g.HasAccess {
+			sawEverything = true
+		}
+	}
+	if !sawAll || !sawEverything {
+		t.Fatalf("expected ViaAll=true for both groups in NodeAccess, got %+v", accessView.Groups)
+	}
+
+	// ensureDefaultGroupCoversNodeTx must treat AccessEverything as already covering new nodes.
+	mainGrp := must(f.s.GroupByName(f.ctx, "Основная"))
+	must0(t, f.s.RevokeAccess(f.ctx, ActorCLI, mainGrp.ID, store.AccessAll, 0))
+	must0(t, f.s.GrantAccess(f.ctx, ActorCLI, mainGrp.ID, store.AccessEverything, 0))
+	fi, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "FI", Code: "FI", Country: "fi", Domain: "fi.example.com", Manual: true}))
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, fi.ID, NodeConfigApplyInput{TemplateID: "hysteria2", GrantDefaultGroup: true}))
+	mainRules := must(f.s.AccessRules(f.ctx, mainGrp.ID))
+	if len(mainRules) != 1 || mainRules[0].Kind != store.AccessEverything {
+		t.Fatalf("expected Основная to keep single AccessEverything rule, got %+v", mainRules)
+	}
+}
+
+func TestSubBasicsGetDefaultTitle(t *testing.T) {
+	f := newFixture(t)
+	if got := f.s.SubBasicsGet(f.ctx).Title; got != "VPN" {
+		t.Fatalf("fresh DB SubBasicsGet().Title = %q, want %q", got, "VPN")
+	}
+	for _, blank := range []string{"", "   "} {
+		must0(t, f.s.SetSetting(f.ctx, ActorCLI, SettingSubTitle, blank))
+		if got := f.s.SubBasicsGet(f.ctx).Title; got != "VPN" {
+			t.Fatalf("blank setting %q: SubBasicsGet().Title = %q, want %q", blank, got, "VPN")
+		}
+	}
+	must0(t, f.s.SetSetting(f.ctx, ActorCLI, SettingSubTitle, "Custom VPN"))
+	if got := f.s.SubBasicsGet(f.ctx).Title; got != "Custom VPN" {
+		t.Fatalf("explicit setting: SubBasicsGet().Title = %q, want %q", got, "Custom VPN")
 	}
 }

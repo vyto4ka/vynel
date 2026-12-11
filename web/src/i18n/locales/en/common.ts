@@ -9,7 +9,7 @@ export default {
   back: '← Back',
   cancel: 'Cancel',
   cascade: 'cascade',
-  cascades_and_subscriptions: 'Cascades and subscriptions',
+  cascades_and_subscriptions: 'Cascades, balancers and subscriptions',
   change: 'Change',
   client: 'Client',
   close: 'Close',

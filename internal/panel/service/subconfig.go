@@ -583,6 +583,9 @@ func (s *Service) SubBasicsGet(ctx context.Context) SubBasics {
 		_ = json.Unmarshal([]byte(raw), &b.KaringDNS)
 	}
 	b.Title, _ = s.Setting(ctx, SettingSubTitle, "VPN")
+	if strings.TrimSpace(b.Title) == "" {
+		b.Title = "VPN"
+	}
 	h, _ := s.Setting(ctx, SettingSubUpdateHours, "12")
 	b.UpdateHours, _ = strconv.Atoi(h)
 	b.SupportURL, _ = s.Setting(ctx, SettingSubSupportURL, "")

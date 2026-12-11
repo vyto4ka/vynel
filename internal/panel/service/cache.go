@@ -184,7 +184,11 @@ func (s *Service) buildSnapshot(ctx context.Context) (*configSnapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	grants = withAllGrants(grants, rules, cascades, balancers)
+	externals, err := store.ListExternalSubs(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	grants = withAllGrants(grants, rules, cascades, balancers, externals)
 	snap.userGrants, snap.groupGrants = map[int64][]*store.Grant{}, map[int64][]*store.Grant{}
 	for _, g := range grants {
 		if g.UserID != nil {
@@ -267,10 +271,6 @@ func (s *Service) buildSnapshot(ctx context.Context) (*configSnapshot, error) {
 			}
 		}
 		snap.balancers[b.ID] = bs
-	}
-	externals, err := store.ListExternalSubs(ctx, q)
-	if err != nil {
-		return nil, err
 	}
 	for _, e := range externals {
 		if e.Enabled {

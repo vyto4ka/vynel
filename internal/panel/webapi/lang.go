@@ -31,11 +31,24 @@ func localize(r *http.Request, v any, keys ...string) any {
 		switch t := x.(type) {
 		case map[string]any:
 			for k, e := range t {
-				if s, ok := e.(string); ok && want[k] {
-					t[k] = i18n.T(lang, s)
-				} else {
-					t[k] = walk(e)
+				if want[k] {
+					switch v := e.(type) {
+					case string:
+						t[k] = i18n.T(lang, v)
+						continue
+					case []any:
+						for i, item := range v {
+							if s, ok := item.(string); ok {
+								v[i] = i18n.T(lang, s)
+							} else {
+								v[i] = walk(item)
+							}
+						}
+						t[k] = v
+						continue
+					}
 				}
+				t[k] = walk(e)
 			}
 		case []any:
 			for i, e := range t {
