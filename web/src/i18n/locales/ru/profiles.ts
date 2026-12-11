@@ -74,4 +74,5 @@ export default {
   block_ru_title: 'Блокировать RU-трафик',
   block_ru_desc: 'Российские сайты (geosite:category-ru, .ru, .su, .рф) и адреса (geoip:ru) сбрасываются в BLOCK. Действует только в этом шаблоне.',
   block_ru_badge: 'Блок RU',
+  combined_node_config_hint: 'В составе объединённого конфига ноды',
 }

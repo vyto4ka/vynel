@@ -102,9 +102,13 @@ export function invalidateCache(matcher: string | string[] | RegExp) {
     for (const m of matcher) invalidateCache(m)
     return
   }
+  const matches = (k: string) =>
+    typeof matcher === 'string' ? k === matcher || k.startsWith(matcher + ':') : matcher.test(k)
+  for (const k of Array.from(inFlight.keys())) {
+    if (matches(k)) inFlight.delete(k)
+  }
   for (const k of Array.from(entries.keys())) {
-    const match = typeof matcher === 'string' ? k === matcher || k.startsWith(matcher + ':') : matcher.test(k)
-    if (match) {
+    if (matches(k)) {
       const cur = entries.get(k)
       if (cur) entries.set(k, { data: cur.data, updatedAt: 0 })
     }

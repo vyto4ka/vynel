@@ -443,20 +443,27 @@ export function UpdateBanner() {
     const inProgress = busy.length > 0 || waiting || data.panel.updating
     return (
       <>
-        <div className={'banner' + (!inProgress ? ' compact' : '') + (busy.length === 0 && failed.length > 0 ? ' error' : '')}>
-          {busy.length > 0 || waiting ? <span className="spinner" /> : <Icon name="refresh" />}
-          <div className={!inProgress ? 'banner-inline' : 'grow'}>
-            <b>{busy.length > 0 || waiting ? t('updates.update_in_progress') : failed.length > 0 ? t('updates.the_update_finished_with_errors') : t('updates.update_finished')}</b>
+        <div className={'banner update-banner' + (!inProgress ? ' compact' : '') + (busy.length === 0 && failed.length > 0 ? ' error' : '')}>
+          <div className="update-banner-body">
+            <b className="update-banner-title">
+              {busy.length > 0 || waiting ? <span className="spinner" /> : <Icon name="refresh" />}
+              {busy.length > 0 || waiting ? t('updates.update_in_progress') : failed.length > 0 ? t('updates.the_update_finished_with_errors') : t('updates.update_finished')}
+            </b>
             <div className="update-list">
               {all.filter((n) => n.state).map((n) => (
-                <span key={n.id} className="update-item">{n.flag ? flagOf(n.flag) + ' ' : ''}{n.name}<UpdateChip n={n} latest="" onLog={() => setLogTargets([{ id: n.id, name: n.name, initial: n }])} /></span>
+                <span key={n.id} className="update-item">
+                  <span className="update-item-name ellipsis" title={n.name}>{n.flag ? flagOf(n.flag) + ' ' : ''}{n.name}</span>
+                  <UpdateChip n={n} latest="" onLog={() => setLogTargets([{ id: n.id, name: n.name, initial: n }])} />
+                </span>
               ))}
             </div>
             {(waiting || data.panel.updating) && <div className="small text-2">{t('updates.the_panel_will_restart_and')}</div>}
           </div>
-          {panelUpdated && <button className="btn primary sm" onClick={() => location.reload()}><Icon name="refresh" /> {t('updates.reload_page')}</button>}
-          {busy.length === 0 && data.count > 0 && <button className="btn sm" onClick={() => run('all')}>{t('updates.update_the_rest')}</button>}
-          {busy.length === 0 && !waiting && close}
+          <div className="update-banner-actions">
+            {panelUpdated && <button className="btn primary sm" onClick={() => location.reload()}><Icon name="refresh" /> {t('updates.reload_page')}</button>}
+            {busy.length === 0 && data.count > 0 && <button className="btn sm" onClick={() => run('all')}>{t('updates.update_the_rest')}</button>}
+            {busy.length === 0 && !waiting && close}
+          </div>
         </div>
         {log}
       </>
@@ -468,18 +475,19 @@ export function UpdateBanner() {
   const what = [data.panel.available && t('common.panel'), nodes.length > 0 && t('common.nodes_count', { n: nodes.length })].filter(Boolean).join(t('updates.and'))
   return (
     <>
-      <div className="banner">
-        <Icon name="refresh" />
-        <div className="grow">
-          <b><Trans k="updates.a_new_vynel_version_is" v={{ latest: data.latest }} /></b>
+      <div className="banner update-banner">
+        <div className="update-banner-body">
+          <b className="update-banner-title"><Icon name="refresh" /><span><Trans k="updates.a_new_vynel_version_is" v={{ latest: data.latest }} /></span></b>
           <div className="small text-2"><Trans k="updates.outdated_vynel_xray_and_nginx" v={{ what: what }} /></div>
         </div>
-        <a className="btn ghost sm" href="#/nodes">{t('updates.details')}</a>
-        <button className="btn primary sm" onClick={async () => {
-          if (await confirm(<><Trans k="updates.update_now_everything_updates" v={{ what: what }} /></>, t('updates.update_all'), false))
-            run('all')
-        }}>{t('updates.update_all')}</button>
-        {close}
+        <div className="update-banner-actions">
+          <a className="btn ghost sm" href="#/nodes">{t('updates.details')}</a>
+          <button className="btn primary sm" onClick={async () => {
+            if (await confirm(<><Trans k="updates.update_now_everything_updates" v={{ what: what }} /></>, t('updates.update_all'), false))
+              run('all')
+          }}>{t('updates.update_all')}</button>
+          {close}
+        </div>
       </div>
       {log}
     </>

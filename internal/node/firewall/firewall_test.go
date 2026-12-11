@@ -16,12 +16,13 @@ func TestPortsFromConfigs(t *testing.T) {
 		{"tag":"api","listen":"127.0.0.1","port":10085,"protocol":"dokodemo-door"},
 		{"tag":"VLESS_NL","listen":"0.0.0.0","port":443,"protocol":"vless","streamSettings":{"network":"tcp"}},
 		{"tag":"HY_NL","port":443,"protocol":"hysteria","streamSettings":{"network":"hysteria"}},
+		{"tag":"MKCP_NL","port":2443,"protocol":"vless","streamSettings":{"network":"mkcp"}},
 		{"tag":"XHTTP_NL","listen":"203.0.113.5","port":"8443","protocol":"vless","streamSettings":{"network":"xhttp"}}]}`)
 	got := map[string]bool{}
 	for _, p := range XrayPorts(xray) {
 		got[p.String()] = true
 	}
-	if len(got) != 3 || !got["443/tcp"] || !got["443/udp"] || !got["8443/tcp"] {
+	if len(got) != 4 || !got["443/tcp"] || !got["443/udp"] || !got["8443/tcp"] || !got["2443/udp"] {
 		t.Fatalf("xray ports %v", got)
 	}
 	caddy := []byte(`{"apps":{"http":{"servers":{"https0":{"listen":["127.0.0.1:8443"]},"https1":{"listen":[":47321"]},"http":{"listen":[":80"]}}}}}`)
@@ -34,6 +35,23 @@ func TestPortsFromConfigs(t *testing.T) {
 	}
 	if len(ListenPort("127.0.0.1:9443", "gw")) != 0 || ListenPort(":9443", "gw")[0].Port != 9443 {
 		t.Fatal("gateway port")
+	}
+}
+
+func TestXrayPortsByTransport(t *testing.T) {
+	cfg := []byte(`{"inbounds":[
+		{"tag":"both","port":1443,"protocol":"shadowsocks","settings":{"network":"tcp,udp"}},
+		{"tag":"udp","port":2443,"protocol":"dokodemo-door","settings":{"network":"udp"}},
+		{"tag":"wg","port":3443,"protocol":"wireguard"},
+		{"tag":"local","listen":" localhost ","port":4443,"protocol":"vless"},
+		{"tag":"socket","listen":"/dev/shm/vless.sock","port":5443,"protocol":"vless"}
+	]}`)
+	got := map[string]bool{}
+	for _, p := range XrayPorts(cfg) {
+		got[p.String()] = true
+	}
+	if len(got) != 4 || !got["1443/tcp"] || !got["1443/udp"] || !got["2443/udp"] || !got["3443/udp"] {
+		t.Fatalf("Xray ports = %v", got)
 	}
 }
 

@@ -3,12 +3,33 @@ package webapi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/vyto4ka/vynel/internal/panel/service"
 	"github.com/vyto4ka/vynel/internal/xray/xraytest"
 )
+
+func TestRespondNodeConfigConflict(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{fmt.Errorf("apply: %w", service.ErrNodeConfigChanged), "node configuration changed during apply; retry"},
+		{service.ErrConflict, "такое имя уже занято"},
+	} {
+		res := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/nodes/1/xray-config/apply", nil)
+		(&Server{}).respond(res, req, func(*http.Request) (any, error) { return nil, tc.err })
+		var body map[string]string
+		if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil || res.Code != http.StatusConflict || body["error"] != tc.want {
+			t.Errorf("%v returned %d %s, want 409 with %q", tc.err, res.Code, res.Body, tc.want)
+		}
+	}
+}
 
 func TestXrayTemplatesAndNodeConfigAPI(t *testing.T) {
 	c, svc, pw := newServer(t)
@@ -248,5 +269,82 @@ func TestWebAPIDisabledInboundAndDeleteInbound(t *testing.T) {
 	nodes = nil
 	if err := json.Unmarshal(c.do("GET", "/api/nodes", "", false).Body.Bytes(), &nodes); err != nil || len(nodes[0].Inbounds) != 1 {
 		t.Fatalf("expected 1 inbound after delete, got %+v err=%v", nodes, err)
+	}
+}
+
+func TestXrayTemplatesCombinedNodesAPI(t *testing.T) {
+	c, svc, pw := newServer(t)
+	if w := c.do("POST", "/api/login", `{"login":"boss","password":"`+pw+`"}`, true); w.Code != 200 {
+		t.Fatal("login")
+	}
+	nl, _, err := svc.CreateNode(t.Context(), service.ActorCLI, service.NodeInput{
+		Name: "NL", Code: "NL", Country: "nl", Domain: "nl.example.com", Manual: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if w := c.do("POST", "/api/nodes/"+itoa(nl.ID)+"/xray-config/apply", `{"templateIds":["vless-xhttp-tls","hysteria2"]}`, true); w.Code != 200 {
+		t.Fatalf("multi apply: %d %s", w.Code, w.Body.String())
+	}
+
+	w := c.do("GET", "/api/xray/templates", "", false)
+	var tpls []service.XrayTemplateInfo
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &tpls) != nil {
+		t.Fatalf("GET /api/xray/templates: %d %s", w.Code, w.Body.String())
+	}
+	byID := map[string]service.XrayTemplateInfo{}
+	for _, tpl := range tpls {
+		byID[tpl.ID] = tpl
+	}
+	for _, id := range []string{"vless-xhttp-tls", "hysteria2"} {
+		tpl, ok := byID[id]
+		if !ok || tpl.NodesTotal != 1 || len(tpl.Nodes) != 1 || tpl.Nodes[0].NodeID != nl.ID || !tpl.Nodes[0].Combined {
+			t.Fatalf("template %s missing combined node in API response: %+v", id, tpl)
+		}
+	}
+
+	// Verify POST /api/nodes/{id}/xray-config/apply accepts inboundTemplates when adding an inbound.
+	de, _, err := svc.CreateNode(t.Context(), service.ActorCLI, service.NodeInput{
+		Name: "DE", Code: "DE", Country: "de", Domain: "de.example.com", Manual: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := c.do("POST", "/api/nodes/"+itoa(de.ID)+"/xray-config/apply", `{"templateId":"vless-xhttp-tls"}`, true); w.Code != 200 {
+		t.Fatalf("apply de: %d %s", w.Code, w.Body.String())
+	}
+	var detail service.NodeXrayConfigDetail
+	if err := json.Unmarshal(c.do("GET", "/api/nodes/"+itoa(de.ID)+"/xray-config?secrets=1", "", false).Body.Bytes(), &detail); err != nil {
+		t.Fatal(err)
+	}
+	hyTpl := byID["hysteria2"]
+	var cfgDoc, hyDoc map[string]any
+	_ = json.Unmarshal([]byte(detail.ConfigJSON), &cfgDoc)
+	_ = json.Unmarshal([]byte(hyTpl.ConfigJSON), &hyDoc)
+	cfgDoc["inbounds"] = append(cfgDoc["inbounds"].([]any), hyDoc["inbounds"].([]any)...)
+	mergedRaw, _ := json.Marshal(cfgDoc)
+	applyReq, _ := json.Marshal(map[string]any{
+		"configJson": string(mergedRaw),
+		"ports":      append(detail.Ports, hyTpl.Ports...),
+		"inboundTemplates": map[string]any{
+			"hysteria2": map[string]string{"templateId": "hysteria2", "templateTag": "hysteria2"},
+		},
+	})
+	if w := c.do("POST", "/api/nodes/"+itoa(de.ID)+"/xray-config/apply", string(applyReq), true); w.Code != 200 {
+		t.Fatalf("apply with inboundTemplates: %d %s", w.Code, w.Body.String())
+	}
+
+	tpls = nil
+	w = c.do("GET", "/api/xray/templates", "", false)
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &tpls) != nil {
+		t.Fatalf("GET /api/xray/templates after inboundTemplates: %d %s", w.Code, w.Body.String())
+	}
+	for _, tpl := range tpls {
+		if tpl.ID == "vless-xhttp-tls" || tpl.ID == "hysteria2" {
+			if tpl.NodesTotal != 2 || len(tpl.Nodes) != 2 || !tpl.Nodes[1].Combined || tpl.Nodes[1].NodeID != de.ID {
+				t.Fatalf("template %s did not include DE as combined: %+v", tpl.ID, tpl.Nodes)
+			}
+		}
 	}
 }

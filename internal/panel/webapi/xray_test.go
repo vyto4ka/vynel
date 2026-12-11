@@ -257,7 +257,8 @@ func TestNodeXrayBaseAndCompiledAPI(t *testing.T) {
 	if strings.Contains(comp.XrayConfig, u.UUID) || !strings.Contains(comp.XrayConfig, `"id": "•••"`) || !strings.Contains(comp.XrayConfig, `"privateKey": "•••"`) {
 		t.Fatalf("compiled secrets not masked: %s", comp.XrayConfig)
 	}
-	if comp.NginxConfig != "# nginx is not configured for this node" {
+	// A node that has not connected yet is planned with nginx, like a fresh install.
+	if !strings.Contains(comp.NginxConfig, "server_name nl.example.com;") {
 		t.Fatalf("unexpected nginxConfig: %q", comp.NginxConfig)
 	}
 

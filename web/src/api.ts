@@ -948,6 +948,8 @@ export interface AvailabilitySummary {
   maxDurationSec: number
   affectedNodes: number
   watchedNodes: number
+  watchedDowntimeSec: number
+  watchedOngoingOutages: number
 }
 
 export interface AvailabilityBucket {
@@ -1171,6 +1173,7 @@ export interface TemplateNodeStatus {
   latestVersion: number
   outdated: boolean
   modified: boolean
+  combined?: boolean
 }
 
 export interface XrayTemplateInfo {

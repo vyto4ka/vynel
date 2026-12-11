@@ -1,5 +1,6 @@
 import { FormEvent, useEffect, useMemo, useState } from 'react'
 import { AnalyzedConfig, AvailabilityReport, Billing as BillingT, CertInfo, del, get, Inbound, Node, NodeInventoryView, NodeNetInterface, NodeXrayConfigDetail, patch, PortRule, post } from '../api'
+import { fmtUptime, uptimeColor } from '../availability'
 import { CodeEditor, parseObject, pretty } from '../code'
 import { NodeAccessTab } from '../components/NodeAccessTab'
 import { InboundPickerModal, mergeInboundIntoConfig, NodeConfigApplyModal } from '../components/NodeConfigApplyModal'
@@ -401,8 +402,8 @@ export function NodeInspector({
                 <h3>{t('nodes.stats_7d_title')}</h3>
                 {availNode && (
                   <a href="#/overview/servers/availability" className="badge-btn">
-                    <Badge color={availNode.uptimePct >= 99.5 ? 'green' : availNode.uptimePct >= 98 ? 'amber' : 'pink'} dot>
-                      {t('nodes.stats_7d_uptime', { v: availNode.uptimePct >= 100 ? '100' : availNode.uptimePct.toFixed(availNode.uptimePct >= 99 ? 2 : 1) })}
+                    <Badge color={uptimeColor(availNode.uptimePct)} dot>
+                      {t('nodes.stats_7d_uptime', { v: fmtUptime(availNode) })}
                       {availNode.totalOutages > 0 ? ` · ${t('nodes.stats_7d_outages', { n: availNode.totalOutages })}` : ''}
                     </Badge>
                   </a>
@@ -963,8 +964,13 @@ function NodeXrayConfigTab({
   const [detecting, setDetecting] = useState(false)
   const [applyModal, setApplyModal] = useState<'template' | 'paste' | null>(null)
   const [pickerOpen, setPickerOpen] = useState(false)
+  const [pickedTemplates, setPickedTemplates] = useState<Record<string, { templateId: string; templateTag: string }>>({})
   const act = useAction()
   const confirm = useConfirm()
+
+  useEffect(() => {
+    setPickedTemplates({})
+  }, [node.id])
 
   useEffect(() => {
     if (!detail.data || dirty) return
@@ -977,12 +983,23 @@ function NodeXrayConfigTab({
   const saveConfig = async () => {
     if (syntaxErr || saving) return
     setSaving(true)
+    const activeTags = new Set(inboundTags)
+    const inboundTemplates = Object.fromEntries(
+      Object.entries(pickedTemplates).filter(([tag]) => activeTags.has(tag)),
+    )
     const res = await act(
-      () => post(`nodes/${node.id}/xray-config/apply`, { configJson: configText, ports, grantDefaultGroup: true }),
+      () =>
+        post(`nodes/${node.id}/xray-config/apply`, {
+          configJson: configText,
+          ports,
+          grantDefaultGroup: true,
+          ...(Object.keys(inboundTemplates).length > 0 ? { inboundTemplates } : {}),
+        }),
       t('nodes.config_applied_ok'),
     )
     setSaving(false)
     if (res !== undefined) {
+      setPickedTemplates({})
       setDirty(false)
       detail.reload()
       onReload()
@@ -999,7 +1016,7 @@ function NodeXrayConfigTab({
     window.addEventListener('keydown', h)
     return () => window.removeEventListener('keydown', h)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dirty, syntaxErr, saving, configText, ports])
+  }, [dirty, syntaxErr, saving, configText, ports, pickedTemplates])
 
   const detectRules = async () => {
     setDetecting(true)
@@ -1070,6 +1087,7 @@ function NodeXrayConfigTab({
                 onClick={() => {
                   setConfigText(d.configJson || '{\n  "inbounds": []\n}')
                   setPorts(d.ports || [])
+                  setPickedTemplates({})
                   setDirty(false)
                 }}
               >
@@ -1329,10 +1347,13 @@ function NodeXrayConfigTab({
                             className="btn sm ghost"
                             onClick={async () => {
                               if (await confirm(<><Trans k="nodes.delete_inbound_confirm" v={{ tag: ep.tag }} /></>, t('common.delete'))) {
-                                act(() => del(`inbounds/${ep.nodeInboundId}`), t('nodes.inbound_deleted')).then(() => {
-                                  setDirty(false)
-                                  detail.reload()
-                                  onReload()
+                                act(() => del(`inbounds/${ep.nodeInboundId}`), t('nodes.inbound_deleted')).then((r) => {
+                                  if (r !== undefined) {
+                                    setPickedTemplates({})
+                                    setDirty(false)
+                                    detail.reload()
+                                    onReload()
+                                  }
                                 })
                               }
                             }}
@@ -1357,6 +1378,7 @@ function NodeXrayConfigTab({
           initialTemplateId={d.templateId}
           onClose={() => setApplyModal(null)}
           onApplied={() => {
+            setPickedTemplates({})
             setDirty(false)
             detail.reload()
             onReload()
@@ -1367,10 +1389,13 @@ function NodeXrayConfigTab({
       {pickerOpen && (
         <InboundPickerModal
           onClose={() => setPickerOpen(false)}
-          onPick={(inbObj, inbPorts) => {
+          onPick={(inbObj, inbPorts, source) => {
             const merged = mergeInboundIntoConfig(configText, ports, inbObj, inbPorts)
             setConfigText(merged.configJson)
             setPorts(merged.ports)
+            if (source) {
+              setPickedTemplates((prev) => ({ ...prev, [merged.tag]: source }))
+            }
             setDirty(true)
             setView('edit')
           }}

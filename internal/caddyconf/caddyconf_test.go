@@ -51,6 +51,25 @@ func TestBuildDomainOnTwoListeners(t *testing.T) {
 	}
 }
 
+func TestBuildMergesWildcardListeners(t *testing.T) {
+	cfg, err := Build(Spec{HTTPPort: 65536, HTTPBinds: []string{"::", ""}, Sites: []Site{
+		{Domain: "sub.example.com", Routes: []Route{{Kind: KindProxy, Upstream: "127.0.0.1:2096", PathPrefix: "/s/"}}},
+		{Domain: " VPN.Example.COM ", Bind: "0:0:0:0:0:0:0:0", Routes: []Route{{Kind: KindStream, Upstream: "127.0.0.1:10443", PathPrefix: "/x"}}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(cfg)
+	for _, want := range []string{`"listen":[":443"]`, `"host":["sub.example.com"]`, `"host":["vpn.example.com"]`, `"listen":[":80"]`} {
+		if !strings.Contains(s, want) {
+			t.Errorf("missing %s in %s", want, s)
+		}
+	}
+	if strings.Contains(s, `"https1":`) {
+		t.Fatalf("expected one HTTPS listener: %s", s)
+	}
+}
+
 func TestEmptySpec(t *testing.T) {
 	if cfg, err := Build(Spec{}); err != nil || cfg != nil {
 		t.Fatalf("%s %v", cfg, err)

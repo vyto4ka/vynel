@@ -3,10 +3,12 @@ package reconciler
 import (
 	"context"
 	"io"
+	"log/slog"
 	"strconv"
 	"testing"
 
 	"github.com/vyto4ka/vynel/internal/panel/service"
+	"github.com/vyto4ka/vynel/internal/panel/store"
 	nodev1 "github.com/vyto4ka/vynel/internal/proto/vynel/node/v1"
 	"github.com/vyto4ka/vynel/internal/xrayconf"
 )
@@ -142,5 +144,46 @@ func TestNextSendsParts(t *testing.T) {
 	s.pending = nil
 	if msgs := s.next(); len(msgs) != 1 || msgs[0].GetDelta() == nil {
 		t.Fatalf("small delta: %d messages", len(msgs))
+	}
+}
+
+func TestFirstHelloOfOldAgentPlansCaddy(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	svc := service.New(st)
+	if err := svc.EnsureDefaults(ctx); err != nil {
+		t.Fatal(err)
+	}
+	n, err := svc.EnsureLocalNode(ctx, service.NodeInput{Name: "NL", Country: "nl", Domain: "nl.example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prof, err := svc.CreateProfile(ctx, service.ActorCLI, service.ProfileInput{Name: "XHTTP", TemplateID: "vless-xhttp-tls"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AttachProfile(ctx, service.ActorCLI, service.AttachInput{NodeID: n.ID, ProfileID: prof.ID}); err != nil {
+		t.Fatal(err)
+	}
+	r := New(svc, slog.New(slog.DiscardHandler))
+	if err := r.recompute(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ds := r.desiredFor(n.ID); ds == nil || ds.Nginx == "" || len(ds.Caddy) != 0 {
+		t.Fatal("a node that never reported should be planned for nginx")
+	}
+
+	// An agent without the nginx capability: its first snapshot must already be the Caddy one.
+	s := &session{r: r, nodeID: n.ID}
+	hello := &nodev1.Hello{AgentVersion: "1.0.0", XrayVersion: "25.1.1", CaddyVersion: "2.8.4"}
+	if err := s.handle(ctx, &nodev1.NodeMessage{Msg: &nodev1.NodeMessage_Hello{Hello: hello}}); err != nil {
+		t.Fatal(err)
+	}
+	if ds := r.desiredFor(n.ID); ds == nil || ds.Nginx != "" || len(ds.Caddy) == 0 {
+		t.Fatalf("old agent got nginx %q / caddy %d bytes", ds.Nginx, len(ds.Caddy))
 	}
 }

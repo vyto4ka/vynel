@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { get, Node, post } from './api'
+import { invalidateCache } from './cache'
 import { Icon, useAction, useLoad } from './ui'
 import { t } from './i18n'
 import { isMigrant, useEngineer } from './mode'
@@ -39,6 +40,7 @@ export function SetupChecklist({ showWelcome, usersTotal }: { showWelcome?: bool
     const target = list.filter((n) => n.enabled && n.domain)
     const body = target.length === 1 ? { nodeId: target[0].id } : {}
     await act(() => post('setup/auto-access', body), t('setup.access_ready'))
+    invalidateCache(['nodes', 'xray/templates', 'groups'])
     nodes.reload()
   }
 

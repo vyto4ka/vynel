@@ -288,7 +288,7 @@ func Run(o Options) (*Answers, error) {
 		return nil, err
 	}
 
-	// Pre-flight: verify systemd, free disk space and every default TCP port required by the
+	// Pre-flight: verify systemd, free disk space and every default port required by the
 	// chosen mode before asking questions or installing packages. Reinstalls are exempt because
 	// vynel itself already holds those ports; manual nodes skip port checks.
 	if (a.Mode == "aio" || a.Mode == "panel" || a.Mode == "restore" || a.Mode == "node" || a.Mode == "node-manual") && !installed {
