@@ -120,3 +120,25 @@ test('append is hidden on an empty node and uses inbound provenance on configure
   assert.match(html, /nodes\.current_on_node/)
   assert.match(html, /nodes\.select_templates/)
 })
+
+test('removedInbounds lists affected cascades and balancers', () => {
+  const html = renderModal({
+    preview: {
+      needs: {},
+      inbounds: [],
+      compiledXray: '{}',
+      removedInbounds: [
+        { id: 1, tag: 'vless-in', cascades: ['NL → DE'], balancers: ['EU Auto', 'Fast'] },
+        { id: 2, tag: 'hy2-in', balancers: ['Backup'] },
+        { id: 3, tag: 'cascade-only', cascades: ['RU → FI'] },
+        { id: 4, tag: 'plain-in' },
+      ],
+    },
+  })
+  assert.match(html, /nodes\.removed_inbounds_warn/)
+  assert.match(html, /vless-in \(profiles\.cascades: NL → DE · profiles\.balancers: EU Auto, Fast\)/)
+  assert.match(html, /hy2-in \(profiles\.balancers: Backup\)/)
+  assert.match(html, /cascade-only \(profiles\.cascades: RU → FI\)/)
+  assert.match(html, /<li class="mono">plain-in<\/li>/)
+})
+

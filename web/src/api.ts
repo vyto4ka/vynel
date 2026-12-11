@@ -1251,6 +1251,7 @@ export interface RemovedInboundWarning {
   id: number
   tag: string
   cascades?: string[]
+  balancers?: string[]
 }
 
 export interface NodeConfigPreviewResult {

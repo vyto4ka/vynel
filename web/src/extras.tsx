@@ -1,5 +1,6 @@
 import { FormEvent, useState } from 'react'
 import { Balancer, BalancerMember, Cascade, del, ExternalSub, FetchIdentity, get, GrantRow, Group, Node, patch, post, SubConfig, TemplateGrant, UserGrant } from './api'
+import { invalidateCache } from './cache'
 import { ago, date, fromDateInput } from './format'
 import { Badge, DatePicker, Empty, Field, Icon, Info, Loading, Modal, Select, Switch, useAction, useConfirm, useLoad } from './ui'
 import { t, Trans } from './i18n'
@@ -13,6 +14,10 @@ export function CascadeList() {
   const [edit, setEdit] = useState<Cascade | 'new' | null>(null)
   const act = useAction()
   const confirm = useConfirm()
+  const reloadAll = () => {
+    invalidateCache(['subscription', 'balancers', 'grants'])
+    cascades.reload()
+  }
   return (
     <>
       <div className="toolbar">
@@ -28,7 +33,7 @@ export function CascadeList() {
                 {cascades.data.map((c) => (
                   <tr key={c.id}>
                     <td style={{ width: 50 }}>
-                      <Switch checked={c.enabled} onChange={(v) => act(() => patch(`cascades/${c.id}`, { ...c, enabled: v }), v ? t('extras.cascade_turned_on') : t('extras.cascade_turned_off')).then(() => cascades.reload())} />
+                      <Switch checked={c.enabled} onChange={(v) => act(() => patch(`cascades/${c.id}`, { ...c, enabled: v }), v ? t('extras.cascade_turned_on') : t('extras.cascade_turned_off')).then((r) => { if (r !== undefined) reloadAll() })} />
                     </td>
                     <td>
                       <div>{c.name}</div><div className="muted small">{c.title}</div>
@@ -40,7 +45,7 @@ export function CascadeList() {
                       <button className="btn ghost icon sm" title={t('common.edit')} onClick={() => setEdit(c)}><Icon name="edit" /></button>
                       <button className="btn ghost icon sm" title={t('common.delete')} onClick={async () => {
                         if (await confirm(<><Trans k="extras.delete_the_cascade_it_disappears" v={{ name: c.name }} /></>, t('common.delete')))
-                          act(() => del(`cascades/${c.id}`), t('extras.cascade_deleted')).then(() => cascades.reload())
+                          act(() => del(`cascades/${c.id}`), t('extras.cascade_deleted')).then((r) => { if (r !== undefined) reloadAll() })
                       }}><Icon name="trash" /></button>
                     </td>
                   </tr>
@@ -50,7 +55,7 @@ export function CascadeList() {
           </div>
         </div>
       )}
-      {edit && <CascadeForm c={edit === 'new' ? null : edit} nodes={nodes.data || []} onClose={() => setEdit(null)} onSaved={() => { setEdit(null); cascades.reload() }} />}
+      {edit && <CascadeForm c={edit === 'new' ? null : edit} nodes={nodes.data || []} onClose={() => setEdit(null)} onSaved={() => { setEdit(null); reloadAll() }} />}
     </>
   )
 }
@@ -131,6 +136,10 @@ export function BalancerList() {
   const [edit, setEdit] = useState<Balancer | 'new' | null>(null)
   const act = useAction()
   const confirm = useConfirm()
+  const reloadAll = () => {
+    invalidateCache(['subscription', 'grants'])
+    balancers.reload()
+  }
 
   const xrayUsesBase64 = !!sub.data?.rules?.some(
     (r) => r.enabled && r.format === 'base64' && /keqdroid|happ|v2raytun|incy|v2rayn/i.test(r.pattern),
@@ -139,8 +148,7 @@ export function BalancerList() {
   return (
     <>
       <div className="toolbar">
-        <div className="muted small">{t('extras.balancers_intro')}</div>
-        <div className="grow" />
+        <div className="grow muted small">{t('extras.balancers_intro')}</div>
         <button className="btn primary" onClick={() => setEdit('new')}><Icon name="plus" />{' '}{t('extras.balancer')}</button>
       </div>
       {xrayUsesBase64 && (
@@ -178,7 +186,7 @@ export function BalancerList() {
                           act(
                             () => patch(`balancers/${b.id}`, { ...b, enabled: v }),
                             v ? t('extras.balancer_turned_on') : t('extras.balancer_turned_off'),
-                          ).then(() => balancers.reload())
+                          ).then((r) => { if (r !== undefined) reloadAll() })
                         }
                       />
                     </td>
@@ -202,7 +210,7 @@ export function BalancerList() {
                       <button className="btn ghost icon sm" title={t('common.edit')} onClick={() => setEdit(b)}><Icon name="edit" /></button>
                       <button className="btn ghost icon sm" title={t('common.delete')} onClick={async () => {
                         if (await confirm(<><Trans k="extras.delete_the_balancer" v={{ name: b.name }} /></>, t('common.delete')))
-                          act(() => del(`balancers/${b.id}`), t('extras.balancer_deleted')).then(() => balancers.reload())
+                          act(() => del(`balancers/${b.id}`), t('extras.balancer_deleted')).then((r) => { if (r !== undefined) reloadAll() })
                       }}><Icon name="trash" /></button>
                     </td>
                   </tr>
@@ -218,7 +226,7 @@ export function BalancerList() {
           nodes={nodes.data || []}
           cascades={cascades.data || []}
           onClose={() => setEdit(null)}
-          onSaved={() => { setEdit(null); balancers.reload() }}
+          onSaved={() => { setEdit(null); reloadAll() }}
         />
       )}
     </>
@@ -443,14 +451,24 @@ function BalancerForm({
 
 // ================================================================ внешние подписки
 
-export function ExternalList() {
+export function ExternalList({ onChanged }: { onChanged?: () => void } = {}) {
   const subs = useLoad(() => get<ExternalSub[]>('externals'), [], 0, { cacheKey: 'externals', staleTimeMs: 30000 })
   const groups = useLoad(() => get<Group[]>('groups'), [], 0, { cacheKey: 'groups', staleTimeMs: 20000 })
   const grants = useLoad(() => get<GrantRow[]>('grants'), [], 0, { cacheKey: 'grants', staleTimeMs: 20000 })
   const [edit, setEdit] = useState<ExternalSub | 'new' | null>(null)
   const act = useAction()
   const confirm = useConfirm()
-  const reloadAll = () => { subs.reload(); grants.reload() }
+  const reloadSubs = () => {
+    invalidateCache(['subscription', 'grants'])
+    subs.reload()
+    onChanged?.()
+  }
+  const reloadAll = () => {
+    invalidateCache(['subscription', 'grants'])
+    subs.reload()
+    grants.reload()
+    onChanged?.()
+  }
   return (
     <>
       <div className="card">
@@ -475,7 +493,7 @@ export function ExternalList() {
                   return (
                     <tr key={x.id}>
                       <td style={{ width: 50 }}>
-                        <Switch checked={x.enabled} onChange={(v) => act(() => patch(`externals/${x.id}`, { ...x, enabled: v }), v ? t('extras.on') : t('extras.off')).then(() => subs.reload())} />
+                        <Switch checked={x.enabled} onChange={(v) => act(() => patch(`externals/${x.id}`, { ...x, enabled: v }), v ? t('extras.on') : t('extras.off')).then((r) => { if (r !== undefined) reloadSubs() })} />
                       </td>
                       <td>
                         <div>{x.name} <Badge color={x.error ? 'pink' : 'green'}><Trans k="extras.servers" v={{ length: x.servers.length }} /></Badge></div>
@@ -490,11 +508,11 @@ export function ExternalList() {
                       </td>
                       <td className="small muted nowrap">{x.fetchedAt ? t('extras.updated', { v: ago(x.fetchedAt) }) : t('extras.not_downloaded_yet')}</td>
                       <td className="nowrap" style={{ width: 120 }}>
-                        <button className="btn ghost icon sm" title={t('extras.download_now')} onClick={() => act(() => post(`externals/${x.id}/refresh`), t('common.updated')).then(() => subs.reload())}><Icon name="refresh" /></button>
+                        <button className="btn ghost icon sm" title={t('extras.download_now')} onClick={() => act(() => post(`externals/${x.id}/refresh`), t('common.updated')).then((r) => { if (r !== undefined) reloadSubs() })}><Icon name="refresh" /></button>
                         <button className="btn ghost icon sm" title={t('common.edit')} onClick={() => setEdit(x)}><Icon name="edit" /></button>
                         <button className="btn ghost icon sm" title={t('common.delete')} onClick={async () => {
                           if (await confirm(<><Trans k="extras.delete_the_subscription_its" v={{ name: x.name }} /></>, t('common.delete')))
-                            act(() => del(`externals/${x.id}`), t('extras.deleted')).then(reloadAll)
+                            act(() => del(`externals/${x.id}`), t('extras.deleted')).then((r) => { if (r !== undefined) reloadAll() })
                         }}><Icon name="trash" /></button>
                       </td>
                     </tr>

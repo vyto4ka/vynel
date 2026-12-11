@@ -1713,7 +1713,7 @@ input[type="time"], input[type="date"] { color-scheme: dark; }
 }
 .sub-server-row {
   display: grid;
-  grid-template-columns: 20px 24px minmax(180px, 1fr) minmax(220px, 1.2fr) auto;
+  grid-template-columns: 20px 24px minmax(140px, 1fr) minmax(180px, 1.2fr) auto;
   align-items: center; gap: 10px;
   padding: 10px 16px;
   border-top: 1px solid var(--outline-variant);
@@ -1732,13 +1732,17 @@ input[type="time"], input[type="date"] { color-scheme: dark; }
 .sub-server-meta { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .sub-server-name { min-width: 0; }
 .sub-server-actions { display: flex; align-items: center; gap: 2px; flex-wrap: nowrap; }
-@media (max-width: 780px) {
+@media (max-width: 920px) {
   .sub-server-row {
-    grid-template-columns: 20px 1fr auto;
+    grid-template-columns: 20px minmax(0, 1fr) auto;
     gap: 8px; padding: 10px 12px;
   }
   .sub-server-idx { display: none; }
   .sub-server-name { grid-column: 1 / -1; }
+}
+@media (max-width: 520px) {
+  .bal-member-row { flex-wrap: wrap; }
+  .bal-member-row > .grow { flex: 1 1 120px; min-width: 120px; }
 }
 
 

@@ -46,7 +46,7 @@ export function XrayTemplatesPage() {
   const confirm = useConfirm()
 
   const reloadAll = () => {
-    invalidateCache(['xray/templates', 'nodes', 'groups'])
+    invalidateCache(['xray/templates', 'nodes', 'groups', 'subscription', 'balancers', 'cascades'])
     templates.reload()
     nodes.reload()
   }

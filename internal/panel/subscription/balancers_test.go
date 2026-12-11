@@ -820,3 +820,217 @@ func TestBalancerMihomoSingBoxHiddenMembersAndOrder(t *testing.T) {
 		t.Fatalf("renamed visible NL server should be included in base64, got %+v", insp.Servers)
 	}
 }
+
+func TestBalancerMultiInboundSingleNodeConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		apply func(t *testing.T, e *env, nodeID int64)
+	}{
+		{
+			name: "templateIds",
+			apply: func(t *testing.T, e *env, nodeID int64) {
+				if _, err := e.svc.ApplyNodeConfig(e.ctx, actor, nodeID, service.NodeConfigApplyInput{
+					TemplateIDs: []string{"vless-xhttp-tls", "hysteria2"},
+				}); err != nil {
+					t.Fatalf("ApplyNodeConfig(TemplateIDs): %v", err)
+				}
+			},
+		},
+		{
+			name: "append",
+			apply: func(t *testing.T, e *env, nodeID int64) {
+				if _, err := e.svc.ApplyNodeConfig(e.ctx, actor, nodeID, service.NodeConfigApplyInput{
+					TemplateID: "vless-xhttp-tls",
+				}); err != nil {
+					t.Fatalf("ApplyNodeConfig(vless-xhttp-tls): %v", err)
+				}
+				if _, err := e.svc.ApplyNodeConfig(e.ctx, actor, nodeID, service.NodeConfigApplyInput{
+					TemplateID: "hysteria2",
+					Append:     true,
+				}); err != nil {
+					t.Fatalf("ApplyNodeConfig(hysteria2, Append): %v", err)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			if err := e.svc.SetSetting(e.ctx, actor, service.SettingHWIDLimit, "0"); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.svc.SetSetting(e.ctx, actor, service.SettingHWIDAllowNone, "true"); err != nil {
+				t.Fatal(err)
+			}
+			mainGrp, err := e.svc.GroupByName(e.ctx, "Основная")
+			if err != nil {
+				t.Fatal(err)
+			}
+			rules, err := e.svc.AccessRules(e.ctx, mainGrp.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, r := range rules {
+				if err := e.svc.RevokeAccess(e.ctx, actor, mainGrp.ID, r.Kind, r.RefID); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			de, _, err := e.svc.CreateNode(e.ctx, actor, service.NodeInput{
+				Name: "Германия", Country: "de", Domain: "de.example.com", Manual: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.apply(t, e, de.ID)
+
+			nis, err := e.svc.NodeInbounds(e.ctx, de.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(nis) != 2 {
+				t.Fatalf("expected 2 inbounds on multi-inbound node, got %d", len(nis))
+			}
+			byTag := map[string]*store.NodeInbound{}
+			for _, ni := range nis {
+				byTag[ni.Tag] = ni
+			}
+			xhttpNI := byTag["vless-xhttp-tls"]
+			hy2NI := byTag["hysteria2"]
+			if xhttpNI == nil || hy2NI == nil {
+				t.Fatalf("expected vless-xhttp-tls and hysteria2 inbounds, got %+v", nis)
+			}
+
+			bal, err := e.svc.CreateBalancer(e.ctx, actor, service.BalancerInput{
+				Name: "DE Multi", Remark: "🇩🇪 DE Multi", Strategy: service.BalancerLeastPing, Enabled: true,
+				Members: []service.BalancerMemberInput{
+					{Kind: "node_inbound", RefID: xhttpNI.ID, Weight: 1},
+					{Kind: "node_inbound", RefID: hy2NI.ID, Weight: 1},
+				},
+			})
+			if err != nil {
+				t.Fatalf("CreateBalancer: %v", err)
+			}
+			if _, err := e.svc.PutGrant(e.ctx, actor, service.GrantInput{
+				UserID: e.user.ID, Kind: store.GrantBalancer, RefID: bal.ID,
+			}); err != nil {
+				t.Fatalf("PutGrant: %v", err)
+			}
+
+			// 1. DesiredStates: user is provisioned on both inbounds of the same node.
+			states, err := e.svc.DesiredStates(e.ctx)
+			if err != nil {
+				t.Fatalf("DesiredStates: %v", err)
+			}
+			ds := states[de.ID]
+			if ds == nil || len(ds.Problems) != 0 {
+				t.Fatalf("unexpected DE desired state: %+v", ds)
+			}
+			for _, ni := range []*store.NodeInbound{xhttpNI, hy2NI} {
+				want := service.InboundEmail(e.user.ID, ni.ID) + "=" + e.user.UUID
+				if !slices.Contains(clientsOf(ds, ni.Tag), want) {
+					t.Fatalf("inbound %s missing client %s: got %v", ni.Tag, want, clientsOf(ds, ni.Tag))
+				}
+			}
+
+			// 2. SubServers: distinct keys, labels, and default remarks for both inbounds of the node.
+			subItems, err := e.svc.SubServers(e.ctx)
+			if err != nil {
+				t.Fatalf("SubServers: %v", err)
+			}
+			itemByKey := map[string]service.SubServerItem{}
+			for _, it := range subItems {
+				itemByKey[it.Key] = it
+			}
+			itX, okX := itemByKey[service.SubKeyNodeInbound(xhttpNI.ID)]
+			itH, okH := itemByKey[service.SubKeyNodeInbound(hy2NI.ID)]
+			if !okX || !okH {
+				t.Fatalf("SubServers missing node inbounds: xhttp=%v hy2=%v", okX, okH)
+			}
+			if itX.Key == itH.Key || itX.Label == itH.Label || itX.DefaultRemark == itH.DefaultRemark {
+				t.Fatalf("SubServers entries collided for multi-inbound node: %+v vs %+v", itX, itH)
+			}
+
+			// 3. Xray JSON: valid config, 2 distinct proxy outbounds (vless + hysteria), no tag collisions.
+			xRec := e.get(e.path()+"/json", "Happ/4.8.0", "hw-multi-"+tc.name)
+			if xRec.Code != 200 {
+				t.Fatalf("Xray JSON HTTP %d: %s", xRec.Code, xRec.Body.String())
+			}
+			var xCfgs []map[string]any
+			if err := json.Unmarshal(xRec.Body.Bytes(), &xCfgs); err != nil || len(xCfgs) != 1 {
+				t.Fatalf("expected 1 Xray JSON config, got %d err=%v\n%s", len(xCfgs), err, xRec.Body.String())
+			}
+			validateXrayConfigInProcess(t, xCfgs[0])
+			var xProtos []string
+			for _, raw := range xCfgs[0]["outbounds"].([]any) {
+				ob := raw.(map[string]any)
+				if tag, _ := ob["tag"].(string); strings.HasPrefix(tag, "proxy-") {
+					xProtos = append(xProtos, ob["protocol"].(string))
+				}
+			}
+			if !slices.Contains(xProtos, "vless") || !slices.Contains(xProtos, "hysteria") {
+				t.Fatalf("expected both vless and hysteria proxy outbounds in Xray JSON, got %v", xProtos)
+			}
+
+			// 4. Mihomo YAML: unique proxy names and balancer group referencing both members.
+			mRec := e.get(e.path(), "FlClashX/0.5.8 core/1.19.34", "")
+			if mRec.Code != 200 {
+				t.Fatalf("Mihomo HTTP %d: %s", mRec.Code, mRec.Body.String())
+			}
+			var mDoc map[string]any
+			if err := yaml.Unmarshal(mRec.Body.Bytes(), &mDoc); err != nil {
+				t.Fatalf("Mihomo YAML: %v\n%s", err, mRec.Body.String())
+			}
+			mProxyNames := map[string]bool{}
+			for _, raw := range mDoc["proxies"].([]any) {
+				name := raw.(map[string]any)["name"].(string)
+				if mProxyNames[name] {
+					t.Fatalf("duplicate Mihomo proxy name %q", name)
+				}
+				mProxyNames[name] = true
+			}
+			if len(mProxyNames) != 2 {
+				t.Fatalf("expected 2 unique Mihomo proxies from multi-inbound node, got %v", mProxyNames)
+			}
+			var foundBalGroup bool
+			for _, raw := range mDoc["proxy-groups"].([]any) {
+				g := raw.(map[string]any)
+				if g["name"] == "🇩🇪 DE Multi" {
+					foundBalGroup = true
+					members := g["proxies"].([]any)
+					if len(members) != 2 || members[0] == members[1] {
+						t.Fatalf("expected 2 distinct members in Mihomo balancer group, got %v", members)
+					}
+				}
+			}
+			if !foundBalGroup {
+				t.Fatalf("Mihomo missing balancer group 🇩🇪 DE Multi: %v", mDoc["proxy-groups"])
+			}
+
+			// 5. sing-box JSON: no outbound tag collisions (XHTTP filtered out, Hysteria2 kept).
+			sbRec := e.get(e.path(), "SFA/1.14.0", "")
+			if sbRec.Code != 200 {
+				t.Fatalf("sing-box HTTP %d: %s", sbRec.Code, sbRec.Body.String())
+			}
+			var sbDoc map[string]any
+			if err := json.Unmarshal(sbRec.Body.Bytes(), &sbDoc); err != nil {
+				t.Fatalf("sing-box JSON: %v\n%s", err, sbRec.Body.String())
+			}
+			sbTags := map[string]bool{}
+			var sawHysteria bool
+			for _, raw := range sbDoc["outbounds"].([]any) {
+				ob := raw.(map[string]any)
+				tag := ob["tag"].(string)
+				if sbTags[tag] {
+					t.Fatalf("duplicate sing-box outbound tag %q", tag)
+				}
+				sbTags[tag] = true
+				if ob["type"] == "hysteria2" {
+					sawHysteria = true
+				}
+			}
+			if !sawHysteria {
+				t.Fatalf("sing-box missing hysteria2 outbound from multi-inbound balancer: %v", sbDoc["outbounds"])
+			}
+		})
+	}
+}

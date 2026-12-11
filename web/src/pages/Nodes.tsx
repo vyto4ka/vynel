@@ -34,7 +34,7 @@ export function Nodes() {
   const act = useAction()
   const confirm = useConfirm()
   const reload = () => {
-    invalidateCache(['nodes', 'xray/templates', 'groups'])
+    invalidateCache(['nodes', 'xray/templates', 'groups', 'subscription', 'balancers', 'cascades'])
     nodes.reload()
     selfHost.reload()
     templates.reload()
@@ -812,7 +812,7 @@ function NodeWizardModal({
     )
     setBusy(false)
     if (r !== undefined) {
-      invalidateCache(['nodes', 'xray/templates', 'groups'])
+      invalidateCache(['nodes', 'xray/templates', 'groups', 'subscription', 'balancers', 'cascades'])
       setStep(3)
     }
   }

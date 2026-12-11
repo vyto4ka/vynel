@@ -522,11 +522,7 @@ func (s *Service) planCascades(ctx context.Context, q store.DBTX, groupsOf map[i
 	if err != nil {
 		return nil, err
 	}
-	balancers, err := store.ListBalancers(ctx, q)
-	if err != nil {
-		return nil, err
-	}
-	grants = withAllGrants(grants, rules, cascades, balancers)
+	grants = withAllGrants(grants, rules, cascades, nil)
 	users := make([]int64, 0, len(active))
 	for u := range active {
 		users = append(users, u)

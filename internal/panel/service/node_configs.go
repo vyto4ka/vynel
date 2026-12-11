@@ -752,14 +752,17 @@ func (s *Service) previewNodeConfigApply(ctx context.Context, nodeID int64, in N
 		for _, oldNI := range existingNIs {
 			if !newTagSet[oldNI.Tag] {
 				w := RemovedInboundWarning{ID: oldNI.ID, Tag: oldNI.Tag}
+				droppedCascades := map[int64]bool{}
 				for _, c := range cascades {
 					if c.EntryInboundID == oldNI.ID || c.ExitInboundID == oldNI.ID {
 						w.Cascades = append(w.Cascades, c.Name)
+						droppedCascades[c.ID] = true
 					}
 				}
 				for _, b := range balancers {
 					for _, m := range b.Members {
-						if m.NodeInboundID != nil && *m.NodeInboundID == oldNI.ID {
+						if (m.NodeInboundID != nil && *m.NodeInboundID == oldNI.ID) ||
+							(m.CascadeID != nil && droppedCascades[*m.CascadeID]) {
 							w.Balancers = append(w.Balancers, b.Name)
 							break
 						}

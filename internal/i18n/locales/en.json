@@ -526,6 +526,7 @@
  "участник %d: вес должен быть от 0.1 до 100": "member %d: weight must be from 0.1 to 100",
  "инбаунд %s: %v": "inbound %s: %v",
  "инбаунд %s: протокол %s не поддерживается балансировщиком": "inbound %s: protocol %s is not supported by a balancer",
+ "инбаунд %s внутренний и не может участвовать в балансировщике": "inbound %s is internal and cannot be part of a balancer",
  "участник %d: неизвестный тип %q": "member %d: unknown kind %q",
  "балансировщик выключен": "balancer is off",
  "нет участников": "no members",

@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { ClientFragment, ClientRouting, ExternalSub, get, post, Profile, put, SubApp, SubBasics, SubConfig, SubHeader, SubPage, SubRule, SubServerItem, TemplateInfo, User } from '../api'
-import { getUIState, prefetch, setUIState } from '../cache'
+import { getUIState, invalidateCache, prefetch, setUIState } from '../cache'
 import { CodeEditor } from '../code'
 import { ExternalList } from '../extras'
 import { RoutingChain, RoutingForm } from '../routing'
@@ -87,21 +87,27 @@ export function Subscription({ initialTab, onSubChange }: { initialTab?: string;
   const [headers, setHeaders] = useState<SubHeader[] | null>(() => cfg.data?.headers ?? null)
   const [rules, setRules] = useState<SubRule[] | null>(() => cfg.data?.rules ?? null)
   const [routing, setRouting] = useState<ClientRouting | null>(() => cfg.data?.routing ?? null)
-  const [servers, setServers] = useState<SubServerItem[] | null>(() => cfg.data?.servers ?? null)
+  const [servers, setServers] = useState<SubServerItem[] | null>(() => (cfg.data ? cfg.data.servers || [] : null))
+  const prevCfgRef = useRef<SubConfig | null>(cfg.data ?? null)
   const [userId, setUserId] = useState(0)
   const act = useAction()
   const confirm = useConfirm()
 
   useEffect(() => {
-    if (cfg.data && basics === null) {
-      setBasics(cfg.data.basics)
-      setPage(cfg.data.page)
-      setHeaders(cfg.data.headers)
-      setRules(cfg.data.rules)
-      setRouting(cfg.data.routing)
-      setServers(cfg.data.servers || [])
+    const next = cfg.data
+    if (!next) return
+    const prev = prevCfgRef.current
+    if (prev === next && basics !== null && page !== null && headers !== null && rules !== null && routing !== null && servers !== null) return
+    if (basics === null || (prev && JSON.stringify(basics) === JSON.stringify(prev.basics))) setBasics(next.basics)
+    if (page === null || (prev && JSON.stringify(page) === JSON.stringify(prev.page))) setPage(next.page)
+    if (headers === null || (prev && JSON.stringify(headers) === JSON.stringify(prev.headers))) setHeaders(next.headers)
+    if (rules === null || (prev && JSON.stringify(rules) === JSON.stringify(prev.rules))) setRules(next.rules)
+    if (routing === null || (prev && JSON.stringify(routing) === JSON.stringify(prev.routing))) setRouting(next.routing)
+    if (servers === null || (prev && JSON.stringify(toServerEdits(servers)) === JSON.stringify(toServerEdits(prev.servers || [])))) {
+      setServers(next.servers || [])
     }
-  }, [cfg.data, basics])
+    prevCfgRef.current = next
+  }, [cfg.data]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const dirty = useMemo(() => {
     if (!cfg.data || !basics || !page || !headers || !rules || !routing || !servers) return false
@@ -142,6 +148,8 @@ export function Subscription({ initialTab, onSubChange }: { initialTab?: string;
     try {
       const r = await act(() => put<SubConfig>('subscription', JSON.parse(submitted)), t('subscription.saved_apps_pick_up_the'))
       if (r) {
+        invalidateCache(['nodes', 'balancers', 'cascades'])
+        prevCfgRef.current = r
         cfg.setData(r)
         if (draftRef.current === submitted) {
           setBasics(r.basics); setPage(r.page); setHeaders(r.headers); setRules(r.rules); setRouting(r.routing); setServers(r.servers || [])
@@ -155,6 +163,8 @@ export function Subscription({ initialTab, onSubChange }: { initialTab?: string;
     if (!(await confirm(q[part], t('subscription.reset')))) return
     const r = await act(() => post<SubConfig>('subscription/reset', { part }), t('subscription.reset_to_defaults'))
     if (r) {
+      if (part === 'servers') invalidateCache(['nodes', 'balancers', 'cascades'])
+      prevCfgRef.current = r
       cfg.setData(r)
       if (part === 'headers') setHeaders(r.headers)
       if (part === 'page') setPage(r.page)
@@ -188,7 +198,7 @@ export function Subscription({ initialTab, onSubChange }: { initialTab?: string;
         )}
       />
 
-      {tab === 'externals' ? <ExternalList /> : (
+      {tab === 'externals' ? <ExternalList onChanged={cfg.reload} /> : (
         <div className={showPreview ? 'sub-split' : ''}>
           <div className="cards">
             {tab === 'basics' && <BasicsTab b={basics} set={setBasics} />}

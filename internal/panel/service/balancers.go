@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -174,6 +175,13 @@ func (s *Service) checkBalancer(ctx context.Context, q store.DBTX, in *BalancerI
 			}
 			if r.Protocol != "vless" && r.Protocol != "hysteria" {
 				return nil, invalid("инбаунд %s: протокол %s не поддерживается балансировщиком", ni.Tag, r.Protocol)
+			}
+			if nc, ncErr := store.GetNodeConfig(ctx, q, ni.NodeID); ncErr == nil {
+				if _, hostErr := s.hostFromNodeConfig(ctx, q, ni, nc); hostErr != nil && strings.Contains(hostErr.Error(), "is internal") {
+					return nil, invalid("инбаунд %s внутренний и не может участвовать в балансировщике", ni.Tag)
+				}
+			} else if !errors.Is(ncErr, store.ErrNotFound) {
+				return nil, ncErr
 			}
 			id := ni.ID
 			members = append(members, store.BalancerMember{NodeInboundID: &id, Sort: i, Weight: w})
