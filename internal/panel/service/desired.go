@@ -133,10 +133,30 @@ func (s *Service) desiredStatesWithOverrides(ctx context.Context, baseJSON *stri
 			set[m.UserID] = m.UUID
 		}
 	}
-	// Direct per-user node grants (kind = "node").
-	if grants, err := store.ListGrants(ctx, q); err != nil {
+	groupsOf := map[int64][]int64{}
+	for _, m := range members {
+		groupsOf[m.UserID] = append(groupsOf[m.UserID], m.GroupID)
+	}
+	byID := make(map[int64]*store.NodeInbound, len(inbounds))
+	for _, ni := range inbounds {
+		byID[ni.ID] = ni
+	}
+	nodeOn := make(map[int64]bool, len(nodes))
+	for _, n := range nodes {
+		nodeOn[n.ID] = n.Enabled
+	}
+
+	// Direct per-user node grants (kind = "node") and balancer member access (kind = "balancer").
+	extraCascades := map[int64]map[int64]bool{}
+	grants, err := store.ListGrants(ctx, q)
+	if err != nil {
 		return nil, err
-	} else if len(grants) > 0 {
+	}
+	balancers, err := store.ListBalancers(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	if len(grants) > 0 || len(balancers) > 0 {
 		activeUUIDs, err := store.ActiveUUIDs(ctx, q)
 		if err != nil {
 			return nil, err
@@ -165,23 +185,57 @@ func (s *Service) desiredStatesWithOverrides(ctx context.Context, baseJSON *stri
 				set[*g.UserID] = uuid
 			}
 		}
+		if len(balancers) > 0 {
+			allGrants := withAllGrants(grants, rules, nil, balancers)
+			users := make([]int64, 0, len(activeUUIDs))
+			for u := range activeUUIDs {
+				users = append(users, u)
+			}
+			sort.Slice(users, func(i, j int) bool { return users[i] < users[j] })
+			has := userGrants(allGrants, users, groupsOf, now)
+			balByID := make(map[int64]*store.Balancer, len(balancers))
+			for _, b := range balancers {
+				balByID[b.ID] = b
+			}
+			for _, u := range users {
+				uuid := activeUUIDs[u]
+				for _, g := range has[u] {
+					if g.Kind != store.GrantBalancer || !g.Active {
+						continue
+					}
+					b := balByID[g.RefID]
+					if b == nil || !b.Enabled {
+						continue
+					}
+					for _, m := range b.Members {
+						if m.NodeInboundID != nil {
+							ni := byID[*m.NodeInboundID]
+							if ni == nil || !ni.Enabled || !nodeOn[ni.NodeID] {
+								continue
+							}
+							set := usersByInbound[ni.ID]
+							if set == nil {
+								set = map[int64]string{}
+								usersByInbound[ni.ID] = set
+							}
+							set[u] = uuid
+						} else if m.CascadeID != nil {
+							set := extraCascades[*m.CascadeID]
+							if set == nil {
+								set = map[int64]bool{}
+								extraCascades[*m.CascadeID] = set
+							}
+							set[u] = true
+						}
+					}
+				}
+			}
+		}
 	}
 
 	// Cascades: their users on entry inbounds, outbounds and rules on entry nodes, the entry
 	// nodes' own users on exit inbounds.
-	groupsOf := map[int64][]int64{}
-	for _, m := range members {
-		groupsOf[m.UserID] = append(groupsOf[m.UserID], m.GroupID)
-	}
-	byID := make(map[int64]*store.NodeInbound, len(inbounds))
-	for _, ni := range inbounds {
-		byID[ni.ID] = ni
-	}
-	nodeOn := make(map[int64]bool, len(nodes))
-	for _, n := range nodes {
-		nodeOn[n.ID] = n.Enabled
-	}
-	casc, err := s.planCascades(ctx, q, groupsOf, byID, nodeOn)
+	casc, err := s.planCascades(ctx, q, groupsOf, byID, nodeOn, extraCascades)
 	if err != nil {
 		return nil, err
 	}

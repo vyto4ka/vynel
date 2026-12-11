@@ -2,6 +2,7 @@ export default {
   a_full_xray_client_config: 'Полный конфиг клиента Xray',
   built_in: 'встроенный',
   cascades: 'Каскады',
+  balancers: 'Балансировщики',
   paste_an_xray_config: 'Вставьте Xray-конфиг (JSON) — панель соберёт из него шаблон: домен ноды, генерируемые ключи REALITY, точку подключения.',
   template_title: 'Название шаблона',
   copy: 'Копия',

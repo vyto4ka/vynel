@@ -249,7 +249,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	selection, err := selectHosts(ctx, h.svc, u, r, format, mayUseLinks(explicit, u.ClientType), true)
+	selection, err := selectHosts(ctx, h.svc, u, r, format, mayUseLinks(explicit, u.ClientType), true, nil)
 	format = selection.Format
 	hosts, reason := selection.Hosts, selection.Reason
 	if err != nil {

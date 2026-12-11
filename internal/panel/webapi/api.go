@@ -541,6 +541,9 @@ func (s *Server) user(r *http.Request) (any, error) {
 	out["grants"] = grants
 	links := make([]map[string]any, 0, len(hosts))
 	for _, h := range hosts {
+		if h.Balancer != nil {
+			continue
+		}
 		links = append(links, map[string]any{"tag": h.Tag, "node": h.NodeCode, "remark": h.Remark, "hidden": h.Hidden, "link": subscription.Link(h, u.UUID)})
 	}
 	out["links"] = links

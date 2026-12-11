@@ -66,10 +66,16 @@ func mayUseLinks(explicit, clientType string) bool {
 // Inspect uses the same access and filtering decisions as an actual request, but
 // reads cached external subscriptions and never registers/touches a device.
 func Inspect(ctx context.Context, svc *service.Service, u *store.User, r *http.Request, explicit string, format Format) (Selection, error) {
-	return selectHosts(ctx, svc, u, r, format, mayUseLinks(explicit, u.ClientType), false)
+	return InspectWithDraft(ctx, svc, u, r, explicit, format, nil)
 }
 
-func selectHosts(ctx context.Context, svc *service.Service, u *store.User, r *http.Request, format Format, mayLink, register bool) (Selection, error) {
+// InspectWithDraft behaves like Inspect while optionally applying unsaved «Серверы» edits
+// (order, custom names, visibility) before format filtering.
+func InspectWithDraft(ctx context.Context, svc *service.Service, u *store.User, r *http.Request, explicit string, format Format, draft []service.SubServerEdit) (Selection, error) {
+	return selectHosts(ctx, svc, u, r, format, mayUseLinks(explicit, u.ClientType), false, draft)
+}
+
+func selectHosts(ctx context.Context, svc *service.Service, u *store.User, r *http.Request, format Format, mayLink, register bool, draft []service.SubServerEdit) (Selection, error) {
 	out := Selection{Format: format, Servers: []ServerSummary{}}
 	switch u.Status {
 	case store.StatusExpired:
@@ -121,6 +127,9 @@ func selectHosts(ctx context.Context, svc *service.Service, u *store.User, r *ht
 	if err != nil {
 		return out, err
 	}
+	if len(draft) > 0 {
+		hosts = service.ApplySubServerDraft(hosts, draft)
+	}
 	ua := r.UserAgent()
 	oldKaring := karingClient.MatchString(ua) && karingOlderThan(ua, 1, 2, 26)
 	sbCore := singBoxCore.MatchString(ua) && (out.Format == FormatSingBox || (out.Format == FormatBase64 && mayLink))
@@ -131,6 +140,8 @@ func selectHosts(ctx context.Context, svc *service.Service, u *store.User, r *ht
 		switch {
 		case host.Hidden:
 			s.Excluded = "hidden"
+		case host.Balancer != nil && !out.Format.Supports(host):
+			s.Excluded = "balancer"
 		case host.Network == "xhttp" && sbCore:
 			s.Excluded = "xhttp"
 		case host.Network == "xhttp" && oldKaring && karingNeeds1226(host):

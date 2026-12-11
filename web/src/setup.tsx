@@ -40,7 +40,7 @@ export function SetupChecklist({ showWelcome, usersTotal }: { showWelcome?: bool
     const target = list.filter((n) => n.enabled && n.domain)
     const body = target.length === 1 ? { nodeId: target[0].id } : {}
     await act(() => post('setup/auto-access', body), t('setup.access_ready'))
-    invalidateCache(['nodes', 'xray/templates', 'groups'])
+    invalidateCache(['nodes', 'xray/templates', 'groups', 'subscription', 'balancers', 'cascades'])
     nodes.reload()
   }
 

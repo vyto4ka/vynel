@@ -17,7 +17,7 @@ import { Groups } from './pages/Groups'
 import { Templates } from './pages/Templates'
 import { Nodes } from './pages/Nodes'
 import { XrayTemplatesPage } from './pages/Profiles'
-import { CascadeList } from './extras'
+import { BalancerList, CascadeList } from './extras'
 import { Xray } from './pages/Xray'
 import { Settings } from './pages/Settings'
 import { Subscription } from './pages/Subscription'
@@ -91,6 +91,7 @@ const legacyMap: Record<string, RouteTarget> = {
   templates: { page: 'users', sub: 'tariffs' },
   billing: { page: 'nodes', sub: 'billing' },
   profiles: { page: 'protocols', sub: 'templates' },
+  balancers: { page: 'protocols', sub: 'balancers' },
   xray: { page: 'protocols', sub: 'xray' },
   externals: { page: 'subscription', sub: 'externals' },
   settings: { page: 'system', sub: 'settings' },
@@ -221,6 +222,7 @@ function UsersHub({ initialTab, onSubChange }: { initialTab?: string; onSubChang
             prefetch('grants', () => get('grants'), 20000)
             prefetch('externals', () => get('externals'), 30000)
             prefetch('cascades', () => get('cascades'), 30000)
+            prefetch('balancers', () => get('balancers'), 30000)
           }
           if (id === 'tariffs') {
             prefetch('templates', () => get('templates'), 30000)
@@ -284,7 +286,7 @@ function NodesHub({ initialTab, onSubChange }: { initialTab?: string; onSubChang
 
 function ProtocolsHub({ initialTab, onSubChange }: { initialTab?: string; onSubChange?: (sub?: string) => void }) {
   const norm = (x?: string) => (x === 'profiles' ? 'templates' : x)
-  const valid = new Set(['templates', 'cascades', 'xray'])
+  const valid = new Set(['templates', 'cascades', 'balancers', 'xray'])
   const saved = norm(getUIState('hub.protocols', 'templates')) || 'templates'
   const init = norm(initialTab)
   const [tab, setTabState] = useState(init && valid.has(init) ? init : valid.has(saved) ? saved : 'templates')
@@ -321,16 +323,23 @@ function ProtocolsHub({ initialTab, onSubChange }: { initialTab?: string; onSubC
             prefetch('cascades', () => get('cascades'), 30000)
             prefetch('nodes', () => get('nodes'), 10000)
           }
+          if (id === 'balancers') {
+            prefetch('balancers', () => get('balancers'), 30000)
+            prefetch('nodes', () => get('nodes'), 10000)
+            prefetch('cascades', () => get('cascades'), 30000)
+          }
           if (id === 'xray') prefetch('xray/base', () => get('xray/base'), 30000)
         }}
         items={[
           { id: 'templates', label: t('profiles.xray_templates_tab') },
           { id: 'cascades', label: t('profiles.cascades') },
+          { id: 'balancers', label: t('profiles.balancers') },
           { id: 'xray', label: t('xray.default_routing_tab') },
         ]}
       />
       {tab === 'templates' && <XrayTemplatesPage />}
       {tab === 'cascades' && <CascadeList />}
+      {tab === 'balancers' && <BalancerList />}
       {tab === 'xray' && <Xray />}
     </>
   )

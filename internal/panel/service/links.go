@@ -75,6 +75,11 @@ type Host struct {
 	// FinalMask is the client's streamSettings.finalmask (Xray JSON only): the host's own from the
 	// template or the connection point, else the subscription's fragment (WithFragment).
 	FinalMask map[string]any
+	// SubKey identifies the source subscription item ("node_inbound:<id>", "balancer:<id>",
+	// "cascade:<id>", "external:<id>") for global ordering and preview overrides.
+	SubKey string
+	// Balancer is non-nil when this entry is a client-side load balancer grouping multiple hosts.
+	Balancer *BalancerSpec
 }
 
 // UserInbounds returns the enabled node inbounds (on enabled nodes) a user can use.

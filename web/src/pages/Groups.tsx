@@ -70,6 +70,7 @@ export function Groups() {
           {groups.data.map((g) => {
             const groupGrants = (grants.data || []).filter((gr) => gr.groupId === g.id)
             const cascadeGrants = groupGrants.filter((gr) => gr.kind === 'cascade')
+            const balancerGrants = groupGrants.filter((gr) => gr.kind === 'balancer')
             const externalGrants = groupGrants.filter((gr) => gr.kind === 'external')
             const hasAll = g.rules.some((r) => r.kind === 'all')
             const availableRules = options.filter(
@@ -78,6 +79,9 @@ export function Groups() {
             const availableCascades = hasAll
               ? []
               : extras.cascades.filter((c) => !cascadeGrants.some((gr) => gr.refId === c.id))
+            const availableBalancers = hasAll
+              ? []
+              : extras.balancers.filter((b) => !balancerGrants.some((gr) => gr.refId === b.id))
             const availableExternals = extras.externals.filter((ext) => !externalGrants.some((gr) => gr.refId === ext.id))
             return (
               <div key={g.id} className="card">
@@ -100,7 +104,7 @@ export function Groups() {
                     {g.rules.length === 0 && groupGrants.length === 0 && (
                       <span className="pink-text small">{t('groups.nothing_members_get_no_servers')}</span>
                     )}
-                    {g.rules.length === 0 && cascadeGrants.length === 0 && externalGrants.length > 0 && (
+                    {g.rules.length === 0 && cascadeGrants.length === 0 && balancerGrants.length === 0 && externalGrants.length > 0 && (
                       <span className="muted small">{t('groups.only_external_subs')}</span>
                     )}
                     {hasAll && g.rules.length > 1 && <span className="muted small">{t('groups.all_already_includes_the_rest')}</span>}
@@ -134,8 +138,19 @@ export function Groups() {
                         </button>
                       </span>
                     ))}
+                    {balancerGrants.map((gr) => (
+                      <span key={`balancer:${gr.id}`} className="chip">
+                        <span className="muted">{t('extras.balancer_short')}</span> {extras.name('balancer', gr.refId)}
+                        <button
+                          title={t('common.remove')}
+                          onClick={() => act(() => del(`grants/${gr.id}`), t('groups.access_removed')).then(() => grants.reload())}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))}
                   </div>
-                  {(availableRules.length > 0 || availableCascades.length > 0 || availableExternals.length > 0) && (
+                  {(availableRules.length > 0 || availableCascades.length > 0 || availableBalancers.length > 0 || availableExternals.length > 0) && (
                     <Select
                       className="input"
                       style={{ marginTop: 12 }}
@@ -154,6 +169,9 @@ export function Groups() {
                         } else if (val.startsWith('cascade:')) {
                           const cid = Number(val.slice(8))
                           act(() => post('grants', { groupId: g.id, kind: 'cascade', refId: cid }), t('groups.access_added')).then(() => grants.reload())
+                        } else if (val.startsWith('balancer:')) {
+                          const bid = Number(val.slice(9))
+                          act(() => post('grants', { groupId: g.id, kind: 'balancer', refId: bid }), t('groups.access_added')).then(() => grants.reload())
                         } else if (val.startsWith('external:')) {
                           const eid = Number(val.slice(9))
                           act(() => post('grants', { groupId: g.id, kind: 'external', refId: eid }), t('groups.access_added')).then(() => grants.reload())
@@ -169,6 +187,11 @@ export function Groups() {
                       {availableCascades.map((c) => (
                         <option key={`c-${c.id}`} value={`cascade:${c.id}`}>
                           {t('extras.cascade_3', { title: c.title })}
+                        </option>
+                      ))}
+                      {availableBalancers.map((b) => (
+                        <option key={`b-${b.id}`} value={`balancer:${b.id}`}>
+                          {t('extras.balancer_option', { title: b.title })}
                         </option>
                       ))}
                       {availableExternals.length > 0 && (

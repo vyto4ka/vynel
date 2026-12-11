@@ -575,7 +575,7 @@ func (s *Server) v1Subscription(r *http.Request, c *v1Ctx) (any, error) {
 	}
 	links := []map[string]any{}
 	for _, h := range hosts {
-		if h.Hidden {
+		if h.Hidden || h.Balancer != nil {
 			continue
 		}
 		links = append(links, map[string]any{"remark": h.Remark, "node": h.NodeCode, "link": subscription.Link(h, u.UUID)})

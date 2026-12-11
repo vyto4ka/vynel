@@ -1694,4 +1694,56 @@ input[type="time"], input[type="date"] { color-scheme: dark; }
   .demo-toggle { height: 32px; padding: 0 8px; gap: 6px; font-size: 12.5px; }
 }
 
+/* ---------- balancers & subscription servers ---------- */
+.bal-member-list {
+  display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px;
+}
+.bal-member-row {
+  display: flex; align-items: center; gap: 6px;
+  padding: 6px 8px; border-radius: var(--shape-sm);
+  border: 1px solid var(--outline-variant); background: var(--container-low);
+}
+.bal-picker {
+  padding: 10px 12px; border-radius: var(--shape-sm);
+  border: 1px solid var(--outline-variant); background: var(--container-low);
+  max-height: 220px; overflow-y: auto;
+}
+.sub-server-list {
+  display: flex; flex-direction: column;
+}
+.sub-server-row {
+  display: grid;
+  grid-template-columns: 20px 24px minmax(140px, 1fr) minmax(180px, 1.2fr) auto;
+  align-items: center; gap: 10px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--outline-variant);
+  transition: background-color .15s var(--ease), border-color .15s var(--ease), opacity .15s var(--ease);
+}
+.sub-server-row:hover { background: var(--container-low); }
+.sub-server-row.is-hidden { opacity: 0.65; }
+.sub-server-row.dragging { opacity: 0.4; }
+.sub-server-row.drop-over { border-top: 2px solid var(--primary); }
+.sub-server-grip {
+  display: inline-flex; align-items: center; justify-content: center;
+  color: var(--on-surface-variant); cursor: grab;
+}
+.sub-server-grip:active { cursor: grabbing; }
+.sub-server-idx { text-align: right; font-variant-numeric: tabular-nums; }
+.sub-server-meta { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.sub-server-name { min-width: 0; }
+.sub-server-actions { display: flex; align-items: center; gap: 2px; flex-wrap: nowrap; }
+@media (max-width: 920px) {
+  .sub-server-row {
+    grid-template-columns: 20px minmax(0, 1fr) auto;
+    gap: 8px; padding: 10px 12px;
+  }
+  .sub-server-idx { display: none; }
+  .sub-server-name { grid-column: 1 / -1; }
+}
+@media (max-width: 520px) {
+  .bal-member-row { flex-wrap: wrap; }
+  .bal-member-row > .grow { flex: 1 1 120px; min-width: 120px; }
+}
+
+
 

@@ -51,6 +51,14 @@ func ParseFormat(s string) (Format, bool) {
 // XHTTP hosts only when the template opts in (host.mihomo). Hosts with REALITY ML-DSA-65 (pqv)
 // require an Xray core and are not downgraded to cores that cannot verify pqv.
 func (f Format) Supports(h service.Host) bool {
+	if h.Balancer != nil {
+		switch f {
+		case FormatXray, FormatMihomo, FormatSingBox:
+			return len(compatibleMembers(f, h.Balancer)) > 0
+		default:
+			return false
+		}
+	}
 	switch f {
 	case FormatMihomo:
 		return h.Raw == "" && h.PQV == "" && (h.Network == "tcp" || h.Network == "hysteria" || (h.Network == "xhttp" && h.Mihomo))
@@ -137,18 +145,19 @@ func uniqueNames(hosts []service.Host, reserved ...string) []string {
 
 // Mihomo renders a Clash Meta / Mihomo profile.
 func Mihomo(hosts []service.Host, uuid string, r service.ClientRouting) ([]byte, error) {
-	proxies, names := mihomoProxies(hosts, uuid, "VPN", "Auto", "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL")
-	vpnProxies := names
+	proxies, balancerGroups, topEntries, plainNames := buildMihomoEntries(hosts, uuid, "VPN", "Auto", "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL")
+	vpnProxies := append([]string(nil), topEntries...)
 	groups := []map[string]any{}
-	if len(names) > 0 {
-		vpnProxies = append([]string{"Auto"}, names...)
+	if len(plainNames) > 0 {
+		vpnProxies = append([]string{"Auto"}, vpnProxies...)
 		groups = append(groups,
 			map[string]any{"name": "VPN", "type": "select", "proxies": vpnProxies},
-			map[string]any{"name": "Auto", "type": "url-test", "url": "https://www.gstatic.com/generate_204", "interval": 300, "tolerance": 50, "proxies": names},
+			map[string]any{"name": "Auto", "type": "url-test", "url": "https://www.gstatic.com/generate_204", "interval": 300, "tolerance": 50, "proxies": plainNames},
 		)
 	} else {
 		groups = append(groups, map[string]any{"name": "VPN", "type": "select", "proxies": vpnProxies})
 	}
+	groups = append(groups, balancerGroups...)
 	doc := map[string]any{
 		"mixed-port": 7890, "allow-lan": false, "mode": "rule", "log-level": "warning", "ipv6": false,
 		"unified-delay": true, "tcp-concurrent": true,
@@ -391,8 +400,10 @@ func singBoxFingerprint(fp string) string {
 
 // SingBox renders a sing-box (1.12+) profile with a TUN inbound.
 func SingBox(hosts []service.Host, uuid string, r service.ClientRouting) ([]byte, error) {
-	servers, names := singBoxOutbounds(hosts, uuid)
-	outbounds := append([]map[string]any{{"type": "selector", "tag": "proxy", "outbounds": names}}, servers...)
+	servers, balancers, topTags := buildSingBoxEntries(hosts, uuid, "proxy", "direct", "dns-direct", "dns-proxy")
+	outbounds := []map[string]any{{"type": "selector", "tag": "proxy", "outbounds": topTags}}
+	outbounds = append(outbounds, balancers...)
+	outbounds = append(outbounds, servers...)
 	outbounds = append(outbounds, map[string]any{"type": "direct", "tag": "direct"})
 	route, dns := singBoxRouting(r)
 	doc := map[string]any{
@@ -507,7 +518,14 @@ func KeqMixed(hosts []service.Host, uuid string, r service.ClientRouting, templa
 		}
 		var cfg map[string]any
 		if base != nil {
-			cfg = withProxy(base, XrayOutbound(h, uuid), h.Remark)
+			var c map[string]any
+			raw, _ := json.Marshal(base)
+			_ = json.Unmarshal(raw, &c)
+			if h.Balancer != nil {
+				cfg = withBalancer(c, h, uuid)
+			} else {
+				cfg = withProxy(c, XrayOutbound(h, uuid), h.Remark)
+			}
 		} else {
 			cfg = xrayClient(h, uuid, r)
 		}

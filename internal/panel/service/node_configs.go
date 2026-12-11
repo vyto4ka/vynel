@@ -76,9 +76,10 @@ type PreviewInboundEndpoint struct {
 
 // RemovedInboundWarning warns when applying a new config will drop an existing inbound on the node.
 type RemovedInboundWarning struct {
-	ID       int64    `json:"id"`
-	Tag      string   `json:"tag"`
-	Cascades []string `json:"cascades,omitempty"`
+	ID        int64    `json:"id"`
+	Tag       string   `json:"tag"`
+	Cascades  []string `json:"cascades,omitempty"`
+	Balancers []string `json:"balancers,omitempty"`
 }
 
 // NodeConfigPreviewResult is the "what will happen on the node" preview before applying.
@@ -744,12 +745,27 @@ func (s *Service) previewNodeConfigApply(ctx context.Context, nodeID int64, in N
 		if err != nil {
 			return nil, err
 		}
+		balancers, err := store.ListBalancers(ctx, q)
+		if err != nil {
+			return nil, err
+		}
 		for _, oldNI := range existingNIs {
 			if !newTagSet[oldNI.Tag] {
 				w := RemovedInboundWarning{ID: oldNI.ID, Tag: oldNI.Tag}
+				droppedCascades := map[int64]bool{}
 				for _, c := range cascades {
 					if c.EntryInboundID == oldNI.ID || c.ExitInboundID == oldNI.ID {
 						w.Cascades = append(w.Cascades, c.Name)
+						droppedCascades[c.ID] = true
+					}
+				}
+				for _, b := range balancers {
+					for _, m := range b.Members {
+						if (m.NodeInboundID != nil && *m.NodeInboundID == oldNI.ID) ||
+							(m.CascadeID != nil && droppedCascades[*m.CascadeID]) {
+							w.Balancers = append(w.Balancers, b.Name)
+							break
+						}
 					}
 				}
 				res.RemovedInbounds = append(res.RemovedInbounds, w)

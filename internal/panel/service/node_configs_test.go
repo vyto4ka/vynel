@@ -1045,3 +1045,332 @@ func TestResolveApplySourceValidationAndDetachedBackfill(t *testing.T) {
 		}
 	}
 }
+
+func TestPreviewNodeConfigApplyBalancerWarningsAndAppend(t *testing.T) {
+	f := newFixture(t)
+	nl, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Code: "NL", Country: "nl", Domain: "nl.example.com", Manual: true}))
+	de, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "DE", Code: "DE", Country: "de", Domain: "de.example.com", Manual: true}))
+
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, nl.ID, NodeConfigApplyInput{TemplateID: "vless-xhttp-tls"}))
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, de.ID, NodeConfigApplyInput{TemplateID: "vless-reality-selfsteal"}))
+
+	nlNI := must(f.s.NodeInbounds(f.ctx, nl.ID))[0]
+	deNI := must(f.s.NodeInbounds(f.ctx, de.ID))[0]
+	must0(t, f.s.SetHostOverride(f.ctx, ActorCLI, nlNI.ID, map[string]any{"remark": "NL Primary"}))
+
+	casc := must(f.s.CreateCascade(f.ctx, ActorCLI, CascadeInput{
+		Name: "NL-DE", EntryInboundID: nlNI.ID, ExitInboundID: deNI.ID, Enabled: true,
+	}))
+	balDirect := must(f.s.CreateBalancer(f.ctx, ActorCLI, BalancerInput{
+		Name: "Bal Direct", Strategy: BalancerLeastPing, Enabled: true,
+		Members: []BalancerMemberInput{
+			{Kind: "node_inbound", RefID: nlNI.ID, Weight: 1},
+			{Kind: "node_inbound", RefID: deNI.ID, Weight: 1},
+		},
+	}))
+	balCascade := must(f.s.CreateBalancer(f.ctx, ActorCLI, BalancerInput{
+		Name: "Bal Cascade", Strategy: BalancerLeastPing, Enabled: true,
+		Members: []BalancerMemberInput{
+			{Kind: "cascade", RefID: casc.ID, Weight: 1},
+			{Kind: "node_inbound", RefID: deNI.ID, Weight: 1},
+		},
+	}))
+	balBoth := must(f.s.CreateBalancer(f.ctx, ActorCLI, BalancerInput{
+		Name: "Bal Both", Strategy: BalancerLeastPing, Enabled: true,
+		Members: []BalancerMemberInput{
+			{Kind: "node_inbound", RefID: nlNI.ID, Weight: 1},
+			{Kind: "cascade", RefID: casc.ID, Weight: 1},
+			{Kind: "node_inbound", RefID: deNI.ID, Weight: 1},
+		},
+	}))
+
+	// Append must not report RemovedInbounds and must preserve the balancer member's ID and Host overrides.
+	appendPreview := must(f.s.PreviewNodeConfigApply(f.ctx, nl.ID, NodeConfigApplyInput{TemplateID: "hysteria2", Append: true}, false))
+	if len(appendPreview.RemovedInbounds) != 0 {
+		t.Fatalf("append preview reported removed inbounds: %+v", appendPreview.RemovedInbounds)
+	}
+	if !slices.Contains(appendPreview.KeptTags, nlNI.Tag) || !slices.Contains(appendPreview.AddedTags, "hysteria2") {
+		t.Fatalf("unexpected append tags: kept=%v added=%v", appendPreview.KeptTags, appendPreview.AddedTags)
+	}
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, nl.ID, NodeConfigApplyInput{TemplateID: "hysteria2", Append: true}))
+	nlAfter := must(f.s.NodeInbounds(f.ctx, nl.ID))
+	var keptNI *store.NodeInbound
+	for _, ni := range nlAfter {
+		if ni.Tag == nlNI.Tag {
+			keptNI = ni
+			break
+		}
+	}
+	if keptNI == nil || keptNI.ID != nlNI.ID || str(keptNI.Host["remark"]) != "NL Primary" {
+		t.Fatalf("append did not preserve member inbound ID/Host: before=%+v after=%+v", nlNI, keptNI)
+	}
+	storedDirect := must(store.GetBalancer(f.ctx, f.s.st.DB, balDirect.ID))
+	if len(storedDirect.Members) != 2 || storedDirect.Members[0].NodeInboundID == nil || *storedDirect.Members[0].NodeInboundID != nlNI.ID {
+		t.Fatalf("balancer member reference changed after append: %+v", storedDirect.Members)
+	}
+
+	// Replacing config on NL drops nlNI: preview must list balancers affected both directly and via cascade (no duplicates).
+	replaceNL := must(f.s.PreviewNodeConfigApply(f.ctx, nl.ID, NodeConfigApplyInput{TemplateID: "hysteria2"}, false))
+	if len(replaceNL.RemovedInbounds) != 1 || replaceNL.RemovedInbounds[0].ID != nlNI.ID || replaceNL.RemovedInbounds[0].Tag != nlNI.Tag {
+		t.Fatalf("unexpected RemovedInbounds on NL replace: %+v", replaceNL.RemovedInbounds)
+	}
+	wNL := replaceNL.RemovedInbounds[0]
+	if !slices.Equal(wNL.Cascades, []string{casc.Name}) {
+		t.Fatalf("unexpected Cascades warning on NL: %v", wNL.Cascades)
+	}
+	wantBalancers := []string{balDirect.Name, balCascade.Name, balBoth.Name}
+	if len(wNL.Balancers) != len(wantBalancers) {
+		t.Fatalf("expected %d unique balancer warnings on NL, got %v", len(wantBalancers), wNL.Balancers)
+	}
+	for _, name := range wantBalancers {
+		if !slices.Contains(wNL.Balancers, name) {
+			t.Fatalf("NL RemovedInbounds.Balancers missing %q: %v", name, wNL.Balancers)
+		}
+	}
+
+	// Replacing config on DE drops deNI (cascade exit + direct member): must also warn without duplicates.
+	replaceDE := must(f.s.PreviewNodeConfigApply(f.ctx, de.ID, NodeConfigApplyInput{TemplateID: "hysteria2"}, false))
+	if len(replaceDE.RemovedInbounds) != 1 || replaceDE.RemovedInbounds[0].ID != deNI.ID {
+		t.Fatalf("unexpected RemovedInbounds on DE replace: %+v", replaceDE.RemovedInbounds)
+	}
+	wDE := replaceDE.RemovedInbounds[0]
+	if !slices.Equal(wDE.Cascades, []string{casc.Name}) || len(wDE.Balancers) != len(wantBalancers) {
+		t.Fatalf("unexpected DE warnings: cascades=%v balancers=%v", wDE.Cascades, wDE.Balancers)
+	}
+}
+
+func TestUpdateNodeInboundRenamePreservesBalancerAndSubOrder(t *testing.T) {
+	f := newFixture(t)
+	nl, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Code: "NL", Country: "nl", Domain: "nl.example.com", Manual: true}))
+	de, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "DE", Code: "DE", Country: "de", Domain: "de.example.com", Manual: true}))
+
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, nl.ID, NodeConfigApplyInput{TemplateID: "vless-xhttp-tls"}))
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, de.ID, NodeConfigApplyInput{TemplateID: "hysteria2"}))
+	u := must(f.s.CreateUser(f.ctx, ActorCLI, CreateUserInput{Username: "alice"}))
+
+	nlNI := must(f.s.NodeInbounds(f.ctx, nl.ID))[0]
+	deNI := must(f.s.NodeInbounds(f.ctx, de.ID))[0]
+	oldTag := nlNI.Tag
+	const newTag = "xhttp-renamed"
+
+	bal := must(f.s.CreateBalancer(f.ctx, ActorCLI, BalancerInput{
+		Name: "EU Auto", Remark: "EU Auto", Strategy: BalancerLeastPing, Enabled: true,
+		Members: []BalancerMemberInput{
+			{Kind: "node_inbound", RefID: nlNI.ID, Weight: 1},
+			{Kind: "node_inbound", RefID: deNI.ID, Weight: 1},
+		},
+	}))
+
+	wantOrder := []string{SubKeyBalancer(bal.ID), SubKeyNodeInbound(nlNI.ID), SubKeyNodeInbound(deNI.ID)}
+	must0(t, f.s.SetSubServers(f.ctx, ActorCLI, []SubServerEdit{
+		{Key: wantOrder[0], Remark: "EU Auto"},
+		{Key: wantOrder[1]},
+		{Key: wantOrder[2]},
+	}))
+
+	renamed := must(f.s.UpdateNodeInbound(f.ctx, ActorCLI, nlNI.ID, NodeInboundInput{Tag: newTag}))
+	if renamed.ID != nlNI.ID || renamed.Tag != newTag {
+		t.Fatalf("unexpected renamed inbound: %+v", renamed)
+	}
+
+	// Balancer membership and health stay intact.
+	storedBal := must(store.GetBalancer(f.ctx, f.s.st.DB, bal.ID))
+	if len(storedBal.Members) != 2 || storedBal.Members[0].NodeInboundID == nil || *storedBal.Members[0].NodeInboundID != nlNI.ID {
+		t.Fatalf("balancer member lost after tag rename: %+v", storedBal.Members)
+	}
+	if prob := f.s.BalancerProblem(f.ctx, bal.ID); prob != "" {
+		t.Fatalf("balancer became unhealthy after tag rename: %q", prob)
+	}
+
+	// sub.server_order and SubServers keep the exact order and reflect the renamed tag.
+	gotOrder := must(f.s.SubServerOrder(f.ctx))
+	if !slices.Equal(gotOrder, wantOrder) {
+		t.Fatalf("sub.server_order changed: got %v want %v", gotOrder, wantOrder)
+	}
+	items := must(f.s.SubServers(f.ctx))
+	gotKeys := make([]string, 0, len(items))
+	var nlLabel string
+	for _, it := range items {
+		gotKeys = append(gotKeys, it.Key)
+		if it.Key == SubKeyNodeInbound(nlNI.ID) {
+			nlLabel = it.Label
+		}
+	}
+	if !slices.Equal(gotKeys, wantOrder) {
+		t.Fatalf("SubServers order changed: got %v want %v", gotKeys, wantOrder)
+	}
+	if !strings.Contains(nlLabel, newTag) || strings.Contains(nlLabel, oldTag) {
+		t.Fatalf("SubServers label did not update tag: %q", nlLabel)
+	}
+
+	// DesiredStates uses the new tag for both Inbounds and Users.
+	states := must(f.s.DesiredStates(f.ctx))
+	ds := states[nl.ID]
+	if ds == nil || len(ds.Problems) != 0 {
+		t.Fatalf("unexpected NL desired state: %+v", ds)
+	}
+	if len(ds.Inbounds) != 1 || ds.Inbounds[0].Tag != newTag {
+		t.Fatalf("DesiredStates inbounds not updated: %+v", ds.Inbounds)
+	}
+	if _, hasOld := ds.Users[oldTag]; hasOld {
+		t.Fatalf("DesiredStates still has users under old tag %q", oldTag)
+	}
+	if len(ds.Users[newTag]) != 1 || ds.Users[newTag][0].Email != InboundEmail(u.ID, nlNI.ID) {
+		t.Fatalf("DesiredStates missing user under renamed tag %q: %+v", newTag, ds.Users[newTag])
+	}
+
+	// UserHosts and CurrentHosts reflect the renamed tag (including inside the balancer) and preserve order.
+	userHosts := must(f.s.UserHosts(f.ctx, u.ID))
+	var sawRenamedUserHost bool
+	for _, h := range userHosts {
+		if h.Tag == oldTag {
+			t.Fatalf("UserHosts still contains old tag %q", oldTag)
+		}
+		if h.SubKey == SubKeyNodeInbound(nlNI.ID) && h.Tag == newTag {
+			sawRenamedUserHost = true
+		}
+	}
+	if !sawRenamedUserHost {
+		t.Fatalf("UserHosts missing renamed tag %q: %+v", newTag, userHosts)
+	}
+
+	curHosts := must(f.s.CurrentHosts(f.ctx, u))
+	curKeys := make([]string, 0, len(curHosts))
+	var balHost *Host
+	for i := range curHosts {
+		curKeys = append(curKeys, curHosts[i].SubKey)
+		if curHosts[i].Tag == oldTag {
+			t.Fatalf("CurrentHosts still contains old tag %q", oldTag)
+		}
+		if curHosts[i].Balancer != nil {
+			balHost = &curHosts[i]
+		}
+	}
+	if !slices.Equal(curKeys, wantOrder) {
+		t.Fatalf("CurrentHosts order mismatch: got %v want %v", curKeys, wantOrder)
+	}
+	if balHost == nil || len(balHost.Balancer.Members) != 2 || balHost.Balancer.Members[0].Host.Tag != newTag {
+		t.Fatalf("balancer member host tag not updated in CurrentHosts: %+v", balHost)
+	}
+}
+
+func TestDesiredStatesFallbackKeepsBalancerUserOnWorkingInbound(t *testing.T) {
+	f := newFixture(t)
+	// Remove default group AccessAll so the user only gets access via the balancer grant.
+	mainGrp := must(f.s.GroupByName(f.ctx, "Основная"))
+	for _, r := range must(f.s.AccessRules(f.ctx, mainGrp.ID)) {
+		must0(t, f.s.RevokeAccess(f.ctx, ActorCLI, mainGrp.ID, r.Kind, r.RefID))
+	}
+	u := must(f.s.CreateUser(f.ctx, ActorCLI, CreateUserInput{Username: "bob"}))
+
+	nl, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Code: "NL", Country: "nl", Domain: "nl.example.com", Manual: true}))
+	de, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "DE", Code: "DE", Country: "de", Domain: "de.example.com", Manual: true}))
+
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, nl.ID, NodeConfigApplyInput{
+		ConfigJSON: `{"inbounds":[
+			{"tag":"conflict","listen":"0.0.0.0","port":12085,"protocol":"vless","settings":{"clients":[],"decryption":"none"}},
+			{"tag":"working","listen":"0.0.0.0","port":443,"protocol":"vless","settings":{"clients":[],"decryption":"none"}}
+		]}`,
+	}))
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, de.ID, NodeConfigApplyInput{
+		ConfigJSON: `{"inbounds":[
+			{"tag":"de-vless","listen":"0.0.0.0","port":443,"protocol":"vless","settings":{"clients":[],"decryption":"none"}}
+		]}`,
+	}))
+
+	var workingNI *store.NodeInbound
+	for _, ni := range must(f.s.NodeInbounds(f.ctx, nl.ID)) {
+		if ni.Tag == "working" {
+			workingNI = ni
+		}
+	}
+	deNI := must(f.s.NodeInbounds(f.ctx, de.ID))[0]
+	if workingNI == nil {
+		t.Fatal("working inbound not found on NL")
+	}
+
+	bal := must(f.s.CreateBalancer(f.ctx, ActorCLI, BalancerInput{
+		Name: "Fallback Bal", Strategy: BalancerLeastPing, Enabled: true,
+		Members: []BalancerMemberInput{
+			{Kind: "node_inbound", RefID: workingNI.ID, Weight: 1},
+			{Kind: "node_inbound", RefID: deNI.ID, Weight: 1},
+		},
+	}))
+	must(f.s.PutGrant(f.ctx, ActorCLI, GrantInput{UserID: u.ID, Kind: store.GrantBalancer, RefID: bal.ID}))
+
+	// Trigger per-inbound fallback on NL by colliding the Xray API port with the "conflict" inbound.
+	must0(t, f.s.SetSetting(f.ctx, ActorCLI, SettingXrayAPIPort, "12085"))
+
+	states := must(f.s.DesiredStates(f.ctx))
+	ds := states[nl.ID]
+	if ds == nil {
+		t.Fatal("missing NL desired state")
+	}
+	if !slices.ContainsFunc(ds.Problems, func(p string) bool { return strings.HasPrefix(p, "conflict: ") && strings.Contains(p, "12085") }) {
+		t.Fatalf("expected conflict inbound problem, got %v", ds.Problems)
+	}
+	if len(ds.Inbounds) != 1 || ds.Inbounds[0].Tag != "working" {
+		t.Fatalf("expected only working inbound to survive fallback, got %+v", ds.Inbounds)
+	}
+	if _, hasBroken := ds.Users["conflict"]; hasBroken {
+		t.Fatalf("conflicting inbound should not remain in ds.Users: %+v", ds.Users)
+	}
+	wantEmail := InboundEmail(u.ID, workingNI.ID)
+	clients := ds.Users["working"]
+	if len(clients) != 1 || clients[0].Email != wantEmail || clients[0].ID != u.UUID {
+		t.Fatalf("balancer user not preserved on working inbound: got %+v want %s=%s", clients, wantEmail, u.UUID)
+	}
+}
+
+func TestCreateBalancerRejectsInternalInbounds(t *testing.T) {
+	f := newFixture(t)
+	nl, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Code: "NL", Country: "nl", Domain: "nl.example.com", Manual: true}))
+	noDom, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NoDomain", Code: "ND", Country: "de", Manual: true}))
+
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, nl.ID, NodeConfigApplyInput{
+		ConfigJSON: `{"inbounds":[
+			{"tag":"pub","listen":"0.0.0.0","port":443,"protocol":"vless","settings":{"clients":[],"decryption":"none"}},
+			{"tag":"loopback-int","listen":"127.0.0.1","port":18443,"protocol":"vless","settings":{"clients":[],"decryption":"none"}},
+			{"tag":"unix-int","listen":"@vynel-internal","port":0,"protocol":"vless","settings":{"clients":[],"decryption":"none"}}
+		]}`,
+	}))
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, noDom.ID, NodeConfigApplyInput{
+		ConfigJSON: `{"inbounds":[
+			{"tag":"nodom-pub","listen":"0.0.0.0","port":443,"protocol":"vless","settings":{"clients":[],"decryption":"none"}}
+		]}`,
+	}))
+
+	byTag := map[string]*store.NodeInbound{}
+	for _, ni := range must(f.s.NodeInbounds(f.ctx, nl.ID)) {
+		byTag[ni.Tag] = ni
+	}
+	noDomNI := must(f.s.NodeInbounds(f.ctx, noDom.ID))[0]
+
+	for _, tag := range []string{"loopback-int", "unix-int"} {
+		ni := byTag[tag]
+		if ni == nil {
+			t.Fatalf("missing inbound %s", tag)
+		}
+		_, err := f.s.CreateBalancer(f.ctx, ActorCLI, BalancerInput{
+			Name: "Bad " + tag, Strategy: BalancerLeastPing, Enabled: true,
+			Members: []BalancerMemberInput{
+				{Kind: "node_inbound", RefID: byTag["pub"].ID, Weight: 1},
+				{Kind: "node_inbound", RefID: ni.ID, Weight: 1},
+			},
+		})
+		if !errors.Is(err, ErrInvalid) {
+			t.Fatalf("expected ErrInvalid for internal inbound %s, got %v", tag, err)
+		}
+	}
+
+	// A public inbound on a node without a domain/IP must still be accepted by CreateBalancer.
+	if _, err := f.s.CreateBalancer(f.ctx, ActorCLI, BalancerInput{
+		Name: "Public NoDomain", Strategy: BalancerLeastPing, Enabled: true,
+		Members: []BalancerMemberInput{
+			{Kind: "node_inbound", RefID: byTag["pub"].ID, Weight: 1},
+			{Kind: "node_inbound", RefID: noDomNI.ID, Weight: 1},
+		},
+	}); err != nil {
+		t.Fatalf("CreateBalancer should allow public inbound on node without domain/IP, got %v", err)
+	}
+}

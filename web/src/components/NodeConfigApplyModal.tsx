@@ -476,12 +476,18 @@ export function NodeConfigApplyModal({
                     <div className="alert amber">
                       <div style={{ fontWeight: 600, marginBottom: 4 }}>{t('nodes.removed_inbounds_warn')}</div>
                       <ul className="list-plain small">
-                        {preview.removedInbounds.map((ri) => (
-                          <li key={ri.id} className="mono">
-                            {ri.tag}
-                            {ri.cascades && ri.cascades.length > 0 ? ` (${t('profiles.cascades')}: ${ri.cascades.join(', ')})` : ''}
-                          </li>
-                        ))}
+                        {preview.removedInbounds.map((ri) => {
+                          const refs = [
+                            ri.cascades?.length ? `${t('profiles.cascades')}: ${ri.cascades.join(', ')}` : '',
+                            ri.balancers?.length ? `${t('profiles.balancers')}: ${ri.balancers.join(', ')}` : '',
+                          ].filter(Boolean)
+                          return (
+                            <li key={ri.id} className="mono">
+                              {ri.tag}
+                              {refs.length > 0 ? ` (${refs.join(' · ')})` : ''}
+                            </li>
+                          )
+                        })}
                       </ul>
                     </div>
                   )}

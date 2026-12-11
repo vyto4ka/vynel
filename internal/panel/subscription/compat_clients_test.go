@@ -353,6 +353,22 @@ func TestClientCoresValidateGeneratedConfigs(t *testing.T) {
 	if _, err := e.svc.AttachProfile(e.ctx, actor, service.AttachInput{NodeID: nodes[0].ID, ProfileID: prof.ID, PortOverride: 8444}); err != nil {
 		t.Fatal(err)
 	}
+	// Also attach a second node + client-side balancer so real core binaries validate balancer configs too.
+	if de, _, err := e.svc.CreateNode(e.ctx, actor, service.NodeInput{Name: "DE Core", Country: "de", Domain: "de-core.example.com"}); err == nil {
+		if realProf, err := e.svc.ProfileByName(e.ctx, "Reality"); err == nil {
+			if deNI, err := e.svc.AttachProfile(e.ctx, actor, service.AttachInput{NodeID: de.ID, ProfileID: realProf.ID}); err == nil {
+				if nlNI, err := e.svc.NodeInboundByTag(e.ctx, "VLESS_NL"); err == nil {
+					_, _ = e.svc.CreateBalancer(e.ctx, actor, service.BalancerInput{
+						Name: "Core Auto", Remark: "🇪🇺 Core Auto", Strategy: service.BalancerLeastPing, Enabled: true,
+						Members: []service.BalancerMemberInput{
+							{Kind: "node_inbound", RefID: nlNI.ID, Weight: 1},
+							{Kind: "node_inbound", RefID: deNI.ID, Weight: 1},
+						},
+					})
+				}
+			}
+		}
+	}
 	r := service.DefaultClientRouting()
 	r.Fragment.Enabled = true
 	r.BlockAds = true
