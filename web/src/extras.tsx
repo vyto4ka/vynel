@@ -74,9 +74,16 @@ function CascadeForm({ c, nodes, onClose, onSaved }: { c: Cascade | null; nodes:
   const autoRemark = entryNode && exitNode
     ? `${[nodeFlag(entryNode), nodeName(entryNode)].filter(Boolean).join(' ')} → ${[nodeFlag(exitNode), nodeName(exitNode)].filter(Boolean).join(' ')}`
     : ''
+  const [nameTouched, setNameTouched] = useState(!!c?.name)
   const [remarkTouched, setRemarkTouched] = useState(!!c?.remark)
   const [remark, setRemark] = useState(c ? (c.remark || c.title || autoRemark) : '')
   const act = useAction()
+
+  useEffect(() => {
+    if (!nameTouched && auto) {
+      setName(auto)
+    }
+  }, [auto, nameTouched])
 
   useEffect(() => {
     if (!remarkTouched && (autoRemark || !c?.title)) {
@@ -120,7 +127,15 @@ function CascadeForm({ c, nodes, onClose, onSaved }: { c: Cascade | null; nodes:
           </Select>
         </Field>
         <Field label={t('extras.name_in_the_panel')} help={t('extras.empty_from_the_entry_and')}>
-          <input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder={auto || t('extras.netherlands_germany')} />
+          <input
+            className="input"
+            value={name}
+            onChange={(e) => {
+              setNameTouched(true)
+              setName(e.target.value)
+            }}
+            placeholder={auto || t('extras.netherlands_germany')}
+          />
         </Field>
         <Field label={t('common.server_name_in_apps')} help={t('extras.empty_entry_flag_exit_flag')}>
           <input
@@ -274,6 +289,7 @@ export function BalancerList() {
       {edit && (
         <BalancerForm
           b={edit === 'new' ? null : edit}
+          existingNames={(balancers.data || []).map((x) => x.name)}
           nodes={nodes.data || []}
           cascades={cascades.data || []}
           groups={groups.data || []}
@@ -287,8 +303,25 @@ export function BalancerList() {
   )
 }
 
+function defaultBalancerNames(existingNames: string[]): { name: string; remark: string } {
+  const baseName = t('extras.balancer_name_placeholder')
+  const baseRemark = t('extras.balancer_remark_placeholder')
+  const used = new Set(existingNames.map((n) => n.trim().toLowerCase()))
+  if (!used.has(baseName.trim().toLowerCase())) {
+    return { name: baseName, remark: baseRemark }
+  }
+  for (let i = 2; i < 1000; i++) {
+    const candidate = `${baseName} ${i}`
+    if (!used.has(candidate.trim().toLowerCase())) {
+      return { name: candidate, remark: `${baseRemark} ${i}` }
+    }
+  }
+  return { name: baseName, remark: baseRemark }
+}
+
 function BalancerForm({
   b,
+  existingNames,
   nodes,
   cascades,
   groups,
@@ -298,6 +331,7 @@ function BalancerForm({
   onSaved,
 }: {
   b: Balancer | null
+  existingNames: string[]
   nodes: Node[]
   cascades: Cascade[]
   groups: Group[]
@@ -306,9 +340,10 @@ function BalancerForm({
   onPartialCreate: (created: Balancer) => void
   onSaved: () => void
 }) {
-  const [name, setName] = useState(b?.name || '')
-  const [remark, setRemark] = useState(b ? (b.remark || b.name) : '')
-  const [remarkTouched, setRemarkTouched] = useState(!!b?.remark)
+  const [defaults] = useState(() => (b ? { name: b.name, remark: b.remark || b.name } : defaultBalancerNames(existingNames)))
+  const [name, setName] = useState(defaults.name)
+  const [remark, setRemark] = useState(defaults.remark)
+  const [remarkTouched, setRemarkTouched] = useState(!!b?.remark && b.remark !== b.name)
   const [strategy, setStrategy] = useState<Balancer['strategy']>(b?.strategy || 'leastPing')
   const [expected, setExpected] = useState(b?.expected || 1)
   const [probeUrl, setProbeUrl] = useState(b?.probeUrl || '')
