@@ -96,7 +96,7 @@ func (s *Service) settingsMap(ctx context.Context) (map[string]string, error) {
 	}
 	gen := c.gen
 	c.mu.Unlock()
-	m, err := store.AllSettings(ctx, s.st.DB)
+	m, err := store.AllSettings(ctx, s.db(ctx))
 	if err != nil {
 		return nil, err
 	}

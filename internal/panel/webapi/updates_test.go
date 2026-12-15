@@ -429,7 +429,7 @@ func TestSetUpdateChannelAndCommitInfo(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("set channel dev/feat/test: %d %s", w.Code, w.Body.String())
 	}
-	if got := update.LoadSource(); got.Release != "edge-feat-test" || got.Ref != "feat/test" {
+	if got := update.LoadSource(); got.Release != "edge--feat-test-fa687a8f1831b93c" || got.Ref != "feat/test" {
 		t.Fatalf("persisted custom branch mismatch: %+v", got)
 	}
 
@@ -437,7 +437,7 @@ func TestSetUpdateChannelAndCommitInfo(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("set channel dev from GitHub URL: %d %s", w.Code, w.Body.String())
 	}
-	if got := update.LoadSource(); got.Release != "edge-feat-xray-templates-and-node-configs" || got.Ref != "feat/xray-templates-and-node-configs" {
+	if got := update.LoadSource(); got.Release != "edge--feat-xray-templates-and-node-configs-f03448521ab97458" || got.Ref != "feat/xray-templates-and-node-configs" {
 		t.Fatalf("persisted GitHub URL branch mismatch: %+v", got)
 	}
 
@@ -445,7 +445,7 @@ func TestSetUpdateChannelAndCommitInfo(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("set channel dev from refs/heads: %d %s", w.Code, w.Body.String())
 	}
-	if got := update.LoadSource(); got.Release != "edge-fix-branch-upd" || got.Ref != "fix/branch-upd" {
+	if got := update.LoadSource(); got.Release != "edge--fix-branch-upd-eeb4a588cdebdeb6" || got.Ref != "fix/branch-upd" {
 		t.Fatalf("persisted refs/heads branch mismatch: %+v", got)
 	}
 

@@ -60,11 +60,12 @@ func nodeCmd() *cobra.Command {
 			}
 			defer closeFn()
 			var fwm *firewall.Manager
-			if fw {
+			if nodeNetworkEnabled(cmd, "firewall", fw, manual) {
 				fwm = &firewall.Manager{Log: slog.Default().With("component", "firewall")}
 			}
 			a, err := agent.New(agent.Config{DataDir: dataDir, Xray: bin, Version: buildinfo.Version, Dial: dial, FetchGeo: fetchGeo, Log: slog.Default(),
-				CaddyBin: caddyBin, NginxBin: nginxBin, WWWDir: wwwDir, TuneSysctl: tune, Firewall: fwm, Manual: manual})
+				CaddyBin: caddyBin, NginxBin: nginxBin, WWWDir: wwwDir,
+				TuneSysctl: nodeNetworkEnabled(cmd, "tune-sysctl", tune, manual), Firewall: fwm, Manual: manual})
 			if err != nil {
 				return err
 			}
@@ -117,4 +118,8 @@ func nodeCmd() *cobra.Command {
 	diag.Flags().StringVar(&diagNginx, "nginx-bin", "/usr/sbin/nginx", "path to the nginx binary")
 	c.AddCommand(join, run, setPanel, diag)
 	return c
+}
+
+func nodeNetworkEnabled(cmd *cobra.Command, flag string, enabled, manual bool) bool {
+	return enabled && (!manual || cmd.Flags().Changed(flag))
 }

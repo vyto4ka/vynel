@@ -19,7 +19,7 @@ fi
 
 # ---- which release is followed ----
 # shellcheck disable=SC2016 # the sed pattern names $CHANNEL literally
-block="$(sed -n '/^case "\$CHANNEL" in/,/^RELEASE_URL=/p' scripts/install.sh)"
+block="$(sed -n '/^edge_tag()/,/^load_update_source()/p' scripts/install.sh | sed '$d')"
 [[ -n "$block" ]] || { echo "FAIL: the channel block is not in install.sh" >&2; exit 1; }
 
 # The block runs through eval, so shellcheck sees neither its die nor its inputs used.
@@ -31,6 +31,7 @@ resolve() { # CHANNEL REF_SET REF BUILT_RELEASE VYNEL_RELEASE VYNEL_RELEASE_URL 
     CHANNEL="$1" REF_SET="$2" REF="$3" BUILT_RELEASE="$4"
     VYNEL_RELEASE="$5" VYNEL_RELEASE_URL="$6"
     eval "$block"
+    configure_release
     echo "$RELEASE $RELEASE_URL"
   )
 }
@@ -41,11 +42,11 @@ base=https://github.com/vyto4ka/vynel/releases
 #      channel  ref_set ref         built        env-release env-url
 expect "plain tree copy installs the latest release" "latest $base/latest/download" "$(resolve "" 0 main "" "" "")"
 expect "a stable release's installer" "latest $base/latest/download" "$(resolve "" 0 main latest "" "")"
-expect "a dev build's installer follows its branch" "edge-claude-x $base/download/edge-claude-x" "$(resolve dev 1 claude/x edge-claude-x "" "")"
-expect "dev build's installer without flags" "edge-claude-x $base/download/edge-claude-x" "$(resolve "" 0 claude/x edge-claude-x "" "")"
+expect "a dev build's installer follows its branch" "edge--claude-x-6476fb346f997b3b $base/download/edge--claude-x-6476fb346f997b3b" "$(resolve dev 1 claude/x edge-claude-x "" "")"
+expect "dev build's installer without flags" "edge--claude-x-6476fb346f997b3b $base/download/edge--claude-x-6476fb346f997b3b" "$(resolve "" 0 claude/x edge--claude-x-6476fb346f997b3b "" "")"
 expect "--channel dev on the stable installer" "edge-main $base/download/edge-main" "$(resolve dev 0 main latest "" "")"
-expect "--channel dev --ref" "edge-feat-y $base/download/edge-feat-y" "$(resolve dev 1 feat/y latest "" "")"
-expect "--ref alone means dev (as before channels)" "edge-feat-y $base/download/edge-feat-y" "$(resolve "" 1 feat/y "" "" "")"
+expect "--channel dev --ref" "edge--feat-y-311ac6625a185207 $base/download/edge--feat-y-311ac6625a185207" "$(resolve dev 1 feat/y latest "" "")"
+expect "--ref alone means dev (as before channels)" "edge--feat-y-311ac6625a185207 $base/download/edge--feat-y-311ac6625a185207" "$(resolve "" 1 feat/y "" "" "")"
 expect "--channel stable overrides a dev build" "latest $base/latest/download" "$(resolve stable 0 main edge-claude-x "" "")"
 expect "update passes VYNEL_RELEASE" "edge-main $base/download/edge-main" "$(resolve "" 1 main latest edge-main "")"
 expect "a pinned tag" "v1.2.3 $base/download/v1.2.3" "$(resolve "" 0 main "" v1.2.3 "")"
@@ -63,12 +64,42 @@ rc=0; VYNEL_RELEASE_URL=http://insecure.example/r bash scripts/install.sh >/dev/
 # ---- release-assets.sh ----
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
+
+# The same branch must resolve to the tag used by the edge workflow.
+edge_names="$(sed -n '/      - name: Names/,/      - uses: actions\/setup-go/p' .github/workflows/edge.yml | sed -n '/^          branch=/,/^          echo "TAG=/s/^          //p')"
+for branch in feature-ui feature/ui; do
+  GITHUB_REF_NAME="$branch" GITHUB_ENV="$tmp/edge.env" RUNNER_TEMP="$tmp" bash -c "
+    scripts/code-version.sh() { echo v9.9.9-dev; }
+    $edge_names
+  "
+  expect "CI and installer agree for $branch" "$(resolve dev 1 "$branch" "" "" "" | cut -d' ' -f1)" "$(sed -n 's/^TAG=//p' "$tmp/edge.env")"
+  rm -f "$tmp/edge.env"
+done
+
+source_fn="$(sed -n '/^load_update_source()/,/^}/p' scripts/install.sh)"
+cat >"$tmp/install.env" <<'ENV'
+VYNEL_REF=feature/ui
+VYNEL_RELEASE=edge-feature-ui
+VYNEL_RELEASE_URL=https://mirror.example/vynel
+VYNEL_GH_PROXY=https://proxy.example/
+ENV
+(
+  eval "$block"
+  eval "$source_fn"
+  INSTALL_ENV="$tmp/install.env" REF=main REF_SET=0 PROXY_SET=0 CHANNEL="" GH_PROXY="" BUILT_RELEASE=""
+  PROXY_URL_RE='^https://[A-Za-z0-9.-]+(/[A-Za-z0-9._~/-]*)?$'
+  unset VYNEL_RELEASE VYNEL_RELEASE_URL
+  load_update_source
+  configure_release
+  [[ "$REF|$RELEASE|$RELEASE_URL|$GH_PROXY" == "feature/ui|edge--feature-ui-c21b0db9e3c1f152|https://mirror.example/vynel|https://proxy.example/" ]]
+) || bad "update did not keep saved source and mirror"
+
 printf amd >"$tmp/vynel-linux-amd64"; printf arm >"$tmp/vynel-linux-arm64"
 scripts/release-assets.sh "$tmp" v9.9.9 latest main >/dev/null || bad "release-assets.sh failed"
 grep -q '^BUILT_RELEASE="latest"$' "$tmp/install.sh" || bad "BUILT_RELEASE not baked"
 [[ "$(cat "$tmp/VERSION")" == v9.9.9 ]] || bad "VERSION"
 (cd "$tmp" && sha256sum -c --quiet SHA256SUMS) || bad "SHA256SUMS does not match the files"
-grep -q ' install.sh$' "$tmp/SHA256SUMS" || bad "install.sh is not in SHA256SUMS"
+grep -Eq ' [*]?install\.sh[[:space:]]*$' "$tmp/SHA256SUMS" || bad "install.sh is not in SHA256SUMS"
 # The baked copy differs from the tree only in the two lines.
 n="$(diff scripts/install.sh "$tmp/install.sh" | grep -c '^[<>]' || true)"
 [[ "$n" == 4 ]] || bad "baked installer differs in $n lines, want 4"
@@ -127,6 +158,7 @@ BACKUP_ADMIN_LOGIN='chief'
 BACKUP_COUNTRY='NL'
 BACKUP_DOMAIN='vpn.example.com'
 BACKUP_EMAIL='ops@example.com'
+BACKUP_GATEWAY_LISTEN='127.0.0.1:10443'
 BACKUP_HAS_BOT='1'
 BACKUP_LOGIN_MODE='link'
 BACKUP_MIGRATION='1'
@@ -146,17 +178,27 @@ got_restore="$(
   RESTORE="$tmp/fake-backup.tar.gz" SETUP_BIN="$tmp/fake-vynel" BACKUP_INSPECTED=0 \
   MODE="restore" DOMAIN="" SUB_DOMAIN="" EMAIL="" NAME="" COUNTRY="" ADMIN_LOGIN="admin" \
   LOGIN_MODE="" SESSION_PATHS="" DOMAIN_SET=0 SUB_DOMAIN_SET=0 ADMIN_LOGIN_SET=0 \
-  bash -c "$valid_fn; $inspect_fn; inspect_backup; printf '%s|%s|%s|%s|%s|%s|%s|%s' \"\$MODE\" \"\$DOMAIN\" \"\$SUB_DOMAIN\" \"\$EMAIL\" \"\$COUNTRY\" \"\$ADMIN_LOGIN\" \"\$LOGIN_MODE\" \"\$SESSION_PATHS\""
+  bash -c "$valid_fn; $inspect_fn; inspect_backup; printf '%s|%s|%s|%s|%s|%s|%s|%s|%s' \"\$MODE\" \"\$DOMAIN\" \"\$SUB_DOMAIN\" \"\$EMAIL\" \"\$COUNTRY\" \"\$ADMIN_LOGIN\" \"\$LOGIN_MODE\" \"\$SESSION_PATHS\" \"\$GATEWAY_LISTEN\""
 )"
-expect "inspect_backup 1-in-1 defaults" "aio|vpn.example.com|sub.example.com|ops@example.com|NL|chief|link|yes" "$got_restore"
+expect "inspect_backup 1-in-1 defaults" "aio|vpn.example.com|sub.example.com|ops@example.com|NL|chief|link|yes|127.0.0.1:10443" "$got_restore"
 
 got_override="$(
   RESTORE="$tmp/fake-backup.tar.gz" SETUP_BIN="$tmp/fake-vynel" BACKUP_INSPECTED=0 \
   MODE="restore" DOMAIN="new.example.com" SUB_DOMAIN="newsub.example.com" EMAIL="" NAME="" COUNTRY="" ADMIN_LOGIN="boss" \
-  LOGIN_MODE="" SESSION_PATHS="" DOMAIN_SET=1 SUB_DOMAIN_SET=1 ADMIN_LOGIN_SET=1 \
-  bash -c "$valid_fn; $inspect_fn; inspect_backup; printf '%s|%s|%s|%s' \"\$MODE\" \"\$DOMAIN\" \"\$SUB_DOMAIN\" \"\$ADMIN_LOGIN\""
+  LOGIN_MODE="" SESSION_PATHS="" DOMAIN_SET=1 SUB_DOMAIN_SET=1 ADMIN_LOGIN_SET=1 GATEWAY_SET=1 GATEWAY_LISTEN=":11443" \
+  bash -c "$valid_fn; $inspect_fn; inspect_backup; printf '%s|%s|%s|%s|%s' \"\$MODE\" \"\$DOMAIN\" \"\$SUB_DOMAIN\" \"\$ADMIN_LOGIN\" \"\$GATEWAY_LISTEN\""
 )"
-expect "inspect_backup CLI overrides win" "aio|new.example.com|newsub.example.com|boss" "$got_override"
+expect "inspect_backup CLI overrides win" "aio|new.example.com|newsub.example.com|boss|:11443" "$got_override"
+
+(
+  eval "$(sed -n '/^login_mode()/,/^}/p' scripts/install.sh)"
+  SESSION_PATHS="" LOGIN_MODE=""
+  admin() { printf '%s\n' "$*"; }
+  login_mode
+  LOGIN_MODE=password
+  admin() { [[ "$*" == "web mode password" ]]; }
+  login_mode
+) || bad "installer did not apply an explicit password login mode"
 
 # ---- install-aio.sh validates VYNEL_RELEASE ----
 mkdir -p "$tmp/aio"
@@ -183,16 +225,139 @@ expect "install-aio forwards arguments" "two words" "$(cat "$tmp/ran")"
 
 # Install a binary only after the new file and its rollback copy are ready.
 eval "$(sed -n '/^install_vynel_binary()/,/^)/p' scripts/install.sh)"
-printf 'old' >"$tmp/vynel"
+printf '#!/bin/sh\n# old\n' >"$tmp/vynel"
 chmod 755 "$tmp/vynel"
-printf 'new' >"$tmp/new-binary"
+printf '#!/bin/sh\n# new\n' >"$tmp/new-binary"
 mkdir "$tmp/vynel.prev"
 install_vynel_binary "$tmp/new-binary" "$tmp/vynel" 2>/dev/null && bad "failed backup reported success"
-expect "failed backup preserves running binary" "old" "$(cat "$tmp/vynel")"
+expect "failed backup preserves running binary" "# old" "$(tail -n1 "$tmp/vynel")"
 rmdir "$tmp/vynel.prev"
 install_vynel_binary "$tmp/new-binary" "$tmp/vynel"
-expect "installed binary" "new" "$(cat "$tmp/vynel")"
-expect "rollback binary" "old" "$(cat "$tmp/vynel.prev")"
+expect "installed binary" "# new" "$(tail -n1 "$tmp/vynel")"
+expect "rollback binary" "# old" "$(tail -n1 "$tmp/vynel.prev")"
+
+# An unsuccessful join leaves the old files in place and resumes a previously running service.
+(
+  export CASE_DIR="$tmp/node-rejoin"
+  mkdir -p "$CASE_DIR/node"
+  for f in node.key ca.crt panel.json node.crt; do printf '%s' "$f" >"$CASE_DIR/node/$f"; done
+  {
+    sed -n '/^do_node()/,/^)/p' scripts/install.sh
+    cat <<'TEST'
+set -euo pipefail
+NODE_DATA="$CASE_DIR/node" NODE_UNIT="$CASE_DIR/node.service" MODE=node WIZARD=0
+TOKEN=vyn1.test COUNTRY=NL FIREWALL="" NODE_INSTALLED=1 VYNEL_CHANGED=0
+BASE_PKGS=()
+detect_ip() { :; }; detect_country() { :; }; preflight_ports() { :; }; ensure_ntp() { :; }
+ensure_packages() { :; }; install_vynel() { :; }; install_xray() { :; }; install_nginx() { :; }
+drop_temp_swap() { :; }; open_ports() { :; }; info() { :; }; wait_active() { :; }
+die() { exit 1; }
+systemctl() { printf '%s\n' "$*" >>"$CASE_DIR/systemctl"; }
+check_ports() { systemctl stop vynel-node; }
+vynel() { [[ "$*" != "node join "* ]]; }
+do_node
+TEST
+  } >"$CASE_DIR/run.sh"
+  rc=0; bash "$CASE_DIR/run.sh" || rc=$?
+  [[ $rc -eq 1 ]] || exit 1
+  for f in node.key ca.crt panel.json node.crt; do [[ "$(cat "$CASE_DIR/node/$f")" == "$f" ]] || exit 1; done
+  grep -qx 'stop vynel-node' "$CASE_DIR/systemctl" &&
+    grep -qx 'start vynel-node' "$CASE_DIR/systemctl"
+) || bad "failed join did not preserve the previous credentials and service"
+
+# A dependency failure leaves the live binary intact. A failing candidate restores the
+# previously working binary, data, Xray and service after its attempted startup.
+(
+  export CASE_DIR="$tmp/update"
+  mkdir -p "$CASE_DIR/data" "$CASE_DIR/xray"
+  printf old-data >"$CASE_DIR/data/panel.db"
+  printf old-xray >"$CASE_DIR/xray/xray"
+  printf old-source >"$CASE_DIR/install.env"
+  printf 'After=network-online.target\n' >"$CASE_DIR/vynel.service"
+  cat >"$CASE_DIR/vynel" <<'TEST'
+#!/usr/bin/env bash
+case "$1" in
+  version) echo "vynel old" ;;
+  admin) printf 'encrypted backup fixture' >"${!#}" ;;
+esac
+TEST
+  cat >"$CASE_DIR/next" <<'TEST'
+#!/usr/bin/env bash
+case "$1" in
+  version) echo "vynel next" ;;
+  admin) [[ "$(cat "$3/panel.db")" == old-data ]] && printf schema-check >"$3/panel.db" ;;
+esac
+TEST
+  chmod 755 "$CASE_DIR/vynel" "$CASE_DIR/next"
+  {
+    sed -n '/^install_vynel_binary()/,/^)/p; /^backup_before_update()/,/^}/p; /^do_update()/,/^)/p' scripts/install.sh
+    cat <<'TEST'
+set -euo pipefail
+export PATH="$CASE_DIR:$PATH"
+DATA="$CASE_DIR/data" PANEL_UNIT="$CASE_DIR/vynel.service" NODE_UNIT="$CASE_DIR/vynel-node.service"
+VYNEL_BIN="$CASE_DIR/vynel" INSTALL_ENV="$CASE_DIR/install.env" LOCAL_BIN=""
+XRAY_DIR="$CASE_DIR/xray" XRAY_LINK="$CASE_DIR/xray-link"
+WIZARD=0 PANEL_INSTALLED=1 PANEL_WITH_NODE=1 NODE_INSTALLED=0 BASE_PKGS=()
+flock() { :; }; load_update_source() { :; }; configure_release() { :; }; installed_text() { :; }
+ensure_ntp() { :; }; ensure_packages() { :; }; info() { :; }; red() { :; }; green() { :; }
+drop_temp_swap() { :; }; installed_node_mode() { echo node; }; journalctl() { :; }
+die() { echo "$*"; exit 1; }
+install_vynel() { cp -p "$CASE_DIR/next" "$VYNEL_TARGET"; VYNEL_CHANGED=1; }
+install_nginx() { vynel version | grep -qx 'vynel old'; if [[ "$FAIL" == nginx ]]; then die "nginx failed"; fi; }
+install_xray() { printf new-xray >"$XRAY_DIR/xray"; }
+systemctl() {
+  printf '%s\n' "$*" >>"$CASE_DIR/systemctl"
+  if [[ "$1" == is-active && "${!#}" == vynel-update ]]; then return 1; fi
+  if [[ "$1" == start ]] && vynel version | grep -qx 'vynel next'; then printf migrated >"$DATA/panel.db"; fi
+}
+wait_active() { vynel version | grep -qx 'vynel old'; }
+save_install_env() { printf changed-source >"$INSTALL_ENV"; }
+do_update
+TEST
+  } >"$CASE_DIR/run.sh"
+  for scenario in nginx start; do
+    rc=0; FAIL="$scenario" bash "$CASE_DIR/run.sh" || rc=$?
+    [[ $rc -eq 1 && "$("$CASE_DIR/vynel" version)" == "vynel old" &&
+       "$(cat "$CASE_DIR/xray/xray")" == old-xray &&
+       "$(cat "$CASE_DIR/data/panel.db")" == old-data &&
+       "$(cat "$CASE_DIR/install.env")" == old-source ]] || exit 1
+    if [[ "$scenario" == nginx ]]; then
+      ! grep -qx 'stop vynel' "$CASE_DIR/systemctl" || exit 1
+    else
+      grep -qx 'start vynel' "$CASE_DIR/systemctl" || exit 1
+      grep -qx 'After=network-online.target' "$CASE_DIR/vynel.service" || exit 1
+    fi
+  done
+) || bad "failed update changed the previous installation"
+
+if command -v jq >/dev/null; then
+  # A manually resumed release accepts the same tag and a draft, and refuses a different SHA
+  # or a published release. A failed query must also stop the release.
+  release_step="$(sed -n '/^          if \[ "\$GITHUB_EVENT_NAME"/,/^      - name: Release text/s/^          //p' .github/workflows/release.yml)"
+  release_check() {
+    GITHUB_EVENT_NAME=workflow_dispatch INPUT_VERSION=1.2.3 GITHUB_ENV="$tmp/release.env" GITHUB_REPOSITORY=example/vynel \
+      REMOTE_SHA="$1" MOCK_RELEASE="$2" bash -e -o pipefail -c '
+        git() {
+          case "$1" in
+            rev-parse) echo aaaa0000 ;;
+            ls-remote) printf "%s\trefs/tags/v1.2.3\n" "$REMOTE_SHA" ;;
+          esac
+        }
+        gh() {
+          case "$MOCK_RELEASE" in
+            none) echo "[]" ;;
+            fail) return 1 ;;
+            *) printf "[{\"tag_name\":\"v1.2.3\",\"draft\":%s}]\n" "$MOCK_RELEASE" ;;
+          esac
+        }
+        eval "$1"
+      ' _ "$release_step"
+  }
+  release_check aaaa0000 none && release_check aaaa0000 true || bad "manual release cannot resume an existing tag"
+  if release_check bbbb0000 true || release_check aaaa0000 false || release_check aaaa0000 fail; then
+    bad "manual release ignored a wrong tag, a published release or a failed lookup"
+  fi
+fi
 
 # The installer imports the exported subscription tokens by default.
 (

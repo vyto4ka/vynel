@@ -475,15 +475,19 @@ function CreateUser({ groups, onClose, onCreated }: { groups: Group[]; onClose: 
   const act = useAction()
   const [busy, setBusy] = useState(false)
   const tpl = templates.data?.find((t) => (templateId ? t.id === templateId : t.isDefault))
+  const overrideMonths = num(months)
+  const overrideDays = num(days)
+  const needsTemplate = !never && (overrideMonths === null) !== (overrideDays === null)
+  const waitingForTemplate = needsTemplate && (!templates.data || !!templates.error)
 
   const submit = async (e: FormEvent) => {
     e.preventDefault()
-    if (busy) return
+    if (busy || waitingForTemplate) return
     const body: Record<string, unknown> = { username, templateId, note, groupIds: ownGroups ?? undefined, subToken: subToken.trim() }
     if (never) body.neverExpires = true
-    else if (num(months) != null || num(days) != null) {
-      const d = addMonths(new Date(), num(months) ?? 0)
-      d.setDate(d.getDate() + (num(days) ?? 0))
+    else if (overrideMonths != null || overrideDays != null) {
+      const d = addMonths(new Date(), overrideMonths ?? tpl?.expireMonths ?? 0)
+      d.setDate(d.getDate() + (overrideDays ?? tpl?.expireDays ?? 0))
       body.expireAt = Math.floor(d.getTime() / 1000)
     }
     if (num(traffic) != null) body.trafficLimit = Math.round(num(traffic)! * GiB)
@@ -518,7 +522,7 @@ function CreateUser({ groups, onClose, onCreated }: { groups: Group[]; onClose: 
 
   return (
     <Modal title={tr('users.new_user')} onClose={onClose}
-      footer={<><button className="btn ghost" onClick={onClose}>{tr('common.cancel')}</button><button className="btn primary" form="create-user" disabled={busy || !username.trim()}>{tr('common.create')}</button></>}>
+      footer={<><button className="btn ghost" onClick={onClose}>{tr('common.cancel')}</button><button className="btn primary" form="create-user" disabled={busy || waitingForTemplate || !username.trim()}>{tr('common.create')}</button></>}>
       <form id="create-user" onSubmit={submit}>
         <Field label={tr('users.name')} help={tr('users.latin_letters_digits_and_e')}>
           <input className="input" autoFocus value={username} onChange={(e) => setUsername(e.target.value)} placeholder="vasya" />
@@ -529,6 +533,7 @@ function CreateUser({ groups, onClose, onCreated }: { groups: Group[]; onClose: 
             {templates.data?.filter((t) => !t.isDefault).map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
           </Select>
         </Field>
+        {waitingForTemplate && <Loading error={templates.error} onRetry={templates.reload} />}
         <div className="grid2 keep2">
           <Field label={<><Trans k="users.term_months" v={{ v: months === '' && !never && fromTpl }} /></>}>
             <input className="input" inputMode="numeric" disabled={never} value={months} onChange={(e) => setMonths(e.target.value.replace(/\D/g, ''))}

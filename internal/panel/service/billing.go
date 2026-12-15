@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -101,11 +102,11 @@ func (s *Service) fillProvider(ctx context.Context, p *store.Provider, in Provid
 		p.Icon = ""
 	}
 	p.URL, p.LoginURL, p.Name = site, login, strings.TrimSpace(in.Name)
-	if fetch && (p.URL != "" || p.LoginURL != "") {
-		from := p.URL
-		if from == "" {
-			from = p.LoginURL
-		}
+	from := p.URL
+	if from == "" {
+		from = p.LoginURL
+	}
+	if fetch && from != "" {
 		fctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		info := FetchSiteInfo(fctx, from)
 		cancel()
@@ -117,7 +118,7 @@ func (s *Service) fillProvider(ctx context.Context, p *store.Provider, in Provid
 		}
 	}
 	if p.Name == "" {
-		p.Name = hostName(p.URL + p.LoginURL)
+		p.Name = hostName(from)
 	}
 	return nil
 }
@@ -783,17 +784,28 @@ func (s *Service) checkBilling(ctx context.Context) error {
 		return err
 	}
 	now := s.now()
+	admins, err := s.BotAdmins(ctx)
+	if err != nil {
+		return err
+	}
+	recipients := make([]int64, 0, len(admins))
+	for _, a := range admins {
+		recipients = append(recipients, a.ID)
+	}
+	queue := func(nodeID, expenseID, until int64) error {
+		return s.st.Tx(ctx, func(q store.DBTX) error {
+			return store.QueuePayment(ctx, q, nodeID, expenseID, until, recipients)
+		})
+	}
 	for _, b := range all {
 		n, err := store.GetNode(ctx, q, b.NodeID)
 		if err != nil {
 			continue
 		}
-		if b.PaidUntil != nil && b.RemindedFor != *b.PaidUntil && time.Unix(*b.PaidUntil, 0).Sub(now) <= PayReminder {
-			b.RemindedFor = *b.PaidUntil
-			if err := store.SaveNodeBilling(ctx, q, b); err != nil {
+		if len(recipients) > 0 && b.PaidUntil != nil && b.RemindedFor != *b.PaidUntil && time.Unix(*b.PaidUntil, 0).Sub(now) <= PayReminder {
+			if err := queue(b.NodeID, 0, *b.PaidUntil); err != nil {
 				return err
 			}
-			s.notify(Notice{Kind: "billing", Text: s.payText(ctx, n, b)})
 		}
 		if b.TrafficLimit == 0 && b.OffPeriod == 0 {
 			continue
@@ -802,46 +814,137 @@ func (s *Service) checkBilling(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		switch {
-		case b.OffPeriod != 0 && b.OffPeriod != period[0]:
+		action := limitAction(n, b, used, period[0])
+		if action == "" {
+			continue
+		}
+		if err := s.setNodeByLimit(ctx, n.ID, loc, action); errors.Is(err, errLimitChanged) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		switch action {
+		case "node.limit_on":
 			// A new period: the node the limit switched off comes back.
-			b.OffPeriod = 0
-			if err := s.setNodeByLimit(ctx, n, b, true, "node.limit_on"); err != nil {
-				return err
-			}
 			if !n.Enabled {
 				s.notify(Notice{Kind: "billing", Text: fmt.Sprintf("✅ Нода <b>%s</b> снова включена: начался новый период трафика.", esc(nodeTitle(n)))})
 			}
-		case b.TrafficLimit > 0 && b.OffPeriod == 0 && b.OverridePeriod != period[0] && n.Enabled &&
-			used >= b.TrafficLimit-limitMargin(b.TrafficLimit):
-			b.OffPeriod = period[0]
-			if err := s.setNodeByLimit(ctx, n, b, false, "node.limit_off"); err != nil {
-				return err
-			}
+		case "node.limit_off":
 			s.notify(Notice{Kind: "billing", Text: fmt.Sprintf("⛔ Нода <b>%s</b> выключена: израсходовано %s из %s трафика у провайдера. Включится %s, в новый период.\n\n<i>Включить раньше — переключатель ноды в панели или «Биллинг» → лимит.</i>",
 				esc(nodeTitle(n)), gb(used), gb(b.TrafficLimit), time.Unix(period[1], 0).In(loc).Format("02.01 15:04"))})
 		}
 	}
 
+	if len(recipients) == 0 {
+		return nil
+	}
 	expenses, err := store.ListBillingExpenses(ctx, q)
 	if err != nil {
 		return err
 	}
 	for _, e := range expenses {
 		if e.PaidUntil != nil && e.RemindedFor != *e.PaidUntil && time.Unix(*e.PaidUntil, 0).Sub(now) <= PayReminder {
-			e.RemindedFor = *e.PaidUntil
-			if err := store.UpdateBillingExpense(ctx, q, e); err != nil {
+			if err := queue(0, e.ID, *e.PaidUntil); err != nil {
 				return err
 			}
-			s.notify(Notice{Kind: "billing", Text: s.expensePayText(ctx, e)})
 		}
 	}
 	return nil
 }
 
-func (s *Service) setNodeByLimit(ctx context.Context, n *store.Node, b *store.NodeBilling, on bool, action string) error {
-	return s.mutate(ctx, change{actor: ActorSystem, action: action, entity: "node", entityID: func() int64 { return n.ID }, event: EvNodeChanged},
+// DeliverPayments retries failed recipients on the next bot tick, including after a restart.
+func (s *Service) DeliverPayments(ctx context.Context, send func(int64, string) error) error {
+	q := s.st.DB
+	rows, err := store.PendingPayments(ctx, q)
+	if err != nil {
+		return err
+	}
+	var lastErr error
+	for _, r := range rows {
+		text, err := s.paymentText(ctx, r)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		admins, err := s.BotAdmins(ctx)
+		if err != nil {
+			return err
+		}
+		if text != "" && slices.ContainsFunc(admins, func(a BotAdmin) bool { return a.ID == r.AdminID }) {
+			if err := send(r.AdminID, text); err != nil {
+				lastErr = err
+				continue
+			}
+		}
+		if err := store.FinishPaymentReminder(ctx, q, r.ID); err != nil {
+			return err
+		}
+	}
+	return lastErr
+}
+
+func (s *Service) paymentText(ctx context.Context, r store.PaymentReminder) (string, error) {
+	q := s.st.DB
+	if r.NodeID != 0 {
+		b, err := store.GetNodeBilling(ctx, q, r.NodeID)
+		if err != nil {
+			return "", err
+		}
+		if b.PaidUntil == nil || *b.PaidUntil != r.PaidUntil {
+			return "", nil
+		}
+		n, err := store.GetNode(ctx, q, r.NodeID)
+		if err != nil {
+			return "", err
+		}
+		return s.payText(ctx, n, b), nil
+	}
+	e, err := store.GetBillingExpense(ctx, q, r.ExpenseID)
+	if err != nil {
+		return "", err
+	}
+	if e.PaidUntil == nil || *e.PaidUntil != r.PaidUntil {
+		return "", nil
+	}
+	return s.expensePayText(ctx, e), nil
+}
+
+var errLimitChanged = errors.New("traffic limit no longer requires switching the node")
+
+func limitAction(n *store.Node, b *store.NodeBilling, used, period int64) string {
+	if b.OffPeriod != 0 && b.OffPeriod != period {
+		return "node.limit_on"
+	}
+	if b.TrafficLimit > 0 && b.OffPeriod == 0 && b.OverridePeriod != period && n.Enabled &&
+		used >= b.TrafficLimit-limitMargin(b.TrafficLimit) {
+		return "node.limit_off"
+	}
+	return ""
+}
+
+func (s *Service) setNodeByLimit(ctx context.Context, nodeID int64, loc *time.Location, action string) error {
+	return s.mutate(ctx, change{actor: ActorSystem, action: action, entity: "node", entityID: func() int64 { return nodeID }, event: EvNodeChanged},
 		func(q store.DBTX) error {
+			n, err := store.GetNode(ctx, q, nodeID)
+			if err != nil {
+				return err
+			}
+			b, err := store.GetNodeBilling(ctx, q, nodeID)
+			if err != nil {
+				return err
+			}
+			used, period, err := s.nodeUse(ctx, q, b, loc)
+			if err != nil {
+				return err
+			}
+			if limitAction(n, b, used, period[0]) != action {
+				return errLimitChanged
+			}
+			on := action == "node.limit_on"
+			if on {
+				b.OffPeriod = 0
+			} else {
+				b.OffPeriod = period[0]
+			}
 			if err := store.SaveNodeBilling(ctx, q, b); err != nil {
 				return err
 			}

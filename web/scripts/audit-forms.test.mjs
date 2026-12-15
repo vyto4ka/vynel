@@ -1,0 +1,251 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import test from 'node:test'
+import * as jsxRuntime from 'react/jsx-runtime'
+import ts from 'typescript'
+import * as cache from '../src/cache.ts'
+
+const noop = () => {}
+const event = { preventDefault: noop }
+const input = (value) => ({ target: { value } })
+const components = new Map()
+
+function find(node, predicate) {
+  if (Array.isArray(node)) return node.flatMap((child) => find(child, predicate))
+  if (!node?.props) return []
+  return [...(predicate(node) ? [node] : []), ...find(node.props.children, predicate), ...find(node.props.footer, predicate)]
+}
+
+function load(path, modules, named = []) {
+  if (!components.has(path)) {
+    const source = readFileSync(new URL('../src/' + path, import.meta.url), 'utf8')
+    const { outputText } = ts.transpileModule(source + '\nexport { ' + named.join(', ') + ' }', {
+      compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    })
+    components.set(path, new Function('require', 'exports', 'requestAnimationFrame', outputText))
+  }
+  const exports = {}
+  components.get(path)((name) => modules[name] || {}, exports, (fn) => fn())
+  return exports
+}
+
+function harness({ api = {}, useLoad = () => ({}), extra = {} } = {}) {
+  const state = []
+  let index = 0
+  const next = (initial) => {
+    const slot = index++
+    if (!(slot in state)) state[slot] = typeof initial === 'function' ? initial() : initial
+    return slot
+  }
+  const react = {
+    useState(initial) {
+      const slot = next(initial)
+      return [state[slot], (value) => { state[slot] = typeof value === 'function' ? value(state[slot]) : value }]
+    },
+    useRef(initial) { return state[next(() => ({ current: initial }))] },
+    useEffect: noop,
+    useMemo: (fn) => fn(),
+  }
+  const ui = new Proxy({
+    useLoad,
+    useAction: () => async (fn) => {
+      try { return await fn() } catch { return undefined }
+    },
+    useConfirm: () => noop,
+    useToast: () => noop,
+    useEscape: noop,
+  }, { get: (target, key) => target[key] || key })
+  const i18n = { t: (key, vars) => vars?.title ? key + ' ' + vars.title : key, Trans: 'Trans', lang: () => 'en' }
+  const format = load('format.ts', { './i18n': i18n })
+  const modules = {
+    react, './api': api, '../api': api, './cache': cache, '../cache': cache, './i18n': i18n, '../i18n': i18n,
+    './ui': ui, '../ui': ui, 'react/jsx-runtime': jsxRuntime, './format': format, '../format': format,
+    '../mode': { useDemo: () => ({ demo: false }) }, ...extra,
+  }
+  return {
+    state, format,
+    load: (path, named) => load(path, modules, named),
+    render(Component, props) {
+      index = 0
+      return Component(props)
+    },
+  }
+}
+
+function submit(tree) {
+  return find(tree, (n) => n.type === 'form')[0].props.onSubmit(event)
+}
+
+for (const kind of ['balancer', 'external']) {
+  test(kind + ' preserves late grants and retries only unapplied group edits', async () => {
+    let rows = [7, 8, 9].map((id) => ({ id, kind, refId: 1, groupId: id }))
+    let fail = true
+    const writes = []
+    const { load, render } = harness({
+      api: {
+        get: async () => rows,
+        patch: async (path) => { writes.push(path); return { id: 1 } },
+        del: async (path) => {
+          writes.push(path)
+          const id = Number(path.split('/')[1])
+          assert.ok(rows.some((r) => r.id === id))
+          if (id === 8 && fail) {
+            fail = false
+            throw new Error('temporary error')
+          }
+          rows = rows.filter((r) => r.id !== id)
+        },
+      },
+    })
+    const { BalancerForm, ExternalForm } = load('extras.tsx', ['BalancerForm', 'ExternalForm'])
+    const form = kind === 'balancer' ? BalancerForm : ExternalForm
+    const path = kind === 'balancer' ? 'balancers/1' : 'externals/1'
+    const props = {
+      b: { id: 1, name: 'Balance', members: [{ refId: 3 }, { refId: 4 }] },
+      x: { id: 1, name: 'External', url: 'https://example.org/' },
+      existingNames: [], nodes: [], cascades: [],
+      groups: { data: rows.map(({ id }) => ({ id, rules: [], name: String(id) })) },
+      grants: { data: null, error: 'network unavailable', reload: noop },
+      onSaved: noop,
+    }
+    let tree = render(form, props)
+    assert.equal(find(tree, (n) => n.type === 'Loading')[0].props.error, 'network unavailable')
+    await submit(tree)
+    assert.deepEqual(writes, [])
+    props.grants.data = rows
+    props.grants.error = null
+    await submit(render(form, props))
+    assert.deepEqual(writes, [path])
+
+    tree = render(form, props)
+    const checked = find(tree, (n) => n.type === 'input' && n.props.type === 'checkbox' && n.props.checked)
+    assert.equal(checked.length, 3)
+    for (const checkbox of checked.slice(0, 2)) checkbox.props.onChange({ target: { checked: false } })
+    await submit(render(form, props))
+    await submit(render(form, props))
+    assert.deepEqual(writes, [path, path, 'grants/7', 'grants/8', path, 'grants/8'])
+    assert.deepEqual(rows.map((r) => r.id), [9])
+  })
+}
+
+test('a blank part of the user term inherits the template and explicit zero overrides it', async () => {
+  let body
+  let templates = null
+  const { load, render, format } = harness({
+    api: { post: async (_path, payload) => { body = payload; return { id: 1 } } },
+    useLoad: () => ({ data: templates, reload: noop }),
+  })
+  const { CreateUser } = load('pages/Users.tsx', ['CreateUser'])
+  const props = { groups: [], onCreated: noop }
+  const tree = () => render(CreateUser, props)
+  const term = () => find(tree(), (n) => n.type === 'input' && n.props.inputMode === 'numeric')
+  term()[1].props.onChange(input('10'))
+  await submit(tree())
+  assert.equal(body, undefined)
+  templates = [{ id: 1, isDefault: true, name: 'Month', expireMonths: 1, expireDays: 7 }]
+  const expected = format.addMonths(new Date(), 1)
+  expected.setDate(expected.getDate() + 10)
+  await submit(tree())
+  assert.ok(Math.abs(body.expireAt - expected.getTime() / 1000) < 3)
+  term()[0].props.onChange(input('0'))
+  expected.setTime(Date.now())
+  expected.setDate(expected.getDate() + 10)
+  await submit(tree())
+  assert.ok(Math.abs(body.expireAt - expected.getTime() / 1000) < 3)
+})
+
+test('overlapping node form submissions issue one POST before React rerenders', async () => {
+  let finish
+  let posts = 0
+  let added = 0
+  const { load, render } = harness({ api: { post: () => {
+    posts++
+    return new Promise((resolve) => { finish = resolve })
+  } } })
+  const { AddNode } = load('pages/Nodes.tsx', ['AddNode'])
+  const props = { templates: [], onClose: noop, onAdded: () => { added++ } }
+  const tree = render(AddNode, props)
+  const pending = submit(tree)
+  await submit(tree)
+  assert.equal(posts, 1)
+  assert.equal(find(render(AddNode, props), (n) => n.props.form === 'add-node')[0].props.disabled, true)
+  finish({ id: 1 })
+  await pending
+  assert.equal(added, 1)
+})
+
+test('changing node group access during a search clears the unfiltered and groups caches', async () => {
+  const cascade = { kind: 'cascade', label: 'DE → NL' }
+  const balancer = { kind: 'balancer', label: 'NL fallback' }
+  const data = {
+    groups: [{ id: 2, name: 'A', direct: true, inherited: [cascade] }],
+    users: [{ id: 3, groups: [2], via: [balancer] }], directUsers: [],
+  }
+  cache.setCacheEntry('node-access:1', data)
+  cache.setCacheEntry('groups', data.groups)
+  let deleted
+  let reloads = 0
+  const { load, render, state } = harness({
+    api: { del: async (path) => { deleted = path; return null } },
+    useLoad: (_, deps, _interval, opts) => {
+      assert.equal(deps[1], 'alice')
+      assert.equal(opts.cacheKey, undefined)
+      return { data, reload: () => { reloads++ } }
+    },
+  })
+  const { NodeAccessTab } = load('components/NodeAccessTab.tsx')
+  state[0] = state[1] = 'alice'
+  const tree = render(NodeAccessTab, { nodeId: 1 })
+  const badges = find(tree, (n) => n.type === 'Badge').map((n) => n.props.children)
+  assert.ok(badges.includes('extras.cascade_3 DE → NL'))
+  assert.ok(badges.includes('extras.balancer_option NL fallback'))
+  await find(tree, (n) => n.type === 'Switch')[0].props.onChange(false)
+  assert.equal(deleted, 'groups/2/access?kind=node&refId=1')
+  assert.equal(reloads, 1)
+  assert.equal(cache.getCacheEntry('node-access:1'), undefined)
+  assert.equal(cache.getCacheEntry('groups'), undefined)
+})
+
+test('creating a provider selects it in the existing billing draft until the form is saved', async () => {
+  const writes = []
+  const billing = {
+    nodes: [{ id: 1, cost: 10, providerId: 0, trafficLimit: 0, used: 0 }],
+    providers: [],
+  }
+  const { load, render } = harness({
+    api: { patch: async (path, body) => { writes.push({ path, body }); return {} } },
+  })
+  const billingModule = load('pages/Billing.tsx')
+  const { NodeBillingEditor, PriceCurrencyPeriodFields, ProviderForm } = billingModule
+  const inspector = harness({
+    extra: { './Billing': billingModule },
+    useLoad: (_fn, _deps, _interval, opts) => opts?.cacheKey === 'billing' ? {
+      data: billing, setData: (fn) => Object.assign(billing, fn(billing)), reload: noop,
+    } : { data: null },
+  })
+  const { NodeInspector } = inspector.load('pages/NodeInspector.tsx')
+  const editor = () => find(inspector.render(NodeInspector, {
+    node: { id: 1, name: 'Node', state: 'offline', metrics: {}, enabled: true, addresses: [], problems: [], inbounds: [] },
+    initialTab: 'settings',
+    onReload: noop,
+  }), (n) => n.type === NodeBillingEditor)[0]
+  const originalKey = editor().key
+  const tree = () => render(NodeBillingEditor, editor().props)
+  const field = (type) => find(tree(), (n) => n.type === type)[0].props
+  field(PriceCurrencyPeriodFields).setCost('20')
+  const paid = find(tree(), (n) => n.type === 'DatePicker')[0]
+  paid.props.onChange(input('2030-01-15'))
+  find(tree(), (n) => n.type === 'button' && n.props.children?.includes?.('billing.new'))[0].props.onClick()
+  field(ProviderForm).onSaved({ id: 9, name: 'Provider' })
+  assert.equal(editor().key, originalKey)
+  assert.deepEqual(billing.providers, [{ id: 9, name: 'Provider' }])
+  assert.equal(field(PriceCurrencyPeriodFields).cost, '20')
+  assert.equal(field('DatePicker').value, '2030-01-15')
+  assert.equal(field('Select').value, 9)
+  assert.deepEqual(writes, [])
+  await submit(tree())
+  assert.equal(writes.length, 1)
+  assert.equal(writes[0].path, 'nodes/1/billing')
+  assert.equal(writes[0].body.cost, 20)
+  assert.equal(writes[0].body.providerId, 9)
+})

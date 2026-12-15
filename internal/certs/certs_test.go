@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -173,7 +174,8 @@ func TestACMEWithPebble(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { cancel(); _ = cmd.Wait() }()
+	stop := sync.OnceFunc(func() { cancel(); _ = cmd.Wait() })
+	defer stop()
 
 	m := &Manager{Dir: filepath.Join(dir, "store"), Webroot: filepath.Join(dir, "webroot")}
 	// "nginx" on :httpPort serving the webroot.
@@ -203,6 +205,7 @@ func TestACMEWithPebble(t *testing.T) {
 	}
 	done, err := m.Renew(context.Background(), []string{"node.example.com"}, "admin@example.com", "acme")
 	if err != nil || len(done) != 1 {
+		stop()
 		t.Fatalf("renew: %v %v\npebble:\n%s", done, err, out)
 	}
 	st, err := m.Status("node.example.com")

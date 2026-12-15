@@ -308,14 +308,15 @@ func TestMigrationBackupStripsRemoteNodesAndKeepsLocalState(t *testing.T) {
 		t.Fatal(err)
 	}
 	for k, v := range map[string]string{
-		service.SettingSubPrefix:   "/my-sub/",
-		service.SettingWebPath:     "/secretpath99/",
-		service.SettingWebAddress:  "198.51.100.11",
-		service.SettingGatewayAddr: "198.51.100.10:9443",
-		service.SettingGatewaySNI:  "gw-old.internal",
-		service.SettingBotToken:    "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef",
-		service.SettingBotAdmins:   `[{"id":42,"name":"Admin"}]`,
-		"bot.alert_state":          `{"2":{"msg":99}}`,
+		service.SettingSubPrefix:     "/my-sub/",
+		service.SettingGatewayListen: "127.0.0.1:10443",
+		service.SettingWebPath:       "/secretpath99/",
+		service.SettingWebAddress:    "198.51.100.11",
+		service.SettingGatewayAddr:   "198.51.100.10:9443",
+		service.SettingGatewaySNI:    "gw-old.internal",
+		service.SettingBotToken:      "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef",
+		service.SettingBotAdmins:     `[{"id":42,"name":"Admin"}]`,
+		"bot.alert_state":            `{"2":{"msg":99}}`,
 	} {
 		if err := svc.SetSetting(ctx, service.ActorCLI, k, v); err != nil {
 			t.Fatal(err)
@@ -387,7 +388,8 @@ func TestMigrationBackupStripsRemoteNodesAndKeepsLocalState(t *testing.T) {
 	if info.Mode != "aio" || info.Domain != "vpn.example.com" || info.SubDomain != "sub.example.com" ||
 		info.Email != "ops@example.com" || info.NodeName != "Нидерланды" || info.Country != "NL" ||
 		info.AdminLogin != "chief" || info.LoginMode != "link" || !info.SessionPaths ||
-		info.SubPrefix != "/my-sub/" || info.WebPath != "/secretpath99/" || !info.HasBot || info.RemoteNodes != 0 {
+		info.SubPrefix != "/my-sub/" || info.WebPath != "/secretpath99/" || !info.HasBot || info.RemoteNodes != 0 ||
+		info.GatewayListen != "127.0.0.1:10443" {
 		t.Fatalf("InspectSetup mismatch: %+v", info)
 	}
 
@@ -470,9 +472,10 @@ func TestInspectSetupPanelOnlyEncrypted(t *testing.T) {
 		t.Fatal(err)
 	}
 	for k, v := range map[string]string{
-		service.SettingWebDomain:  "panel.example.com",
-		service.SettingSubDomain:  "sub.example.com",
-		service.SettingCaddyEmail: "root@example.com",
+		service.SettingWebDomain:   "panel.example.com",
+		service.SettingSubDomain:   "sub.example.com",
+		service.SettingCaddyEmail:  "root@example.com",
+		service.SettingGatewayAddr: "198.51.100.10:10443",
 	} {
 		if err := svc.SetSetting(ctx, service.ActorCLI, k, v); err != nil {
 			t.Fatal(err)
@@ -497,7 +500,8 @@ func TestInspectSetupPanelOnlyEncrypted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("InspectSetup encrypted: %v", err)
 	}
-	if info.Mode != "panel" || info.Domain != "panel.example.com" || info.SubDomain != "sub.example.com" || info.Email != "root@example.com" {
+	if info.Mode != "panel" || info.Domain != "panel.example.com" || info.SubDomain != "sub.example.com" ||
+		info.Email != "root@example.com" || info.GatewayListen != ":10443" {
 		t.Fatalf("unexpected panel SetupInfo: %+v", info)
 	}
 }

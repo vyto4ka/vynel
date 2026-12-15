@@ -119,6 +119,7 @@ nodeLoop:
 		var inboundsJSON []any
 		var allRenderedForRules []*xrayconf.RenderedInbound
 		var clientJSON string
+		inboundClients := map[string]string{}
 		singleTplID := ""
 		multiTpl := false
 		// Defer the whole node so a failed sibling stays on the legacy render path.
@@ -158,6 +159,7 @@ nodeLoop:
 			if clientJSON == "" && p.Client != "" {
 				clientJSON = p.Client
 			}
+			inboundClients[ni.Tag] = p.Client
 			inboundsJSON = append(inboundsJSON, r.Inbound)
 			allRenderedForRules = append(allRenderedForRules, r)
 		}
@@ -179,8 +181,13 @@ nodeLoop:
 			return err
 		}
 
+		for tag, client := range inboundClients {
+			if client == clientJSON {
+				delete(inboundClients, tag)
+			}
+		}
 		tplID := singleTplID
-		if multiTpl {
+		if multiTpl || len(inboundClients) > 0 {
 			tplID = ""
 		}
 		nc := &store.NodeXrayConfig{
@@ -188,6 +195,7 @@ nodeLoop:
 			ConfigJSON:      string(prettyDoc),
 			Ports:           nonNilPortSlice(rules),
 			ClientJSON:      clientJSON,
+			InboundClients:  inboundClients,
 			TemplateID:      tplID,
 			TemplateVersion: 1,
 			AppliedHash:     xrayconf.ConfigContentHash(string(prettyDoc), rules),

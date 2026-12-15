@@ -54,6 +54,20 @@ func TestIPLimitFirstComeKeepSlots(t *testing.T) {
 	}
 }
 
+func TestIPLimitLowerReconsidersAdmittedAddresses(t *testing.T) {
+	tr, c := newTestTracker()
+	nodes := map[int64]map[string][]string{1: online("192.0.2.1", "192.0.2.2", "2001:db8:1::1", "2001:db8:2::1")}
+	report(tr, c, 20*time.Second, nodes)
+	tr.SetLimits(1, nil)
+	if blocks, _ := tr.Evaluate(); !slices.Equal(blocks[7], []string{"192.0.2.2", "2001:db8:2::/64"}) {
+		t.Fatalf("blocks with limit 1: %v", blocks)
+	}
+	tr.SetLimits(2, nil)
+	if blocks, _ := tr.Evaluate(); len(blocks) != 0 {
+		t.Fatalf("blocks with limit 2: %v", blocks)
+	}
+}
+
 // An app pinging every server: one address on many nodes, and short connections that show up in
 // one report only, never take a slot or get blocked.
 func TestIPLimitPingsAndManyNodes(t *testing.T) {

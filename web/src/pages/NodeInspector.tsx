@@ -9,7 +9,7 @@ import { extractInboundTagsFromJson, NodeNeedsSummary, PortRulesEditor, TokenBar
 import { ago, bps, bytes, date, dateTime, fmtVersion, nodeStateInfo, uptime } from '../format'
 import { t, Trans } from '../i18n'
 import { scrubDemoText, useDemo } from '../mode'
-import { fmtPeriodShort, money, NodeBillingEditor, PaidLeft, ProviderForm, ProviderIcon } from './Billing'
+import { fmtPeriodShort, money, NodeBillingEditor, PaidLeft, ProviderIcon } from './Billing'
 import { LoadT, NodeLoadCharts } from './ServerLoad'
 import { Badge, Bar, CopyField, copyText, Field, Icon, Loading, Menu, MenuItem, Select, Switch, Tabs, useAction, useConfirm, useEscape, useLoad, useToast } from '../ui'
 
@@ -196,7 +196,6 @@ export function NodeInspector({
     () => billing.data?.nodes.find((x) => x.id === node.id) || null,
     [billing.data, node.id],
   )
-  const [newProviderOpen, setNewProviderOpen] = useState(false)
 
   const snap = inv.data?.snapshot
   const os = snap?.os
@@ -873,7 +872,7 @@ export function NodeInspector({
                 <Loading error={billing.error} onRetry={billing.reload} />
               ) : billingNode ? (
                 <NodeBillingEditor
-                  key={`${billingNode.id}:${billingNode.providerId || 0}:${billingNode.cost}:${billingNode.paidUntil || 0}:${billingNode.trafficLimit}:${billing.data.providers.length}`}
+                  key={billingNode.id}
                   n={billingNode}
                   providers={billing.data.providers || []}
                   margin={billing.data.margin}
@@ -884,28 +883,19 @@ export function NodeInspector({
                     billing.reload()
                     onReload()
                   }}
-                  onNewProvider={() => setNewProviderOpen(true)}
+                  onProviderCreated={(provider) => {
+                    billing.setData((data) => data && {
+                      ...data,
+                      providers: [...data.providers.filter((p) => p.id !== provider.id), provider],
+                    })
+                    void billing.reload()
+                  }}
                 />
               ) : (
                 <div className="muted small">{t('nodes.billing_not_configured')}</div>
               )}
             </div>
           </div>
-
-          {newProviderOpen && (
-            <ProviderForm
-              p={null}
-              onClose={() => setNewProviderOpen(false)}
-              onSaved={async (created) => {
-                setNewProviderOpen(false)
-                if (created?.id) {
-                  await act(() => patch(`nodes/${node.id}/billing`, { providerId: created.id }))
-                }
-                await billing.reload()
-                onReload()
-              }}
-            />
-          )}
         </div>
       )}
 

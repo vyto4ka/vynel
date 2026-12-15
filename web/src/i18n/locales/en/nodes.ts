@@ -48,6 +48,7 @@ export default {
   no_nodes: 'No nodes',
   node: 'Node {code}',
   node_created: 'Node created',
+  creating_node: 'Creating node…',
   node_deleted: 'Node deleted',
   node_domain: 'Node domain',
   node_turned_off: 'Node turned off',

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -38,14 +39,34 @@ type Store struct {
 	DB *sql.DB
 }
 
+// SQLiteURI keeps filename characters such as #, % and ? out of URI syntax.
+func SQLiteURI(path string) string {
+	return "file:" + (&url.URL{Path: filepath.ToSlash(path)}).EscapedPath()
+}
+
 // Open opens (creating if needed) the SQLite database and applies migrations.
 // Use ":memory:" for tests.
 func Open(ctx context.Context, path string) (*Store, error) {
-	dsn := "file:" + path
+	dsn := SQLiteURI(path)
 	if path == ":memory:" {
 		dsn = "file::memory:"
-	} else if dir := filepath.Dir(path); dir != "" && dir != "." {
-		_ = os.MkdirAll(dir, 0o700)
+	} else {
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			// Old unescaped URIs may have written a different database. Never guess which one to migrate.
+			legacy, _, _ := strings.Cut(path, "#")
+			legacy, _, _ = strings.Cut(legacy, "?")
+			if decoded, err := url.PathUnescape(legacy); err == nil {
+				legacy = decoded
+			}
+			if legacy != path {
+				if info, err := os.Stat(legacy); err == nil && info.Mode().IsRegular() {
+					return nil, fmt.Errorf("database %q missing, check legacy database %q before starting", path, legacy)
+				}
+			}
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return nil, err
+		}
 	}
 	dsn += "?_pragma=busy_timeout(10000)&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_txlock=immediate"
 	db, err := sql.Open("sqlite", dsn)

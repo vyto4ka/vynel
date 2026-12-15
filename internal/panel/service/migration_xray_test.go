@@ -71,6 +71,29 @@ func TestMigrateLegacyPreservesUnrenderableSibling(t *testing.T) {
 	}
 }
 
+func TestMigrateLegacyPreservesEachInboundClient(t *testing.T) {
+	f := newFixture(t)
+	n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl", Domain: "nl.example.com"}))
+	configs := map[string]string{
+		"vless-reality-selfsteal": `{"dns":{"servers":["192.0.2.53"]}}`,
+		"hysteria2":               `{"dns":{"servers":["198.51.100.53"]}}`,
+	}
+	byInbound := map[*store.NodeInbound]string{}
+	for template, config := range configs {
+		p := must(f.s.CreateProfile(f.ctx, ActorCLI, ProfileInput{Name: template, TemplateID: template}))
+		must(f.s.UpdateProfile(f.ctx, ActorCLI, p.ID, ProfileInput{Client: &ProfileClient{Custom: true, Mode: "json", Config: config}}))
+		ni := must(f.s.AttachProfile(f.ctx, ActorCLI, AttachInput{NodeID: n.ID, ProfileID: p.ID}))
+		byInbound[ni] = config
+	}
+	must0(t, f.s.MigrateLegacyToNodeConfigs(f.ctx))
+	for ni, want := range byInbound {
+		host := must(f.s.HostFor(f.ctx, must(store.GetNodeInbound(f.ctx, f.s.st.DB, ni.ID))))
+		if host.Client == nil || host.Client.Config != want {
+			t.Fatalf("inbound %s: client=%+v, want %s", ni.Tag, host.Client, want)
+		}
+	}
+}
+
 func TestMigrateLegacyNodesByteIdentical(t *testing.T) {
 	f := newFixture(t)
 

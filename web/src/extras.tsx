@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useState } from 'react'
+import { FormEvent, useEffect, useRef, useState } from 'react'
 import { Balancer, BalancerMember, Cascade, del, ExternalSub, FetchIdentity, get, GrantRow, Group, Node, patch, post, SubConfig, TemplateGrant, UserGrant } from './api'
 import { invalidateCache } from './cache'
 import { ago, date, fromDateInput } from './format'
@@ -292,8 +292,8 @@ export function BalancerList() {
           existingNames={(balancers.data || []).map((x) => x.name)}
           nodes={nodes.data || []}
           cascades={cascades.data || []}
-          groups={groups.data || []}
-          grants={grants.data || []}
+          groups={groups}
+          grants={grants}
           onClose={() => setEdit(null)}
           onPartialCreate={(created) => { setEdit(created); reloadAll() }}
           onSaved={() => { setEdit(null); reloadAll() }}
@@ -319,6 +319,81 @@ function defaultBalancerNames(existingNames: string[]): { name: string; remark: 
   return { name: baseName, remark: baseRemark }
 }
 
+type GroupGrantSources = {
+  groups: ReturnType<typeof useLoad<Group[]>>
+  grants: ReturnType<typeof useLoad<GrantRow[]>>
+}
+
+function useGroupGrantEditor(kind: 'balancer' | 'external', refId: number | undefined, { groups, grants }: GroupGrantSources) {
+  const [changes, setChanges] = useState(new Map<number, boolean>())
+  const granted = new Set(
+    (grants.data || []).filter((g) => g.kind === kind && g.refId === refId).map((g) => g.groupId),
+  )
+  const inherited = (group: Group) =>
+    group.rules.some((r) => r.kind === 'all_everything' || (kind === 'balancer' && r.kind === 'all'))
+  const ready = !!groups.data && !!grants.data && !groups.error && !grants.error
+
+  const save = async (id: number) => {
+    const changedGroups = (groups.data || []).filter((group) => changes.has(group.id) && !inherited(group))
+    if (!changedGroups.length) return
+    try {
+      // Reconcile explicit edits with the server, including any grants already applied by a failed save.
+      const current = (await get<GrantRow[]>('grants')).filter((g) => g.kind === kind && g.refId === id)
+      for (const { id: groupId } of changedGroups) {
+        const existing = current.find((g) => g.groupId === groupId)
+        if (changes.get(groupId)) {
+          if (!existing) await post('grants', { groupId, kind, refId: id })
+        } else if (existing) {
+          await del(`grants/${existing.id}`)
+        }
+      }
+    } catch (error) {
+      invalidateCache(['subscription', 'grants'])
+      void grants.reload()
+      throw error
+    }
+  }
+
+  const fields = (disabled: boolean) => (
+    !ready ? (
+      <Field label={t('common.groups')}>
+        {!groups.data || groups.error
+          ? <Loading error={groups.error} onRetry={groups.reload} />
+          : <Loading error={grants.error} onRetry={grants.reload} />}
+      </Field>
+    ) : groups.data?.length ? (
+      <Field label={t('common.groups')} help={t(kind === 'balancer' ? 'extras.balancer_groups_access_help' : 'extras.groups_access_help')}>
+        <div className="check-list">
+          {groups.data.map((group) => {
+            const viaRule = inherited(group)
+            return (
+              <label key={group.id} className={'check' + (viaRule ? ' muted' : '')}>
+                <input
+                  type="checkbox"
+                  checked={viaRule || (changes.get(group.id) ?? granted.has(group.id))}
+                  disabled={disabled || viaRule}
+                  onChange={(e) => {
+                    const checked = e.target.checked
+                    setChanges((prev) => {
+                      const next = new Map(prev)
+                      if (checked === granted.has(group.id)) next.delete(group.id)
+                      else next.set(group.id, checked)
+                      return next
+                    })
+                  }}
+                />
+                {' '}{group.name}
+                {viaRule && <span className="muted small"> ({t(kind === 'balancer' ? 'extras.via_all_rule' : 'extras.via_everything_rule')})</span>}
+              </label>
+            )
+          })}
+        </div>
+      </Field>
+    ) : null
+  )
+  return { ready, save, fields }
+}
+
 function BalancerForm({
   b,
   existingNames,
@@ -334,12 +409,10 @@ function BalancerForm({
   existingNames: string[]
   nodes: Node[]
   cascades: Cascade[]
-  groups: Group[]
-  grants: GrantRow[]
   onClose: () => void
   onPartialCreate: (created: Balancer) => void
   onSaved: () => void
-}) {
+} & GroupGrantSources) {
   const [defaults] = useState(() => (b ? { name: b.name, remark: b.remark || b.name } : defaultBalancerNames(existingNames)))
   const [name, setName] = useState(defaults.name)
   const [remark, setRemark] = useState(defaults.remark)
@@ -350,15 +423,9 @@ function BalancerForm({
   const [probeInterval, setProbeInterval] = useState(b?.probeInterval || '')
   const [probeSampling, setProbeSampling] = useState(b?.probeSampling ? String(b.probeSampling) : '')
   const [members, setMembers] = useState<BalancerMember[]>(() => b?.members?.map((m) => ({ ...m })) || [])
-  const allRuleGroupIds = new Set(
-    groups
-      .filter((grp) => grp.rules.some((r) => r.kind === 'all' || r.kind === 'all_everything'))
-      .map((grp) => grp.id),
-  )
-  const [groupIds, setGroupIds] = useState<number[]>(() =>
-    b ? grants.filter((g) => g.kind === 'balancer' && g.refId === b.id && g.groupId != null).map((g) => g.groupId!) : [],
-  )
+  const groupEditor = useGroupGrantEditor('balancer', b?.id, { groups, grants })
   const [saving, setSaving] = useState(false)
+  const submitting = useRef(false)
   const act = useAction()
 
   const inboundChoices = nodes.flatMap((n) =>
@@ -404,7 +471,8 @@ function BalancerForm({
 
   const submit = async (e: FormEvent) => {
     e.preventDefault()
-    if (saving) return
+    if (submitting.current || !groupEditor.ready || !name.trim() || members.length < 2) return
+    submitting.current = true
     setSaving(true)
     let createdBal: Balancer | null = null
     try {
@@ -441,23 +509,7 @@ function BalancerForm({
             members,
           }
         }
-        if (savedId) {
-          const prevGrants = b ? grants.filter((g) => g.kind === 'balancer' && g.refId === b.id && g.groupId != null) : []
-          const prevSet = new Set(prevGrants.map((g) => g.groupId!))
-          const nextIds = groupIds.filter((gid) => !allRuleGroupIds.has(gid))
-          const nextSet = new Set(nextIds)
-          for (const gid of nextIds) {
-            if (!prevSet.has(gid)) {
-              await post('grants', { groupId: gid, kind: 'balancer', refId: savedId })
-            }
-          }
-          for (const gr of prevGrants) {
-            if (gr.groupId != null && !allRuleGroupIds.has(gr.groupId) && !nextSet.has(gr.groupId)) {
-              await del(`grants/${gr.id}`)
-            }
-          }
-          invalidateCache(['subscription', 'grants'])
-        }
+        if (savedId) await groupEditor.save(savedId)
         return saved
       }, t('extras.saved_nodes_get_the_changes'))
       if (r !== undefined) {
@@ -466,6 +518,7 @@ function BalancerForm({
         onPartialCreate(createdBal)
       }
     } finally {
+      submitting.current = false
       setSaving(false)
     }
   }
@@ -479,7 +532,7 @@ function BalancerForm({
       footer={
         <>
           <button className="btn ghost" onClick={onClose}>{t('common.cancel')}</button>
-          <button className="btn primary" form="balancer-form" disabled={saving || !name.trim() || members.length < 2}>
+          <button className="btn primary" form="balancer-form" disabled={saving || !groupEditor.ready || !name.trim() || members.length < 2}>
             {t('common.save')}
           </button>
         </>
@@ -594,33 +647,7 @@ function BalancerForm({
           </div>
         </Field>
 
-        {groups.length > 0 && (
-          <Field label={t('common.groups')} help={t('extras.balancer_groups_access_help')}>
-            <div className="check-list">
-              {groups.map((grp) => {
-                const viaAll = allRuleGroupIds.has(grp.id)
-                return (
-                  <label key={grp.id} className={'check' + (viaAll ? ' muted' : '')}>
-                    <input
-                      type="checkbox"
-                      checked={viaAll || groupIds.includes(grp.id)}
-                      disabled={viaAll}
-                      onChange={(e) =>
-                        setGroupIds(
-                          e.target.checked
-                            ? [...groupIds, grp.id]
-                            : groupIds.filter((id) => id !== grp.id),
-                        )
-                      }
-                    />
-                    {' '}{grp.name}
-                    {viaAll && <span className="muted small"> ({t('extras.via_all_rule')})</span>}
-                  </label>
-                )
-              })}
-            </div>
-          </Field>
-        )}
+        {groupEditor.fields(saving)}
 
         <details className="form-section" open={showAdvanced}>
           <summary>{t('extras.balancer_advanced')}<span className="muted small">{t('extras.balancer_advanced_hint')}</span></summary>
@@ -735,8 +762,8 @@ export function ExternalList({ onChanged }: { onChanged?: () => void } = {}) {
       {edit && (
         <ExternalForm
           x={edit === 'new' ? null : edit}
-          groups={groups.data || []}
-          grants={grants.data || []}
+          groups={groups}
+          grants={grants}
           onClose={() => setEdit(null)}
           onPartialCreate={(created) => { setEdit(created); reloadAll() }}
           onSaved={() => { setEdit(null); reloadAll() }}
@@ -755,31 +782,24 @@ function ExternalForm({
   onSaved,
 }: {
   x: ExternalSub | null
-  groups: Group[]
-  grants: GrantRow[]
   onClose: () => void
   onPartialCreate: (created: ExternalSub) => void
   onSaved: () => void
-}) {
+} & GroupGrantSources) {
   const [name, setName] = useState(x?.name || '')
   const [url, setURL] = useState(x?.url || '')
   const [who, setWho] = useState<FetchIdentity>({
     userAgent: x?.userAgent || '', hwid: x?.hwid || '', deviceOs: x?.deviceOs || '', osVersion: x?.osVersion || '', deviceModel: x?.deviceModel || '',
   })
-  const everythingGroupIds = new Set(
-    groups
-      .filter((grp) => grp.rules.some((r) => r.kind === 'all_everything'))
-      .map((grp) => grp.id),
-  )
-  const [groupIds, setGroupIds] = useState<number[]>(() =>
-    x ? grants.filter((g) => g.kind === 'external' && g.refId === x.id && g.groupId != null).map((g) => g.groupId!) : [],
-  )
+  const groupEditor = useGroupGrantEditor('external', x?.id, { groups, grants })
   const [saving, setSaving] = useState(false)
+  const submitting = useRef(false)
   const set = (k: keyof FetchIdentity) => (v: string) => setWho((w) => ({ ...w, [k]: v }))
   const act = useAction()
   const submit = async (e: FormEvent) => {
     e.preventDefault()
-    if (saving) return
+    if (submitting.current || !groupEditor.ready || !url.trim()) return
+    submitting.current = true
     setSaving(true)
     let createdSub: ExternalSub | null = null
     try {
@@ -787,20 +807,7 @@ function ExternalForm({
       const r = await act(async () => {
         const saved = x ? await patch<ExternalSub>(`externals/${x.id}`, body) : await post<ExternalSub>('externals', body)
         if (!x) createdSub = saved
-        const prevGrants = x ? grants.filter((g) => g.kind === 'external' && g.refId === x.id && g.groupId != null) : []
-        const prevSet = new Set(prevGrants.map((g) => g.groupId!))
-        const nextIds = groupIds.filter((gid) => !everythingGroupIds.has(gid))
-        const nextSet = new Set(nextIds)
-        for (const gid of nextIds) {
-          if (!prevSet.has(gid)) {
-            await post('grants', { groupId: gid, kind: 'external', refId: saved.id })
-          }
-        }
-        for (const gr of prevGrants) {
-          if (gr.groupId != null && !everythingGroupIds.has(gr.groupId) && !nextSet.has(gr.groupId)) {
-            await del(`grants/${gr.id}`)
-          }
-        }
+        await groupEditor.save(saved.id)
         return saved
       }, t('common.saved'))
       if (r !== undefined) {
@@ -809,12 +816,13 @@ function ExternalForm({
         onPartialCreate(createdSub)
       }
     } finally {
+      submitting.current = false
       setSaving(false)
     }
   }
   return (
     <Modal title={x ? t('extras.external_subscription') : t('extras.new_external_subscription')} onClose={onClose}
-      footer={<><button className="btn ghost" onClick={onClose}>{t('common.cancel')}</button><button className="btn primary" form="external-form" disabled={saving || !url.trim()}>{t('common.save')}</button></>}>
+      footer={<><button className="btn ghost" onClick={onClose}>{t('common.cancel')}</button><button className="btn primary" form="external-form" disabled={saving || !groupEditor.ready || !url.trim()}>{t('common.save')}</button></>}>
       <form id="external-form" onSubmit={submit}>
         <Field label={t('extras.link')} help={sourceHelp}>
           <textarea className="input mono" rows={3} autoFocus value={url} onChange={(e) => setURL(e.target.value)} placeholder={sourcePlaceholder} />
@@ -844,27 +852,7 @@ function ExternalForm({
           </details>
         </>}
         <Field label={t('common.name')} help={t('extras.empty_by_address_or_by')}><input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder={t('extras.pete_s_subscription')} /></Field>
-        {groups.length > 0 && (
-          <Field label={t('common.groups')} help={t('extras.groups_access_help')}>
-            <div className="check-list">
-              {groups.map((grp) => {
-                const viaEverything = everythingGroupIds.has(grp.id)
-                return (
-                  <label key={grp.id} className={'check' + (viaEverything ? ' muted' : '')}>
-                    <input
-                      type="checkbox"
-                      checked={viaEverything || groupIds.includes(grp.id)}
-                      disabled={viaEverything}
-                      onChange={(e) => setGroupIds(e.target.checked ? [...groupIds, grp.id] : groupIds.filter((id) => id !== grp.id))}
-                    />
-                    {' '}{grp.name}
-                    {viaEverything && <span className="muted small"> ({t('extras.via_everything_rule')})</span>}
-                  </label>
-                )
-              })}
-            </div>
-          </Field>
-        )}
+        {groupEditor.fields(saving)}
       </form>
     </Modal>
   )

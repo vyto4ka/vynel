@@ -193,9 +193,11 @@ func (s *Service) desiredStatesWithOverrides(ctx context.Context, baseJSON *stri
 			}
 			sort.Slice(users, func(i, j int) bool { return users[i] < users[j] })
 			has := userGrants(allGrants, users, groupsOf, now)
-			balByID := make(map[int64]*store.Balancer, len(balancers))
+			type targets struct{ inbounds, cascades []int64 }
+			balByID := make(map[int64]targets, len(balancers))
 			for _, b := range balancers {
-				balByID[b.ID] = b
+				inbounds, cascades := balancerTargets(b, byID, nodeOn)
+				balByID[b.ID] = targets{inbounds, cascades}
 			}
 			for _, u := range users {
 				uuid := activeUUIDs[u]
@@ -204,29 +206,21 @@ func (s *Service) desiredStatesWithOverrides(ctx context.Context, baseJSON *stri
 						continue
 					}
 					b := balByID[g.RefID]
-					if b == nil || !b.Enabled {
-						continue
-					}
-					for _, m := range b.Members {
-						if m.NodeInboundID != nil {
-							ni := byID[*m.NodeInboundID]
-							if ni == nil || !ni.Enabled || !nodeOn[ni.NodeID] {
-								continue
-							}
-							set := usersByInbound[ni.ID]
-							if set == nil {
-								set = map[int64]string{}
-								usersByInbound[ni.ID] = set
-							}
-							set[u] = uuid
-						} else if m.CascadeID != nil {
-							set := extraCascades[*m.CascadeID]
-							if set == nil {
-								set = map[int64]bool{}
-								extraCascades[*m.CascadeID] = set
-							}
-							set[u] = true
+					for _, id := range b.inbounds {
+						set := usersByInbound[id]
+						if set == nil {
+							set = map[int64]string{}
+							usersByInbound[id] = set
 						}
+						set[u] = uuid
+					}
+					for _, id := range b.cascades {
+						set := extraCascades[id]
+						if set == nil {
+							set = map[int64]bool{}
+							extraCascades[id] = set
+						}
+						set[u] = true
 					}
 				}
 			}

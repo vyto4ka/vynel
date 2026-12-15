@@ -370,6 +370,10 @@ func (r *Reconciler) Serve(nodeID int64, stream Stream) (err error) {
 		case msg := <-msgs:
 			if err := s.handle(ctx, msg); err != nil {
 				r.log.Error("node message", "node", nodeID, "err", err)
+				// A later cumulative ACK would also discard the failed batch.
+				if msg.GetStats() != nil {
+					return err
+				}
 			}
 		}
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"reflect"
 	"regexp"
@@ -492,7 +493,7 @@ func (s *Service) buildNodeInboundEndpoints(
 			}
 		}
 		fallbackIP := nodePrimaryOrListenIP(ni, addrs)
-		h, hErr := DeriveHostFromInbound(node, fallbackIP, r, compiled.Ports, subCount, nc.ClientJSON, hostOv)
+		h, hErr := DeriveHostFromInbound(node, fallbackIP, r, compiled.Ports, subCount, nc.ClientForInbound(r.Tag), hostOv)
 		ep := PreviewInboundEndpoint{
 			NodeInboundID: niID,
 			Tag:           r.Tag,
@@ -790,6 +791,7 @@ func (s *Service) previewNodeConfigApply(ctx context.Context, nodeID int64, in N
 		ConfigJSON:      resolved.configJSON,
 		Ports:           resolved.ports,
 		ClientJSON:      resolved.clientJSON,
+		InboundClients:  resolved.inboundClients,
 		TemplateID:      resolved.templateID,
 		TemplateVersion: resolved.templateVersion,
 	}
@@ -992,6 +994,7 @@ type resolvedApplySource struct {
 	ports            []xrayconf.PortRule
 	portRuleIndexes  []int
 	clientJSON       string
+	inboundClients   map[string]string
 	extractedClients []xrayconf.ExtractedClient
 	notes            []string
 	detached         bool
@@ -1072,6 +1075,13 @@ func (s *Service) resolveApplySource(ctx context.Context, q store.DBTX, prev *st
 		}
 		xrayconf.FillNodeDocumentFallback(doc, fallback)
 		out.inboundSources = map[string]inboundTemplateSource{}
+		out.inboundClients = map[string]string{}
+		for tag := range xrayconf.InboundByTagMap(doc) {
+			out.inboundClients[tag] = out.clientJSON
+			if in.Append && prev != nil && len(templateIDs) == 0 {
+				out.inboundClients[tag] = prev.ClientJSON
+			}
+		}
 		if out.templateID != "" {
 			for tag := range xrayconf.InboundByTagMap(doc) {
 				out.inboundSources[tag] = inboundTemplateSource{id: out.templateID, tag: tag}
@@ -1098,6 +1108,7 @@ func (s *Service) resolveApplySource(ctx context.Context, q store.DBTX, prev *st
 					finalTag = next
 				}
 				out.inboundSources[finalTag] = inboundTemplateSource{id: tpl.ID, tag: tag}
+				out.inboundClients[finalTag] = tpl.ClientJSON
 			}
 			if out.clientJSON == "" {
 				out.clientJSON = tpl.ClientJSON
@@ -1110,8 +1121,19 @@ func (s *Service) resolveApplySource(ctx context.Context, q store.DBTX, prev *st
 					return nil, invalid("%v", err)
 				}
 				xrayconf.FillNodeDocumentFallback(dst, fallback)
+				clients := make(map[string]string, len(out.inboundClients)+len(existingNIs))
+				for tag := range xrayconf.InboundByTagMap(dst) {
+					clients[tag] = prev.ClientForInbound(tag)
+				}
 				var renamed map[string]string
 				doc, out.ports, renamed, out.portRuleIndexes = xrayconf.MergeConfigsWithPortRuleIndexes(dst, prev.Ports, doc, out.ports)
+				for tag, client := range out.inboundClients {
+					if next := renamed[tag]; next != "" {
+						tag = next
+					}
+					clients[tag] = client
+				}
+				out.inboundClients = clients
 				sources := make(map[string]inboundTemplateSource, len(out.inboundSources))
 				for tag, source := range out.inboundSources {
 					if next := renamed[tag]; next != "" {
@@ -1182,12 +1204,31 @@ func (s *Service) resolveApplySource(ctx context.Context, q store.DBTX, prev *st
 			out.inboundSources = picked
 		}
 	}
+	if prev != nil && len(templateIDs) == 0 && !in.Append {
+		out.clientJSON = prev.ClientJSON
+		out.inboundClients = maps.Clone(prev.InboundClients)
+		if len(out.inboundClients) > 0 {
+			doc, err := xrayconf.ParseConfigJSON(out.configJSON)
+			if err != nil {
+				return nil, invalid("%v", err)
+			}
+			tags := xrayconf.InboundByTagMap(doc)
+			maps.DeleteFunc(out.inboundClients, func(tag, _ string) bool { return tags[tag] == nil })
+		}
+	}
 	if in.Client != nil {
 		raw, err := encodeClient(*in.Client)
 		if err != nil {
 			return nil, err
 		}
 		out.clientJSON = raw
+		if in.Append || len(templateIDs) > 0 {
+			out.inboundClients = nil
+		}
+	}
+	maps.DeleteFunc(out.inboundClients, func(_, client string) bool { return client == out.clientJSON })
+	if in.SaveAsTemplate != nil && len(out.inboundClients) > 0 {
+		return nil, invalid("нельзя сохранить шаблон: у входов разные клиентские настройки")
 	}
 	return out, nil
 }
@@ -1379,9 +1420,6 @@ func (s *Service) ApplyNodeConfig(ctx context.Context, actor Actor, nodeID int64
 			}
 		} else if !in.DetachTemplate && len(resolved.templateIDs) == 0 && !in.Append {
 			if prevNC, pErr := store.GetNodeConfig(ctx, q, node.ID); pErr == nil {
-				if in.Client == nil && resolved.clientJSON == "" {
-					resolved.clientJSON = prevNC.ClientJSON
-				}
 				if !resolved.detached && prevNC.TemplateID != "" {
 					tplID = prevNC.TemplateID
 					tplVer = prevNC.TemplateVersion
@@ -1409,6 +1447,7 @@ func (s *Service) ApplyNodeConfig(ctx context.Context, actor Actor, nodeID int64
 			ConfigJSON:      preview.ConfigJSON,
 			Ports:           resolved.ports,
 			ClientJSON:      resolved.clientJSON,
+			InboundClients:  resolved.inboundClients,
 			TemplateID:      tplID,
 			TemplateVersion: tplVer,
 			AppliedHash:     appliedHash,
@@ -2036,6 +2075,7 @@ func (s *Service) UpdateNodesFromTemplate(
 			nc.ConfigJSON = preview.ConfigJSON
 			nc.Ports = preview.Ports
 			nc.ClientJSON = tpl.ClientJSON
+			nc.InboundClients = nil
 			nc.TemplateVersion = tpl.Version
 			nc.AppliedHash = targetHash
 			if err := store.SaveNodeConfig(ctx, q, nc); err != nil {

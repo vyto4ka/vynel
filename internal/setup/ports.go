@@ -62,14 +62,13 @@ func RequiredPorts(mode string) []PortSpec {
 		}
 	case "restore":
 		// Before the backup is unpacked we do not know whether it is aio or panel;
-		// the ports common to both are checked upfront, and aio-only ports (8443/10085)
-		// are checked once backup.InspectSetup reveals the mode.
+		// check the common ports here. The installer checks the archived gateway and
+		// mode-specific listeners before applying the restore.
 		return []PortSpec{
 			{Port: 80, Role: "HTTP и сертификаты Let's Encrypt"},
 			{Port: 443, Role: "VPN и HTTPS"},
 			{Port: 2096, Bind: "127.0.0.1", Role: "сервер подписок"},
 			{Port: 2097, Bind: "127.0.0.1", Role: "веб-панель"},
-			{Port: 9443, Role: "шлюз подключения нод"},
 		}
 	default:
 		return nil

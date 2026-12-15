@@ -48,6 +48,7 @@ export default {
   no_nodes: 'Нод нет',
   node: 'Нода {code}',
   node_created: 'Нода создана',
+  creating_node: 'Создаю ноду…',
   node_deleted: 'Нода удалена',
   node_domain: 'Домен ноды',
   node_turned_off: 'Нода выключена',

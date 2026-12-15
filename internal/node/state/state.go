@@ -45,6 +45,7 @@ type State struct {
 	Caddy     []byte     `json:"caddy,omitempty"`
 	Nginx     string     `json:"nginx,omitempty"`
 	GeoAssets []GeoAsset `json:"geoAssets,omitempty"`
+	GeoDir    string     `json:"geoDir,omitempty"` // asset generation, empty for the legacy geo directory
 	OpenPorts []string   `json:"openPorts,omitempty"`
 }
 

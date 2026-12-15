@@ -52,6 +52,7 @@ func Export(ctx context.Context, st *store.Store, opt ExportOptions) (*ExportFil
 			TelegramID:        u.TelegramID,
 			ExternalID:        u.ExternalID,
 			Note:              u.Note,
+			Groups:            []string{},
 		}
 		if opt.WithTokens {
 			t.SubToken = u.SubToken

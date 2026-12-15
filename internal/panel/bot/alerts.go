@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -217,10 +218,24 @@ func (b *Bot) upReplyText(name, country, kind string) string {
 
 // ---- backups ----
 
-const keepLocal = 7 // nightly backups also kept on the server
+const (
+	keepLocal       = 7
+	backupRetryWait = time.Minute
+	backupLastKey   = "bot.backup_last"
+)
 
 type backupState struct {
-	lastDay string // date (in the bot timezone) of the last nightly backup
+	loaded  bool
+	lastDay string
+	retryAt time.Time
+	pending nightlyBackup
+}
+
+type nightlyBackup struct {
+	Day     string         `json:"day"`
+	Name    string         `json:"name"`
+	Caption string         `json:"caption"`
+	Sent    map[int64]bool `json:"sent"`
 }
 
 // maybeBackup sends the nightly backup once a day at bot.backup_time.
@@ -235,21 +250,104 @@ func (b *Bot) maybeBackup(ctx context.Context) {
 		return
 	}
 	now := b.cfg.Now().In(b.loc(ctx))
-	day := now.Format("2006-01-02")
-	if b.backup.lastDay == "" {
-		b.backup.lastDay, _ = b.svc.Setting(ctx, "bot.backup_last", "")
-	}
 	due := time.Date(now.Year(), now.Month(), now.Day(), hm.Hour(), hm.Minute(), 0, 0, now.Location())
+	if now.Before(due) {
+		due = due.AddDate(0, 0, -1)
+	}
 	// Within two hours after the time: a restart around the scheduled minute does not skip a day.
-	if b.backup.lastDay == day || now.Before(due) || now.Sub(due) > 2*time.Hour {
+	if now.Sub(due) > 2*time.Hour || now.Before(b.backup.retryAt) {
 		return
 	}
-	b.backup.lastDay = day
-	_ = b.svc.SetSetting(ctx, service.Actor{Kind: "bot"}, "bot.backup_last", day)
-	admins, _ := b.svc.BotAdmins(ctx)
-	if err := b.sendBackup(ctx, b.client(), admins, "🌙 Ночной бэкап"); err != nil {
+	day := due.Format("2006-01-02")
+	if err := b.sendNightlyBackup(ctx, day); err != nil {
+		b.backup.retryAt = b.cfg.Now().Add(backupRetryWait)
 		b.log.Error("nightly backup", "err", err)
 	}
+}
+
+func (b *Bot) sendNightlyBackup(ctx context.Context, day string) error {
+	state := &b.backup
+	if !state.loaded {
+		raw, err := b.svc.Setting(ctx, backupLastKey, "")
+		if err != nil {
+			return err
+		}
+		if json.Unmarshal([]byte(raw), &state.pending) != nil {
+			state.lastDay = raw
+		}
+		state.loaded = true
+	}
+	if state.lastDay == day {
+		return nil
+	}
+	api := b.client()
+	if api == nil {
+		return fmt.Errorf("the bot is not running")
+	}
+	admins, err := b.svc.BotAdmins(ctx)
+	if err != nil {
+		return err
+	}
+	pending := &state.pending
+	if pending.Day != day {
+		*pending = nightlyBackup{Day: day}
+	}
+	if pending.Sent == nil {
+		pending.Sent = make(map[int64]bool)
+	}
+	var data []byte
+	if pending.Name != "" && filepath.Base(pending.Name) == pending.Name && strings.HasPrefix(pending.Name, "vynel-backup-") &&
+		(strings.HasSuffix(pending.Name, backup.EncryptedExt) || b.svc.BackupPassword(ctx) == "") {
+		data, err = os.ReadFile(filepath.Join(b.cfg.DataDir, "backups", pending.Name))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	if len(data) == 0 {
+		var meta *backup.Meta
+		pending.Name, data, meta, err = b.createBackup(ctx, true)
+		if err != nil {
+			return err
+		}
+		pending.Caption = b.backupCaption(ctx, "🌙 Ночной бэкап", pending.Name, data, meta)
+	}
+	saveProgress := func() error {
+		raw, err := json.Marshal(pending)
+		if err != nil {
+			return err
+		}
+		return b.svc.SetSetting(ctx, service.Actor{Kind: "bot"}, backupLastKey, string(raw))
+	}
+	if err := saveProgress(); err != nil {
+		return err
+	}
+	var deliveryErr error
+	for _, admin := range admins {
+		if pending.Sent[admin.ID] {
+			continue
+		}
+		if !bytes.HasPrefix(data, []byte("age-encryption.org/v1\n")) && b.svc.BackupPassword(ctx) != "" {
+			pending.Name = ""
+			return errors.New("backup encryption changed during delivery")
+		}
+		if err := api.sendDocument(ctx, admin.ID, pending.Name, data, pending.Caption); err != nil {
+			deliveryErr = err
+			continue
+		}
+		pending.Sent[admin.ID] = true
+		if err := saveProgress(); err != nil {
+			return err
+		}
+	}
+	if deliveryErr != nil {
+		return deliveryErr
+	}
+	if err := b.svc.SetSetting(ctx, service.Actor{Kind: "bot"}, backupLastKey, day); err != nil {
+		return err
+	}
+	state.lastDay = day
+	state.pending = nightlyBackup{}
+	return nil
 }
 
 // SendBackup sends a backup to every admin now (the web panel's button).
@@ -274,6 +372,10 @@ func (b *Bot) backupNow(ctx context.Context, api *client, chat int64) {
 // Backup writes a backup and keeps the last ones in <data>/backups. It is also used by the web
 // panel («Скачать бэкап»).
 func (b *Bot) Backup(ctx context.Context) (string, []byte, *backup.Meta, error) {
+	return b.createBackup(ctx, false)
+}
+
+func (b *Bot) createBackup(ctx context.Context, nightly bool) (string, []byte, *backup.Meta, error) {
 	b.backupMu.Lock()
 	defer b.backupMu.Unlock()
 	var buf bytes.Buffer
@@ -282,6 +384,9 @@ func (b *Bot) Backup(ctx context.Context) (string, []byte, *backup.Meta, error) 
 		return "", nil, nil, err
 	}
 	name := filepath.Base(backup.FileName(meta, b.loc(ctx)))
+	if nightly {
+		name = strings.TrimSuffix(name, ".tar.gz") + "-nightly.tar.gz"
+	}
 	data := buf.Bytes()
 	if pw := b.svc.BackupPassword(ctx); pw != "" {
 		// Encryption is on: Telegram, the download and the local copy all get the age file.
@@ -291,19 +396,28 @@ func (b *Bot) Backup(ctx context.Context) (string, []byte, *backup.Meta, error) 
 		name += backup.EncryptedExt
 	}
 	dir := filepath.Join(b.cfg.DataDir, "backups")
-	if err := os.MkdirAll(dir, 0o700); err == nil {
-		if tmp, terr := os.CreateTemp(dir, ".backup-*"); terr == nil {
-			_, werr := tmp.Write(data)
-			cerr := tmp.Close()
-			if werr == nil && cerr == nil {
-				_ = os.Rename(tmp.Name(), filepath.Join(dir, name))
-			} else {
-				_ = os.Remove(tmp.Name())
-			}
-		}
+	if err := writeLocalBackup(dir, name, data); err == nil {
 		pruneBackups(dir, keepLocal)
+	} else if nightly {
+		return "", nil, nil, fmt.Errorf("write local backup: %w", err)
 	}
 	return name, data, meta, nil
+}
+
+func writeLocalBackup(dir, name string, data []byte) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".backup-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, writeErr := tmp.Write(data)
+	if err := errors.Join(writeErr, tmp.Close()); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), filepath.Join(dir, name))
 }
 
 func pruneBackups(dir string, keep int) {
@@ -337,8 +451,7 @@ func (b *Bot) sendBackup(ctx context.Context, api *client, to []service.BotAdmin
 	if err != nil {
 		return err
 	}
-	caption := fmt.Sprintf("%s · %s\n%d пользователей, %d нод, %s\n\nВосстановить: <code>vynel restore %s</code> или установщик с <code>--restore</code>",
-		title, b.fmtTime(ctx, meta.CreatedAt, "02.01.2006 15:04"), meta.Users, meta.Nodes, gb(int64(len(data))), esc(name))
+	caption := b.backupCaption(ctx, title, name, data, meta)
 	var lastErr error
 	for _, a := range to {
 		if err := api.sendDocument(ctx, a.ID, name, data, caption); err != nil {
@@ -346,4 +459,9 @@ func (b *Bot) sendBackup(ctx context.Context, api *client, to []service.BotAdmin
 		}
 	}
 	return lastErr
+}
+
+func (b *Bot) backupCaption(ctx context.Context, title, name string, data []byte, meta *backup.Meta) string {
+	return fmt.Sprintf("%s · %s\n%d пользователей, %d нод, %s\n\nВосстановить: <code>vynel restore %s</code> или установщик с <code>--restore</code>",
+		title, b.fmtTime(ctx, meta.CreatedAt, "02.01.2006 15:04"), meta.Users, meta.Nodes, gb(int64(len(data))), esc(name))
 }

@@ -59,6 +59,15 @@ func (f Format) Supports(h service.Host) bool {
 			return false
 		}
 	}
+	if f == FormatBase64 {
+		return h.SupportsLink()
+	}
+	if h.Raw == "" && (h.Protocol == "vmess" || h.Protocol == "trojan") {
+		switch f {
+		case FormatMihomo, FormatSingBox, FormatKaring:
+			return h.Network == "tcp" && h.PQV == "" && h.Security != "reality"
+		}
+	}
 	switch f {
 	case FormatMihomo:
 		return h.Raw == "" && h.PQV == "" && (h.Network == "tcp" || h.Network == "hysteria" || (h.Network == "xhttp" && h.Mihomo))
@@ -71,7 +80,7 @@ func (f Format) Supports(h service.Host) bool {
 		}
 		return h.PQV == "" && (h.Network == "tcp" || h.Network == "hysteria" || h.Network == "xhttp")
 	}
-	return h.Raw == "" || f == FormatBase64
+	return h.Raw == ""
 }
 
 // StubUUID marks a stub server carrying a message instead of a real endpoint.
@@ -82,7 +91,7 @@ func Stub(message string) service.Host {
 	return service.Host{Tag: "stub", Remark: message, Protocol: "vless", Network: "tcp", Security: "none", Address: "0.0.0.0", Port: 1}
 }
 
-// Link renders a vless:// link, or hysteria2:// for Hysteria2 hosts (the UUID is the password).
+// Link renders a share link for the host's protocol.
 func Link(h service.Host, uuid string) string {
 	return service.HostLink(h, cred(h, uuid))
 }
@@ -114,7 +123,9 @@ func linkForUA(h service.Host, uuid, ua string) string {
 func Base64(hosts []service.Host, uuid string) []byte {
 	lines := make([]string, 0, len(hosts))
 	for _, h := range hosts {
-		lines = append(lines, Link(h, uuid))
+		if l := Link(h, uuid); l != "" {
+			lines = append(lines, l)
+		}
 	}
 	return []byte(base64.StdEncoding.EncodeToString([]byte(strings.Join(lines, "\n"))))
 }
@@ -191,6 +202,13 @@ func mihomoProxies(hosts []service.Host, uuid string, reserved ...string) ([]map
 		p := map[string]any{
 			"name": names[i], "type": "vless", "server": h.Address, "port": h.Port, "uuid": uuid,
 			"network": "tcp", "udp": true,
+		}
+		switch h.Protocol {
+		case "vmess":
+			p["type"], p["alterId"], p["cipher"] = "vmess", 0, "auto"
+		case "trojan":
+			p["type"], p["password"] = "trojan", uuid
+			delete(p, "uuid")
 		}
 		switch h.Security {
 		case "reality":
@@ -434,6 +452,13 @@ func singBoxOutbounds(hosts []service.Host, uuid string) ([]map[string]any, []st
 			continue
 		}
 		o := map[string]any{"type": "vless", "tag": names[i], "server": h.Address, "server_port": h.Port, "uuid": uuid}
+		switch h.Protocol {
+		case "vmess":
+			o["type"], o["security"], o["alter_id"] = "vmess", "auto", 0
+		case "trojan":
+			o["type"], o["password"] = "trojan", uuid
+			delete(o, "uuid")
+		}
 		if h.Flow != "" {
 			o["flow"] = h.Flow
 		}

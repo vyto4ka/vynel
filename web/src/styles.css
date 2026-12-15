@@ -171,13 +171,19 @@ body {
   margin: 0;
   background: var(--base);
   color: var(--on-surface);
-  font: 14px/1.5 "Inter", "Roboto Flex", system-ui, -apple-system, "Segoe UI", sans-serif;
+  font: 14px/1.5 "Twemoji Country Flags", "Inter", "Roboto Flex", system-ui, -apple-system, "Segoe UI", sans-serif;
   letter-spacing: 0;
   -webkit-font-smoothing: antialiased;
 }
 a { color: var(--primary); text-decoration: none; }
 a:hover { text-decoration: underline; }
-code, .mono { font-family: "JetBrains Mono", "Roboto Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; letter-spacing: 0; }
+@font-face {
+  font-family: "Twemoji Country Flags";
+  src: url("./TwemojiCountryFlags.woff2") format("woff2");
+  unicode-range: U+1F1E6-1F1FF;
+  font-display: swap;
+}
+code, .mono { font-family: "Twemoji Country Flags", "JetBrains Mono", "Roboto Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; letter-spacing: 0; }
 ::selection { background: var(--miku-soft); color: var(--on-surface); }
 ::-webkit-scrollbar { width: 9px; height: 9px; }
 ::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--surface-1) 70%, transparent); border-radius: 9px; border: 2px solid transparent; background-clip: padding-box; }

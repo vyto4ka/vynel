@@ -23,6 +23,37 @@ func testStore(t *testing.T) *store.Store {
 func i64(v int64) *int64 { return &v }
 
 // An export reads back the same users: names, tokens, limits, traffic, groups by name.
+func TestUpsertClearsExplicitEmptyGroups(t *testing.T) {
+	src, dst := seedPanel(t, testStore(t)), seedPanel(t, testStore(t))
+	ctx := t.Context()
+	if err := store.SetUserGroups(ctx, src.DB, mustUser(t, src, "alice").ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	f, err := Export(ctx, src, ExportOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := f.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err = Unmarshal(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep := importTo(t, dst, f, ImportOptions{Mode: ModeUpsert})
+	if rep.Updated != 2 {
+		t.Fatalf("updated %d", rep.Updated)
+	}
+	groups, err := store.UserGroupIDs(ctx, dst.DB, mustUser(t, dst, "alice").ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(groups) > 0 {
+		t.Errorf("source empty, destination groups %v", groups)
+	}
+}
+
 func TestExportImportRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	st := testStore(t)

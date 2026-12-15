@@ -6,9 +6,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
+	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,6 +20,26 @@ import (
 	"github.com/vyto4ka/vynel/internal/xray/xraytest"
 	"github.com/vyto4ka/vynel/internal/xrayconf"
 )
+
+func TestIPBlockRulesKeepAccountsSeparate(t *testing.T) {
+	rules := blockRules([]*nodev1.IPBlock{
+		{UserId: 7, Ips: []string{"192.0.2.1", "2001:db8:1::/64"}},
+		{UserId: 8, Ips: []string{"192.0.2.2"}},
+		{UserId: 9, Ips: []string{"2001:db8:1::/64", "192.0.2.1"}},
+	})
+	if len(rules) != 2 {
+		t.Fatalf("expected one rule per address set, got %v", rules)
+	}
+	for _, raw := range rules {
+		r := raw.(map[string]any)
+		match := regexp.MustCompile(strings.TrimPrefix(r["user"].([]string)[0], "regexp:")).MatchString
+		seven := match("7.i4")
+		if seven != match("9.c5") || match("8") == seven || match("77") ||
+			seven != slices.Contains(r["source"].([]string), "192.0.2.1") {
+			t.Fatalf("rule covers another account's addresses: %v", r)
+		}
+	}
+}
 
 // keepAlive is an HTTP client whose connection through the SOCKS proxy stays open between
 // requests, so Xray sees the address online.
@@ -99,15 +120,6 @@ func TestIPBlocksOnXray(t *testing.T) {
 	})
 
 	a.SetIPBlocks(ctx, []*nodev1.IPBlock{{UserId: 7, Ips: []string{"127.0.0.3"}}})
-	if os.Geteuid() == 0 {
-		// Its open connection is closed (ss -K needs root), so it is no longer online.
-		xraytest.Eventually(t, 5*time.Second, "blocked address dropped", func() error {
-			if msg := a.onlineIPs(ctx); msg == nil || len(msg.Users) != 1 || !slices.Equal(msg.Users[0].IpList, []string{"127.0.0.2"}) {
-				return fmt.Errorf("online %v", msg)
-			}
-			return nil
-		})
-	}
 	laptop.CloseIdleConnections()
 	if err := get(laptop, origin); err == nil {
 		t.Fatal("the blocked address still gets through")

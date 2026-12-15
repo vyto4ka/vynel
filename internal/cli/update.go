@@ -25,28 +25,27 @@ func updateCmd() *cobra.Command {
 			"`--channel stable` back to the releases.",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			w := cmd.OutOrStdout()
-			s := update.LoadSource()
-			if channel != "" || ref != "" {
-				if channel == "" {
-					channel = s.Channel() // --ref alone: another branch of the dev channel
-					if channel != update.ChannelDev {
-						return errors.New("--ref is for --channel dev")
+			choose := func(s update.Source) (update.Source, error) {
+				if channel == "" && ref == "" {
+					return s, nil
+				}
+				ch := channel
+				if ch == "" {
+					ch = s.Channel()
+					if ch != update.ChannelDev {
+						return s, errors.New("--ref is for --channel dev")
 					}
 				}
-				next, err := s.WithChannel(channel, ref)
+				return s.WithChannel(ch, ref)
+			}
+			if check {
+				s, err := choose(update.LoadSource())
 				if err != nil {
 					return err
 				}
-				s = next
-				if check {
+				if channel != "" || ref != "" {
 					fmt.Fprintf(w, "would switch to %s (%s)\n", s.Channel(), s.Release)
-				} else if err := update.SaveSource(s); err != nil {
-					return fmt.Errorf("cannot save the channel (run as root): %w", err)
-				} else {
-					fmt.Fprintf(w, "this server now follows the %s channel (%s)\n", s.Channel(), s.Release)
 				}
-			}
-			if check {
 				latest, err := update.Latest(cmd.Context(), s)
 				if err != nil {
 					return err
@@ -55,9 +54,9 @@ func updateCmd() *cobra.Command {
 				return nil
 			}
 			if foreground {
-				return update.RunWithUnsigned(cmd.Context(), w, allowUnsigned)
+				return update.RunWithUnsigned(cmd.Context(), w, allowUnsigned, choose)
 			}
-			if err := update.StartWithUnsigned(cmd.Context(), allowUnsigned); err != nil {
+			if err := update.StartWithUnsigned(cmd.Context(), allowUnsigned, choose); err != nil {
 				return err
 			}
 			fmt.Fprintln(w, "the update is running in the background: journalctl -u vynel-update -f")
@@ -67,7 +66,7 @@ func updateCmd() *cobra.Command {
 	c.Flags().BoolVar(&foreground, "foreground", false, "run here and wait (the services restart; over SSH that is fine)")
 	c.Flags().BoolVar(&check, "check", false, "only show the running and the latest version")
 	c.Flags().BoolVar(&allowUnsigned, "allow-unsigned-updates", false, "allow updating when no release public key is configured")
-	c.Flags().StringVar(&channel, "channel", "", "switch to a channel first: stable (releases) or dev (builds of a branch)")
+	c.Flags().StringVar(&channel, "channel", "", "update from this channel and keep it on success: stable (releases) or dev (builds of a branch)")
 	c.Flags().StringVar(&ref, "ref", "", "branch of the dev channel (with --channel dev; alone: another branch)")
 	return c
 }

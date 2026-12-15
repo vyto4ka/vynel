@@ -16,6 +16,36 @@ import (
 	"github.com/vyto4ka/vynel/internal/panel/store"
 )
 
+func TestOwnTrojanAndVMessFormats(t *testing.T) {
+	const id = "11111111-2222-4333-8444-555555555555"
+	for _, protocol := range []string{"trojan", "vmess"} {
+		h := service.Host{Protocol: protocol, Network: "tcp", Security: "tls", Address: "vpn.example", SNI: "tls.example", Port: 443}
+		link := Link(h, id)
+		out := XrayOutbound(h, id)
+		if !strings.HasPrefix(link, protocol+"://") || out["protocol"] != protocol {
+			t.Fatalf("%s link=%s outbound=%v", protocol, link, out)
+		}
+		if protocol == "vmess" {
+			raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(link, "vmess://"))
+			var q map[string]string
+			if err != nil || json.Unmarshal(raw, &q) != nil || q["id"] != id || q["tls"] != "tls" || q["sni"] != h.SNI {
+				t.Fatalf("VMess share payload=%s err=%v", raw, err)
+			}
+		}
+		proxies, _ := mihomoProxies([]service.Host{h}, id)
+		outbounds, _ := singBoxOutbounds([]service.Host{h}, id)
+		if proxies[0]["type"] != protocol || outbounds[0]["type"] != protocol ||
+			!FormatMihomo.Supports(h) || !FormatSingBox.Supports(h) || !FormatKaring.Supports(h) {
+			t.Fatalf("Mihomo=%v sing-box=%v", proxies, outbounds)
+		}
+		h.Network = "xhttp"
+		if FormatMihomo.Supports(h) || FormatSingBox.Supports(h) || FormatKaring.Supports(h) ||
+			!FormatXray.Supports(h) || (protocol == "vmess" && FormatBase64.Supports(h)) {
+			t.Fatalf("unsupported transports for %s were accepted", protocol)
+		}
+	}
+}
+
 func TestMihomoGroupNameReservationAndFeatures(t *testing.T) {
 	hosts := []service.Host{
 		{

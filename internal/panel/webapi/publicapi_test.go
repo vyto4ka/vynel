@@ -59,6 +59,61 @@ func errCode(t *testing.T, w *httptest.ResponseRecorder) string {
 	return e.Error.Code
 }
 
+func TestAPIExtendRollsBackOnReplayWriteFailure(t *testing.T) {
+	c, svc, _ := newServer(t)
+	token := apiToken(t, svc, service.ScopeUsersRead, service.ScopeUsersWrite)
+	expiry := time.Now().Add(48 * time.Hour).Truncate(time.Second)
+	user, err := svc.CreateUser(t.Context(), service.ActorCLI, service.CreateUserInput{Username: "test", ExpireAt: &expiry})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := func(sql string) {
+		t.Helper()
+		if _, err := svc.Store().DB.Exec(sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send := func() *httptest.ResponseRecorder {
+		return apiCall(t, c, token, "POST", "/users/"+strconv.FormatInt(user.ID, 10)+"/extend", `{"days":1}`, "Idempotency-Key", "order")
+	}
+	exec("CREATE TEMP TRIGGER fail_once BEFORE INSERT ON api_idempotency BEGIN SELECT RAISE(ABORT,'write failure'); END")
+	if w := send(); w.Code != 500 {
+		t.Fatalf("status %d", w.Code)
+	}
+	got, err := svc.User(t.Context(), user.ID)
+	if err != nil || got.ExpireAt == nil || *got.ExpireAt != expiry.Unix() {
+		t.Fatalf("failed order changed expiry, err=%v", err)
+	}
+	exec("DROP TRIGGER fail_once")
+	first, second := send(), send()
+	got, err = svc.User(t.Context(), user.ID)
+	if err != nil || got.ExpireAt == nil || *got.ExpireAt != expiry.AddDate(0, 0, 1).Unix() {
+		t.Fatalf("retry should extend once, err=%v", err)
+	}
+	if first.Code != 200 || second.Code != 200 || first.Body.String() != second.Body.String() || second.Header().Get("Idempotent-Replayed") != "true" {
+		t.Fatalf("retry was not replayed (%d, %d)", first.Code, second.Code)
+	}
+}
+
+func TestAPIIdempotentPatchRollsBackBeforeCachingError(t *testing.T) {
+	c, svc, _ := newServer(t)
+	token := apiToken(t, svc, service.ScopeUsersRead, service.ScopeUsersWrite)
+	u, err := svc.CreateUser(t.Context(), service.ActorCLI, service.CreateUserInput{Username: "patch_test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		w := apiCall(t, c, token, "PATCH", "/users/"+strconv.FormatInt(u.ID, 10), `{"enabled":false,"subscription_token":"?"}`, "Idempotency-Key", "bad-patch")
+		if w.Code < 400 || w.Code >= 500 || (w.Header().Get("Idempotent-Replayed") == "true") != (i == 1) {
+			t.Fatalf("attempt %d, status %d", i+1, w.Code)
+		}
+	}
+	got, err := svc.User(t.Context(), u.ID)
+	if err != nil || got.Disabled {
+		t.Fatalf("invalid PATCH disabled user, err=%v", err)
+	}
+}
+
 func TestAPIAuthAndScopes(t *testing.T) {
 	c, svc, _ := newServer(t)
 	read := apiToken(t, svc, service.ScopeUsersRead)

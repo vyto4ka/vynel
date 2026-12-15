@@ -672,44 +672,59 @@ function AddNode({
   const [domain, setDomain] = useState('')
   const [manual, setManual] = useState(false)
   const [templateId, setTemplateId] = useState(() => templates[0]?.id || '')
+  const [saving, setSaving] = useState(false)
+  const submitting = useRef(false)
+  const submitButton = useRef<HTMLButtonElement>(null)
   const act = useAction()
   const chosenTpl = templates.find((x) => x.id === templateId)
+  const missingDomain = !!chosenTpl?.needs.needsDomain && !domain.trim()
+  const close = () => { if (!submitting.current) onClose() }
 
   const submit = async (e: FormEvent) => {
     e.preventDefault()
-    const j = await act(
-      () =>
-        post<JoinInfo>('nodes', {
-          name,
-          country,
-          domain,
-          manual,
-          ...(templateId ? { templateId } : {}),
-        }),
-      t('nodes.node_created'),
-    )
-    if (j) onAdded(j)
+    if (submitting.current || missingDomain) return
+    submitting.current = true
+    setSaving(true)
+    try {
+      const j = await act(
+        () =>
+          post<JoinInfo>('nodes', {
+            name,
+            country,
+            domain,
+            manual,
+            ...(templateId ? { templateId } : {}),
+          }),
+        t('nodes.node_created'),
+      )
+      if (j) onAdded(j)
+      else requestAnimationFrame(() => { if (!submitting.current) submitButton.current?.focus() })
+    } finally {
+      submitting.current = false
+      setSaving(false)
+    }
   }
 
   return (
     <Modal
       title={t('nodes.add_a_server_step_1')}
-      onClose={onClose}
+      onClose={close}
       footer={
         <>
-          <button className="btn ghost" onClick={onClose}>{t('common.cancel')}</button>
+          <button className="btn ghost" onClick={close} disabled={saving}>{t('common.cancel')}</button>
           <button
+            ref={submitButton}
             className="btn primary"
             form="add-node"
-            disabled={!!(chosenTpl?.needs.needsDomain && !domain.trim())}
+            disabled={saving || missingDomain}
           >
-            {t('nodes.next_install_command')}
+            {saving ? t('nodes.creating_node') : t('nodes.next_install_command')}
           </button>
         </>
       }
     >
       <WizardSteps at={0} />
-      <form id="add-node" onSubmit={submit}>
+      <form id="add-node" onSubmit={submit} inert={saving} aria-busy={saving}>
         <Field label={t('nodes.initial_template_label')} help={chosenTpl?.summary || t('nodes.initial_template_help')}>
           <Select className="input" value={templateId} onChange={(e) => setTemplateId(e.target.value)}>
             <option value="">{t('nodes.choose_template_later')}</option>
@@ -967,7 +982,7 @@ function NodeSetup({ j, node, onClose, onDone }: { j?: JoinInfo; node?: Node; on
   return (
     <Modal title={title} onClose={onClose} wide footer={(done || installReady) && onDone
       ? <><button className="btn ghost" onClick={onClose}>{t('nodes.finish_later')}</button><button className="btn primary" onClick={proceed}>{t('nodes.next_step_setup')}</button></>
-      : <button className="btn primary" onClick={onClose}>{done ? t('common.done') : t('common.close')}</button>}>
+      : <button className="btn primary" autoFocus={!!j} onClick={onClose}>{done ? t('common.done') : t('common.close')}</button>}>
       {j && <WizardSteps at={1} all />}
       {j?.warnings && j.warnings.length > 0 && <div className="alert amber" style={{ marginBottom: 14 }}>{demo ? scrubDemoText(j.warnings.join(' · ')) : j.warnings.join(' · ')}</div>}
       {j && (j.error ? <div className="alert pink">{demo ? scrubDemoText(j.error) : j.error}</div> : (!demo && (

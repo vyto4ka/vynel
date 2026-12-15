@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +12,77 @@ import (
 	"github.com/vyto4ka/vynel/internal/panel/store"
 	nodev1 "github.com/vyto4ka/vynel/internal/proto/vynel/node/v1"
 )
+
+func TestProviderNameUsesSiteBeforeLogin(t *testing.T) {
+	f := newFixture(t)
+	p := &store.Provider{}
+	must0(t, f.s.fillProvider(f.ctx, p, ProviderInput{URL: "provider.example", LoginURL: "billing.example"}, false))
+	if p.Name != "provider.example" {
+		t.Errorf("unexpected provider name %q", p.Name)
+	}
+}
+
+func TestPaymentReminderPreservesConcurrentEdit(t *testing.T) {
+	f := newFixture(t)
+	must0(t, f.s.saveBotAdmins(f.ctx, ActorCLI, []BotAdmin{{ID: 1}}))
+	n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl"}))
+	due := f.now.Unix() + 3600
+	oldCost, newCost := 10.0, 20.0
+	must(f.s.SetNodeBilling(f.ctx, ActorCLI, n.ID, NodeBillingInput{Cost: &oldCost, PaidUntil: &due}))
+	oldClock := f.s.now
+	f.s.now = func() time.Time {
+		f.s.now = oldClock
+		must(f.s.SetNodeBilling(f.ctx, ActorCLI, n.ID, NodeBillingInput{Cost: &newCost}))
+		return f.now
+	}
+	must0(t, f.s.checkBilling(f.ctx))
+	got := must(store.GetNodeBilling(f.ctx, f.s.Store().DB, n.ID))
+	if got.Cost != newCost {
+		t.Errorf("concurrent edit cost %.0f overwritten with %.0f", newCost, got.Cost)
+	}
+}
+
+func drainPayments(t *testing.T, f *fixture) []Notice {
+	t.Helper()
+	var out []Notice
+	must0(t, f.s.DeliverPayments(f.ctx, func(_ int64, text string) error {
+		out = append(out, Notice{Text: text})
+		return nil
+	}))
+	return out
+}
+
+func TestPaymentReminderRetriesOnlyFailedRecipients(t *testing.T) {
+	f := newFixture(t)
+	must0(t, f.s.saveBotAdmins(f.ctx, ActorCLI, []BotAdmin{{ID: 1}, {ID: 2}}))
+	for i := 0; i < 40; i++ {
+		must(f.s.CreateExpense(f.ctx, ActorCLI, ExpenseInput{Name: fmt.Sprintf("expense-%d", i), PaidUntil: f.now.Unix() + 3600}))
+	}
+	must0(t, f.s.checkBilling(f.ctx))
+	var delivered int
+	if err := f.s.DeliverPayments(f.ctx, func(chat int64, _ string) error {
+		if chat == 2 {
+			return context.DeadlineExceeded
+		}
+		delivered++
+		return nil
+	}); err == nil || delivered != 40 {
+		t.Fatalf("first delivery: %v, sent %d", err, delivered)
+	}
+	f.s = New(f.s.Store())
+	f.s.SetClock(func() time.Time { return f.now })
+	must0(t, f.s.checkBilling(f.ctx))
+	must0(t, f.s.DeliverPayments(f.ctx, func(chat int64, _ string) error {
+		if chat != 2 {
+			t.Fatal("duplicate reminder")
+		}
+		delivered++
+		return nil
+	}))
+	if delivered != 80 || len(drainPayments(t, f)) != 0 {
+		t.Fatalf("delivered %d, want 80 exactly once", delivered)
+	}
+}
 
 func TestBillingPeriod(t *testing.T) {
 	loc := time.UTC
@@ -118,31 +190,32 @@ func TestTrafficLimitSwitchesNodeOff(t *testing.T) {
 // The bot reminds once, 5 days before the paid-until date; a new date reminds again.
 func TestPaymentReminder(t *testing.T) {
 	f := newFixture(t)
+	must0(t, f.s.saveBotAdmins(f.ctx, ActorCLI, []BotAdmin{{ID: 1}}))
 	nl, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl", Domain: "nl.example.com"}))
 	p := must(f.s.CreateProvider(f.ctx, ActorCLI, ProviderInput{Name: "Nimbus"}))
 	cost, cur := 450.0, "₽"
 	until := f.now.Add(6 * 24 * time.Hour).Unix()
 	must(f.s.SetNodeBilling(f.ctx, ActorCLI, nl.ID, NodeBillingInput{ProviderID: &p.ID, Cost: &cost, Currency: &cur, PaidUntil: &until}))
-	drainNotices(f.s)
+	drainPayments(t, f)
 	must0(t, f.s.Maintenance(f.ctx, false))
-	if ns := drainNotices(f.s); len(ns) != 0 {
+	if ns := drainPayments(t, f); len(ns) != 0 {
 		t.Fatalf("reminded 6 days before: %+v", ns)
 	}
 	f.now = f.now.Add(25 * time.Hour)
 	must0(t, f.s.Maintenance(f.ctx, false))
-	ns := drainNotices(f.s)
+	ns := drainPayments(t, f)
 	if len(ns) != 1 || !strings.Contains(ns[0].Text, "через 5 дн.") || !strings.Contains(ns[0].Text, "450 ₽ в месяц") || !strings.Contains(ns[0].Text, "Nimbus") {
 		t.Fatalf("notices %+v", ns)
 	}
 	must0(t, f.s.Maintenance(f.ctx, false))
-	if ns := drainNotices(f.s); len(ns) != 0 {
+	if ns := drainPayments(t, f); len(ns) != 0 {
 		t.Fatal("reminded twice")
 	}
 	later := until + 30*86400
 	must(f.s.SetNodeBilling(f.ctx, ActorCLI, nl.ID, NodeBillingInput{PaidUntil: &later}))
 	f.now = time.Unix(later, 0).Add(-2 * 24 * time.Hour)
 	must0(t, f.s.Maintenance(f.ctx, false))
-	if ns := drainNotices(f.s); len(ns) != 1 {
+	if ns := drainPayments(t, f); len(ns) != 1 {
 		t.Fatalf("a new date: %+v", ns)
 	}
 	// The provider goes, the node keeps its cost.
@@ -294,6 +367,7 @@ func TestMonthlyCostAndFlexiblePeriods(t *testing.T) {
 
 func TestCustomExpensesCRUDAndReminders(t *testing.T) {
 	f := newFixture(t)
+	must0(t, f.s.saveBotAdmins(f.ctx, ActorCLI, []BotAdmin{{ID: 1}}))
 	p := must(f.s.CreateProvider(f.ctx, ActorCLI, ProviderInput{Name: "Namecheap", URL: "https://namecheap.com"}))
 	until := f.now.Add(4 * 24 * time.Hour).Unix()
 
@@ -317,15 +391,15 @@ func TestCustomExpensesCRUDAndReminders(t *testing.T) {
 	}
 
 	// Reminder fires once within 5 days, includes note & provider.
-	drainNotices(f.s)
+	drainPayments(t, f)
 	must0(t, f.s.Maintenance(f.ctx, false))
-	ns := drainNotices(f.s)
+	ns := drainPayments(t, f)
 	if len(ns) != 1 || !strings.Contains(ns[0].Text, "Домен подписок") || !strings.Contains(ns[0].Text, "12 $ в год") ||
 		!strings.Contains(ns[0].Text, "Namecheap") || !strings.Contains(ns[0].Text, "автопродление выключено") {
 		t.Fatalf("expense reminder notices: %+v", ns)
 	}
 	must0(t, f.s.Maintenance(f.ctx, false))
-	if ns := drainNotices(f.s); len(ns) != 0 {
+	if ns := drainPayments(t, f); len(ns) != 0 {
 		t.Fatalf("reminded twice: %+v", ns)
 	}
 

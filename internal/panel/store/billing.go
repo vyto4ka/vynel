@@ -103,6 +103,63 @@ func scanBilling(sc interface{ Scan(...any) error }) (*NodeBilling, error) {
 	return b, nil
 }
 
+// QueuePayment records all recipients and marks the due date in the same transaction.
+func QueuePayment(ctx context.Context, q DBTX, nodeID, expenseID, due int64, admins []int64) error {
+	if len(admins) == 0 {
+		return nil
+	}
+	query := "UPDATE node_billing SET reminded_for=? WHERE node_id=? AND paid_until=? AND reminded_for<>?"
+	id := nodeID
+	if expenseID != 0 {
+		query = "UPDATE billing_expenses SET reminded_for=? WHERE id=? AND paid_until=? AND reminded_for<>?"
+		id = expenseID
+	}
+	res, err := q.ExecContext(ctx, query, due, id, due, due)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	if _, err := q.ExecContext(ctx, "DELETE FROM billing_reminders WHERE node_id=? OR expense_id=?", nodeID, expenseID); err != nil {
+		return err
+	}
+	for _, admin := range admins {
+		if _, err := q.ExecContext(ctx, `INSERT INTO billing_reminders(admin_id,node_id,expense_id,paid_until)
+			VALUES (?,nullif(?,0),nullif(?,0),?)`, admin, nodeID, expenseID, due); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type PaymentReminder struct {
+	ID, AdminID, NodeID, ExpenseID, PaidUntil int64
+}
+
+func PendingPayments(ctx context.Context, q DBTX) ([]PaymentReminder, error) {
+	rows, err := q.QueryContext(ctx, `SELECT id, admin_id, coalesce(node_id,0), coalesce(expense_id,0), paid_until
+		FROM billing_reminders ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PaymentReminder
+	for rows.Next() {
+		var r PaymentReminder
+		if err := rows.Scan(&r.ID, &r.AdminID, &r.NodeID, &r.ExpenseID, &r.PaidUntil); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func FinishPaymentReminder(ctx context.Context, q DBTX, id int64) error {
+	_, err := q.ExecContext(ctx, "DELETE FROM billing_reminders WHERE id=?", id)
+	return err
+}
+
 // DefaultBilling is a node's billing before anything is set.
 func DefaultBilling(nodeID int64) *NodeBilling {
 	return &NodeBilling{NodeID: nodeID, Currency: "₽", CostPeriod: "month", CostEvery: 1, ResetDay: 1, TrafficCount: "both"}

@@ -590,6 +590,45 @@ func TestApplyNodeConfigRejectsDuplicateListeners(t *testing.T) {
 	}
 }
 
+func TestMergeNodeConfigPreservesClientSettingsOnRenamedInbound(t *testing.T) {
+	f := newFixture(t)
+	first, second := `{"dns":{"servers":["192.0.2.53"]}}`, `{"dns":{"servers":["198.51.100.53"]}}`
+	for i, client := range []string{first, second} {
+		id := []string{"first", "second"}[i]
+		port := []string{"8388", "8389"}[i]
+		must(f.s.SaveXrayTemplate(f.ctx, ActorCLI, id, XrayTemplateInput{
+			Title:      id,
+			ConfigJSON: `{"inbounds":[{"tag":"public","protocol":"vmess","listen":"0.0.0.0","port":` + port + `,"settings":{"clients":[]}}]}`,
+			Client:     &ProfileClient{Custom: true, Mode: "json", Config: client},
+		}, true))
+	}
+	for _, mode := range []string{"multiple", "append"} {
+		t.Run(mode, func(t *testing.T) {
+			n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: mode, Code: mode, Country: "nl", Manual: true}))
+			in := NodeConfigApplyInput{TemplateIDs: []string{"first", "second"}}
+			if mode == "append" {
+				must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{TemplateID: "first"}))
+				in = NodeConfigApplyInput{TemplateID: "second", Append: true}
+			}
+			must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, in))
+			saved := must(store.GetNodeConfig(f.ctx, f.s.st.DB, n.ID))
+			must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{ConfigJSON: saved.ConfigJSON, Ports: saved.Ports}))
+			current := must(store.GetNodeConfig(f.ctx, f.s.st.DB, n.ID))
+			inbounds := must(f.s.NodeInbounds(f.ctx, n.ID))
+			if len(inbounds) != 2 || inbounds[0].Tag == inbounds[1].Tag {
+				t.Fatalf("expected two distinct inbound tags, got %v", inbounds)
+			}
+			for i, ni := range inbounds {
+				var c ProfileClient
+				want := []string{first, second}[i]
+				if err := json.Unmarshal([]byte(current.ClientForInbound(ni.Tag)), &c); err != nil || c.Config != want {
+					t.Fatalf("inbound %s: client=%+v (err=%v), want %s", ni.Tag, c, err, want)
+				}
+			}
+		})
+	}
+}
+
 func TestPreviewNodeConfigAppendPreservesFallback(t *testing.T) {
 	f := newFixture(t)
 	n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl", Domain: "nl.example.com", Manual: true}))

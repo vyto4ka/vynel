@@ -212,7 +212,7 @@ func New(cfg Config) (*Agent, error) {
 		instanceID: hex.EncodeToString(instBytes[:]), startedAt: time.Now(),
 		statsCh: make(chan struct{}, 1), certKick: make(chan struct{}, 1), certReportCh: make(chan struct{}, 1)}
 	a.proc.RestartAfterCrash = a.recoverXray
-	if err := a.ensureGeoDir(); err != nil {
+	if err := a.ensureGeoDir(a.geoDir(nil)); err != nil {
 		st.Close()
 		return nil, err
 	}
@@ -235,6 +235,11 @@ func New(cfg Config) (*Agent, error) {
 	if a.cur, err = st.Load(); err != nil {
 		st.Close()
 		return nil, err
+	}
+	if a.cur != nil {
+		a.cleanGeoGenerations(a.cur.GeoDir)
+	} else {
+		a.cleanGeoGenerations("")
 	}
 	return a, nil
 }
@@ -843,7 +848,7 @@ func (a *Agent) command(ctx context.Context, c *nodev1.Command) (res *nodev1.Com
 
 // ApplySnapshot makes the node run the snapshot. Same structure: users are changed through the
 // Xray API without a restart. Different structure (or API failure): full config and restart.
-func (a *Agent) ApplySnapshot(ctx context.Context, s *nodev1.Snapshot) error {
+func (a *Agent) ApplySnapshot(ctx context.Context, s *nodev1.Snapshot) (retErr error) {
 	next := &state.State{
 		Revision:  s.Revision,
 		Hash:      s.Hash,
@@ -869,22 +874,52 @@ func (a *Agent) ApplySnapshot(ctx context.Context, s *nodev1.Snapshot) error {
 		// anything that slips through (a mixed-version panel) is ignored rather than applied.
 		next.Caddy, next.Nginx = nil, ""
 	}
-	geoChanged, err := a.syncGeoAssetsLocked(ctx, s.GeoAssets)
+	geoChanged, err := a.stageGeoAssetsLocked(ctx, next)
 	if err != nil {
 		return err
+	}
+	prev := a.cur
+	committed, restarting := false, false
+	if geoChanged {
+		defer func() {
+			if committed {
+				a.cleanGeoGenerations(next.GeoDir)
+				return
+			}
+			if restarting {
+				if prev == nil {
+					return
+				}
+				rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+				defer cancel()
+				webErr := a.applyWebLocked(rctx, prev.Caddy, prev.Nginx)
+				xrayErr := a.restartLocked(rctx, prev)
+				a.syncFirewall(rctx)
+				if rollbackErr := errors.Join(webErr, xrayErr); rollbackErr != nil {
+					retErr = errors.Join(retErr, fmt.Errorf("restore previous snapshot: %w", rollbackErr))
+					return
+				}
+			}
+			_ = os.RemoveAll(a.geoDir(next))
+		}()
+		full, _, _, err := a.resolvedXrayConfig(next)
+		if err != nil {
+			return err
+		}
+		bin := a.cfg.Xray
+		bin.AssetDir = a.geoDir(next)
+		if err := bin.Test(ctx, full); err != nil {
+			return err
+		}
 	}
 	var webErr error
 	commit := func() error {
 		defer a.syncFirewall(ctx)
-		if webErr != nil {
-			partial := next.Clone()
-			partial.Hash = ""
-			if err := a.commitLocked(partial); err != nil {
-				return err
-			}
-			return webErr
+		if err := a.saveSnapshotLocked(next, webErr); err != nil {
+			return errors.Join(webErr, err)
 		}
-		return a.commitLocked(next)
+		committed = true
+		return webErr
 	}
 	// Handover: when the web server is taking over a TCP port that Xray currently holds (for
 	// example adding a second Reality profile on an all-in-one node moves :443 from Xray to
@@ -892,6 +927,7 @@ func (a *Agent) ApplySnapshot(ctx context.Context, s *nodev1.Snapshot) error {
 	// it. Otherwise nginx's reload fails with EADDRINUSE while Xray moves to loopback, leaving
 	// :443 with no listener at all.
 	if a.cur != nil && a.proc.Running() && webTakesXrayPort(a.cur.Config, next.Config, next.Caddy, next.Nginx) {
+		restarting = true
 		if err := a.restartLocked(ctx, next); err != nil {
 			return err
 		}
@@ -913,6 +949,7 @@ func (a *Agent) ApplySnapshot(ctx context.Context, s *nodev1.Snapshot) error {
 		}
 		a.log.Warn("hot user sync failed, restarting xray with the full config", "err", err)
 	}
+	restarting = true
 	if err := a.restartLocked(ctx, next); err != nil {
 		return errors.Join(err, webErr)
 	}
@@ -1227,24 +1264,32 @@ func (a *Agent) addUser(ctx context.Context, in *state.Inbound, u state.User) er
 	return fmt.Errorf("protocol %s is not supported for hot user changes", in.Protocol)
 }
 
-// restartLocked writes the full config (structure + clients) and restarts Xray.
-func (a *Agent) restartLocked(ctx context.Context, st *state.State) error {
-	full, apiAddr, err := FullConfig(st)
+func (a *Agent) resolvedXrayConfig(st *state.State) (full []byte, apiAddr string, domains []string, err error) {
+	full, apiAddr, err = FullConfig(st)
 	if err != nil {
-		return err
+		return nil, "", nil, err
 	}
 	if a.certs != nil {
 		resolved, doms, rerr := a.certs.resolve(full)
 		if rerr != nil {
-			return rerr
+			return nil, "", nil, rerr
 		}
-		full, a.certDoms = resolved, doms
+		full, domains = resolved, doms
+	}
+	return full, apiAddr, domains, nil
+}
+
+// restartLocked writes the full config (structure + clients) and restarts Xray.
+func (a *Agent) restartLocked(ctx context.Context, st *state.State) error {
+	full, apiAddr, domains, err := a.resolvedXrayConfig(st)
+	if err != nil {
+		return err
 	}
 	if a.api != nil && a.proc.Running() {
 		// Xray counters live in memory: collect them before the restart drops them.
 		a.collectLocked(ctx)
 	}
-	if err := a.proc.Apply(ctx, full); err != nil {
+	if err := a.proc.ApplyWithAssets(ctx, full, a.geoDir(st)); err != nil {
 		return err
 	}
 	if a.api == nil || a.apiAddr != apiAddr {
@@ -1261,6 +1306,7 @@ func (a *Agent) restartLocked(ctx context.Context, st *state.State) error {
 	if err := a.api.WaitReady(wctx); err != nil {
 		return fmt.Errorf("%w; xray output: %v", err, a.proc.Tail())
 	}
+	a.certDoms = domains
 	// A new Xray runs the config's rules only: the blocks go in front again.
 	a.blocksApplied = false
 	if err := a.applyBlocksLocked(ctx, st); err != nil {
@@ -1275,6 +1321,15 @@ func (a *Agent) commitLocked(next *state.State) error {
 	}
 	a.cur = next
 	return nil
+}
+
+func (a *Agent) saveSnapshotLocked(next *state.State, webErr error) error {
+	if webErr != nil {
+		next = next.Clone()
+		next.Hash = ""
+		next.Caddy, next.Nginx = a.caddyCfg, a.nginxCfg
+	}
+	return a.commitLocked(next)
 }
 
 // FullConfig injects clients into the structural config and returns it with the API address.

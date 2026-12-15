@@ -39,6 +39,28 @@ func buildMinimalGeoSite(entries map[string][]string) []byte {
 	return list
 }
 
+func TestDeleteGeoOverrideChecksFallbackCategories(t *testing.T) {
+	f := newFixture(t)
+	base, custom := t.TempDir(), t.TempDir()
+	name := geostore.SystemGeoSite
+	f.s.Geo = geostore.New(custom, base, nil)
+	override := buildMinimalGeoSite(map[string][]string{"PRIVATE-TEST": {"selected.example"}})
+	must0(t, os.WriteFile(filepath.Join(custom, name), override, 0o600))
+	gf := &store.GeoFile{Name: name, Kind: string(geostore.KindGeoSite), Enabled: true, IsSystemOverride: true}
+	must0(t, store.CreateGeoFile(f.ctx, f.s.st.DB, gf))
+	n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl"}))
+	must0(t, store.UpsertNodeWarp(f.ctx, f.s.st.DB, &store.NodeWarp{
+		NodeID: n.ID, Enabled: true, RuleMode: warp.RuleModeSelected, Rules: []string{"geosite:private-test"},
+	}))
+	must0(t, os.WriteFile(filepath.Join(base, name), buildMinimalGeoSite(map[string][]string{"BASE-ONLY": {"fallback.example"}}), 0o600))
+	if err := f.s.DeleteGeoFile(f.ctx, ActorCLI, gf.ID); err == nil || !strings.Contains(err.Error(), "private-test") {
+		t.Fatalf("delete with missing category: %v", err)
+	}
+	must(store.GetGeoFile(f.ctx, f.s.st.DB, gf.ID))
+	must0(t, os.WriteFile(filepath.Join(base, name), override, 0o600))
+	must0(t, f.s.DeleteGeoFile(f.ctx, ActorCLI, gf.ID))
+}
+
 func TestWarpAndGeoEndToEnd(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(ctx, ":memory:")

@@ -178,7 +178,7 @@ func sshFacts() (keys, password bool, ports []int) {
 
 func countryName(cc string) string { return or(xrayconf.CountryName(cc), "VPN") }
 
-var installedNames = map[string]string{"aio": "панель + нода (всё на одном сервере)", "panel": "панель", "node": "нода", "": "ничего"}
+var installedNames = map[string]string{"aio": "панель + нода (всё на одном сервере)", "panel": "панель", "node": "нода", "node-manual": "ручная нода", "": "ничего"}
 
 var (
 	sshKeyLine    = regexp.MustCompile(`(?m)^(ssh-|ecdsa-|sk-)`)
@@ -265,8 +265,8 @@ func Run(o Options) (*Answers, error) {
 		if o.Installed == "panel" {
 			modes = append(modes, huh.NewOption("Перенастроить                       · домены, бот (данные сохранятся)", "panel"))
 		}
-		if o.Installed == "node" {
-			modes = append(modes, huh.NewOption("Переподключить к панели             · новый токен (данные Xray сохранятся)", "node"))
+		if o.Installed == "node" || o.Installed == "node-manual" {
+			modes = append(modes, huh.NewOption("Переподключить к панели             · новый токен (данные Xray сохранятся)", o.Installed))
 		}
 	}
 	modes = append(modes, huh.NewOption("Удалить", "uninstall"))
@@ -697,15 +697,6 @@ func Run(o Options) (*Answers, error) {
 			}
 			applyBackupSetup(a, info)
 			restored = info
-			if !installed && a.Mode == "aio" {
-				if err := CheckPortsForMode("aio"); err != nil {
-					skipSave = true
-					_ = run(huh.NewGroup(
-						huh.NewNote().Title("Сервер не готов к установке").Next(true).Description(err.Error()),
-					))
-					return nil, err
-				}
-			}
 		} else if p := strings.TrimSpace(a.Restore); p != "" {
 			if info, err := backup.InspectSetup(context.Background(), p, a.BackupPassword); err == nil {
 				restored = info
@@ -843,7 +834,12 @@ func summary(a *Answers, domain string, nodes bool, sec []string, cache *dnsCach
 		}
 		if a.Mode == "aio" {
 			line("В клиентах", or(a.Name, countryName(a.Country))+" "+a.Country)
-			line("Ноды", map[bool]string{true: "можно подключать (порт 9443)", false: "только этот сервер"}[nodes])
+			if restored == nil || restored.GatewayListen == "" {
+				line("Ноды", map[bool]string{true: "можно подключать (порт 9443)", false: "только этот сервер"}[nodes])
+			}
+		}
+		if restored != nil && restored.GatewayListen != "" {
+			line("Шлюз нод", restored.GatewayListen)
 		}
 		if subDom != "" && subDom != domain && (a.Mode == "panel" || a.VPNIP == a.SubIP) {
 			line("Домен панели", domain+"  (панель остаётся на нём)")

@@ -25,9 +25,10 @@ version="$2" built_release="$3" built_ref="${4:-main}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 
 # The values go into a sed replacement and into a shell assignment: nothing but plain names.
-for v in "$version" "$built_release" "$built_ref"; do
+for v in "$version" "$built_ref"; do
   [[ "$v" =~ ^[A-Za-z0-9._/+-]{1,100}$ ]] || { echo "release-assets: bad value '$v'" >&2; exit 1; }
 done
+[[ "$built_release" =~ ^[A-Za-z0-9._+-]{1,110}$ ]] || { echo "release-assets: bad release '$built_release'" >&2; exit 1; }
 for f in vynel-linux-amd64 vynel-linux-arm64; do
   [[ -s "$dir/$f" ]] || { echo "release-assets: $dir/$f is missing (make build-all)" >&2; exit 1; }
 done

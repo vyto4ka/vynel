@@ -610,7 +610,7 @@ func (s *Service) RefreshStatuses(ctx context.Context) (int, error) {
 
 // User loads a user by id.
 func (s *Service) User(ctx context.Context, id int64) (*store.User, error) {
-	return store.GetUser(ctx, s.st.DB, id)
+	return store.GetUser(ctx, s.db(ctx), id)
 }
 
 // UserByUsername loads a user by username.
@@ -639,7 +639,7 @@ func (s *Service) UsersGroups(ctx context.Context, users []*store.User) (map[int
 
 // UserGroupIDs lists a user's groups.
 func (s *Service) UserGroupIDs(ctx context.Context, id int64) ([]int64, error) {
-	return store.UserGroupIDs(ctx, s.st.DB, id)
+	return store.UserGroupIDs(ctx, s.db(ctx), id)
 }
 
 // NewSubToken mints a random subscription token (also used by user imports).
