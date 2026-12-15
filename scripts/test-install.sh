@@ -265,6 +265,25 @@ install_vynel_binary "$tmp/new-binary" "$tmp/vynel"
 expect "installed binary" "# new" "$(tail -n1 "$tmp/vynel")"
 expect "rollback binary" "# old" "$(tail -n1 "$tmp/vynel.prev")"
 
+# The running binary and the staging path can differ during an update.
+(
+  eval "$(sed -n '/^install_release_binary()/,/^}/p; /^install_vynel()/,/^}/p' scripts/install.sh)"
+  VYNEL_BIN="$tmp/custom vynel" VYNEL_TARGET="$tmp/staged" VYNEL_CHANGED=0
+  GOARCH=amd64 RELEASE=latest LOCAL_BIN="" VYNEL_RELEASE_TRIES=1 FROM_SOURCE=0 ASSUME_YES=1
+  printf '#!/bin/sh\necho custom-version\n' >"$VYNEL_BIN"
+  chmod 755 "$VYNEL_BIN"
+  info() { :; }
+  green() { echo "$*"; }
+  red() { :; }
+  release_sums() { sha256sum "$VYNEL_BIN" | awk '{print $1, "vynel-linux-amd64"}' >"$1/SHA256SUMS"; }
+  release_binary() { return 1; }
+  build_from_source() { exit 2; }
+  [[ "$(install_vynel)" == *"already the latest: custom-version" ]] || exit 1
+  release_sums() { return 1; }
+  rc=0; install_vynel || rc=$?
+  [[ $rc == 1 && $VYNEL_CHANGED == 0 && ! -e "$VYNEL_TARGET" ]]
+) || bad "update ignored the configured vynel binary"
+
 # An unsuccessful join leaves the old files in place and resumes a previously running service.
 (
   export CASE_DIR="$tmp/node-rejoin"

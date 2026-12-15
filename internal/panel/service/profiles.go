@@ -593,6 +593,7 @@ func (s *Service) DetachInbound(ctx context.Context, actor Actor, id int64) erro
 						}
 						nc.ConfigJSON = string(prettyCfg)
 						nc.Ports = keptPorts
+						delete(nc.InboundClients, ni.Tag)
 						if nc.TemplateID == "" {
 							nc.AppliedHash = ""
 						}

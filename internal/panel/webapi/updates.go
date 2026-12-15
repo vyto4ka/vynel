@@ -459,6 +459,9 @@ func (s *Server) setUpdateChannel(r *http.Request) (any, error) {
 	}
 	if next != cur {
 		if err := update.SaveSource(next); err != nil {
+			if errors.Is(err, update.ErrRunning) {
+				return nil, &httpError{http.StatusConflict, updateError(err)}
+			}
 			return nil, fmt.Errorf("cannot save update channel: %w", err)
 		}
 		if s.svc != nil {

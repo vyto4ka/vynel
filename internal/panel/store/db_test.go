@@ -2,12 +2,61 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/pressly/goose/v3"
 )
+
+func TestUserSequenceIncludesHistoricalIDs(t *testing.T) {
+	files, err := fs.Sub(migrations, "migrations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for table, insert := range map[string]string{
+		"user_traffic_hourly": "INSERT INTO user_traffic_hourly (user_id, hour) VALUES (?, 0)",
+		"user_traffic_daily":  "INSERT INTO user_traffic_daily (user_id, day) VALUES (?, 0)",
+		"user_node_daily":     "INSERT INTO user_node_daily (user_id, node_id, day) VALUES (?, 1, 0)",
+		"user_ref_daily":      "INSERT INTO user_ref_daily (user_id, ref, day) VALUES (?, '', 0)",
+		"user_ips":            "INSERT INTO user_ips (user_id, ip, node_id, first_at, last_at) VALUES (?, '192.0.2.1', 1, 0, 0)",
+	} {
+		t.Run(table, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := sql.Open("sqlite", ":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			db.SetMaxOpenConns(1)
+			p, err := goose.NewProvider(goose.DialectSQLite3, db, files)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := p.UpTo(ctx, 36); err != nil {
+				t.Fatal(err)
+			}
+			const oldID = 123
+			if _, err := db.ExecContext(ctx, insert, oldID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := p.Up(ctx); err != nil {
+				t.Fatal(err)
+			}
+			u := &User{Username: "alice", UUID: "uuid", SubToken: "token", ResetStrategy: "no", ClientType: "auto", Status: StatusActive}
+			if err := CreateUser(ctx, db, u); err != nil {
+				t.Fatal(err)
+			}
+			if u.ID <= oldID {
+				t.Fatalf("new user ID %d must exceed historical ID %d", u.ID, oldID)
+			}
+		})
+	}
+}
 
 func TestTxContextRoutesReadsAndWritesToOwnConnection(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)

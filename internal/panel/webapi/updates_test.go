@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -343,6 +344,38 @@ func TestUpdateLogLocalNodeIDAndDismissReset(t *testing.T) {
 	}
 	if !forceResp.PanelStarted && forceResp.Failed["Панель"] == "" {
 		t.Fatalf("expected panel update to be triggered with force=true, got %+v", forceResp)
+	}
+}
+
+func TestSetUpdateChannelDuringUpdate(t *testing.T) {
+	prevEnv := update.EnvFile
+	update.EnvFile = filepath.Join(t.TempDir(), "install.env")
+	t.Cleanup(func() { update.EnvFile = prevEnv })
+	const env = "VYNEL_RELEASE=latest\n"
+	if err := os.WriteFile(update.EnvFile, []byte(env), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, _, pw := newServer(t)
+	if w := c.do("POST", "/api/login", `{"login":"boss","password":"`+pw+`"}`, true); w.Code != http.StatusOK {
+		t.Fatalf("login: %d %s", w.Code, w.Body.String())
+	}
+
+	// The source selector runs under the real update lock, before the worker starts.
+	err := update.StartWithUnsigned(t.Context(), false, func(src update.Source) (update.Source, error) {
+		for lang, want := range map[string]string{"ru": "обновление уже идёт", "en": "an update is already running"} {
+			c.lang = lang
+			w := c.do("POST", "/api/updates/channel", `{"channel":"dev"}`, true)
+			if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), want) {
+				t.Errorf("%s: got %d %s, want 409 with %q", lang, w.Code, w.Body.String(), want)
+			}
+		}
+		return src, context.Canceled
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(update.EnvFile); err != nil || string(got) != env {
+		t.Fatalf("install.env changed: %q, %v", got, err)
 	}
 }
 

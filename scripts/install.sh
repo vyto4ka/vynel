@@ -1369,7 +1369,7 @@ install_release_binary() {
   fi
   want="$(awk -v f="vynel-linux-$GOARCH" '$2 == f {print $1}' "$tmp/SHA256SUMS")"
   [[ -n "$want" ]] || { rm -rf "$tmp"; return 1; }
-  have="$(sha256sum /usr/local/bin/vynel 2>/dev/null | awk '{print $1}' || true)"
+  have="$(sha256sum "$VYNEL_BIN" 2>/dev/null | awk '{print $1}' || true)"
   if [[ "$have" == "$want" ]]; then
     rm -rf "$tmp"
     return 2
@@ -1379,7 +1379,7 @@ install_release_binary() {
     rm -rf "$tmp"
     return $rc
   fi
-  [[ ! -t 1 ]] && echo "  → установка нового бинарника /usr/local/bin/vynel..."
+  [[ ! -t 1 ]] && echo "  → установка нового бинарника $VYNEL_BIN..."
   if ! install_vynel_binary "$tmp/vynel" "$VYNEL_TARGET"; then
     rm -rf "$tmp"
     die "could not install the verified vynel binary"
@@ -1461,7 +1461,7 @@ install_vynel() {
     install_release_binary || rc=$?
     case $rc in
       0) VYNEL_CHANGED=1; green "  ready: $("$VYNEL_TARGET" version)"; return 0 ;;
-      2) green "  already the latest: $(/usr/local/bin/vynel version)"; return 0 ;;
+      2) green "  already the latest: $("$VYNEL_BIN" version)"; return 0 ;;
       3) netfail=$((netfail + 1))
          if [[ $netfail -ge 2 ]]; then
            red "  GitHub does not answer from this server (timeouts)."
@@ -1474,7 +1474,7 @@ install_vynel() {
       sleep 20
     fi
   done
-  if [[ -x /usr/local/bin/vynel && $FROM_SOURCE -eq 0 ]]; then
+  if [[ -x "$VYNEL_BIN" && $FROM_SOURCE -eq 0 ]]; then
     red "  cannot download the release: nothing changed, vynel keeps running."
     red "  Check https://github.com/vyto4ka/vynel/releases and run the update again;"
     red "  if GitHub is slow from this server, add --gh-proxy https://ghfast.top/"
