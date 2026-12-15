@@ -1002,6 +1002,40 @@ type resolvedApplySource struct {
 	previousConfig   *store.NodeXrayConfig
 }
 
+// Keep the base while any client inbound uses it. Otherwise document order selects the new base.
+func normalizeNodeClientProfiles(doc map[string]any, base string, overrides map[string]string) (string, map[string]string) {
+	if len(overrides) == 0 {
+		return base, nil
+	}
+	var first string
+	usesBase := false
+	kept := make(map[string]string, len(overrides))
+	for _, raw := range anyList(doc["inbounds"]) {
+		inbound, _ := raw.(map[string]any)
+		tag := strings.TrimSpace(str(inbound["tag"]))
+		if tag == "" || !xrayconf.AcceptsClients(str(inbound["protocol"])) {
+			continue
+		}
+		client, ok := overrides[tag]
+		if !ok || client == base {
+			usesBase = true
+			continue
+		}
+		if len(kept) == 0 {
+			first = client
+		}
+		kept[tag] = client
+	}
+	if !usesBase && len(kept) > 0 {
+		base = first
+		maps.DeleteFunc(kept, func(_, client string) bool { return client == base })
+	}
+	if len(kept) == 0 {
+		return base, nil
+	}
+	return base, kept
+}
+
 func (s *Service) resolveApplySource(ctx context.Context, q store.DBTX, prev *store.NodeXrayConfig, existingNIs []*store.NodeInbound, in NodeConfigApplyInput) (*resolvedApplySource, error) {
 	if in.Append && in.SaveAsTemplate != nil {
 		return nil, invalid("cannot save as template when appending to a node configuration")
@@ -1027,6 +1061,7 @@ func (s *Service) resolveApplySource(ctx context.Context, q store.DBTX, prev *st
 			}
 		}
 	}
+	var doc map[string]any
 	if len(templateIDs) > 0 {
 		tpl, _, err := s.resolveXrayTemplateTx(ctx, q, templateIDs[0])
 		if err != nil {
@@ -1052,6 +1087,7 @@ func (s *Service) resolveApplySource(ctx context.Context, q store.DBTX, prev *st
 		if err != nil {
 			return nil, invalid("%v", err)
 		}
+		doc = analyzed.Doc
 		out.configJSON = analyzed.ConfigJSON
 		out.extractedClients = analyzed.Clients
 		out.notes = analyzed.Notes
@@ -1064,9 +1100,12 @@ func (s *Service) resolveApplySource(ctx context.Context, q store.DBTX, prev *st
 	// Appending to an empty node is a plain apply: keep the template link.
 	out.detached = (in.Append && prev != nil) || len(templateIDs) > 1
 	if out.detached {
-		doc, err := xrayconf.ParseConfigJSON(out.configJSON)
-		if err != nil {
-			return nil, invalid("%v", err)
+		if doc == nil {
+			var err error
+			doc, err = xrayconf.ParseConfigJSON(out.configJSON)
+			if err != nil {
+				return nil, invalid("%v", err)
+			}
 		}
 		// Every merged part gets the base sections it omits, or its inbounds lose the base rules.
 		fallback, err := s.defaultBaseMap(ctx, q)
@@ -1164,10 +1203,6 @@ func (s *Service) resolveApplySource(ctx context.Context, q store.DBTX, prev *st
 		out.templateID, out.templateTitle, out.templateVersion = "", "", 0
 	}
 	if len(templateIDs) == 0 && !in.DetachTemplate && !in.Append && len(in.InboundTemplates) > 0 {
-		doc, err := xrayconf.ParseConfigJSON(out.configJSON)
-		if err != nil {
-			return nil, invalid("%v", err)
-		}
 		inboundsByTag := xrayconf.InboundByTagMap(doc)
 		picked := map[string]inboundTemplateSource{}
 		for rawTag, ref := range in.InboundTemplates {
@@ -1216,19 +1251,9 @@ func (s *Service) resolveApplySource(ctx context.Context, q store.DBTX, prev *st
 		out.inboundClients = nil
 	} else if prev != nil && len(templateIDs) == 0 && !in.Append {
 		out.clientJSON = prev.ClientJSON
-		out.inboundClients = maps.Clone(prev.InboundClients)
-		if len(out.inboundClients) > 0 {
-			doc, err := xrayconf.ParseConfigJSON(out.configJSON)
-			if err != nil {
-				return nil, invalid("%v", err)
-			}
-			tags := xrayconf.InboundByTagMap(doc)
-			maps.DeleteFunc(out.inboundClients, func(tag, _ string) bool {
-				return !xrayconf.AcceptsClients(str(tags[tag]["protocol"]))
-			})
-		}
+		out.inboundClients = prev.InboundClients
 	}
-	maps.DeleteFunc(out.inboundClients, func(_, client string) bool { return client == out.clientJSON })
+	out.clientJSON, out.inboundClients = normalizeNodeClientProfiles(doc, out.clientJSON, out.inboundClients)
 	if in.SaveAsTemplate != nil && len(out.inboundClients) > 0 {
 		return nil, invalid("нельзя сохранить шаблон: у входов разные клиентские настройки")
 	}
