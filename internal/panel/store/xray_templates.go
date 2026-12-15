@@ -131,8 +131,10 @@ func scanNodeConfig(sc interface{ Scan(...any) error }) (*NodeXrayConfig, error)
 	if nc.Ports == nil {
 		nc.Ports = []xrayconf.PortRule{}
 	}
-	if err := json.Unmarshal([]byte(clientsRaw), &nc.InboundClients); err != nil {
-		return nil, err
+	if clientsRaw != "" {
+		if err := json.Unmarshal([]byte(clientsRaw), &nc.InboundClients); err != nil {
+			return nil, err
+		}
 	}
 	return nc, nil
 }
@@ -168,9 +170,13 @@ func SaveNodeConfig(ctx context.Context, q DBTX, nc *NodeXrayConfig) error {
 	if err != nil {
 		return err
 	}
-	clientsBytes, err := json.Marshal(nc.InboundClients)
-	if err != nil {
-		return err
+	clientsRaw := "{}"
+	if len(nc.InboundClients) > 0 {
+		data, err := json.Marshal(nc.InboundClients)
+		if err != nil {
+			return err
+		}
+		clientsRaw = string(data)
 	}
 	_, err = q.ExecContext(ctx, `INSERT INTO node_configs (node_id, config_json, ports_json, client_json, inbound_clients_json, template_id, template_version, applied_hash, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -183,7 +189,7 @@ func SaveNodeConfig(ctx context.Context, q DBTX, nc *NodeXrayConfig) error {
 			template_version=excluded.template_version,
 			applied_hash=excluded.applied_hash,
 			updated_at=excluded.updated_at`,
-		nc.NodeID, nc.ConfigJSON, string(portsBytes), nc.ClientJSON, string(clientsBytes), nc.TemplateID, nc.TemplateVersion, nc.AppliedHash, now)
+		nc.NodeID, nc.ConfigJSON, string(portsBytes), nc.ClientJSON, clientsRaw, nc.TemplateID, nc.TemplateVersion, nc.AppliedHash, now)
 	return mapErr(err)
 }
 

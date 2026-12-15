@@ -41,6 +41,22 @@ func TestIPBlockRulesKeepAccountsSeparate(t *testing.T) {
 	}
 }
 
+func TestIPBlockQueueKeepsLatestRules(t *testing.T) {
+	a := &Agent{ipWake: make(chan struct{}, 1)}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for i := 1; i <= 1000; i++ {
+		a.queueIPBlocks([]*nodev1.IPBlock{{UserId: int64(i), Ips: []string{"192.0.2.1"}}})
+	}
+	if len(a.ipWake) != 1 {
+		t.Fatalf("expected one pending wake, got %d", len(a.ipWake))
+	}
+	rules := *a.ipBlocks.Load()
+	if len(rules) != 1 || rules[0].(map[string]any)["user"].([]string)[0] != `regexp:^(1000)(\..*)?$` {
+		t.Fatalf("queue kept an obsolete list: %v", rules)
+	}
+}
+
 // keepAlive is an HTTP client whose connection through the SOCKS proxy stays open between
 // requests, so Xray sees the address online.
 func keepAlive(socks int) *http.Client {
@@ -194,7 +210,7 @@ func TestIPBlocksWithoutBaseRouting(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.SetIPBlocks(ctx, []*nodev1.IPBlock{{UserId: 7, Ips: []string{"127.0.0.3"}}})
-	if !a.blocksApplied {
+	if len(a.appliedBlocks) == 0 {
 		t.Fatal("the blocks were not applied")
 	}
 	laptop.CloseIdleConnections()

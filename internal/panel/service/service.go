@@ -199,7 +199,7 @@ func (s *Service) mutate(ctx context.Context, c change, fn func(q store.DBTX) er
 		}
 		return nil
 	}
-	if q, ok := ctx.Value(apiTxKey{s}).(store.DBTX); ok {
+	if q, ok := s.st.DB.Transaction(ctx); ok {
 		return write(q)
 	}
 	if err := s.syncTemplates(ctx); err != nil {
@@ -231,6 +231,10 @@ const (
 
 // Setting returns a setting or its default.
 func (s *Service) Setting(ctx context.Context, key, def string) (string, error) {
+	// CLI changes must reach both cookie creation and verification immediately.
+	if key == SettingWebLogin || key == settingWebPassword || key == settingWebSessionKy {
+		return s.settingFresh(ctx, key, def)
+	}
 	m, err := s.settingsMap(ctx)
 	if err != nil {
 		return def, err

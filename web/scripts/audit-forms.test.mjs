@@ -17,15 +17,16 @@ function find(node, predicate) {
 }
 
 function load(path, modules, named = []) {
-  if (!components.has(path)) {
+  const key = [path, ...named].join(':')
+  if (!components.has(key)) {
     const source = readFileSync(new URL('../src/' + path, import.meta.url), 'utf8')
     const { outputText } = ts.transpileModule(source + '\nexport { ' + named.join(', ') + ' }', {
       compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
     })
-    components.set(path, new Function('require', 'exports', 'requestAnimationFrame', outputText))
+    components.set(key, new Function('require', 'exports', 'requestAnimationFrame', outputText))
   }
   const exports = {}
-  components.get(path)((name) => modules[name] || {}, exports, (fn) => fn())
+  components.get(key)((name) => modules[name] || {}, exports, (fn) => fn())
   return exports
 }
 
@@ -126,7 +127,77 @@ for (const kind of ['balancer', 'external']) {
     assert.deepEqual(writes, [path, path, 'grants/7', 'grants/8', path, 'grants/8'])
     assert.deepEqual(rows.map((r) => r.id), [9])
   })
+
+  test(kind + ' retracts a partially saved grant before the grant list reloads', async () => {
+    let rows = []
+    let fail = true
+    let finishReload
+    const { load, render } = harness({
+      api: {
+        get: async () => [...rows],
+        patch: async () => ({ id: 1 }),
+        post: async (_path, grant) => {
+          if (grant.groupId === 8 && fail) {
+            fail = false
+            throw new Error('temporary error')
+          }
+          rows.push({ id: grant.groupId, ...grant })
+        },
+        del: async (path) => { rows = rows.filter((row) => path !== `grants/${row.id}`) },
+      },
+    })
+    const { BalancerForm, ExternalForm } = load('extras.tsx', ['BalancerForm', 'ExternalForm'])
+    const form = kind === 'balancer' ? BalancerForm : ExternalForm
+    const props = {
+      b: { id: 1, name: 'Balance', members: [{ refId: 3 }, { refId: 4 }] },
+      x: { id: 1, name: 'External', url: 'https://example.org/' },
+      existingNames: [], nodes: [], cascades: [],
+      groups: { data: [7, 8].map((id) => ({ id, rules: [], name: String(id) })) },
+      grants: {
+        data: [],
+        reload: () => new Promise((resolve) => {
+          finishReload = () => { props.grants.data = [...rows]; resolve() }
+        }),
+      },
+      onSaved: noop,
+    }
+    const checkboxes = () => find(render(form, props), (n) => n.type === 'input' && n.props.type === 'checkbox')
+    for (const checkbox of checkboxes()) checkbox.props.onChange({ target: { checked: true } })
+    await submit(render(form, props))
+    assert.deepEqual(rows.map((row) => row.groupId), [7])
+    assert.ok(finishReload)
+    checkboxes()[0].props.onChange({ target: { checked: false } })
+    await submit(render(form, props))
+    assert.deepEqual(rows.map((row) => row.groupId), [8])
+    finishReload()
+  })
 }
+
+test('ordinary node config editing omits the node-wide client profile from the apply request', async () => {
+  const edited = '{"inbounds":[{"tag":"public","port":8389}]}'
+  const writes = []
+  const { load, render } = harness({
+    api: { post: async (path, body) => { writes.push({ path, body }); return {} } },
+    useLoad: () => ({
+      data: { inbounds: [], client: { custom: true }, inboundClients: { public: '{}' } },
+      reload: noop,
+    }),
+    extra: {
+      '../code': { CodeEditor: 'CodeEditor' },
+      '../components/PortRulesEditor': { extractInboundTagsFromJson: () => ['public'] },
+    },
+  })
+  const { NodeXrayConfigTab } = load('pages/NodeInspector.tsx', ['NodeXrayConfigTab'])
+  const tree = () => render(NodeXrayConfigTab, { node: { id: 1 }, onReload: noop })
+  find(tree(), (n) => n.type === 'CodeEditor')[0].props.onChange(edited)
+  const save = find(tree(), (n) => n.type === 'button' && n.props.children?.includes?.('common.save'))[0]
+  assert.equal(save.props.disabled, false)
+  await save.props.onClick()
+  assert.deepEqual(writes, [{
+    path: 'nodes/1/xray-config/apply',
+    body: { configJson: edited, ports: [], grantDefaultGroup: true },
+  }])
+})
 
 test('a blank part of the user term inherits the template and explicit zero overrides it', async () => {
   let body

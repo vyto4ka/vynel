@@ -271,16 +271,6 @@ func (s *Service) touchAPIToken(ctx context.Context, t *store.APIToken, ip strin
 	}
 }
 
-type apiTxKey struct{ svc *Service }
-
-// Reads used to build the user reply must see the uncommitted changes on the same connection.
-func (s *Service) db(ctx context.Context) store.DBTX {
-	if q, ok := ctx.Value(apiTxKey{s}).(store.DBTX); ok {
-		return q
-	}
-	return s.st.DB
-}
-
 // IdempotentRequest commits the user changes and their serialized response together.
 func (s *Service) IdempotentRequest(ctx context.Context, tokenID int64, key string, run func(context.Context) store.Idempotent) (*store.Idempotent, bool, error) {
 	if err := s.syncTemplates(ctx); err != nil {
@@ -288,7 +278,7 @@ func (s *Service) IdempotentRequest(ctx context.Context, tokenID int64, key stri
 	}
 	var reply *store.Idempotent
 	var replay bool
-	err := s.st.Tx(ctx, func(q store.DBTX) error {
+	err := s.st.TxContext(ctx, func(ctx context.Context, q store.DBTX) error {
 		prev, err := store.GetIdempotent(ctx, q, tokenID, key)
 		if err == nil {
 			reply, replay = prev, true
@@ -300,7 +290,7 @@ func (s *Service) IdempotentRequest(ctx context.Context, tokenID int64, key stri
 		if _, err := q.ExecContext(ctx, "SAVEPOINT user_request"); err != nil {
 			return err
 		}
-		result := run(context.WithValue(ctx, apiTxKey{s}, q))
+		result := run(ctx)
 		reply = &result
 		// Cache client errors without committing the earlier steps of a failed PATCH.
 		if result.Status >= 400 {

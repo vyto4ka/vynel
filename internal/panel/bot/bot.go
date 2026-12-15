@@ -252,7 +252,7 @@ func (b *Bot) watch(ctx context.Context) {
 				_, err := api.send(ctx, chat, text, nil)
 				return err
 			}); err != nil {
-				b.log.Warn("payment reminders pending retry")
+				b.log.Warn("payment reminder delivery", "err", err)
 			}
 		}
 		b.checkWebURL(ctx)

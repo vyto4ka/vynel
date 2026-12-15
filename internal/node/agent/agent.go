@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -137,10 +138,14 @@ type Agent struct {
 	// limit of addresses and the stats batches both use it, so Xray is asked once.
 	online   *nodev1.OnlineIPs
 	onlineAt time.Time
-	// ipBlocks are the panel's addresses over users' limits; blocksApplied: the running Xray
-	// has block rules in front of its own.
-	ipBlocks      []*nodev1.IPBlock
-	blocksApplied bool
+	ipBlocks atomic.Pointer[[]any]
+	ipWake   chan struct{}
+	// Serialize route updates with process changes. The worker never takes mu.
+	routesMu      sync.Mutex
+	routeState    *state.State
+	routeAddr     string
+	appliedBlocks []any
+	routesDirty   bool
 }
 
 // New opens the agent's state. Call Run to start.
@@ -210,7 +215,8 @@ func New(cfg Config) (*Agent, error) {
 		nginx: &nginx.Manager{Bin: cfg.NginxBin, DataDir: web, WWWDir: www, User: cfg.NginxUser, DecoySeed: cfg.DecoySeed, Log: cfg.Log.With("component", "nginx"),
 			CaddyStorage: filepath.Join(web, "caddy", "caddy")},
 		instanceID: hex.EncodeToString(instBytes[:]), startedAt: time.Now(),
-		statsCh: make(chan struct{}, 1), certKick: make(chan struct{}, 1), certReportCh: make(chan struct{}, 1)}
+		statsCh: make(chan struct{}, 1), certKick: make(chan struct{}, 1), certReportCh: make(chan struct{}, 1),
+		ipWake: make(chan struct{}, 1)}
 	a.proc.RestartAfterCrash = a.recoverXray
 	if err := a.ensureGeoDir(a.geoDir(nil)); err != nil {
 		st.Close()
@@ -248,7 +254,10 @@ func New(cfg Config) (*Agent, error) {
 func (a *Agent) Close() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.routesMu.Lock()
 	a.proc.Close()
+	a.routeState = nil
+	a.routesMu.Unlock()
 	if a.caddy != nil {
 		a.caddy.Close()
 	}
@@ -493,6 +502,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	a.mu.Unlock()
 	go a.collectLoop(ctx)
 	go a.onlineLoop(ctx)
+	go a.ipBlockLoop(ctx)
 	if a.certs != nil {
 		go a.certLoop(ctx)
 	}
@@ -727,7 +737,7 @@ func (a *Agent) session(parentCtx context.Context) error {
 				continue
 			}
 			if b, ok := m.Msg.(*nodev1.PanelMessage_IpBlocks); ok {
-				a.SetIPBlocks(ctx, b.IpBlocks.Blocks)
+				a.queueIPBlocks(b.IpBlocks.Blocks)
 				continue
 			}
 			if sa, ok := m.Msg.(*nodev1.PanelMessage_StatsAck); ok {
@@ -887,20 +897,15 @@ func (a *Agent) ApplySnapshot(ctx context.Context, s *nodev1.Snapshot) (retErr e
 				return
 			}
 			if restarting {
-				if prev == nil {
-					return
-				}
 				rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 				defer cancel()
-				webErr := a.applyWebLocked(rctx, prev.Caddy, prev.Nginx)
-				xrayErr := a.restartLocked(rctx, prev)
-				a.syncFirewall(rctx)
-				if rollbackErr := errors.Join(webErr, xrayErr); rollbackErr != nil {
+				if rollbackErr := a.restoreSnapshotLocked(rctx, prev, a.geoDir(next)); rollbackErr != nil {
 					retErr = errors.Join(retErr, fmt.Errorf("restore previous snapshot: %w", rollbackErr))
-					return
 				}
 			}
-			_ = os.RemoveAll(a.geoDir(next))
+			if err := os.RemoveAll(a.geoDir(next)); err != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("remove rejected geo assets: %w", err))
+			}
 		}()
 		full, _, _, err := a.resolvedXrayConfig(next)
 		if err != nil {
@@ -958,6 +963,32 @@ func (a *Agent) ApplySnapshot(ctx context.Context, s *nodev1.Snapshot) (retErr e
 		webErr = a.applyWebLocked(ctx, next.Caddy, next.Nginx)
 	}
 	return commit()
+}
+
+func (a *Agent) restoreSnapshotLocked(ctx context.Context, prev *state.State, rejectedGeoDir string) error {
+	a.routesMu.Lock()
+	// Release the rejected Xray's ports before the previous web server binds them.
+	a.proc.StopUsingAssets(rejectedGeoDir)
+	if !a.proc.Running() {
+		a.routeState = nil
+		a.certDoms = nil
+		if a.api != nil {
+			_ = a.api.Close()
+			a.api, a.apiAddr = nil, ""
+		}
+	}
+	a.routesMu.Unlock()
+	defer a.syncFirewall(ctx)
+	if prev == nil {
+		return a.applyWebLocked(ctx, nil, "")
+	}
+	webErr := a.applyWebLocked(ctx, prev.Caddy, prev.Nginx)
+	xrayErr := a.restartLocked(ctx, prev)
+	if err := errors.Join(webErr, xrayErr); err != nil {
+		prev.Hash = ""
+		return err
+	}
+	return nil
 }
 
 // webTakesXrayPort reports whether the next web config binds a TCP socket that the current
@@ -1289,9 +1320,15 @@ func (a *Agent) restartLocked(ctx context.Context, st *state.State) error {
 		// Xray counters live in memory: collect them before the restart drops them.
 		a.collectLocked(ctx)
 	}
+	a.routesMu.Lock()
+	defer a.routesMu.Unlock()
 	if err := a.proc.ApplyWithAssets(ctx, full, a.geoDir(st)); err != nil {
+		if !a.proc.Running() {
+			a.routeState = nil
+		}
 		return err
 	}
+	a.routeState, a.appliedBlocks, a.routesDirty = nil, nil, false
 	if a.api == nil || a.apiAddr != apiAddr {
 		if a.api != nil {
 			a.api.Close()
@@ -1308,9 +1345,10 @@ func (a *Agent) restartLocked(ctx context.Context, st *state.State) error {
 	}
 	a.certDoms = domains
 	// A new Xray runs the config's rules only: the blocks go in front again.
-	a.blocksApplied = false
-	if err := a.applyBlocksLocked(ctx, st); err != nil {
+	a.routeState, a.routeAddr = st, apiAddr
+	if err := a.applyBlocksLocked(ctx); err != nil {
 		a.log.Error("cannot apply address blocks after the restart", "err", err)
+		a.wakeIPBlocks()
 	}
 	return nil
 }

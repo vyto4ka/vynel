@@ -77,6 +77,39 @@ func newServer(t *testing.T) (*client, *service.Service, string) {
 	return &client{t: t, srv: srv, base: strings.TrimSuffix(base, "/")}, svc, pw
 }
 
+func TestLoginImmediatelyAfterCLIRename(t *testing.T) {
+	c, svc, pw := newServer(t)
+	login := func(name, password string) {
+		t.Helper()
+		data, err := json.Marshal(map[string]string{"login": name, "password": password})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := c.do("POST", "/api/login", string(data), true)
+		if w.Code != 200 || c.cookie == nil || !strings.Contains(w.Body.String(), `"login":"`+name+`"`) {
+			t.Fatalf("login as %s returned %d or stale name", name, w.Code)
+		}
+	}
+	login("boss", pw)
+	oldCookie := c.cookie
+	if w := c.do("GET", "/api/session", "", false); w.Code != 200 {
+		t.Fatal(w.Code)
+	}
+	next, err := service.New(svc.Store()).SetAdminCredentials(t.Context(), service.ActorCLI, "renamed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.cookie = nil
+	login("renamed", next)
+	if w := c.do("GET", "/api/session", "", false); w.Code != 200 || !strings.Contains(w.Body.String(), `"login":"renamed"`) {
+		t.Fatalf("new session rejected or stale: %d", w.Code)
+	}
+	c.cookie = oldCookie
+	if w := c.do("GET", "/api/session", "", false); w.Code != 401 {
+		t.Fatalf("old session status %d", w.Code)
+	}
+}
+
 func TestLoginAndAPI(t *testing.T) {
 	c, _, pw := newServer(t)
 

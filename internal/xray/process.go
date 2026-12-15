@@ -92,6 +92,16 @@ func (p *Process) Running() bool {
 	return p.cmd != nil
 }
 
+// StopUsingAssets stops the child and cancels recovery if it was started with dir.
+func (p *Process) StopUsingAssets(dir string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.Bin.AssetDir == dir {
+		p.cancelRecoveryLocked()
+		p.stopLocked()
+	}
+}
+
 // AbortStartup terminates an unready child so its supervisor can try another start.
 func (p *Process) AbortStartup() error {
 	p.mu.Lock()

@@ -374,12 +374,7 @@ function useGroupGrantEditor(kind: 'balancer' | 'external', refId: number | unde
                   disabled={disabled || viaRule}
                   onChange={(e) => {
                     const checked = e.target.checked
-                    setChanges((prev) => {
-                      const next = new Map(prev)
-                      if (checked === granted.has(group.id)) next.delete(group.id)
-                      else next.set(group.id, checked)
-                      return next
-                    })
+                    setChanges((prev) => new Map(prev).set(group.id, checked))
                   }}
                 />
                 {' '}{group.name}

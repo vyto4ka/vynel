@@ -34,6 +34,13 @@ func TestOwnTrojanAndVMessFormats(t *testing.T) {
 		}
 		proxies, _ := mihomoProxies([]service.Host{h}, id)
 		outbounds, _ := singBoxOutbounds([]service.Host{h}, id)
+		wantKey, wrongKey := "servername", "sni"
+		if protocol == "trojan" {
+			wantKey, wrongKey = "sni", "servername"
+		}
+		if proxies[0][wantKey] != h.SNI || proxies[0][wrongKey] != nil {
+			t.Errorf("%s must use %s for SNI, got %v", protocol, wantKey, proxies[0])
+		}
 		if proxies[0]["type"] != protocol || outbounds[0]["type"] != protocol ||
 			!FormatMihomo.Supports(h) || !FormatSingBox.Supports(h) || !FormatKaring.Supports(h) {
 			t.Fatalf("Mihomo=%v sing-box=%v", proxies, outbounds)

@@ -852,10 +852,25 @@ func (s *Service) checkBilling(ctx context.Context) error {
 	return nil
 }
 
-// DeliverPayments retries failed recipients on the next bot tick, including after a restart.
+const maxPaymentAttempts = 12
+
+func paymentRetry(err error, attempt int) (time.Duration, bool) {
+	if attempt >= maxPaymentAttempts {
+		return 0, false
+	}
+	delay := min(time.Minute<<(attempt-1), 6*time.Hour)
+	var policy interface{ RetryDelay() (time.Duration, bool) }
+	if errors.As(err, &policy) {
+		after, retry := policy.RetryDelay()
+		return max(delay, after), retry
+	}
+	return delay, true
+}
+
+// DeliverPayments keeps transient failures across restarts, separately for each recipient.
 func (s *Service) DeliverPayments(ctx context.Context, send func(int64, string) error) error {
 	q := s.st.DB
-	rows, err := store.PendingPayments(ctx, q)
+	rows, err := store.PendingPayments(ctx, q, s.now().Unix())
 	if err != nil {
 		return err
 	}
@@ -871,8 +886,18 @@ func (s *Service) DeliverPayments(ctx context.Context, send func(int64, string) 
 		}
 		if text != "" && slices.ContainsFunc(admins, func(a BotAdmin) bool { return a.ID == r.AdminID }) {
 			if err := send(r.AdminID, text); err != nil {
-				lastErr = err
-				continue
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				attempt := r.Attempts + 1
+				if delay, retry := paymentRetry(err, attempt); retry {
+					if dbErr := store.RetryPaymentReminder(ctx, q, r.ID, s.now().Add(delay).Unix()); dbErr != nil {
+						return dbErr
+					}
+					lastErr = fmt.Errorf("reminder %d attempt %d, retry in %s: %w", r.ID, attempt, delay, err)
+					continue
+				}
+				lastErr = fmt.Errorf("reminder %d stopped after %d attempts: %w", r.ID, attempt, err)
 			}
 		}
 		if err := store.FinishPaymentReminder(ctx, q, r.ID); err != nil {

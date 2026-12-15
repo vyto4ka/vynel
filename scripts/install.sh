@@ -858,7 +858,7 @@ gateway_port_spec() {
   port="${addr##*:}"
   [[ "$port" =~ ^[0-9]+$ ]] || port=9443
   case "$addr" in
-    127.0.0.1:*|localhost:*) bind="loopback" ;;
+    127.*:*|localhost:*) bind="loopback" ;;
     '[::1]:'*) bind="loopback6" ;;
   esac
   printf '%s:%s\n' "$port" "$bind"
@@ -868,6 +868,19 @@ gateway_port() {
   local spec
   spec="$(gateway_port_spec "$1")"
   printf '%s\n' "${spec%%:*}"
+}
+
+ask_gateway() {
+  [[ $GATEWAY_SET -eq 0 ]] || return 0
+  local spec port default=n
+  spec="$(gateway_port_spec "$GATEWAY_LISTEN")"
+  port="${spec%%:*}"
+  if [[ "$spec" == *:any ]]; then default=y; fi
+  if ask_yes "Подключать к этой панели другие серверы (ноды) в будущем? Откроет порт $port" "$default"; then
+    if [[ "$default" == n ]]; then GATEWAY_LISTEN=":$port"; fi
+  elif [[ "$default" == y ]]; then
+    GATEWAY_LISTEN="127.0.0.1:$port"
+  fi
 }
 
 # mode_ports MODE [GATEWAY_LISTEN] -> prints "PORT[/udp]:BIND:ROLE" lines required by MODE.
@@ -1104,7 +1117,7 @@ configure_release() {
 load_update_source() {
   local key value old_ref="" old_release="" old_url="" old_proxy=""
   [[ -f "$INSTALL_ENV" ]] || return 0
-  while IFS='=' read -r key value; do
+  while IFS='=' read -r key value || [[ -n "$key$value" ]]; do
     value="${value%$'\r'}"
     value="${value#\"}"; value="${value%\"}"
     value="${value#\'}"; value="${value%\'}"
@@ -1196,10 +1209,11 @@ ensure_memory() {
   if (( mem + swap < 2000 )) && [[ ! -e /swapfile-vynel ]]; then
     info "only ${mem} MB RAM: adding a 2 GB swap file for the build"
     fallocate -l 2G /swapfile-vynel 2>/dev/null || dd if=/dev/zero of=/swapfile-vynel bs=1M count=2048 status=none
+    TEMP_SWAP=1
     chmod 600 /swapfile-vynel
     mkswap /swapfile-vynel >/dev/null
     swapon /swapfile-vynel
-    TEMP_SWAP=1
+    TEMP_SWAP=2
   fi
 }
 
@@ -1769,8 +1783,13 @@ install_caddy() {
 }
 
 drop_temp_swap() {
+  if [[ $TEMP_SWAP -eq 2 ]]; then
+    swapoff /swapfile-vynel || return
+    TEMP_SWAP=1
+  fi
   if [[ $TEMP_SWAP -eq 1 ]]; then
-    swapoff /swapfile-vynel && rm -f /swapfile-vynel
+    rm -f /swapfile-vynel || return
+    TEMP_SWAP=0
   fi
 }
 
@@ -2019,6 +2038,35 @@ ask_bot_and_restore() {
   fi
 }
 
+# Pick a bind that is usable on this host while keeping remote access an explicit choice.
+restore_gateway() {
+  [[ ${GATEWAY_SET:-0} -eq 0 && -n "${BACKUP_GATEWAY_LISTEN:-}" ]] || return 0
+  local address="$BACKUP_GATEWAY_LISTEN" host port missing="${BACKUP_GATEWAY_IP_MISSING:-}"
+  port="$(gateway_port "$address")"
+  if [[ -z "$missing" ]]; then
+    # Older inspection binaries did not report whether the address is assigned locally.
+    host="${address%:*}"
+    host="${host#[}"; host="${host%]}"
+    case "$host" in
+      ""|localhost|127.*|::1|0.0.0.0|::) ;;
+      *)
+        if ! ip -o addr show 2>/dev/null | awk -v host="$host" '
+          $3 == "inet" || $3 == "inet6" { split($4, a, "/"); if (a[1] == host) found=1 }
+          END { exit !found }
+        '; then missing=1; fi
+        ;;
+    esac
+  fi
+  if [[ "$missing" != 1 ]]; then
+    GATEWAY_LISTEN="$address"
+  elif [[ "$MODE" != aio || "${BACKUP_REMOTE_NODES:-0}" =~ ^[1-9][0-9]*$ ]]; then
+    die "шлюз $address недоступен на этом сервере. Укажите --gateway-listen IP:$port с адресом нового сервера, доступным нодам"
+  else
+    GATEWAY_LISTEN="127.0.0.1:$port"
+    red "  шлюз $address недоступен на этом сервере, используется $GATEWAY_LISTEN. Для внешних нод укажите --gateway-listen IP:$port"
+  fi
+}
+
 # inspect_backup: reads 1-in-1 settings (mode, domains, email, node name/country, login mode)
 # from the archive before configuring the server, keeping any explicit CLI flags on top.
 inspect_backup() {
@@ -2057,9 +2105,7 @@ inspect_backup() {
     fi
   fi
   [[ -z "$EMAIL" ]] && EMAIL="$BACKUP_EMAIL"
-  if [[ ${GATEWAY_SET:-0} -eq 0 && -n "${BACKUP_GATEWAY_LISTEN:-}" ]]; then
-    GATEWAY_LISTEN="$BACKUP_GATEWAY_LISTEN"
-  fi
+  restore_gateway
   [[ -z "$NAME" ]] && NAME="$BACKUP_NAME"
   [[ -z "$COUNTRY" ]] && COUNTRY="$BACKUP_COUNTRY"
   [[ $ADMIN_LOGIN_SET -eq 0 && -n "$BACKUP_ADMIN_LOGIN" ]] && ADMIN_LOGIN="$BACKUP_ADMIN_LOGIN"
@@ -2197,7 +2243,7 @@ do_aio() {
   detect_ip
   detect_country
   if [[ $WIZARD -eq 1 ]]; then
-    preflight_ports
+    preflight_system
     echo
     green "Всё на одном сервере: панель + VPN-нода"
     echo "  Enter — оставить значение в скобках."
@@ -2222,11 +2268,10 @@ do_aio() {
     COUNTRY="$(printf '%s' "$COUNTRY" | tr '[:lower:]' '[:upper:]')"
     [[ -z "$COUNTRY" || "$COUNTRY" =~ ^[A-Z]{2}$ ]] || die "код страны — две латинские буквы, например NL"
     ask NAME "Название сервера в клиентах" "${NAME:-$(country_name "$COUNTRY")}"
-    if [[ $GATEWAY_SET -eq 0 ]] && ! ask_yes "Подключать к этой панели другие серверы (ноды) в будущем? Откроет порт 9443" y; then
-      GATEWAY_LISTEN="127.0.0.1:9443"
-    fi
-    ask ADMIN_LOGIN "Логин для веб-панели (пароль сгенерируется сам)" "$ADMIN_LOGIN"
     ask_bot_and_restore
+    inspect_backup
+    ask_gateway
+    ask ADMIN_LOGIN "Логин для веб-панели (пароль сгенерируется сам)" "$ADMIN_LOGIN"
     ask_security
     SUB_DOMAIN="${SUB_DOMAIN:-$DOMAIN}"
     echo
@@ -2509,6 +2554,7 @@ do_node() (
   stage="$(mktemp -d -- "$NODE_DATA/.join.XXXXXX")"
   node_install_exit() {
     local rc=$? recovered=1
+    drop_temp_swap || red "  could not remove temporary swap /swapfile-vynel"
     if [[ $rc -ne 0 && $committed -eq 0 ]]; then
       if [[ $writing_unit -eq 1 ]]; then
         systemctl stop vynel-node || recovered=0
@@ -2681,6 +2727,7 @@ do_update() (
   stage="$(mktemp -d -- "$(dirname "$VYNEL_BIN")/.vynel-update.XXXXXX")"
   update_exit() {
     local rc=$? recovered=1
+    drop_temp_swap || red "  could not remove temporary swap /swapfile-vynel"
     if [[ $rc -ne 0 && $committed -eq 0 ]]; then
       if [[ $restarting -eq 1 ]]; then
         red "  rolling back the update"
@@ -2813,11 +2860,12 @@ do_update() (
     fi
     green "  ✓ $u active"
   done
-  if [[ $PANEL_INSTALLED -eq 1 && -z "$LOCAL_BIN" ]]; then
-    admin setting install.command "$(script_command)" >/dev/null
-  fi
   if [[ -z "$LOCAL_BIN" || ! -f "$INSTALL_ENV" ]]; then save_install_env; fi
   committed=1
+  if [[ $PANEL_INSTALLED -eq 1 && -z "$LOCAL_BIN" ]] &&
+     ! admin setting install.command "$(script_command)" >/dev/null; then
+    red "  vynel updated, but could not refresh the installer command for new nodes"
+  fi
   echo
   pink "══════════════════════════  vynel обновлён  ══════════════════════════"
   echo
@@ -2877,6 +2925,7 @@ do_harden() {
 # ================================================================== the form
 SETUP_DIR=""
 cleanup_setup_dir() {
+  drop_temp_swap || red "  could not remove temporary swap /swapfile-vynel"
   if [[ -n "$SETUP_DIR" ]]; then
     rm -rf "$SETUP_DIR"
   fi

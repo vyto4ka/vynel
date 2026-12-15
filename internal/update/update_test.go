@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -203,6 +204,25 @@ func TestRunUsesBuiltInInstallerForLegacyRelease(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "built-in transaction") || strings.Contains(out.String(), "legacy installer") {
 		t.Fatalf("unexpected installer output: %s", &out)
+	}
+}
+
+func TestRunBoundsWaitForInstallerOutput(t *testing.T) {
+	withUnsignedBuiltIn(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("#!/bin/sh\n" + updateTransactionMarker + "\nsleep 1 &\n"))
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	oldResult, oldLog, oldDelay := ResultFile, LogFile, installerWaitDelay
+	t.Cleanup(func() { ResultFile, LogFile, installerWaitDelay = oldResult, oldLog, oldDelay })
+	ResultFile, LogFile, installerWaitDelay = filepath.Join(dir, "last.json"), filepath.Join(dir, "update.log"), 40*time.Millisecond
+	err := run(t.Context(), nil, Source{Release: ReleaseLatest, ReleaseURL: srv.URL}, true, nil)
+	if !errors.Is(err, exec.ErrWaitDelay) {
+		t.Fatalf("installer wait: %v", err)
+	}
+	if st := LastResult(); st == nil || st.OK || st.Running {
+		t.Fatalf("installer status: %+v", st)
 	}
 }
 

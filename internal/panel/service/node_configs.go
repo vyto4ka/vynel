@@ -1076,14 +1076,15 @@ func (s *Service) resolveApplySource(ctx context.Context, q store.DBTX, prev *st
 		xrayconf.FillNodeDocumentFallback(doc, fallback)
 		out.inboundSources = map[string]inboundTemplateSource{}
 		out.inboundClients = map[string]string{}
-		for tag := range xrayconf.InboundByTagMap(doc) {
+		for tag, inbound := range xrayconf.InboundByTagMap(doc) {
+			if !xrayconf.AcceptsClients(str(inbound["protocol"])) {
+				continue
+			}
 			out.inboundClients[tag] = out.clientJSON
 			if in.Append && prev != nil && len(templateIDs) == 0 {
 				out.inboundClients[tag] = prev.ClientJSON
 			}
-		}
-		if out.templateID != "" {
-			for tag := range xrayconf.InboundByTagMap(doc) {
+			if out.templateID != "" {
 				out.inboundSources[tag] = inboundTemplateSource{id: out.templateID, tag: tag}
 			}
 		}
@@ -1122,8 +1123,10 @@ func (s *Service) resolveApplySource(ctx context.Context, q store.DBTX, prev *st
 				}
 				xrayconf.FillNodeDocumentFallback(dst, fallback)
 				clients := make(map[string]string, len(out.inboundClients)+len(existingNIs))
-				for tag := range xrayconf.InboundByTagMap(dst) {
-					clients[tag] = prev.ClientForInbound(tag)
+				for tag, inbound := range xrayconf.InboundByTagMap(dst) {
+					if xrayconf.AcceptsClients(str(inbound["protocol"])) {
+						clients[tag] = prev.ClientForInbound(tag)
+					}
 				}
 				var renamed map[string]string
 				doc, out.ports, renamed, out.portRuleIndexes = xrayconf.MergeConfigsWithPortRuleIndexes(dst, prev.Ports, doc, out.ports)
@@ -1204,7 +1207,14 @@ func (s *Service) resolveApplySource(ctx context.Context, q store.DBTX, prev *st
 			out.inboundSources = picked
 		}
 	}
-	if prev != nil && len(templateIDs) == 0 && !in.Append {
+	if in.Client != nil {
+		raw, err := encodeClient(*in.Client)
+		if err != nil {
+			return nil, err
+		}
+		out.clientJSON = raw
+		out.inboundClients = nil
+	} else if prev != nil && len(templateIDs) == 0 && !in.Append {
 		out.clientJSON = prev.ClientJSON
 		out.inboundClients = maps.Clone(prev.InboundClients)
 		if len(out.inboundClients) > 0 {
@@ -1213,17 +1223,9 @@ func (s *Service) resolveApplySource(ctx context.Context, q store.DBTX, prev *st
 				return nil, invalid("%v", err)
 			}
 			tags := xrayconf.InboundByTagMap(doc)
-			maps.DeleteFunc(out.inboundClients, func(tag, _ string) bool { return tags[tag] == nil })
-		}
-	}
-	if in.Client != nil {
-		raw, err := encodeClient(*in.Client)
-		if err != nil {
-			return nil, err
-		}
-		out.clientJSON = raw
-		if in.Append || len(templateIDs) > 0 {
-			out.inboundClients = nil
+			maps.DeleteFunc(out.inboundClients, func(tag, _ string) bool {
+				return !xrayconf.AcceptsClients(str(tags[tag]["protocol"]))
+			})
 		}
 	}
 	maps.DeleteFunc(out.inboundClients, func(_, client string) bool { return client == out.clientJSON })

@@ -41,6 +41,14 @@ type apiError struct {
 
 func (e *apiError) Error() string { return fmt.Sprintf("telegram: %d %s", e.Code, e.Description) }
 
+// RetryDelay respects Telegram's flood control and stops retrying rejected messages.
+func (e *apiError) RetryDelay() (time.Duration, bool) {
+	if e.RetryAfter > 0 {
+		return time.Duration(e.RetryAfter) * time.Second, true
+	}
+	return 0, e.Code != http.StatusBadRequest && e.Code != http.StatusForbidden
+}
+
 type response struct {
 	OK          bool            `json:"ok"`
 	Result      json.RawMessage `json:"result"`

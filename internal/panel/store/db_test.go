@@ -1,10 +1,47 @@
 package store
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
+
+func TestTxContextRoutesReadsAndWritesToOwnConnection(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	st, err := Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	rollback := errors.New("rollback")
+	err = st.TxContext(ctx, func(ctx context.Context, q DBTX) error {
+		if err := SetSetting(ctx, st.DB, "test.key", "uncommitted"); err != nil {
+			return err
+		}
+		got, ok, err := GetSetting(ctx, q, "test.key")
+		if err != nil || !ok || got != "uncommitted" {
+			t.Fatalf("transaction read %q, %v", got, err)
+		}
+		settings, err := AllSettings(ctx, st.DB)
+		if err != nil || settings["test.key"] != got {
+			t.Fatalf("pool read failed: %v", err)
+		}
+		if _, ok, err := GetSetting(ctx, st.DB, "test.key"); err != nil || !ok {
+			t.Fatalf("row read failed: %v", err)
+		}
+		return rollback
+	})
+	if !errors.Is(err, rollback) {
+		t.Fatal(err)
+	}
+	if _, ok, err := GetSetting(ctx, st.DB, "test.key"); err != nil || ok {
+		t.Fatalf("write survived rollback: %v", err)
+	}
+}
 
 func TestDatabasePathWithReservedCharacters(t *testing.T) {
 	dir := t.TempDir()

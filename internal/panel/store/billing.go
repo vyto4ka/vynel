@@ -109,9 +109,11 @@ func QueuePayment(ctx context.Context, q DBTX, nodeID, expenseID, due int64, adm
 		return nil
 	}
 	query := "UPDATE node_billing SET reminded_for=? WHERE node_id=? AND paid_until=? AND reminded_for<>?"
+	clearPrevious := "DELETE FROM billing_reminders WHERE node_id=?"
 	id := nodeID
 	if expenseID != 0 {
 		query = "UPDATE billing_expenses SET reminded_for=? WHERE id=? AND paid_until=? AND reminded_for<>?"
+		clearPrevious = "DELETE FROM billing_reminders WHERE expense_id=?"
 		id = expenseID
 	}
 	res, err := q.ExecContext(ctx, query, due, id, due, due)
@@ -121,7 +123,7 @@ func QueuePayment(ctx context.Context, q DBTX, nodeID, expenseID, due int64, adm
 	if n, err := res.RowsAffected(); err != nil || n == 0 {
 		return err
 	}
-	if _, err := q.ExecContext(ctx, "DELETE FROM billing_reminders WHERE node_id=? OR expense_id=?", nodeID, expenseID); err != nil {
+	if _, err := q.ExecContext(ctx, clearPrevious, id); err != nil {
 		return err
 	}
 	for _, admin := range admins {
@@ -135,11 +137,12 @@ func QueuePayment(ctx context.Context, q DBTX, nodeID, expenseID, due int64, adm
 
 type PaymentReminder struct {
 	ID, AdminID, NodeID, ExpenseID, PaidUntil int64
+	Attempts                                  int
 }
 
-func PendingPayments(ctx context.Context, q DBTX) ([]PaymentReminder, error) {
-	rows, err := q.QueryContext(ctx, `SELECT id, admin_id, coalesce(node_id,0), coalesce(expense_id,0), paid_until
-		FROM billing_reminders ORDER BY id`)
+func PendingPayments(ctx context.Context, q DBTX, now int64) ([]PaymentReminder, error) {
+	rows, err := q.QueryContext(ctx, `SELECT id, admin_id, coalesce(node_id,0), coalesce(expense_id,0), paid_until, attempts
+		FROM billing_reminders WHERE next_attempt_at <= ? ORDER BY id`, now)
 	if err != nil {
 		return nil, err
 	}
@@ -147,12 +150,17 @@ func PendingPayments(ctx context.Context, q DBTX) ([]PaymentReminder, error) {
 	var out []PaymentReminder
 	for rows.Next() {
 		var r PaymentReminder
-		if err := rows.Scan(&r.ID, &r.AdminID, &r.NodeID, &r.ExpenseID, &r.PaidUntil); err != nil {
+		if err := rows.Scan(&r.ID, &r.AdminID, &r.NodeID, &r.ExpenseID, &r.PaidUntil, &r.Attempts); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+func RetryPaymentReminder(ctx context.Context, q DBTX, id, next int64) error {
+	_, err := q.ExecContext(ctx, "UPDATE billing_reminders SET attempts=attempts+1, next_attempt_at=? WHERE id=?", next, id)
+	return err
 }
 
 func FinishPaymentReminder(ctx context.Context, q DBTX, id int64) error {

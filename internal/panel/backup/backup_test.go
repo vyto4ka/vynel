@@ -6,8 +6,10 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -503,5 +505,58 @@ func TestInspectSetupPanelOnlyEncrypted(t *testing.T) {
 	if info.Mode != "panel" || info.Domain != "panel.example.com" || info.SubDomain != "sub.example.com" ||
 		info.Email != "root@example.com" || info.GatewayListen != ":10443" {
 		t.Fatalf("unexpected panel SetupInfo: %+v", info)
+	}
+}
+
+func TestInspectSetupDetectsUnavailableGatewayIP(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dir, "panel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	type gatewayCase struct {
+		name, address, want string
+		missing             bool
+	}
+	cases := []gatewayCase{
+		{"old host", "[2001:0db8:0:0:0:0:0:7]:10443", "[2001:db8::7]:10443", true},
+		{"loopback", "127.0.0.2:10443", "127.0.0.2:10443", false},
+	}
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, addr := range addrs {
+		host, _, _ := strings.Cut(addr.String(), "/")
+		if ip := net.ParseIP(host); ip != nil && ip.IsGlobalUnicast() {
+			listen := net.JoinHostPort(ip.String(), "10443")
+			cases = append(cases, gatewayCase{"this host", listen, listen, false})
+			break
+		}
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := store.SetSetting(ctx, st.DB, service.SettingGatewayListen, tc.address); err != nil {
+				t.Fatal(err)
+			}
+			var data bytes.Buffer
+			if _, err := Create(ctx, st, dir, "test", &data); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(t.TempDir(), "backup.tar.gz")
+			if err := os.WriteFile(path, data.Bytes(), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			info, err := InspectSetup(ctx, path, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.GatewayListen != tc.want || info.GatewayIPMissing != tc.missing {
+				t.Fatalf("got %q, missing=%v, want %q, missing=%v", info.GatewayListen, info.GatewayIPMissing, tc.want, tc.missing)
+			}
+		})
 	}
 }

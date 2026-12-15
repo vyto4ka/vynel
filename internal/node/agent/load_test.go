@@ -187,17 +187,19 @@ func TestNodeLoad(t *testing.T) {
 	}
 	a.mu.Lock()
 	start = time.Now()
-	err = a.cfg.Xray.SetRules(ctx, a.apiAddr, map[string]any{"rules": blockRules(a.ipBlocks)})
-	t.Logf("adrules alone, %d rules: %v %v", len(a.ipBlocks), time.Since(start).Round(time.Millisecond), err)
+	rules := *a.ipBlocks.Load()
+	err = a.cfg.Xray.SetRules(ctx, a.apiAddr, map[string]any{"rules": rules})
+	t.Logf("adrules alone, %d rules: %v %v", len(rules), time.Since(start).Round(time.Millisecond), err)
 	a.mu.Unlock()
 	var busers, srcs []string
-	for _, b := range a.ipBlocks {
-		busers = append(busers, strconv.FormatInt(b.UserId, 10))
-		srcs = append(srcs, b.Ips...)
+	for _, raw := range rules {
+		r := raw.(map[string]any)
+		busers = append(busers, r["user"].([]string)...)
+		srcs = append(srcs, r["source"].([]string)...)
 	}
 	for _, rs := range [][]any{
 		{map[string]any{"ruleTag": "one", "user": busers, "source": srcs, "outboundTag": xrayconf.IPBlockTag}},
-		blockRules(a.ipBlocks),
+		rules,
 	} {
 		start = time.Now()
 		err = a.cfg.Xray.SetRules(ctx, a.apiAddr, map[string]any{"rules": rs})

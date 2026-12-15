@@ -36,7 +36,35 @@ type DBTX interface {
 
 // Store owns the database handle.
 type Store struct {
-	DB *sql.DB
+	DB *Database
+}
+
+// Database routes context-aware queries to the request's transaction. Asking the
+// single-connection pool for a second connection here would wait for ourselves.
+type Database struct{ *sql.DB }
+
+func (db *Database) Transaction(ctx context.Context) (DBTX, bool) {
+	q, ok := ctx.Value(db).(DBTX)
+	return q, ok
+}
+
+func (db *Database) conn(ctx context.Context) DBTX {
+	if q, ok := db.Transaction(ctx); ok {
+		return q
+	}
+	return db.DB
+}
+
+func (db *Database) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return db.conn(ctx).ExecContext(ctx, query, args...)
+}
+
+func (db *Database) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	return db.conn(ctx).QueryContext(ctx, query, args...)
+}
+
+func (db *Database) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	return db.conn(ctx).QueryRowContext(ctx, query, args...)
 }
 
 // SQLiteURI keeps filename characters such as #, % and ? out of URI syntax.
@@ -94,14 +122,24 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
-	return &Store{DB: db}, nil
+	return &Store{DB: &Database{db}}, nil
 }
 
 // Close closes the database.
 func (s *Store) Close() error { return s.DB.Close() }
 
+// TxContext also binds the transaction to calls made by fn through this Store's DB.
+func (s *Store) TxContext(ctx context.Context, fn func(context.Context, DBTX) error) error {
+	return s.Tx(ctx, func(q DBTX) error {
+		return fn(context.WithValue(ctx, s.DB, q), q)
+	})
+}
+
 // Tx runs fn in a transaction, committing when it returns nil.
 func (s *Store) Tx(ctx context.Context, fn func(q DBTX) error) error {
+	if _, ok := s.DB.Transaction(ctx); ok {
+		return errors.New("cannot start a nested transaction")
+	}
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err

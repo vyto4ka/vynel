@@ -48,6 +48,9 @@ const ReleaseLatest = "latest"
 const releasesBase = "https://github.com/vyto4ka/vynel/releases"
 const updateTransactionMarker = "# vynel: transactional update"
 
+// Leave time for the installer's rollback when its context is canceled.
+var installerWaitDelay = 2 * time.Minute
+
 // Channel names, as `vynel update --channel` and the installer's --channel take them.
 const (
 	ChannelStable = "stable"
@@ -545,6 +548,7 @@ func run(ctx context.Context, w io.Writer, s Source, allowUnsigned bool, lock *o
 		instArgs = append(instArgs, "--allow-unsigned-updates")
 	}
 	cmd := exec.CommandContext(ctx, "bash", instArgs...)
+	cmd.WaitDelay = installerWaitDelay
 	if lock != nil && runtime.GOOS != "windows" {
 		cmd.ExtraFiles = []*os.File{lock}
 		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }

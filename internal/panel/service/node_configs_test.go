@@ -625,6 +625,68 @@ func TestMergeNodeConfigPreservesClientSettingsOnRenamedInbound(t *testing.T) {
 					t.Fatalf("inbound %s: client=%+v (err=%v), want %s", ni.Tag, c, err, want)
 				}
 			}
+
+			apply := NodeConfigApplyInput{
+				ConfigJSON:     current.ConfigJSON,
+				Ports:          current.Ports,
+				SaveAsTemplate: &SaveAsTemplateSpec{ID: mode + "-unified", Title: "Unified profiles"},
+			}
+			if _, err := f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, apply); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "разные клиентские настройки") {
+				t.Fatalf("save with distinct client profiles: %v", err)
+			}
+			apply.Client = &ProfileClient{Custom: true, Mode: "json", Config: first}
+			must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, apply))
+			current = must(store.GetNodeConfig(f.ctx, f.s.st.DB, n.ID))
+			savedTemplate := must(store.GetXrayTemplate(f.ctx, f.s.st.DB, apply.SaveAsTemplate.ID))
+			if len(current.InboundClients) != 0 || current.ClientJSON == "" || savedTemplate.ClientJSON != current.ClientJSON {
+				t.Fatalf("explicit client profile did not replace the per-inbound settings: %+v", current)
+			}
+			var client ProfileClient
+			if err := json.Unmarshal([]byte(current.ClientJSON), &client); err != nil || client.Config != first {
+				t.Fatalf("saved client profile = %+v (%v), want %s", client, err, first)
+			}
+		})
+	}
+}
+
+func TestApplyNodeConfigOmitsServiceInboundsFromClientProfiles(t *testing.T) {
+	f := newFixture(t)
+	must(f.s.SaveXrayTemplate(f.ctx, ActorCLI, "plain", XrayTemplateInput{
+		Title:      "Plain",
+		ConfigJSON: `{"inbounds":[{"tag":"plain","protocol":"vmess","port":8388},{"tag":"metrics","protocol":"dokodemo-door","listen":"127.0.0.1","port":10086,"settings":{"address":"127.0.0.1"}}]}`,
+	}, true))
+	must(f.s.SaveXrayTemplate(f.ctx, ActorCLI, "custom", XrayTemplateInput{
+		Title:      "Custom",
+		ConfigJSON: `{"inbounds":[{"tag":"custom","protocol":"vmess","port":8389}]}`,
+		Client:     &ProfileClient{Custom: true, Mode: "json", Config: `{"dns":{"servers":["192.0.2.53"]}}`},
+	}, true))
+
+	for _, mode := range []string{"merge", "append"} {
+		t.Run(mode, func(t *testing.T) {
+			n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: mode, Code: mode, Manual: true}))
+			apply := NodeConfigApplyInput{TemplateIDs: []string{"plain", "custom"}}
+			if mode == "append" {
+				must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{TemplateID: "plain"}))
+				apply = NodeConfigApplyInput{TemplateID: "custom", Append: true}
+			}
+			must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, apply))
+			nc := must(store.GetNodeConfig(f.ctx, f.s.st.DB, n.ID))
+			plain, hasPlain := nc.InboundClients["plain"]
+			if len(nc.InboundClients) != 1 || !hasPlain || plain != "" || nc.ClientJSON == "" {
+				t.Fatalf("client profiles: default = %q, overrides = %v", nc.ClientJSON, nc.InboundClients)
+			}
+
+			// A stored empty override for a service inbound must not block saving a shared client profile.
+			nc.InboundClients = map[string]string{"metrics": ""}
+			must0(t, store.SaveNodeConfig(f.ctx, f.s.st.DB, nc))
+			must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{
+				ConfigJSON:     nc.ConfigJSON,
+				Ports:          nc.Ports,
+				SaveAsTemplate: &SaveAsTemplateSpec{ID: mode + "-service", Title: "Service inbound"},
+			}))
+			if nc := must(store.GetNodeConfig(f.ctx, f.s.st.DB, n.ID)); len(nc.InboundClients) != 0 {
+				t.Fatalf("in-place edit retained service inbound overrides: %v", nc.InboundClients)
+			}
 		})
 	}
 }

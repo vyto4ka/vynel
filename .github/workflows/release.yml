@@ -70,7 +70,7 @@ jobs:
             echo "::error::tag $tag points to a different commit ($tagged)"; exit 1
           fi
           draft="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" | jq -r --arg tag "$tag" '.[] | select(.tag_name == $tag) | .draft')"
-          if [[ "$draft" == false ]]; then
+          if grep -qx false <<<"$draft"; then
             echo "::error::the release $tag already exists: a published release is never replaced, make a new version"; exit 1
           fi
           {

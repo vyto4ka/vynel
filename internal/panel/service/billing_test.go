@@ -72,6 +72,10 @@ func TestPaymentReminderRetriesOnlyFailedRecipients(t *testing.T) {
 	f.s = New(f.s.Store())
 	f.s.SetClock(func() time.Time { return f.now })
 	must0(t, f.s.checkBilling(f.ctx))
+	if got := len(drainPayments(t, f)); got != 0 {
+		t.Fatalf("retried %d reminders before backoff elapsed", got)
+	}
+	f.now = f.now.Add(time.Minute)
 	must0(t, f.s.DeliverPayments(f.ctx, func(chat int64, _ string) error {
 		if chat != 2 {
 			t.Fatal("duplicate reminder")
@@ -81,6 +85,33 @@ func TestPaymentReminderRetriesOnlyFailedRecipients(t *testing.T) {
 	}))
 	if delivered != 80 || len(drainPayments(t, f)) != 0 {
 		t.Fatalf("delivered %d, want 80 exactly once", delivered)
+	}
+}
+
+func TestPaymentRetriesAreBounded(t *testing.T) {
+	f := newFixture(t)
+	must0(t, f.s.saveBotAdmins(f.ctx, ActorCLI, []BotAdmin{{ID: 1}}))
+	must(f.s.CreateExpense(f.ctx, ActorCLI, ExpenseInput{Name: "retry", PaidUntil: f.now.Unix() + 3600}))
+	must0(t, f.s.checkBilling(f.ctx))
+	attempts := 0
+	for i := 0; i < maxPaymentAttempts; i++ {
+		err := f.s.DeliverPayments(f.ctx, func(int64, string) error {
+			attempts++
+			return context.DeadlineExceeded
+		})
+		if err == nil || attempts != i+1 {
+			t.Fatalf("attempt %d: %v", attempts, err)
+		}
+		f.now = f.now.Add(min(time.Minute<<i, 6*time.Hour) - time.Second)
+		if n := len(drainPayments(t, f)); n != 0 {
+			t.Fatal("retried too soon")
+		}
+		f.now = f.now.Add(time.Second)
+	}
+	f.now = f.now.Add(24 * time.Hour)
+	must0(t, f.s.checkBilling(f.ctx))
+	if n := len(drainPayments(t, f)); n != 0 {
+		t.Fatal("retried exhausted reminder")
 	}
 }
 

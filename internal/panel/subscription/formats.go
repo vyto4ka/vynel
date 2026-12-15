@@ -203,17 +203,19 @@ func mihomoProxies(hosts []service.Host, uuid string, reserved ...string) ([]map
 			"name": names[i], "type": "vless", "server": h.Address, "port": h.Port, "uuid": uuid,
 			"network": "tcp", "udp": true,
 		}
+		sniKey := "servername"
 		switch h.Protocol {
 		case "vmess":
 			p["type"], p["alterId"], p["cipher"] = "vmess", 0, "auto"
 		case "trojan":
+			sniKey = "sni"
 			p["type"], p["password"] = "trojan", uuid
 			delete(p, "uuid")
 		}
 		switch h.Security {
 		case "reality":
 			p["tls"] = true
-			p["servername"] = h.SNI
+			p[sniKey] = h.SNI
 			ro := map[string]any{"public-key": h.PublicKey, "short-id": h.ShortID}
 			if h.MLKEM {
 				ro["support-x25519mlkem768"] = true
@@ -222,7 +224,7 @@ func mihomoProxies(hosts []service.Host, uuid string, reserved ...string) ([]map
 			p["client-fingerprint"] = mihomoFingerprint(h.Fingerprint)
 		case "tls":
 			p["tls"] = true
-			p["servername"] = h.SNI
+			p[sniKey] = h.SNI
 			if h.Fingerprint != "" {
 				p["client-fingerprint"] = mihomoFingerprint(h.Fingerprint)
 			}

@@ -81,8 +81,8 @@ cat >"$tmp/install.env" <<'ENV'
 VYNEL_REF=feature/ui
 VYNEL_RELEASE=edge-feature-ui
 VYNEL_RELEASE_URL=https://mirror.example/vynel
-VYNEL_GH_PROXY=https://proxy.example/
 ENV
+printf 'VYNEL_GH_PROXY=https://proxy.example/' >>"$tmp/install.env"
 (
   eval "$block"
   eval "$source_fn"
@@ -149,6 +149,7 @@ got_mode="$(MODE="" TOKEN="" DOMAIN="" RESTORE="/tmp/b.tar.gz" WIZARD=0 MANUAL=0
 
 # ---- inspect_backup fills 1-in-1 settings and respects explicit CLI flags ----
 inspect_fn="$(sed -n '/^inspect_backup()/,/^}/p' scripts/install.sh)"
+gateway_fns="$(sed -n '/^gateway_port_spec()/,/^}/p; /^gateway_port()/,/^}/p; /^restore_gateway()/,/^}/p; /^ask_gateway()/,/^}/p' scripts/install.sh)"
 [[ -n "$inspect_fn" ]] || bad "inspect_backup not found in install.sh"
 touch "$tmp/fake-backup.tar.gz"
 cat >"$tmp/fake-vynel" <<'EOF'
@@ -178,7 +179,7 @@ got_restore="$(
   RESTORE="$tmp/fake-backup.tar.gz" SETUP_BIN="$tmp/fake-vynel" BACKUP_INSPECTED=0 \
   MODE="restore" DOMAIN="" SUB_DOMAIN="" EMAIL="" NAME="" COUNTRY="" ADMIN_LOGIN="admin" \
   LOGIN_MODE="" SESSION_PATHS="" DOMAIN_SET=0 SUB_DOMAIN_SET=0 ADMIN_LOGIN_SET=0 \
-  bash -c "$valid_fn; $inspect_fn; inspect_backup; printf '%s|%s|%s|%s|%s|%s|%s|%s|%s' \"\$MODE\" \"\$DOMAIN\" \"\$SUB_DOMAIN\" \"\$EMAIL\" \"\$COUNTRY\" \"\$ADMIN_LOGIN\" \"\$LOGIN_MODE\" \"\$SESSION_PATHS\" \"\$GATEWAY_LISTEN\""
+  bash -c "$valid_fn; $gateway_fns; $inspect_fn; inspect_backup; printf '%s|%s|%s|%s|%s|%s|%s|%s|%s' \"\$MODE\" \"\$DOMAIN\" \"\$SUB_DOMAIN\" \"\$EMAIL\" \"\$COUNTRY\" \"\$ADMIN_LOGIN\" \"\$LOGIN_MODE\" \"\$SESSION_PATHS\" \"\$GATEWAY_LISTEN\""
 )"
 expect "inspect_backup 1-in-1 defaults" "aio|vpn.example.com|sub.example.com|ops@example.com|NL|chief|link|yes|127.0.0.1:10443" "$got_restore"
 
@@ -186,9 +187,37 @@ got_override="$(
   RESTORE="$tmp/fake-backup.tar.gz" SETUP_BIN="$tmp/fake-vynel" BACKUP_INSPECTED=0 \
   MODE="restore" DOMAIN="new.example.com" SUB_DOMAIN="newsub.example.com" EMAIL="" NAME="" COUNTRY="" ADMIN_LOGIN="boss" \
   LOGIN_MODE="" SESSION_PATHS="" DOMAIN_SET=1 SUB_DOMAIN_SET=1 ADMIN_LOGIN_SET=1 GATEWAY_SET=1 GATEWAY_LISTEN=":11443" \
-  bash -c "$valid_fn; $inspect_fn; inspect_backup; printf '%s|%s|%s|%s|%s' \"\$MODE\" \"\$DOMAIN\" \"\$SUB_DOMAIN\" \"\$ADMIN_LOGIN\" \"\$GATEWAY_LISTEN\""
+  bash -c "$valid_fn; $gateway_fns; $inspect_fn; inspect_backup; printf '%s|%s|%s|%s|%s' \"\$MODE\" \"\$DOMAIN\" \"\$SUB_DOMAIN\" \"\$ADMIN_LOGIN\" \"\$GATEWAY_LISTEN\""
 )"
 expect "inspect_backup CLI overrides win" "aio|new.example.com|newsub.example.com|boss|:11443" "$got_override"
+
+(
+  eval "$gateway_fns"
+  MODE=aio GATEWAY_SET=0 BACKUP_REMOTE_NODES=0 BACKUP_GATEWAY_LISTEN="[2001:db8::7]:10443"
+  # A current inspection binary can report local address ownership without iproute2.
+  ip() { return 127; }
+  red() { :; }; die() { echo "$*"; exit 1; }
+  BACKUP_GATEWAY_IP_MISSING=0
+  restore_gateway
+  [[ "$GATEWAY_LISTEN" == "[2001:db8::7]:10443" ]] || exit 1
+  BACKUP_GATEWAY_IP_MISSING=1
+  restore_gateway
+  [[ "$GATEWAY_LISTEN" == "127.0.0.1:10443" ]] || exit 1
+  ask_yes() { [[ "$1" == *10443 && "$2" == n ]]; }
+  ask_gateway
+  [[ "$GATEWAY_LISTEN" == ":10443" ]] || exit 1
+  ask_yes() { return 1; }
+  ask_gateway
+  [[ "$GATEWAY_LISTEN" == "127.0.0.1:10443" ]] || exit 1
+  BACKUP_REMOTE_NODES=1
+  if (restore_gateway); then exit 1; fi
+  unset BACKUP_GATEWAY_IP_MISSING
+  if (restore_gateway); then exit 1; fi
+  GATEWAY_SET=1 GATEWAY_LISTEN=":11443"
+  restore_gateway
+  ask_gateway
+  [[ "$GATEWAY_LISTEN" == ":11443" ]]
+) || bad "gateway restore/wizard changed an address or port without a matching choice"
 
 (
   eval "$(sed -n '/^login_mode()/,/^}/p' scripts/install.sh)"
@@ -249,8 +278,9 @@ NODE_DATA="$CASE_DIR/node" NODE_UNIT="$CASE_DIR/node.service" MODE=node WIZARD=0
 TOKEN=vyn1.test COUNTRY=NL FIREWALL="" NODE_INSTALLED=1 VYNEL_CHANGED=0
 BASE_PKGS=()
 detect_ip() { :; }; detect_country() { :; }; preflight_ports() { :; }; ensure_ntp() { :; }
-ensure_packages() { :; }; install_vynel() { :; }; install_xray() { :; }; install_nginx() { :; }
-drop_temp_swap() { :; }; open_ports() { :; }; info() { :; }; wait_active() { :; }
+ensure_packages() { :; }; install_xray() { :; }; install_nginx() { :; }
+drop_temp_swap() { rm -f "$CASE_DIR/temp-swap"; }; open_ports() { :; }; info() { :; }; wait_active() { :; }
+install_vynel() { touch "$CASE_DIR/temp-swap"; [[ "$FAIL" != build ]]; }
 die() { exit 1; }
 systemctl() { printf '%s\n' "$*" >>"$CASE_DIR/systemctl"; }
 check_ports() { systemctl stop vynel-node; }
@@ -258,8 +288,11 @@ vynel() { [[ "$*" != "node join "* ]]; }
 do_node
 TEST
   } >"$CASE_DIR/run.sh"
-  rc=0; bash "$CASE_DIR/run.sh" || rc=$?
-  [[ $rc -eq 1 ]] || exit 1
+  rc=0; FAIL=build bash "$CASE_DIR/run.sh" || rc=$?
+  [[ $rc -eq 1 && ! -e "$CASE_DIR/temp-swap" ]] || exit 1
+  ! grep -qx 'stop vynel-node' "$CASE_DIR/systemctl" || exit 1
+  rc=0; FAIL=join bash "$CASE_DIR/run.sh" || rc=$?
+  [[ $rc -eq 1 && ! -e "$CASE_DIR/temp-swap" ]] || exit 1
   for f in node.key ca.crt panel.json node.crt; do [[ "$(cat "$CASE_DIR/node/$f")" == "$f" ]] || exit 1; done
   grep -qx 'stop vynel-node' "$CASE_DIR/systemctl" &&
     grep -qx 'start vynel-node' "$CASE_DIR/systemctl"
@@ -300,9 +333,9 @@ XRAY_DIR="$CASE_DIR/xray" XRAY_LINK="$CASE_DIR/xray-link"
 WIZARD=0 PANEL_INSTALLED=1 PANEL_WITH_NODE=1 NODE_INSTALLED=0 BASE_PKGS=()
 flock() { :; }; load_update_source() { :; }; configure_release() { :; }; installed_text() { :; }
 ensure_ntp() { :; }; ensure_packages() { :; }; info() { :; }; red() { :; }; green() { :; }
-drop_temp_swap() { :; }; installed_node_mode() { echo node; }; journalctl() { :; }
+drop_temp_swap() { rm -f "$CASE_DIR/temp-swap"; }; installed_node_mode() { echo node; }; journalctl() { :; }
 die() { echo "$*"; exit 1; }
-install_vynel() { cp -p "$CASE_DIR/next" "$VYNEL_TARGET"; VYNEL_CHANGED=1; }
+install_vynel() { touch "$CASE_DIR/temp-swap"; cp -p "$CASE_DIR/next" "$VYNEL_TARGET"; VYNEL_CHANGED=1; }
 install_nginx() { vynel version | grep -qx 'vynel old'; if [[ "$FAIL" == nginx ]]; then die "nginx failed"; fi; }
 install_xray() { printf new-xray >"$XRAY_DIR/xray"; }
 systemctl() {
@@ -310,14 +343,18 @@ systemctl() {
   if [[ "$1" == is-active && "${!#}" == vynel-update ]]; then return 1; fi
   if [[ "$1" == start ]] && vynel version | grep -qx 'vynel next'; then printf migrated >"$DATA/panel.db"; fi
 }
-wait_active() { vynel version | grep -qx 'vynel old'; }
+wait_active() { [[ "$FAIL" == setting ]] || vynel version | grep -qx 'vynel old'; }
 save_install_env() { printf changed-source >"$INSTALL_ENV"; }
+script_command() { echo installer; }
+admin() { return 1; }
+pink() { :; }; line() { :; }; print_security_block() { :; }
+apply_firewall() { :; }; apply_ssh() { :; }
 do_update
 TEST
   } >"$CASE_DIR/run.sh"
   for scenario in nginx start; do
     rc=0; FAIL="$scenario" bash "$CASE_DIR/run.sh" || rc=$?
-    [[ $rc -eq 1 && "$("$CASE_DIR/vynel" version)" == "vynel old" &&
+    [[ $rc -eq 1 && ! -e "$CASE_DIR/temp-swap" && "$("$CASE_DIR/vynel" version)" == "vynel old" &&
        "$(cat "$CASE_DIR/xray/xray")" == old-xray &&
        "$(cat "$CASE_DIR/data/panel.db")" == old-data &&
        "$(cat "$CASE_DIR/install.env")" == old-source ]] || exit 1
@@ -328,6 +365,10 @@ TEST
       grep -qx 'After=network-online.target' "$CASE_DIR/vynel.service" || exit 1
     fi
   done
+  FAIL=setting bash "$CASE_DIR/run.sh" &&
+    [[ "$("$CASE_DIR/vynel" version)" == "vynel next" &&
+       "$(cat "$CASE_DIR/data/panel.db")" == migrated &&
+       "$(cat "$CASE_DIR/install.env")" == changed-source ]]
 ) || bad "failed update changed the previous installation"
 
 if command -v jq >/dev/null; then
@@ -347,6 +388,7 @@ if command -v jq >/dev/null; then
           case "$MOCK_RELEASE" in
             none) echo "[]" ;;
             fail) return 1 ;;
+            mixed) echo "[{\"tag_name\":\"v1.2.3\",\"draft\":true},{\"tag_name\":\"v1.2.3\",\"draft\":false}]" ;;
             *) printf "[{\"tag_name\":\"v1.2.3\",\"draft\":%s}]\n" "$MOCK_RELEASE" ;;
           esac
         }
@@ -354,7 +396,7 @@ if command -v jq >/dev/null; then
       ' _ "$release_step"
   }
   release_check aaaa0000 none && release_check aaaa0000 true || bad "manual release cannot resume an existing tag"
-  if release_check bbbb0000 true || release_check aaaa0000 false || release_check aaaa0000 fail; then
+  if release_check bbbb0000 true || release_check aaaa0000 false || release_check aaaa0000 mixed || release_check aaaa0000 fail; then
     bad "manual release ignored a wrong tag, a published release or a failed lookup"
   fi
 fi
