@@ -51,7 +51,7 @@ func TestNightlyBackupRetriesArchiveAndPendingRecipients(t *testing.T) {
 		if err := r.ParseMultipartForm(1 << 20); err != nil {
 			return nil, err
 		}
-		defer r.MultipartForm.RemoveAll()
+		defer func() { check(r.MultipartForm.RemoveAll()) }()
 		f, header, err := r.FormFile("document")
 		if err != nil {
 			return nil, err

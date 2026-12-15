@@ -412,12 +412,14 @@ func writeLocalBackup(dir, name string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp.Name())
 	_, writeErr := tmp.Write(data)
-	if err := errors.Join(writeErr, tmp.Close()); err != nil {
-		return err
+	if err = errors.Join(writeErr, tmp.Close()); err == nil {
+		err = os.Rename(tmp.Name(), filepath.Join(dir, name))
 	}
-	return os.Rename(tmp.Name(), filepath.Join(dir, name))
+	if err != nil {
+		return errors.Join(err, os.Remove(tmp.Name()))
+	}
+	return nil
 }
 
 func pruneBackups(dir string, keep int) {
