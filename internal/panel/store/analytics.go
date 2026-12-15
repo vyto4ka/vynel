@@ -65,13 +65,35 @@ func NodeTrafficSeries(ctx context.Context, q DBTX, from, to, bucket int64) ([]N
 	return out, rows.Err()
 }
 
+// OnlineSeries sums nodes in the same 10-second sampling interval before taking peaks.
+func OnlineSeries(ctx context.Context, q DBTX, from, to, bucket int64) (map[int64]float64, error) {
+	rows, err := q.QueryContext(ctx, `WITH samples AS (
+		SELECT node_id, ts - ts % 10 AS sample, max(online) AS n FROM node_metrics
+		WHERE ts >= ? AND ts < ? GROUP BY node_id, sample
+	), totals AS (SELECT sample, sum(n) AS n FROM samples GROUP BY sample)
+	SELECT sample - sample % ? AS t, max(n) FROM totals GROUP BY t`, from, to, bucket)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[int64]float64)
+	for rows.Next() {
+		var ts int64
+		var n float64
+		if err := rows.Scan(&ts, &n); err != nil {
+			return nil, err
+		}
+		out[ts] = n
+	}
+	return out, rows.Err()
+}
+
 // MetricPoint is a node's averaged metrics in one bucket.
 type MetricPoint struct {
 	NodeID int64
 	T      int64
 	CPU    float64 // percent
 	Mem    float64 // percent of total
-	Online int64   // max users online in the bucket
 	RxBps  int64   // average
 	TxBps  int64
 }
@@ -79,7 +101,7 @@ type MetricPoint struct {
 // MetricsSeries aggregates node metrics per bucket in [from, to) (kept 7 days).
 func MetricsSeries(ctx context.Context, q DBTX, from, to, bucket int64) ([]MetricPoint, error) {
 	rows, err := q.QueryContext(ctx, `SELECT node_id, (ts - ts % ?) AS t, avg(cpu),
-		avg(CASE WHEN mem_total > 0 THEN 100.0 * mem_used / mem_total ELSE 0 END), max(online), CAST(avg(rx_bps) AS INTEGER), CAST(avg(tx_bps) AS INTEGER)
+		avg(CASE WHEN mem_total > 0 THEN 100.0 * mem_used / mem_total ELSE 0 END), CAST(avg(rx_bps) AS INTEGER), CAST(avg(tx_bps) AS INTEGER)
 		FROM node_metrics WHERE ts >= ? AND ts < ? GROUP BY node_id, t ORDER BY t`, bucket, from, to)
 	if err != nil {
 		return nil, err
@@ -88,7 +110,7 @@ func MetricsSeries(ctx context.Context, q DBTX, from, to, bucket int64) ([]Metri
 	var out []MetricPoint
 	for rows.Next() {
 		var p MetricPoint
-		if err := rows.Scan(&p.NodeID, &p.T, &p.CPU, &p.Mem, &p.Online, &p.RxBps, &p.TxBps); err != nil {
+		if err := rows.Scan(&p.NodeID, &p.T, &p.CPU, &p.Mem, &p.RxBps, &p.TxBps); err != nil {
 			return nil, err
 		}
 		out = append(out, p)

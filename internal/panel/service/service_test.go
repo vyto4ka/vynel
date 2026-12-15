@@ -89,6 +89,25 @@ func TestCreateUserByNameOnly(t *testing.T) {
 	}
 }
 
+func TestSyncAddressesNotifiesOnlyOnChange(t *testing.T) {
+	f := newFixture(t)
+	n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl"}))
+	calls := 0
+	f.s.OnChange = func() { calls++ }
+	first := []ReportedAddress{{IP: "192.0.2.1", Primary: true}, {IP: "192.0.2.2"}}
+	must0(t, f.s.SyncAddresses(f.ctx, n.ID, first))
+	firstID := must(store.LastEventID(f.ctx, f.s.st.DB))
+	must0(t, f.s.SyncAddresses(f.ctx, n.ID, first))
+	if id := must(store.LastEventID(f.ctx, f.s.st.DB)); calls != 1 || id != firstID {
+		t.Fatalf("same report produced a change: callbacks=%d event=%d", calls, id)
+	}
+	must0(t, f.s.SyncAddresses(f.ctx, n.ID, []ReportedAddress{{IP: "192.0.2.1"}, {IP: "192.0.2.2", Primary: true}}))
+	addrs := must(store.ListAddresses(f.ctx, f.s.st.DB, n.ID))
+	if calls != 2 || must(store.LastEventID(f.ctx, f.s.st.DB)) <= firstID || addrs[0].IP != "192.0.2.2" || !addrs[0].IsPrimary {
+		t.Fatalf("primary change not recorded: callbacks=%d addresses=%+v", calls, addrs)
+	}
+}
+
 // The create form overrides single template values; the others still come from the template.
 func TestCreateUserOverridesTemplate(t *testing.T) {
 	f := newFixture(t)

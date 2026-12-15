@@ -590,6 +590,191 @@ func TestApplyNodeConfigRejectsDuplicateListeners(t *testing.T) {
 	}
 }
 
+func TestMergeNodeConfigPreservesClientSettingsOnRenamedInbound(t *testing.T) {
+	f := newFixture(t)
+	first, second := `{"dns":{"servers":["192.0.2.53"]}}`, `{"dns":{"servers":["198.51.100.53"]}}`
+	for i, client := range []string{first, second} {
+		id := []string{"first", "second"}[i]
+		port := []string{"8388", "8389"}[i]
+		must(f.s.SaveXrayTemplate(f.ctx, ActorCLI, id, XrayTemplateInput{
+			Title:      id,
+			ConfigJSON: `{"inbounds":[{"tag":"public","protocol":"vmess","listen":"0.0.0.0","port":` + port + `,"settings":{"clients":[]}}]}`,
+			Client:     &ProfileClient{Custom: true, Mode: "json", Config: client},
+		}, true))
+	}
+	for _, mode := range []string{"multiple", "append"} {
+		t.Run(mode, func(t *testing.T) {
+			n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: mode, Code: mode, Country: "nl", Manual: true}))
+			in := NodeConfigApplyInput{TemplateIDs: []string{"first", "second"}}
+			if mode == "append" {
+				must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{TemplateID: "first"}))
+				in = NodeConfigApplyInput{TemplateID: "second", Append: true}
+			}
+			must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, in))
+			saved := must(store.GetNodeConfig(f.ctx, f.s.st.DB, n.ID))
+			must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{ConfigJSON: saved.ConfigJSON, Ports: saved.Ports}))
+			current := must(store.GetNodeConfig(f.ctx, f.s.st.DB, n.ID))
+			inbounds := must(f.s.NodeInbounds(f.ctx, n.ID))
+			if len(inbounds) != 2 || inbounds[0].Tag == inbounds[1].Tag {
+				t.Fatalf("expected two distinct inbound tags, got %v", inbounds)
+			}
+			for i, ni := range inbounds {
+				var c ProfileClient
+				want := []string{first, second}[i]
+				if err := json.Unmarshal([]byte(current.ClientForInbound(ni.Tag)), &c); err != nil || c.Config != want {
+					t.Fatalf("inbound %s: client=%+v (err=%v), want %s", ni.Tag, c, err, want)
+				}
+			}
+
+			apply := NodeConfigApplyInput{
+				ConfigJSON:     current.ConfigJSON,
+				Ports:          current.Ports,
+				SaveAsTemplate: &SaveAsTemplateSpec{ID: mode + "-unified", Title: "Unified profiles"},
+			}
+			if _, err := f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, apply); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "разные клиентские настройки") {
+				t.Fatalf("save with distinct client profiles: %v", err)
+			}
+			apply.Client = &ProfileClient{Custom: true, Mode: "json", Config: first}
+			must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, apply))
+			current = must(store.GetNodeConfig(f.ctx, f.s.st.DB, n.ID))
+			savedTemplate := must(store.GetXrayTemplate(f.ctx, f.s.st.DB, apply.SaveAsTemplate.ID))
+			if len(current.InboundClients) != 0 || current.ClientJSON == "" || savedTemplate.ClientJSON != current.ClientJSON {
+				t.Fatalf("explicit client profile did not replace the per-inbound settings: %+v", current)
+			}
+			var client ProfileClient
+			if err := json.Unmarshal([]byte(current.ClientJSON), &client); err != nil || client.Config != first {
+				t.Fatalf("saved client profile = %+v (%v), want %s", client, err, first)
+			}
+		})
+	}
+}
+
+func TestNormalizeNodeClientProfiles(t *testing.T) {
+	doc := must(xrayconf.ParseConfigJSON(`{"inbounds":[
+		{"tag":"api","protocol":"dokodemo-door"},
+		{"tag":"z","protocol":"vmess"},
+		{"tag":"a","protocol":"vless"},
+		{"tag":"b","protocol":"trojan"}
+	]}`))
+	base, overrides := normalizeNodeClientProfiles(doc, "old", map[string]string{
+		"removed": "old", "api": "old", "z": "", "a": "other", "b": "",
+	})
+	if base != "" || !reflect.DeepEqual(overrides, map[string]string{"a": "other"}) {
+		t.Fatalf("first remaining profile not promoted: %q, %v", base, overrides)
+	}
+	base, overrides = normalizeNodeClientProfiles(doc, "old", map[string]string{"z": "other", "a": "old"})
+	if base != "old" || !reflect.DeepEqual(overrides, map[string]string{"z": "other"}) {
+		t.Fatalf("base still in use changed: %q, %v", base, overrides)
+	}
+	base, overrides = normalizeNodeClientProfiles(nil, "old", overrides)
+	if base != "old" || overrides != nil {
+		t.Fatalf("no client inbounds: %q, %v", base, overrides)
+	}
+}
+
+func TestRemoveInboundPromotesRemainingClientProfile(t *testing.T) {
+	const remaining = `{"inbounds":[{"tag":"b","protocol":"vmess","port":8389}]}`
+	for _, tc := range []struct {
+		name   string
+		client ProfileClient
+	}{
+		{"custom", ProfileClient{Custom: true, Mode: "json", Config: `{"dns":{"servers":["198.51.100.53"]}}`}},
+		{"empty", ProfileClient{}},
+	} {
+		for _, mode := range []string{"detach", "edit", "edit-and-save"} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				f := newFixture(t)
+				n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl", Manual: true}))
+				must(f.s.SaveXrayTemplate(f.ctx, ActorCLI, "first", XrayTemplateInput{
+					Title:      "First",
+					ConfigJSON: `{"inbounds":[{"tag":"a","protocol":"vmess","port":8388}]}`,
+					Client:     &ProfileClient{Custom: true, Mode: "json", Config: `{"dns":{"servers":["192.0.2.53"]}}`},
+				}, true))
+				must(f.s.SaveXrayTemplate(f.ctx, ActorCLI, "second", XrayTemplateInput{
+					Title: "Second", ConfigJSON: remaining, Client: &tc.client,
+				}, true))
+				must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{TemplateIDs: []string{"first", "second"}}))
+				want := must(encodeClient(tc.client))
+				checkProfile := func() string {
+					t.Helper()
+					nc := must(store.GetNodeConfig(f.ctx, f.s.st.DB, n.ID))
+					if nc.ClientJSON != want || len(nc.InboundClients) != 0 {
+						t.Errorf("base = %q, overrides = %v, want only %q", nc.ClientJSON, nc.InboundClients, want)
+					}
+					return nc.ConfigJSON
+				}
+
+				in := NodeConfigApplyInput{ConfigJSON: remaining}
+				switch mode {
+				case "detach":
+					a := must(store.GetNodeInboundByNodeAndTag(f.ctx, f.s.st.DB, n.ID, "a"))
+					must0(t, f.s.DetachInbound(f.ctx, ActorCLI, a.ID))
+					in.ConfigJSON = checkProfile()
+				case "edit":
+					must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, in))
+					checkProfile()
+				}
+				in.SaveAsTemplate = &SaveAsTemplateSpec{ID: "remaining", Title: "Remaining"}
+				detail, err := f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, in)
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkProfile()
+				tpl := must(store.GetXrayTemplate(f.ctx, f.s.st.DB, in.SaveAsTemplate.ID))
+				if tpl.ClientJSON != want || detail.Client != tc.client {
+					t.Fatalf("template = %q, node client = %+v, want %q", tpl.ClientJSON, detail.Client, want)
+				}
+				must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{
+					Append: true, ConfigJSON: `{"inbounds":[{"tag":"c","protocol":"vmess","port":8390}]}`,
+				}))
+				checkProfile()
+			})
+		}
+	}
+}
+
+func TestApplyNodeConfigOmitsServiceInboundsFromClientProfiles(t *testing.T) {
+	f := newFixture(t)
+	must(f.s.SaveXrayTemplate(f.ctx, ActorCLI, "plain", XrayTemplateInput{
+		Title:      "Plain",
+		ConfigJSON: `{"inbounds":[{"tag":"plain","protocol":"vmess","port":8388},{"tag":"metrics","protocol":"dokodemo-door","listen":"127.0.0.1","port":10086,"settings":{"address":"127.0.0.1"}}]}`,
+	}, true))
+	must(f.s.SaveXrayTemplate(f.ctx, ActorCLI, "custom", XrayTemplateInput{
+		Title:      "Custom",
+		ConfigJSON: `{"inbounds":[{"tag":"custom","protocol":"vmess","port":8389}]}`,
+		Client:     &ProfileClient{Custom: true, Mode: "json", Config: `{"dns":{"servers":["192.0.2.53"]}}`},
+	}, true))
+
+	for _, mode := range []string{"merge", "append"} {
+		t.Run(mode, func(t *testing.T) {
+			n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: mode, Code: mode, Manual: true}))
+			apply := NodeConfigApplyInput{TemplateIDs: []string{"plain", "custom"}}
+			if mode == "append" {
+				must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{TemplateID: "plain"}))
+				apply = NodeConfigApplyInput{TemplateID: "custom", Append: true}
+			}
+			must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, apply))
+			nc := must(store.GetNodeConfig(f.ctx, f.s.st.DB, n.ID))
+			plain, hasPlain := nc.InboundClients["plain"]
+			if len(nc.InboundClients) != 1 || !hasPlain || plain != "" || nc.ClientJSON == "" {
+				t.Fatalf("client profiles: default = %q, overrides = %v", nc.ClientJSON, nc.InboundClients)
+			}
+
+			// A stored empty override for a service inbound must not block saving a shared client profile.
+			nc.InboundClients = map[string]string{"metrics": ""}
+			must0(t, store.SaveNodeConfig(f.ctx, f.s.st.DB, nc))
+			must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{
+				ConfigJSON:     nc.ConfigJSON,
+				Ports:          nc.Ports,
+				SaveAsTemplate: &SaveAsTemplateSpec{ID: mode + "-service", Title: "Service inbound"},
+			}))
+			if nc := must(store.GetNodeConfig(f.ctx, f.s.st.DB, n.ID)); len(nc.InboundClients) != 0 {
+				t.Fatalf("in-place edit retained service inbound overrides: %v", nc.InboundClients)
+			}
+		})
+	}
+}
+
 func TestPreviewNodeConfigAppendPreservesFallback(t *testing.T) {
 	f := newFixture(t)
 	n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl", Domain: "nl.example.com", Manual: true}))

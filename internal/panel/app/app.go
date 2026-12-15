@@ -107,12 +107,15 @@ func Open(ctx context.Context, cfg Config) (*Panel, func(), error) {
 			return nil, nil, err
 		}
 	}
-	if cfg.GatewayAddr != "" {
-		cur, _ := svc.Setting(ctx, service.SettingGatewayAddr, "")
-		if cur != cfg.GatewayAddr {
-			if err := svc.SetSetting(ctx, service.ActorSystem, service.SettingGatewayAddr, cfg.GatewayAddr); err != nil {
-				st.Close()
-				return nil, nil, err
+	for _, setting := range [][2]string{{service.SettingGatewayAddr, cfg.GatewayAddr}, {service.SettingGatewayListen, cfg.GatewayListen}} {
+		key, value := setting[0], setting[1]
+		if value != "" {
+			cur, _ := svc.Setting(ctx, key, "")
+			if cur != value {
+				if err := svc.SetSetting(ctx, service.ActorSystem, key, value); err != nil {
+					st.Close()
+					return nil, nil, err
+				}
 			}
 		}
 	}

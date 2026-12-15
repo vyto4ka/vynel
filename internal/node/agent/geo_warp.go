@@ -13,11 +13,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/vyto4ka/vynel/internal/geostore"
+	"github.com/vyto4ka/vynel/internal/node/state"
 	nodev1 "github.com/vyto4ka/vynel/internal/proto/vynel/node/v1"
 	"github.com/vyto4ka/vynel/internal/warp"
 	"github.com/vyto4ka/vynel/internal/xray"
@@ -64,21 +66,35 @@ func GRPCGeoFetcher(client nodev1.NodeGatewayClient) GeoFetcher {
 	}
 }
 
-func (a *Agent) geoDir() string {
+const geoGenerationPrefix = "geo-snapshot-"
+
+func isGeoGenerationDir(name string) bool {
+	suffix, ok := strings.CutPrefix(name, geoGenerationPrefix)
+	_, err := strconv.ParseUint(suffix, 10, 64)
+	return ok && err == nil
+}
+
+func (a *Agent) geoDir(st *state.State) string {
+	if st != nil && isGeoGenerationDir(st.GeoDir) {
+		return filepath.Join(a.cfg.DataDir, st.GeoDir)
+	}
 	return filepath.Join(a.cfg.DataDir, "geo")
+}
+
+func (a *Agent) stockGeoDir() string {
+	if a.baseAssetDir != "" {
+		return a.baseAssetDir
+	}
+	return "/usr/local/share/xray"
 }
 
 // ensureGeoDir creates <DataDir>/geo and symlinks system geosite.dat/geoip.dat from baseAssetDir
 // when not overridden by panel-managed files.
-func (a *Agent) ensureGeoDir() error {
-	dir := a.geoDir()
+func (a *Agent) ensureGeoDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	baseDir := a.baseAssetDir
-	if baseDir == "" {
-		baseDir = "/usr/local/share/xray"
-	}
+	baseDir := a.stockGeoDir()
 	if baseDir == dir {
 		return nil
 	}
@@ -89,76 +105,119 @@ func (a *Agent) ensureGeoDir() error {
 		}
 		src := filepath.Join(baseDir, name)
 		if st, err := os.Stat(src); err == nil && !st.IsDir() {
-			_ = os.Symlink(src, dst)
+			if err := os.Symlink(src, dst); err != nil {
+				if err := os.Link(src, dst); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return nil
 }
 
-// syncGeoAssetsLocked downloads missing or updated .dat files into <DataDir>/geo and removes
-// stale custom .dat files. It returns changed=true if any file on disk changed (requiring Xray restart).
-func (a *Agent) syncGeoAssetsLocked(ctx context.Context, assets []*nodev1.GeoAsset) (changed bool, err error) {
-	if err := a.ensureGeoDir(); err != nil {
-		return false, err
+// stageGeoAssetsLocked leaves the saved generation intact while Xray validates a new one.
+func (a *Agent) stageGeoAssetsLocked(ctx context.Context, next *state.State) (bool, error) {
+	active := a.geoDir(a.cur)
+	if a.cur != nil {
+		next.GeoDir = a.cur.GeoDir
 	}
-	dir := a.geoDir()
-	want := make(map[string]*nodev1.GeoAsset, len(assets))
-	for _, asset := range assets {
+	changed := a.cur == nil && len(next.GeoAssets) > 0 ||
+		a.cur != nil && !slices.Equal(a.cur.GeoAssets, next.GeoAssets)
+	ready := make(map[string]bool, len(next.GeoAssets))
+	for i := range next.GeoAssets {
+		asset := &next.GeoAssets[i]
 		clean, err := geostore.ValidateFileName(asset.Name)
 		if err != nil {
 			return false, fmt.Errorf("geo asset %q: %w", asset.Name, err)
 		}
-		want[clean] = asset
-		dst := filepath.Join(dir, clean)
-
-		// Check if a regular file with matching sha256 is already present.
-		if lfi, lerr := os.Lstat(dst); lerr == nil && lfi.Mode().IsRegular() {
-			if curHash, _, herr := geostore.HashFile(dst); herr == nil && curHash == asset.Sha256 {
-				continue
-			}
+		asset.Name = clean
+		path := filepath.Join(active, clean)
+		if fi, err := os.Lstat(path); err == nil && fi.Mode().IsRegular() && (asset.Size <= 0 || fi.Size() == asset.Size) {
+			sum, _, err := geostore.HashFile(path)
+			ready[clean] = err == nil && sum == asset.SHA256
 		}
-
-		if a.cfg.FetchGeo == nil {
-			return false, fmt.Errorf("geo asset %s required, but no geo fetcher is configured", clean)
-		}
-		fctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-		rc, ferr := a.cfg.FetchGeo(fctx, clean, asset.Sha256)
-		if ferr != nil {
-			cancel()
-			return false, fmt.Errorf("fetch geo asset %s: %w", clean, ferr)
-		}
-		if err := writeGeoAssetAtomic(dir, dst, rc, asset.Sha256, asset.Size); err != nil {
-			rc.Close()
-			cancel()
-			return false, fmt.Errorf("write geo asset %s: %w", clean, err)
-		}
-		rc.Close()
-		cancel()
-		changed = true
+		changed = changed || !ready[clean]
 	}
-
-	// Remove stale panel-managed regular .dat files that are no longer needed.
-	entries, err := os.ReadDir(dir)
-	if err == nil {
+	if !changed {
+		entries, err := os.ReadDir(active)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
+		changed = errors.Is(err, os.ErrNotExist)
 		for _, e := range entries {
-			name := e.Name()
-			if !strings.HasSuffix(name, ".dat") {
+			if !e.Type().IsRegular() || !strings.HasSuffix(e.Name(), ".dat") || ready[e.Name()] {
 				continue
 			}
-			if _, keep := want[name]; keep {
-				continue
-			}
-			p := filepath.Join(dir, name)
-			if lfi, lerr := os.Lstat(p); lerr == nil && lfi.Mode().IsRegular() {
-				if err := os.Remove(p); err == nil {
-					changed = true
+			if e.Name() == geostore.SystemGeoSite || e.Name() == geostore.SystemGeoIP {
+				src, srcErr := os.Stat(filepath.Join(a.stockGeoDir(), e.Name()))
+				dst, dstErr := e.Info()
+				if srcErr == nil && dstErr == nil && os.SameFile(src, dst) {
+					continue
 				}
 			}
+			changed = true
+			break
 		}
 	}
-	// Restore system symlinks if a geosite.dat/geoip.dat override was removed.
-	_ = a.ensureGeoDir()
-	return changed, nil
+	if !changed {
+		return false, nil
+	}
+	dir, err := os.MkdirTemp(a.cfg.DataDir, geoGenerationPrefix)
+	if err != nil {
+		return false, err
+	}
+	success := false
+	defer func() {
+		if !success {
+			_ = os.RemoveAll(dir)
+		}
+	}()
+	for _, asset := range next.GeoAssets {
+		dst := filepath.Join(dir, asset.Name)
+		if ready[asset.Name] && os.Link(filepath.Join(active, asset.Name), dst) == nil {
+			continue
+		}
+		if err := a.fetchGeoAsset(ctx, dir, dst, asset); err != nil {
+			return false, err
+		}
+	}
+	if err := a.ensureGeoDir(dir); err != nil {
+		return false, err
+	}
+	next.GeoDir = filepath.Base(dir)
+	success = true
+	return true, nil
+}
+
+func (a *Agent) fetchGeoAsset(ctx context.Context, dir, dst string, asset state.GeoAsset) error {
+	if a.cfg.FetchGeo == nil {
+		return fmt.Errorf("geo asset %s required, but no geo fetcher is configured", asset.Name)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	rc, err := a.cfg.FetchGeo(ctx, asset.Name, asset.SHA256)
+	if err != nil {
+		return fmt.Errorf("fetch geo asset %s: %w", asset.Name, err)
+	}
+	defer rc.Close()
+	if err := writeGeoAssetAtomic(dir, dst, rc, asset.SHA256, asset.Size); err != nil {
+		return fmt.Errorf("write geo asset %s: %w", asset.Name, err)
+	}
+	return nil
+}
+
+func (a *Agent) cleanGeoGenerations(keep string) {
+	entries, err := os.ReadDir(a.cfg.DataDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() && e.Name() != keep && isGeoGenerationDir(e.Name()) {
+			if err := os.RemoveAll(filepath.Join(a.cfg.DataDir, e.Name())); err != nil {
+				a.log.Warn("remove previous geo assets", "err", err)
+			}
+		}
+	}
 }
 
 func writeGeoAssetAtomic(dir, dst string, rc io.Reader, wantSHA string, wantSize int64) error {
@@ -346,16 +405,9 @@ func activeConfigHasMatchingWarp(rawCfg []byte, req warp.CheckRequest) bool {
 	}
 	var cfg struct {
 		Outbounds []struct {
-			Tag      string `json:"tag"`
-			Protocol string `json:"protocol"`
-			Settings struct {
-				SecretKey string `json:"secretKey"`
-				Address   string `json:"address"`
-				Port      int    `json:"port"`
-				Peers     []struct {
-					Endpoint string `json:"endpoint"`
-				} `json:"peers"`
-			} `json:"settings"`
+			Tag            string          `json:"tag"`
+			Protocol       string          `json:"protocol"`
+			Settings       json.RawMessage `json:"settings"`
 			StreamSettings struct {
 				TLSSettings struct {
 					ALPN []string `json:"alpn"`
@@ -392,7 +444,12 @@ func activeConfigHasMatchingWarp(rawCfg []byte, req warp.CheckRequest) bool {
 			continue
 		}
 		if warp.IsMasqueTransport(transport) {
-			if ob.Protocol != "masque" || ob.StreamSettings.MasqueSettings.Warp.PrivateKey != req.SecretKey {
+			var settings struct {
+				Address string `json:"address"`
+				Port    int    `json:"port"`
+			}
+			if ob.Protocol != "masque" || json.Unmarshal(ob.Settings, &settings) != nil ||
+				ob.StreamSettings.MasqueSettings.Warp.PrivateKey != req.SecretKey {
 				return false
 			}
 			wantALPN := "h3"
@@ -402,15 +459,22 @@ func activeConfigHasMatchingWarp(rawCfg []byte, req warp.CheckRequest) bool {
 			if len(ob.StreamSettings.TLSSettings.ALPN) == 0 || ob.StreamSettings.TLSSettings.ALPN[0] != wantALPN {
 				return false
 			}
-			curEP := net.JoinHostPort(ob.Settings.Address, strconv.Itoa(ob.Settings.Port))
+			curEP := net.JoinHostPort(settings.Address, strconv.Itoa(settings.Port))
 			if warp.NormalizeEndpointForTransport(curEP, transport) != wantEP {
 				return false
 			}
 		} else {
-			if ob.Protocol != "wireguard" || ob.Settings.SecretKey != req.SecretKey || len(ob.Settings.Peers) == 0 {
+			var settings struct {
+				SecretKey string `json:"secretKey"`
+				Peers     []struct {
+					Endpoint string `json:"endpoint"`
+				} `json:"peers"`
+			}
+			if ob.Protocol != "wireguard" || json.Unmarshal(ob.Settings, &settings) != nil ||
+				settings.SecretKey != req.SecretKey || len(settings.Peers) == 0 {
 				return false
 			}
-			if warp.NormalizeEndpoint(ob.Settings.Peers[0].Endpoint) != wantEP {
+			if warp.NormalizeEndpoint(settings.Peers[0].Endpoint) != wantEP {
 				return false
 			}
 		}

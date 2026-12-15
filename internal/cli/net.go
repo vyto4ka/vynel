@@ -57,7 +57,7 @@ func writeIPs(ips []extraIP) error {
 	return os.WriteFile(ipsConf, []byte(b.String()), 0o644)
 }
 
-func ensureIPsUnit() error {
+func ensureIPsUnit(path string, systemctl func(...string) ([]byte, error)) error {
 	unit := `[Unit]
 Description=vynel: extra IP addresses (vynel net add-ip)
 After=network-online.target
@@ -72,14 +72,17 @@ ExecStart=/usr/local/bin/vynel net apply
 [Install]
 WantedBy=multi-user.target
 `
-	if b, err := os.ReadFile(ipsUnit); err == nil && string(b) == unit {
-		return nil
+	if b, err := os.ReadFile(path); err != nil || string(b) != unit {
+		if err := os.WriteFile(path, []byte(unit), 0o644); err != nil {
+			return err
+		}
 	}
-	if err := os.WriteFile(ipsUnit, []byte(unit), 0o644); err != nil {
-		return err
+	for _, args := range [][]string{{"daemon-reload"}, {"enable", "vynel-ips.service"}} {
+		if out, err := systemctl(args...); err != nil {
+			return fmt.Errorf("systemctl %s: %w: %s", args[0], err, strings.TrimSpace(string(out)))
+		}
 	}
-	_ = exec.Command("systemctl", "daemon-reload").Run()
-	return exec.Command("systemctl", "enable", "vynel-ips.service").Run()
+	return nil
 }
 
 func ipCmd(ctx context.Context, args ...string) error {
@@ -179,8 +182,31 @@ func netCmd() *cobra.Command {
 					return errors.New("cannot find the main interface: pass --dev")
 				}
 			}
+			ips, err := readIPs()
+			if err != nil {
+				return err
+			}
+			persisted := false
+			for _, x := range ips {
+				if x == (extraIP{cidr, dev}) {
+					persisted = true
+					break
+				}
+			}
+			enable := func() error {
+				if err := ensureIPsUnit(ipsUnit, func(args ...string) ([]byte, error) {
+					return exec.CommandContext(ctx, "systemctl", args...).CombinedOutput()
+				}); err != nil {
+					return fmt.Errorf("%s remains on %s and is listed in %s, but could not enable it at boot: %w", cidr, dev, ipsConf, err)
+				}
+				fmt.Fprintf(w, "kept %s: it survives reboots (vynel-ips.service). The panel sees it within a minute: Ноды → адреса.\n", cidr)
+				return nil
+			}
 			for _, a := range agent.LocalAddresses() {
 				if a.Ip == ip.String() {
+					if persisted && a.Interface == dev {
+						return enable()
+					}
 					return fmt.Errorf("%s is already on %s", ip, a.Interface)
 				}
 			}
@@ -218,19 +244,12 @@ func netCmd() *cobra.Command {
 					return rollback("no answer in " + wait.String())
 				}
 			}
-			ips, err := readIPs()
-			if err != nil {
-				return err
+			if !persisted {
+				if err := writeIPs(append(ips, extraIP{cidr, dev})); err != nil {
+					return rollback(err.Error())
+				}
 			}
-			ips = append(ips, extraIP{cidr, dev})
-			if err := writeIPs(ips); err != nil {
-				return err
-			}
-			if err := ensureIPsUnit(); err != nil {
-				fmt.Fprintf(w, "warning: the address will not come back after a reboot: %v\n", err)
-			}
-			fmt.Fprintf(w, "kept %s: it survives reboots (vynel-ips.service). The panel sees it within a minute: Ноды → адреса.\n", cidr)
-			return nil
+			return enable()
 		},
 	}
 	add.Flags().StringVar(&dev, "dev", "", "interface (default: the one with the default route)")

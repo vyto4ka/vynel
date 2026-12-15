@@ -76,7 +76,7 @@ type Notice struct {
 	User         string
 	Addrs        []string
 	Count, Limit int
-	// billing: a ready message (payment due, a node switched off or on by its traffic limit).
+	// billing: a node switched off or on by its traffic limit.
 	Text string
 }
 

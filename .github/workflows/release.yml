@@ -64,15 +64,19 @@ jobs:
           if ! git merge-base --is-ancestor "$sha" origin/main; then
             echo "::error::commit ${sha:0:7} is not on main: releases are made from main only"; exit 1
           fi
-          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
-            echo "::error::the tag $tag already exists"; exit 1
+          tags="$(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}")"
+          tagged="$(awk -v ref="refs/tags/$tag" '$2 == ref { oid=$1 } $2 == ref "^{}" { sha=$1 } END { print (sha ? sha : oid) }' <<<"$tags")"
+          if [[ -n "$tagged" && "$tagged" != "$sha" ]]; then
+            echo "::error::tag $tag points to a different commit ($tagged)"; exit 1
           fi
-          if gh release view "$tag" >/dev/null 2>&1; then
+          draft="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" | jq -r --arg tag "$tag" '.[] | select(.tag_name == $tag) | .draft')"
+          if grep -qx false <<<"$draft"; then
             echo "::error::the release $tag already exists: a published release is never replaced, make a new version"; exit 1
           fi
           {
             echo "TAG=$tag"
             echo "SHA=$sha"
+            echo "TAGGED=$tagged"
             # A suffix means a pre-release: its installer is pinned to it, "latest" does not move.
             if [[ "$tag" == *-* ]]; then echo "PRERELEASE=1"; echo "FOLLOWS=$tag"; else echo "PRERELEASE="; echo "FOLLOWS=latest"; fi
           } >> "$GITHUB_ENV"
@@ -125,8 +129,8 @@ jobs:
             bin/vynel-linux-*
             bin/install.sh
       - name: Tag
-        if: github.event_name == 'workflow_dispatch'
-        run: git tag "$TAG" "$SHA" && git push origin "refs/tags/$TAG"
+        if: github.event_name == 'workflow_dispatch' && env.TAGGED == ''
+        run: git push origin "$SHA:refs/tags/$TAG"
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
@@ -143,8 +147,21 @@ jobs:
           Update a server: \`vynel update\` (or the button in the panel).
           NOTES
           pre=(); [ -n "$PRERELEASE" ] && pre=(--prerelease)
-          gh release create "$TAG" bin/vynel-linux-* bin/install.sh bin/SHA256SUMS $(ls bin/SHA256SUMS.signed 2>/dev/null) bin/VERSION \
-            --draft --verify-tag --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" --generate-notes "${pre[@]}"
+          assets=(bin/vynel-linux-* bin/install.sh bin/SHA256SUMS bin/VERSION)
+          if [[ -f bin/SHA256SUMS.signed ]]; then assets+=(bin/SHA256SUMS.signed); fi
+          existing="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" | jq -c --arg tag "$TAG" '.[] | select(.tag_name == $tag)')"
+          if [[ -z "$existing" ]]; then
+            gh release create "$TAG" "${assets[@]}" --draft --verify-tag --title "$TAG" \
+              --notes-file "$RUNNER_TEMP/notes.md" --generate-notes "${pre[@]}"
+          elif [[ "$(jq -r '.draft' <<<"$existing")" == true ]]; then
+            if [[ ! -f bin/SHA256SUMS.signed ]]; then
+              signed="$(jq -r '.assets[] | select(.name == "SHA256SUMS.signed") | .id' <<<"$existing")"
+              if [[ -n "$signed" ]]; then gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$signed"; fi
+            fi
+            gh release upload "$TAG" "${assets[@]}" --clobber
+          else
+            echo "::error::the release $TAG is already published"; exit 1
+          fi
           if [ -n "$PRERELEASE" ]; then
             gh release edit "$TAG" --draft=false --prerelease --latest=false
           else

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -346,6 +347,38 @@ func TestUpdateLogLocalNodeIDAndDismissReset(t *testing.T) {
 	}
 }
 
+func TestSetUpdateChannelDuringUpdate(t *testing.T) {
+	prevEnv := update.EnvFile
+	update.EnvFile = filepath.Join(t.TempDir(), "install.env")
+	t.Cleanup(func() { update.EnvFile = prevEnv })
+	const env = "VYNEL_RELEASE=latest\n"
+	if err := os.WriteFile(update.EnvFile, []byte(env), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, _, pw := newServer(t)
+	if w := c.do("POST", "/api/login", `{"login":"boss","password":"`+pw+`"}`, true); w.Code != http.StatusOK {
+		t.Fatalf("login: %d %s", w.Code, w.Body.String())
+	}
+
+	// The source selector runs under the real update lock, before the worker starts.
+	err := update.StartWithUnsigned(t.Context(), false, func(src update.Source) (update.Source, error) {
+		for lang, want := range map[string]string{"ru": "обновление уже идёт", "en": "an update is already running"} {
+			c.lang = lang
+			w := c.do("POST", "/api/updates/channel", `{"channel":"dev"}`, true)
+			if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), want) {
+				t.Errorf("%s: got %d %s, want 409 with %q", lang, w.Code, w.Body.String(), want)
+			}
+		}
+		return src, context.Canceled
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(update.EnvFile); err != nil || string(got) != env {
+		t.Fatalf("install.env changed: %q, %v", got, err)
+	}
+}
+
 func TestSetUpdateChannelAndCommitInfo(t *testing.T) {
 	prevEnv := update.EnvFile
 	update.EnvFile = filepath.Join(t.TempDir(), "install.env")
@@ -429,7 +462,7 @@ func TestSetUpdateChannelAndCommitInfo(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("set channel dev/feat/test: %d %s", w.Code, w.Body.String())
 	}
-	if got := update.LoadSource(); got.Release != "edge-feat-test" || got.Ref != "feat/test" {
+	if got := update.LoadSource(); got.Release != "edge--feat-test-fa687a8f1831b93c" || got.Ref != "feat/test" {
 		t.Fatalf("persisted custom branch mismatch: %+v", got)
 	}
 
@@ -437,7 +470,7 @@ func TestSetUpdateChannelAndCommitInfo(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("set channel dev from GitHub URL: %d %s", w.Code, w.Body.String())
 	}
-	if got := update.LoadSource(); got.Release != "edge-feat-xray-templates-and-node-configs" || got.Ref != "feat/xray-templates-and-node-configs" {
+	if got := update.LoadSource(); got.Release != "edge--feat-xray-templates-and-node-configs-f03448521ab97458" || got.Ref != "feat/xray-templates-and-node-configs" {
 		t.Fatalf("persisted GitHub URL branch mismatch: %+v", got)
 	}
 
@@ -445,7 +478,7 @@ func TestSetUpdateChannelAndCommitInfo(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("set channel dev from refs/heads: %d %s", w.Code, w.Body.String())
 	}
-	if got := update.LoadSource(); got.Release != "edge-fix-branch-upd" || got.Ref != "fix/branch-upd" {
+	if got := update.LoadSource(); got.Release != "edge--fix-branch-upd-eeb4a588cdebdeb6" || got.Ref != "fix/branch-upd" {
 		t.Fatalf("persisted refs/heads branch mismatch: %+v", got)
 	}
 

@@ -7,6 +7,7 @@ package update
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,10 +17,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
+	"syscall"
 	"time"
-
-	"github.com/vyto4ka/vynel/scripts"
 )
 
 // Paths, overridable for tests.
@@ -45,6 +46,10 @@ type Source struct {
 const ReleaseLatest = "latest"
 
 const releasesBase = "https://github.com/vyto4ka/vynel/releases"
+const updateTransactionMarker = "# vynel: transactional update"
+
+// Leave time for the installer's rollback when its context is canceled.
+var installerWaitDelay = 2 * time.Minute
 
 // Channel names, as `vynel update --channel` and the installer's --channel take them.
 const (
@@ -53,9 +58,10 @@ const (
 )
 
 var (
-	refRe   = regexp.MustCompile(`^[A-Za-z0-9._/-]{1,100}$`)
-	proxyRe = regexp.MustCompile(`^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~/-]*)?$`)
-	ansiRe  = regexp.MustCompile("\x1b\\[[0-9;]*[A-Za-z]|\r")
+	refRe     = regexp.MustCompile(`^[A-Za-z0-9._/-]{1,100}$`)
+	releaseRe = regexp.MustCompile(`^[A-Za-z0-9._+-]{1,110}$`)
+	proxyRe   = regexp.MustCompile(`^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~/-]*)?$`)
+	ansiRe    = regexp.MustCompile("\x1b\\[[0-9;]*[A-Za-z]|\r")
 )
 
 // LoadSource reads EnvFile; a server installed before it existed updates from main.
@@ -77,7 +83,7 @@ func LoadSource() Source {
 					s.Ref = v
 				}
 			case "VYNEL_RELEASE":
-				if refRe.MatchString(v) {
+				if releaseRe.MatchString(v) {
 					s.Release = v
 				}
 			case "VYNEL_RELEASE_URL":
@@ -91,7 +97,7 @@ func LoadSource() Source {
 			}
 		}
 	}
-	if s.Release == "" {
+	if s.Release == "" || s.Release == legacyDevRelease(s.Ref) {
 		// An installer from before channels recorded no release: it followed its branch's builds.
 		s.Release = devRelease(s.Ref)
 	}
@@ -101,6 +107,12 @@ func LoadSource() Source {
 // SaveSource writes the source to EnvFile, the format scripts/install.sh writes and LoadSource
 // reads.
 func SaveSource(s Source) error {
+	lock, err := updateLock(false)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+
 	var b strings.Builder
 	b.WriteString("# written by scripts/install.sh and `vynel update --channel`; read by `vynel update`\n")
 	fmt.Fprintf(&b, "VYNEL_REF=%s\nVYNEL_RELEASE=%s\n", s.Ref, s.Release)
@@ -113,11 +125,16 @@ func SaveSource(s Source) error {
 	if err := os.MkdirAll(filepath.Dir(EnvFile), 0o755); err != nil {
 		return err
 	}
-	tmp := EnvFile + ".new"
-	if err := os.WriteFile(tmp, []byte(b.String()), 0o644); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(EnvFile), ".install.env-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, EnvFile)
+	defer func() { _ = os.Remove(f.Name()) }()
+	_, writeErr := f.WriteString(b.String())
+	if err := errors.Join(writeErr, f.Chmod(0o644), f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), EnvFile)
 }
 
 // Channel is the channel this source belongs to: dev for an edge-<branch> build, else stable
@@ -156,14 +173,17 @@ func (s Source) WithChannel(channel, ref string) (Source, error) {
 // version: release is "latest", a pinned v1.2.3 or edge-<branch>, ref its branch ("" keeps the
 // node's). The node's mirror stays; a direct release URL is dropped when the release changes.
 func (s Source) Follow(release, ref string) (Source, error) {
-	if !refRe.MatchString(release) || (ref != "" && !refRe.MatchString(ref)) {
+	if !releaseRe.MatchString(release) || (ref != "" && !refRe.MatchString(ref)) {
 		return s, fmt.Errorf("bad release %q (branch %q)", release, ref)
-	}
-	if release != s.Release {
-		s.Release, s.ReleaseURL = release, ""
 	}
 	if ref != "" {
 		s.Ref = ref
+	}
+	if release == legacyDevRelease(s.Ref) {
+		release = devRelease(s.Ref)
+	}
+	if release != s.Release {
+		s.Release, s.ReleaseURL = release, ""
 	}
 	return s, nil
 }
@@ -171,23 +191,25 @@ func (s Source) Follow(release, ref string) (Source, error) {
 // StartFollowing switches this server to the release the panel follows (Follow; "" = stay) and
 // starts the update.
 func StartFollowing(ctx context.Context, release, ref string) error {
-	if release != "" {
-		s := LoadSource()
-		next, err := s.Follow(release, ref)
-		if err != nil {
-			return err
+	return StartWithUnsigned(ctx, os.Getenv("VYNEL_ALLOW_UNSIGNED_UPDATES") == "1", func(s Source) (Source, error) {
+		if release == "" {
+			return s, nil
 		}
-		if next != s {
-			if err := SaveSource(next); err != nil {
-				return fmt.Errorf("cannot switch to the panel's release %s: %w", release, err)
-			}
-		}
-	}
-	return Start(ctx)
+		return s.Follow(release, ref)
+	})
 }
 
 // devRelease is the tag CI publishes the builds of a branch under.
-func devRelease(ref string) string { return "edge-" + strings.ReplaceAll(ref, "/", "-") }
+func devRelease(ref string) string {
+	if !strings.ContainsAny(ref, "-/") {
+		return legacyDevRelease(ref)
+	}
+	slug := strings.ReplaceAll(ref, "/", "-")
+	hash := sha256.Sum256([]byte(ref))
+	return fmt.Sprintf("edge--%.72s-%x", slug, hash[:8])
+}
+
+func legacyDevRelease(ref string) string { return "edge-" + strings.ReplaceAll(ref, "/", "-") }
 
 // releaseURL is the directory that holds the release's files (vynel-linux-*, SHA256SUMS,
 // VERSION, install.sh).
@@ -202,14 +224,7 @@ func (s Source) releaseURL() string {
 }
 
 func (s Source) env() []string {
-	env := []string{"VYNEL_REF=" + s.Ref, "VYNEL_RELEASE=" + s.Release}
-	if s.ReleaseURL != "" {
-		env = append(env, "VYNEL_RELEASE_URL="+s.ReleaseURL)
-	}
-	if s.GHProxy != "" {
-		env = append(env, "VYNEL_GH_PROXY="+s.GHProxy)
-	}
-	return env
+	return []string{"VYNEL_REF=" + s.Ref, "VYNEL_RELEASE=" + s.Release, "VYNEL_RELEASE_URL=" + s.ReleaseURL, "VYNEL_GH_PROXY=" + s.GHProxy}
 }
 
 var versionRe = regexp.MustCompile(`^[A-Za-z0-9._+-]{1,40}$`)
@@ -362,8 +377,19 @@ func Start(ctx context.Context) error {
 }
 
 // StartWithUnsigned is Start with an explicit opt-in for unsigned updates.
-func StartWithUnsigned(ctx context.Context, allowUnsigned bool) error {
+func StartWithUnsigned(ctx context.Context, allowUnsigned bool, choose ...func(Source) (Source, error)) error {
+	lock, err := updateLock(false)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	src := LoadSource()
+	if len(choose) != 0 {
+		src, err = choose[0](src)
+		if err != nil {
+			return err
+		}
+	}
 	key, err := releaseKeyFor(src)
 	if err != nil {
 		return err
@@ -389,7 +415,11 @@ func StartWithUnsigned(ctx context.Context, allowUnsigned bool) error {
 	saveResult(Result{Running: true, StartedAt: started})
 	// A failed run of an earlier update keeps the unit name taken until it is reset.
 	_ = exec.Command("systemctl", "reset-failed", Unit).Run()
-	args := []string{"--unit=" + Unit, "--collect", "--quiet", "--description=vynel update", self, "update", "--foreground"}
+	args := []string{"--unit=" + Unit, "--collect", "--quiet", "--description=vynel update", "--property=Type=exec", "--setenv=VYNEL_UPDATE_WORKER=1"}
+	for _, v := range src.env() {
+		args = append(args, "--setenv="+v)
+	}
+	args = append(args, self, "update", "--foreground")
 	if allowUnsigned {
 		args = append(args, "--allow-unsigned-updates")
 	}
@@ -412,17 +442,39 @@ func Run(ctx context.Context, w io.Writer) error {
 }
 
 // RunWithUnsigned is Run with an explicit opt-in for unsigned updates.
-func RunWithUnsigned(ctx context.Context, w io.Writer, allowUnsigned bool) error {
-	return run(ctx, w, LoadSource(), allowUnsigned)
+func RunWithUnsigned(ctx context.Context, w io.Writer, allowUnsigned bool, choose ...func(Source) (Source, error)) error {
+	worker := os.Getenv("VYNEL_UPDATE_WORKER") == "1"
+	lock, err := updateLock(worker)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if !worker && exec.Command("systemctl", "is-active", "--quiet", Unit).Run() == nil {
+		return ErrRunning
+	}
+	s := LoadSource()
+	if worker {
+		s = Source{Ref: os.Getenv("VYNEL_REF"), Release: os.Getenv("VYNEL_RELEASE"),
+			ReleaseURL: os.Getenv("VYNEL_RELEASE_URL"), GHProxy: os.Getenv("VYNEL_GH_PROXY")}
+	}
+	if len(choose) != 0 {
+		s, err = choose[0](s)
+		if err != nil {
+			return err
+		}
+	}
+	return run(ctx, w, s, allowUnsigned, lock)
 }
 
-func run(ctx context.Context, w io.Writer, s Source, allowUnsigned bool) error {
+func run(ctx context.Context, w io.Writer, s Source, allowUnsigned bool, lock *os.File) error {
 	_ = os.MkdirAll(filepath.Dir(LogFile), 0o755)
 	started := time.Now().Unix()
 	flags := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
-	if prev := LastResult(); prev != nil && prev.Running && prev.StartedAt > 0 && time.Since(time.Unix(prev.StartedAt, 0)) < 30*time.Second {
-		started = prev.StartedAt
-		flags = os.O_CREATE | os.O_WRONLY | os.O_APPEND
+	if os.Getenv("VYNEL_UPDATE_WORKER") == "1" {
+		if prev := LastResult(); prev != nil && prev.Running && prev.StartedAt > 0 && time.Since(time.Unix(prev.StartedAt, 0)) < 30*time.Second {
+			started = prev.StartedAt
+			flags = os.O_CREATE | os.O_WRONLY | os.O_APPEND
+		}
 	}
 	logfFile, err := os.OpenFile(LogFile, flags, 0o644)
 	if err != nil {
@@ -468,10 +520,14 @@ func run(ctx context.Context, w io.Writer, s Source, allowUnsigned bool) error {
 				err = errors.New("not a script")
 			}
 			logf(out, "не удалось скачать install.sh (%v): используем встроенный установщик", err)
-			script = scripts.Install
+			script = installerSource()
 		} else {
 			logf(out, "install.sh загружен (%.1f КБ)", float64(len(script))/1024)
 		}
+	}
+	if !strings.Contains(string(script), updateTransactionMarker) {
+		logf(out, "установщик релиза не поддерживает откат обновления, используем встроенный")
+		script = installerSource()
 	}
 	tmp, err := os.CreateTemp("", "vynel-install-*.sh")
 	if err != nil {
@@ -492,6 +548,11 @@ func run(ctx context.Context, w io.Writer, s Source, allowUnsigned bool) error {
 		instArgs = append(instArgs, "--allow-unsigned-updates")
 	}
 	cmd := exec.CommandContext(ctx, "bash", instArgs...)
+	cmd.WaitDelay = installerWaitDelay
+	if lock != nil && runtime.GOOS != "windows" {
+		cmd.ExtraFiles = []*os.File{lock}
+		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	}
 	cmd.Env = append(append(os.Environ(), "TERM=dumb", "VYNEL_NO_TUI=1", "VYNEL_UPDATE_LOG=1"), s.env()...)
 	if allowUnsigned {
 		cmd.Env = append(cmd.Env, "VYNEL_ALLOW_UNSIGNED_UPDATES=1")
@@ -507,14 +568,6 @@ func run(ctx context.Context, w io.Writer, s Source, allowUnsigned bool) error {
 		res.Error = tail(LogFile, 12)
 		logf(out, "обновление завершилось с ошибкой: %v", runErr)
 		saveResult(res)
-		// The services may still run the old version without having restarted: restart them
-		// so the agent reconnects and the panel learns the update failed.
-		for _, u := range []string{"vynel-node", "vynel"} {
-			if exec.Command("systemctl", "is-enabled", "--quiet", u).Run() == nil {
-				logf(out, "контрольный перезапуск %s...", u)
-				_ = exec.Command("systemctl", "restart", u).Run()
-			}
-		}
 		return fmt.Errorf("update failed: %w", runErr)
 	}
 	logf(out, "обновление завершено успешно: %s", res.Version)

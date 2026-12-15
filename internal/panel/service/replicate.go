@@ -120,6 +120,9 @@ func (s *Service) DuplicateInbound(ctx context.Context, actor Actor, id int64) (
 						nc.Ports = append(nc.Ports, rule)
 					}
 				}
+				if client, ok := nc.InboundClients[src.Tag]; ok {
+					nc.InboundClients[ni.Tag] = client
+				}
 				if err := saveNodeConfigDocument(ctx, q, nc, doc); err != nil {
 					return err
 				}

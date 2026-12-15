@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { api, del, get, NodeAccessGroup, NodeAccessRuleRef, NodeAccessView, post, User } from '../api'
+import { del, get, NodeAccessGroup, NodeAccessRuleRef, NodeAccessView, post, User } from '../api'
+import { invalidateCache, setCacheEntry } from '../cache'
 import { date, fromDateInput, isOnline, statusInfo } from '../format'
 import { t, Trans } from '../i18n'
 import { Badge, DatePicker, Empty, Icon, Loading, Switch, useAction, useLoad } from '../ui'
@@ -18,6 +19,10 @@ function ruleRefLabel(r: NodeAccessRuleRef): string {
       return t('nodes.access_via_inbound', { v: r.label })
     case 'profile':
       return t('nodes.access_via_profile', { v: r.label })
+    case 'balancer':
+      return t('extras.balancer_option', { title: r.label })
+    case 'cascade':
+      return t('extras.cascade_3', { title: r.label })
     default:
       return t('nodes.access_via_inbound', { v: r.label })
   }
@@ -48,6 +53,10 @@ export function NodeAccessTab({
     setLimit(50)
   }, [nodeId, debounced])
 
+  const accessCacheKey = `node-access:${nodeId}`
+  const cacheKey = !debounced && limit === 50 ? accessCacheKey : undefined
+  const activeCacheKey = useRef(cacheKey)
+  activeCacheKey.current = cacheKey
   const access = useLoad<NodeAccessView>(
     (signal) =>
       get<NodeAccessView>(
@@ -56,8 +65,14 @@ export function NodeAccessTab({
       ),
     [nodeId, debounced, limit],
     0,
-    { cacheKey: !debounced && limit === 50 ? `node-access:${nodeId}` : undefined, staleTimeMs: 15000 },
+    { cacheKey, staleTimeMs: 15000 },
   )
+  const reloadAccess = (relatedCache: 'groups' | 'grants') => {
+    setCacheEntry(relatedCache, null)
+    if (activeCacheKey.current === accessCacheKey) invalidateCache(accessCacheKey)
+    else setCacheEntry(accessCacheKey, null)
+    return access.reload()
+  }
 
   useEffect(() => {
     if (access.data && onCountChange) onCountChange(access.data.totalUsers)
@@ -76,10 +91,10 @@ export function NodeAccessTab({
         () =>
           on
             ? post(`groups/${g.id}/access`, { kind: 'node', refId: nodeId })
-            : api('DELETE', `groups/${g.id}/access`, { kind: 'node', refId: nodeId }),
+            : del(`groups/${g.id}/access?kind=node&refId=${nodeId}`),
         on ? t('groups.access_added') : t('groups.access_removed'),
       )
-      if (r !== undefined) await access.reload()
+      if (r !== undefined) await reloadAccess('groups')
     } finally {
       setBusyGroupId(null)
     }
@@ -102,7 +117,7 @@ export function NodeAccessTab({
       if (r !== undefined) {
         setPickedUser(null)
         setUntil('')
-        await access.reload()
+        await reloadAccess('grants')
       }
     } finally {
       setGrantBusy(false)
@@ -111,7 +126,7 @@ export function NodeAccessTab({
 
   const revokeDirectGrant = async (grantId: number) => {
     const r = await act(() => del(`grants/${grantId}`), t('nodes.access_grant_removed'))
-    if (r !== undefined) await access.reload()
+    if (r !== undefined) await reloadAccess('grants')
   }
 
   if (!access.data) {
@@ -286,6 +301,9 @@ export function NodeAccessTab({
                           <div className="row" style={{ gap: 5 }}>
                             {u.groups.map((gid) => (
                               <Badge key={gid}>{groupNameById.get(gid) || `#${gid}`}</Badge>
+                            ))}
+                            {u.via?.map((r, i) => (
+                              <Badge key={`${r.kind}:${r.label}:${i}`}>{ruleRefLabel(r)}</Badge>
                             ))}
                             {u.directActive && (
                               <Badge color="green">

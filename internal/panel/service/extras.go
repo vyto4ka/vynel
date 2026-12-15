@@ -501,6 +501,32 @@ type cascadePlan struct {
 	problems  map[int64][]string          // by node id
 }
 
+func cascadeEnds(c *store.Cascade, inbounds map[int64]*store.NodeInbound, nodeOn map[int64]bool) (entry, exit *store.NodeInbound) {
+	entry, exit = inbounds[c.EntryInboundID], inbounds[c.ExitInboundID]
+	if !c.Enabled || entry == nil || exit == nil || !entry.Enabled || !exit.Enabled ||
+		!nodeOn[entry.NodeID] || !nodeOn[exit.NodeID] {
+		return nil, nil
+	}
+	return entry, exit
+}
+
+func balancerTargets(b *store.Balancer, inbounds map[int64]*store.NodeInbound, nodeOn map[int64]bool) (inboundIDs, cascadeIDs []int64) {
+	if b == nil || !b.Enabled {
+		return nil, nil
+	}
+	for _, m := range b.Members {
+		if m.NodeInboundID != nil {
+			ni := inbounds[*m.NodeInboundID]
+			if ni != nil && ni.Enabled && nodeOn[ni.NodeID] {
+				inboundIDs = append(inboundIDs, ni.ID)
+			}
+		} else if m.CascadeID != nil {
+			cascadeIDs = append(cascadeIDs, *m.CascadeID)
+		}
+	}
+	return inboundIDs, cascadeIDs
+}
+
 // planCascades works out the cascade users, outbounds and rules. extraUsers optionally lists
 // users who access a cascade indirectly through an active client-side balancer grant.
 func (s *Service) planCascades(ctx context.Context, q store.DBTX, groupsOf map[int64][]int64,
@@ -530,8 +556,8 @@ func (s *Service) planCascades(ctx context.Context, q store.DBTX, groupsOf map[i
 	sort.Slice(users, func(i, j int) bool { return users[i] < users[j] })
 	has := userGrants(grants, users, groupsOf, s.now().Unix())
 	for _, c := range cascades {
-		entry, exit := inbounds[c.EntryInboundID], inbounds[c.ExitInboundID]
-		if !c.Enabled || entry == nil || exit == nil || !entry.Enabled || !exit.Enabled || !nodeOn[entry.NodeID] || !nodeOn[exit.NodeID] {
+		entry, exit := cascadeEnds(c, inbounds, nodeOn)
+		if entry == nil {
 			continue
 		}
 		h, err := s.HostFor(ctx, exit)

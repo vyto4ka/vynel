@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -412,8 +413,14 @@ type ReportedAddress struct {
 // NAT listens on them); loopback and link-local ones are skipped. Addresses added by hand that the
 // agent does not see stay, flagged on_interface=false (docs/INBOUNDS.md §2.2).
 func (s *Service) SyncAddresses(ctx context.Context, nodeID int64, reported []ReportedAddress) error {
-	return s.st.Tx(ctx, func(q store.DBTX) error {
+	changed := false
+	err := s.st.Tx(ctx, func(q store.DBTX) error {
+		before, err := store.ListAddresses(ctx, q, nodeID)
+		if err != nil {
+			return err
+		}
 		present := make([]int64, 0, len(reported))
+		var primary []int64
 		for _, r := range reported {
 			ip := net.ParseIP(r.IP)
 			if ip == nil || !ip.IsGlobalUnicast() {
@@ -424,19 +431,32 @@ func (s *Service) SyncAddresses(ctx context.Context, nodeID int64, reported []Re
 				return err
 			}
 			present = append(present, a.ID)
+			if r.Primary {
+				primary = append(primary, a.ID)
+			}
 		}
 		if err := store.MarkAddressesMissing(ctx, q, nodeID, present); err != nil {
 			return err
 		}
-		for _, r := range reported {
-			if r.Primary {
-				if _, err := q.ExecContext(ctx, `UPDATE node_addresses SET is_primary=1 WHERE node_id=? AND ip=?`, nodeID, net.ParseIP(r.IP).String()); err != nil {
-					return err
-				}
+		for _, id := range primary {
+			if _, err := q.ExecContext(ctx, `UPDATE node_addresses SET is_primary=1 WHERE id=?`, id); err != nil {
+				return err
 			}
+		}
+		after, err := store.ListAddresses(ctx, q, nodeID)
+		if err != nil {
+			return err
+		}
+		changed = !slices.EqualFunc(before, after, func(a, b *store.Address) bool { return *a == *b })
+		if changed {
+			return store.AddEvent(ctx, q, EvNodeChanged, nodeID, nil)
 		}
 		return nil
 	})
+	if err == nil && changed {
+		s.changed()
+	}
+	return err
 }
 
 // AddAddress registers an address by hand (e.g. before it is configured on the interface).

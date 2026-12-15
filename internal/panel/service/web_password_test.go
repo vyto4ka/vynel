@@ -11,6 +11,23 @@ import (
 	"github.com/vyto4ka/vynel/internal/panel/store"
 )
 
+func TestExternalAdminPasswordChange(t *testing.T) {
+	f := newFixture(t)
+	cli := New(f.s.Store())
+	must0(t, f.s.EnsureWebDefaults(f.ctx))
+	must0(t, cli.SetAdminPassword(f.ctx, ActorCLI, "admin", "initial-pass"))
+	must0(t, f.s.CheckAdmin(f.ctx, "admin", "initial-pass"))
+	old := must(f.s.SessionKey(f.ctx))
+	must0(t, cli.SetAdminPassword(f.ctx, ActorCLI, "admin", "updated-pass"))
+	if err := f.s.CheckAdmin(f.ctx, "admin", "initial-pass"); !errors.Is(err, ErrBadLogin) {
+		t.Fatalf("previous password still accepted: %v", err)
+	}
+	if string(old) == string(must(f.s.SessionKey(f.ctx))) {
+		t.Fatal("previous session key still accepted")
+	}
+	must0(t, f.s.CheckAdmin(f.ctx, "admin", "updated-pass"))
+}
+
 func TestAdminPasswordLengthBounds(t *testing.T) {
 	f := newFixture(t)
 

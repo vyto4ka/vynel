@@ -1,4 +1,4 @@
-import { FormEvent, ReactNode, useState } from 'react'
+import { FormEvent, ReactNode, useRef, useState } from 'react'
 import { Billing as BillingT, BillingExpense, BillingNode, CostPeriod, del, get, patch, post, Provider, put } from '../api'
 import { addMonths, bytes, date, fromDateInput, GiB, toDateInput, toGiBInput } from '../format'
 import { scrubDemoText, useDemo } from '../mode'
@@ -531,6 +531,7 @@ export function NodeBillingEditor({
   inlineSubmit = false,
   onSaved,
   onNewProvider,
+  onProviderCreated,
 }: {
   n: BillingNode
   providers: Provider[]
@@ -539,13 +540,16 @@ export function NodeBillingEditor({
   formId?: string
   inlineSubmit?: boolean
   onSaved: () => void
-  onNewProvider: () => void
+  onNewProvider?: () => void
+  onProviderCreated?: (provider: Provider) => void
 }) {
   const { demo } = useDemo()
   const initialCurrency = n.currency || '₽'
   const initEvery = Math.max(1, n.costEvery || 1)
   const initPeriod: CostPeriod = n.costPeriod || 'month'
   const [providerId, setProviderId] = useState(n.providerId || 0)
+  const [providerOpen, setProviderOpen] = useState(false)
+  const addProviderButton = useRef<HTMLButtonElement>(null)
   const [cost, setCost] = useState(n.cost ? String(n.cost) : '')
   const [currency, setCurrency] = useState(initialCurrency)
   const [customCurrency, setCustomCurrency] = useState(() => !PRESET_CURRENCIES.includes(initialCurrency as (typeof PRESET_CURRENCIES)[number]))
@@ -564,6 +568,10 @@ export function NodeBillingEditor({
     in: t('billing.incoming_only'),
   }
   const everyNum = Math.min(3650, Math.max(1, Number(every) || 1))
+  const closeProvider = () => {
+    setProviderOpen(false)
+    requestAnimationFrame(() => addProviderButton.current?.focus())
+  }
 
   const submit = async (e: FormEvent) => {
     e.preventDefault()
@@ -584,8 +592,8 @@ export function NodeBillingEditor({
     if (r !== undefined) onSaved()
   }
 
-  return (
-    <form id={formId} onSubmit={submit}>
+  const editor = (
+    <form id={formId} onSubmit={submit} inert={providerOpen}>
       {!demo && (
         <Field label={t('common.provider')}>
           <div className="input-row">
@@ -593,7 +601,7 @@ export function NodeBillingEditor({
               <option value={0}>{t('common.not_set')}</option>
               {providers.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
             </Select>
-            <button type="button" className="btn ghost nowrap" onClick={onNewProvider}><Icon name="plus" /> {t('billing.new')}</button>
+            <button type="button" ref={addProviderButton} className="btn ghost nowrap" onClick={onNewProvider ?? (() => setProviderOpen(true))}><Icon name="plus" /> {t('billing.new')}</button>
           </div>
         </Field>
       )}
@@ -655,6 +663,21 @@ export function NodeBillingEditor({
         </div>
       )}
     </form>
+  )
+
+  return (
+    <>
+      {editor}
+      {providerOpen && (
+        <ProviderForm p={null} onClose={closeProvider} onSaved={(created) => {
+          if (created) {
+            onProviderCreated?.(created)
+            setProviderId(created.id)
+          }
+          closeProvider()
+        }} />
+      )}
+    </>
   )
 }
 

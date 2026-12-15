@@ -41,7 +41,7 @@ type Host struct {
 	Tag         string
 	NodeCode    string
 	Remark      string
-	Protocol    string // vless
+	Protocol    string // vless | vmess | trojan | hysteria for own endpoints
 	Network     string // tcp | xhttp
 	Security    string // reality | tls
 	Address     string
@@ -253,7 +253,7 @@ func (s *Service) hostFromNodeConfig(ctx context.Context, q store.DBTX, ni *stor
 		return Host{}, fmt.Errorf("inbound %s not found in node config", ni.Tag)
 	}
 	fallbackIP := nodePrimaryOrListenIP(ni, addrs)
-	return DeriveHostFromInbound(node, fallbackIP, target, compiled.Ports, subCount, nc.ClientJSON, ni.Host)
+	return DeriveHostFromInbound(node, fallbackIP, target, compiled.Ports, subCount, nc.ClientForInbound(ni.Tag), ni.Host)
 }
 
 func nodePrimaryOrListenIP(ni *store.NodeInbound, addrs []*store.Address) string {

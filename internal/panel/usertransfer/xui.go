@@ -26,7 +26,7 @@ func FetchXUI(ctx context.Context, path string) (*ExportFile, error) {
 	if _, err := os.Stat(path); err != nil {
 		return nil, fmt.Errorf("cannot open %s: %w", path, err)
 	}
-	dsn := "file:" + path + "?mode=ro&immutable=1" // never writes the admin's copy
+	dsn := store.SQLiteURI(path) + "?mode=ro&immutable=1" // never writes the admin's copy
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", path, err)

@@ -1,0 +1,5 @@
+TwemojiCountryFlags.woff2 from country-flag-emoji-polyfill 0.1.10 (TalkJS)
+https://www.npmjs.com/package/country-flag-emoji-polyfill/v/0.1.10
+Artwork by Twitter and other Twemoji contributors, https://github.com/twitter/twemoji
+Licensed under CC BY 4.0, https://creativecommons.org/licenses/by/4.0/
+Font redistributed unchanged.

@@ -44,7 +44,7 @@ type TransferUser struct {
 	TelegramID        *int64   `json:"telegramId,omitempty"`
 	ExternalID        *string  `json:"externalId,omitempty"`
 	Note              string   `json:"note,omitempty"`
-	Groups            []string `json:"groups,omitempty"`
+	Groups            []string `json:"groups,omitzero"`
 }
 
 // ImportOptions say what Import does with a user that is already there. Users are matched by

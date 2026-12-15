@@ -22,6 +22,54 @@ import (
 
 const token = "123456789:AAtesttokentesttokentesttokentest"
 
+func TestPaymentFailuresRespectTelegramResponse(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	svc := service.New(st)
+	now := time.Now()
+	defer func() { store.Now = time.Now }()
+	svc.SetClock(func() time.Time { return now })
+	if err := svc.EnsureDefaults(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SetSetting(ctx, service.ActorCLI, service.SettingBotAdmins, `[{"id":1},{"id":2},{"id":3}]`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreateExpense(ctx, service.ActorCLI, service.ExpenseInput{Name: "test", PaidUntil: now.Unix() + 3600}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Maintenance(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	calls := map[int64]int{}
+	if err := svc.DeliverPayments(ctx, func(chat int64, _ string) error {
+		calls[chat]++
+		switch chat {
+		case 1:
+			return &apiError{Code: 400}
+		case 2:
+			return &apiError{Code: 403}
+		default:
+			return &apiError{Code: 429, RetryAfter: 90}
+		}
+	}); err == nil {
+		t.Fatal("expected a delivery error")
+	}
+	send := func(chat int64, _ string) error { calls[chat]++; return nil }
+	now = now.Add(89 * time.Second)
+	if err := svc.DeliverPayments(ctx, send); err != nil || calls[3] != 1 {
+		t.Fatalf("retried before retry_after: %v %v", calls, err)
+	}
+	now = now.Add(time.Second)
+	if err := svc.DeliverPayments(ctx, send); err != nil || calls[1] != 1 || calls[2] != 1 || calls[3] != 2 {
+		t.Fatalf("unexpected retries: %v %v", calls, err)
+	}
+}
+
 func TestPruneBackupsKeepsNewestAcrossDomainsAndEncryption(t *testing.T) {
 	dir := t.TempDir()
 	files := []struct {

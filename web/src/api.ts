@@ -1012,8 +1012,13 @@ export interface AvailabilityReport {
 
 // ---- доступы конкретной ноды ----
 
+interface NodeAccessExtraRef {
+  kind: 'balancer' | 'cascade'
+  label: string
+}
+
 export interface NodeAccessRuleRef {
-  kind: 'xray_template' | 'template_inbound' | 'profile' | 'node_inbound'
+  kind: 'xray_template' | 'template_inbound' | 'profile' | 'node_inbound' | NodeAccessExtraRef['kind']
   label: string
 }
 
@@ -1045,6 +1050,7 @@ export interface NodeAccessUser {
   directGrantId: number
   directExpireAt: number | null
   directActive: boolean
+  via?: NodeAccessExtraRef[]
 }
 
 export interface NodeAccessView {

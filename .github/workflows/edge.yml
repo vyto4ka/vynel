@@ -4,7 +4,7 @@ name: edge
 # binaries and
 #   - attaches them to the run as an artifact (vynel-edge-<branch>-<version>, 14 days): take a build
 #     of any commit by hand, `gh run download` or the run page, then `install.sh --binary FILE`;
-#   - publishes them as the pre-release "edge-<branch>" (slashes -> dashes), which a server
+#   - publishes them as a branch-specific pre-release, which a server
 #     follows when it is switched to the dev channel: `vynel update --channel dev --ref BRANCH`,
 #     or a fresh install from that release's install.sh.
 #
@@ -56,7 +56,14 @@ jobs:
           branch="$GITHUB_REF_NAME"
           echo "CODE_VERSION=$(scripts/code-version.sh --dev)" >> "$GITHUB_ENV"
           echo "BRANCH=$branch" >> "$GITHUB_ENV"
-          echo "TAG=edge-${branch//\//-}" >> "$GITHUB_ENV"
+          edge_tag() {
+            if [[ "$1" != *[-/]* ]]; then printf 'edge-%s\n' "$1"; return; fi
+            local slug="${1//\//-}" hash
+            hash="$(printf '%s' "$1" | sha256sum)"
+            printf 'edge--%.72s-%.16s\n' "$slug" "$hash"
+          }
+          declare -f edge_tag >"$RUNNER_TEMP/edge-tag.sh"
+          echo "TAG=$(edge_tag "$branch")" >> "$GITHUB_ENV"
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -114,13 +121,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         # Keeps the Releases tab to the releases and the few branches that are alive.
         run: |
-          branches="$(gh api --paginate "repos/$GITHUB_REPOSITORY/branches" --jq '.[].name' | tr '/' '-')"
-          if ! grep -qxF -- "${TAG#edge-}" <<<"$branches"; then
+          source "$RUNNER_TEMP/edge-tag.sh"
+          branches="$(gh api --paginate "repos/$GITHUB_REPOSITORY/branches" --jq '.[].name')"
+          tags="$(while IFS= read -r branch; do edge_tag "$branch"; done <<<"$branches")"
+          if ! grep -qxF -- "$TAG" <<<"$tags"; then
             echo "branch list incomplete, nothing removed"; exit 0
           fi
           gh release list --limit 200 --json tagName,isPrerelease --jq '.[] | select(.isPrerelease and (.tagName | startswith("edge-"))) | .tagName' |
             while read -r tag; do
-              if ! grep -qxF -- "${tag#edge-}" <<<"$branches"; then
+              # Keep ambiguous legacy tags available for servers still using old installers.
+              if [[ "$tag" != edge--* && "${tag#edge-}" == *-* ]]; then continue; fi
+              if ! grep -qxF -- "$tag" <<<"$tags"; then
                 echo "removing $tag: its branch is gone"
                 gh release delete "$tag" --cleanup-tag --yes || true
               fi

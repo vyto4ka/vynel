@@ -87,6 +87,10 @@ func (s *Service) Invalidate() {
 
 // settingsMap returns all settings, from memory when fresh.
 func (s *Service) settingsMap(ctx context.Context) (map[string]string, error) {
+	if q, ok := s.st.DB.Transaction(ctx); ok {
+		// Never publish a transaction's uncommitted settings to other requests.
+		return store.AllSettings(ctx, q)
+	}
 	c := &s.cache
 	c.mu.Lock()
 	if c.settings != nil && c.settingsG == c.gen && time.Since(c.settingsAt) < cacheTTL {

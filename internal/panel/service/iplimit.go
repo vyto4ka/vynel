@@ -247,38 +247,33 @@ func (t *IPTracker) Evaluate() (map[int64][]string, bool) {
 		var over []string
 		total := 0
 		for _, v6 := range []bool{false, true} {
-			var held int
-			var waiting []string
+			var eligible []string
 			for k, st := range ua.keys {
 				if st.v6 != v6 {
 					continue
 				}
-				switch {
-				case st.admitted:
-					held++
-				case live[u][k] && now.Sub(st.first) >= t.Confirm:
-					waiting = append(waiting, k)
+				if st.admitted || (live[u][k] && now.Sub(st.first) >= t.Confirm) {
+					eligible = append(eligible, k)
 				}
 			}
-			// The first to come get the free slots.
-			sort.Slice(waiting, func(i, j int) bool {
-				a, b := ua.keys[waiting[i]], ua.keys[waiting[j]]
+			// Existing slots keep priority, but only up to the current limit.
+			sort.Slice(eligible, func(i, j int) bool {
+				a, b := ua.keys[eligible[i]], ua.keys[eligible[j]]
+				if a.admitted != b.admitted {
+					return a.admitted
+				}
 				if !a.first.Equal(b.first) {
 					return a.first.Before(b.first)
 				}
-				return waiting[i] < waiting[j]
+				return eligible[i] < eligible[j]
 			})
-			for _, k := range waiting {
-				if held < limit {
-					ua.keys[k].admitted = true
-					held++
-					continue
+			for i, k := range eligible {
+				ua.keys[k].admitted = i < limit
+				if i >= limit && live[u][k] {
+					over = append(over, k)
 				}
-				over = append(over, k)
 			}
-			if held > total {
-				total = held
-			}
+			total = max(total, min(limit, len(eligible)))
 		}
 		if len(over) > 0 {
 			sort.Strings(over)

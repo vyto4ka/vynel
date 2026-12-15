@@ -72,7 +72,7 @@ func TestRequiredPorts(t *testing.T) {
 		{"aio", []int{80, 443, 8443, 2096, 2097, 9443, 10085}},
 		{"panel", []int{80, 443, 2096, 2097, 9443}},
 		{"node", []int{80, 443, 8443, 10085}},
-		{"restore", []int{80, 443, 2096, 2097, 9443}},
+		{"restore", []int{80, 443, 2096, 2097}},
 		{"node-manual", nil},
 		{"update", nil},
 		{"harden", nil},

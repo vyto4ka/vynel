@@ -381,27 +381,22 @@ func (s *Server) v1Serve(w http.ResponseWriter, r *http.Request, scope string, f
 		}
 		defer unlock()
 
-		prev, err := s.svc.IdempotentReply(r.Context(), tok.ID, key)
+		reply, replay, err := s.svc.IdempotentRequest(r.Context(), tok.ID, key, func(ctx context.Context) store.Idempotent {
+			status, out := s.v1Run(r.WithContext(ctx), c, fn)
+			return store.Idempotent{Fingerprint: fp, Status: status, Response: string(out)}
+		})
 		if err != nil {
 			s.v1Fail(w, r, c, err)
 			return
 		}
-		if prev != nil {
-			if prev.Fingerprint != fp {
+		if replay {
+			if reply.Fingerprint != fp {
 				s.v1Fail(w, r, c, apiErr(http.StatusUnprocessableEntity, "idempotency_key_reused", "this Idempotency-Key was used for a different request"))
 				return
 			}
 			w.Header().Set("Idempotent-Replayed", "true")
-			s.v1Write(w, prev.Status, []byte(prev.Response))
-			return
 		}
-		status, out := s.v1Run(r, c, fn)
-		if status < 500 && status != http.StatusTooManyRequests {
-			if existing, _ := s.svc.IdempotentReply(context.WithoutCancel(r.Context()), tok.ID, key); existing == nil {
-				_ = s.svc.SaveIdempotentReply(context.WithoutCancel(r.Context()), tok.ID, key, store.Idempotent{Fingerprint: fp, Status: status, Response: string(out)})
-			}
-		}
-		s.v1Write(w, status, out)
+		s.v1Write(w, reply.Status, []byte(reply.Response))
 		return
 	}
 	status, out := s.v1Run(r, c, fn)

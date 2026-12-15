@@ -8,6 +8,24 @@ import (
 	"github.com/vyto4ka/vynel/internal/panel/store"
 )
 
+func TestStatisticsPeakUsesSimultaneousSamples(t *testing.T) {
+	f := newFixture(t)
+	a, b, _, _ := f.setup(t)
+	ts := f.now.Unix() - 60
+	for _, m := range []store.Metrics{{NodeID: a.ID, TS: ts, Online: 10}, {NodeID: b.ID, TS: ts, Online: 0}, {NodeID: a.ID, TS: ts + 10, Online: 0}, {NodeID: b.ID, TS: ts + 10, Online: 9}} {
+		must0(t, store.AddMetrics(f.ctx, f.s.Store().DB, m))
+	}
+	got := must(f.s.Statistics(f.ctx, "24h"))
+	if got.PeakOnline != 10 {
+		t.Errorf("peak %d want 10", got.PeakOnline)
+	}
+	must0(t, store.AddMetrics(f.ctx, f.s.Store().DB, store.Metrics{NodeID: a.ID, TS: ts + 20, Online: 8}))
+	must0(t, store.AddMetrics(f.ctx, f.s.Store().DB, store.Metrics{NodeID: b.ID, TS: ts + 21, Online: 9}))
+	if peak := must(f.s.Statistics(f.ctx, "24h")).PeakOnline; peak != 17 {
+		t.Errorf("simultaneous peak %d want 17", peak)
+	}
+}
+
 func TestStatistics24hUsesHourlyBoundaries(t *testing.T) {
 	f := newFixture(t)
 	node, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl"}))

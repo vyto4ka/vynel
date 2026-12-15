@@ -88,10 +88,10 @@ func (b Binary) SetRules(ctx context.Context, apiAddr string, routing map[string
 	if err := os.WriteFile(path, raw, 0o600); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 65*time.Second)
 	defer cancel()
 	var out bytes.Buffer
-	cmd := b.command(ctx, "api", "adrules", "-s", apiAddr, "-t", "20", path)
+	cmd := b.command(ctx, "api", "adrules", "-s", apiAddr, "-t", "60", path)
 	cmd.Stdout, cmd.Stderr = &out, &out
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("xray api adrules: %w: %s", err, lastLines(out.String(), 5))

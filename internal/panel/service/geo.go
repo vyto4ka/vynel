@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -151,20 +152,31 @@ func (s *Service) OpenGeoAsset(ctx context.Context, name, wantSHA string) (io.Re
 	if !gf.Enabled {
 		return nil, 0, ErrNotFound
 	}
-	if wantSHA != "" && gf.SHA256 != "" && gf.SHA256 != wantSHA {
+	if gf.SHA256 == "" || (wantSHA != "" && gf.SHA256 != wantSHA) {
 		return nil, 0, fmt.Errorf("geo asset %q hash mismatch", clean)
+	}
+	if !s.Geo.HasCustomFile(clean) {
+		return nil, 0, ErrNotFound
 	}
 	p := s.Geo.CustomPath(clean)
 	f, err := os.Open(p)
 	if err != nil {
 		return nil, 0, err
 	}
-	st, err := f.Stat()
+	// Verify the same file descriptor that will be streamed, even if the source cannot be reached.
+	h := sha256.New()
+	size, err := io.Copy(h, f)
+	if err == nil && fmt.Sprintf("%x", h.Sum(nil)) != gf.SHA256 {
+		err = fmt.Errorf("geo asset %q hash mismatch", clean)
+	}
+	if err == nil {
+		_, err = f.Seek(0, io.SeekStart)
+	}
 	if err != nil {
 		f.Close()
 		return nil, 0, err
 	}
-	return f, st.Size(), nil
+	return f, size, nil
 }
 
 // ListGeoFiles returns all built-in system files and panel-managed geo_files with node usage.
@@ -452,7 +464,10 @@ func (s *Service) RefreshGeoFile(ctx context.Context, actor Actor, id int64) (*G
 		return nil, invalid("у файла %s не задана ссылка для обновления", g.Name)
 	}
 
-	requiredCats := s.usedCategoriesForFile(ctx, g.Name)
+	requiredCats, err := s.usedCategoriesForFile(ctx, s.st.DB, g)
+	if err != nil {
+		return nil, err
+	}
 	res, dlErr := s.Geo.Download(ctx, g.SourceURL, g.Name, geostore.Kind(g.Kind), func(idx *geostore.FileIndex) error {
 		var missing []string
 		for _, cat := range requiredCats {
@@ -513,21 +528,38 @@ func (s *Service) RefreshGeoFile(ctx context.Context, actor Actor, id int64) (*G
 
 // DeleteGeoFile removes a custom geo_file (or removes a system override, falling back to /usr/local/share/xray).
 func (s *Service) DeleteGeoFile(ctx context.Context, actor Actor, id int64) error {
-	g, err := store.GetGeoFile(ctx, s.st.DB, id)
-	if err != nil {
-		return err
-	}
-	if !g.IsSystemOverride {
-		if used := s.geoUsageByNodes(ctx)[g.Name]; len(used) > 0 {
-			return invalid("нельзя удалить %s: файл используется в правилах WARP на нодах %s", g.Name, strings.Join(used, ", "))
-		}
-	}
-	err = s.mutate(ctx, change{
+	var g *store.GeoFile
+	diff := map[string]string{}
+	err := s.mutate(ctx, change{
 		actor: actor, action: "geo.delete", entity: "geo_file",
 		entityID: func() int64 { return id },
 		event:    EvSettingChanged,
-		diff:     map[string]string{"name": g.Name},
+		diff:     diff,
 	}, func(q store.DBTX) error {
+		var err error
+		g, err = store.GetGeoFile(ctx, q, id)
+		if err != nil {
+			return err
+		}
+		diff["name"] = g.Name
+		required, err := s.usedCategoriesForFile(ctx, q, g)
+		if err != nil {
+			return err
+		}
+		if len(required) > 0 {
+			if !g.IsSystemOverride || s.Geo == nil {
+				return invalid("нельзя удалить %s: файл используется в правилах WARP (%s)", g.Name, strings.Join(required, ", "))
+			}
+			stock, err := geostore.IndexFile(s.Geo.SystemPath(g.Name), geostore.Kind(g.Kind))
+			if err != nil {
+				return invalid("нельзя удалить %s: системная база недоступна (%v)", g.Name, err)
+			}
+			for _, cat := range required {
+				if _, ok := stock.ByCode[cat]; !ok {
+					return invalid("нельзя удалить %s: в системной базе отсутствует используемая категория %s", g.Name, cat)
+				}
+			}
+		}
 		return store.DeleteGeoFile(ctx, q, id)
 	})
 	if err != nil {
@@ -586,18 +618,29 @@ func (s *Service) InspectGeoCategory(ctx context.Context, fileName, code, query,
 	return det, nil
 }
 
-// EnsureGeoFiles re-downloads any enabled geo_files missing from <PanelDataDir>/geo (e.g. after vynel restore).
+// EnsureGeoFiles re-downloads enabled geo files missing or inconsistent with the database after restore.
 func (s *Service) EnsureGeoFiles(ctx context.Context) {
 	if s.Geo == nil {
 		return
 	}
+	s.geoRefreshBusy.Lock()
+	defer s.geoRefreshBusy.Unlock()
 	rows, err := store.ListGeoFiles(ctx, s.st.DB)
 	if err != nil {
 		return
 	}
 	for _, g := range rows {
-		if !g.Enabled || g.SourceURL == "" || s.Geo.HasCustomFile(g.Name) {
+		if ctx.Err() != nil {
+			return
+		}
+		if !g.Enabled || g.SourceURL == "" {
 			continue
+		}
+		if s.Geo.HasCustomFile(g.Name) {
+			hash, _, err := geostore.HashFile(s.Geo.CustomPath(g.Name))
+			if err == nil && hash == g.SHA256 {
+				continue
+			}
 		}
 		_, _ = s.RefreshGeoFile(ctx, ActorSystem, g.ID)
 	}
@@ -722,12 +765,19 @@ func (s *Service) geoUsageByNodes(ctx context.Context) map[string][]string {
 	return out
 }
 
-func (s *Service) usedCategoriesForFile(ctx context.Context, fileName string) []string {
-	warps, err := store.ListNodeWarps(ctx, s.st.DB)
+func (s *Service) usedCategoriesForFile(ctx context.Context, q store.DBTX, file *store.GeoFile) ([]string, error) {
+	warps, err := store.ListNodeWarps(ctx, q)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	kinds := s.geoKindMap(ctx)
+	files, err := store.ListGeoFiles(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	kinds := map[string]geostore.Kind{geostore.SystemGeoSite: geostore.KindGeoSite, geostore.SystemGeoIP: geostore.KindGeoIP}
+	for _, row := range files {
+		kinds[row.Name] = geostore.Kind(row.Kind)
+	}
 	set := map[string]bool{}
 	for _, w := range warps {
 		if !w.Enabled || w.RuleMode == warp.RuleModeAll {
@@ -738,7 +788,7 @@ func (s *Service) usedCategoriesForFile(ctx context.Context, fileName string) []
 			continue
 		}
 		for _, ref := range parsed.GeoRefs {
-			if ref.File == fileName {
+			if ref.File == file.Name {
 				set[ref.Category] = true
 			}
 		}
@@ -748,5 +798,5 @@ func (s *Service) usedCategoriesForFile(ctx context.Context, fileName string) []
 		out = append(out, c)
 	}
 	sort.Strings(out)
-	return out
+	return out, nil
 }

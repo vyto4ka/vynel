@@ -1,11 +1,47 @@
 package service
 
 import (
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/vyto4ka/vynel/internal/panel/store"
 )
+
+func TestNodeAccessIncludesBalancerAndCascadeGrants(t *testing.T) {
+	f := newFixture(t)
+	a, b, _, _ := f.setup(t)
+	entry, exit := must(f.s.NodeInbounds(f.ctx, a.ID))[0], must(f.s.NodeInbounds(f.ctx, b.ID))[0]
+	cascade := must(f.s.CreateCascade(f.ctx, ActorCLI, CascadeInput{Name: "Hop", EntryInboundID: entry.ID, ExitInboundID: exit.ID, Enabled: true}))
+	balancer := must(f.s.CreateBalancer(f.ctx, ActorCLI, BalancerInput{Name: "Choice", Enabled: true,
+		Members: []BalancerMemberInput{{Kind: "cascade", RefID: cascade.ID}, {Kind: "node_inbound", RefID: exit.ID}}}))
+	alice := must(f.s.CreateUser(f.ctx, ActorCLI, CreateUserInput{Username: "alice", GroupIDs: []int64{}}))
+	bob := must(f.s.CreateUser(f.ctx, ActorCLI, CreateUserInput{Username: "bob", GroupIDs: []int64{}}))
+	must(f.s.PutGrant(f.ctx, ActorCLI, GrantInput{UserID: alice.ID, Kind: store.GrantBalancer, RefID: balancer.ID}))
+	must(f.s.PutGrant(f.ctx, ActorCLI, GrantInput{UserID: bob.ID, Kind: store.GrantCascade, RefID: cascade.ID}))
+	states := must(f.s.DesiredStates(f.ctx))
+	for _, tc := range []struct {
+		node    *store.Node
+		inbound *store.NodeInbound
+		names   []string
+	}{
+		{a, entry, []string{"alice", "bob"}},
+		{b, exit, []string{"alice"}},
+	} {
+		view := must(f.s.NodeAccess(f.ctx, tc.node.ID, "", 50, 0))
+		var names []string
+		for _, user := range view.Users {
+			names = append(names, user.Username)
+			if len(user.Via) != 1 || user.DirectActive {
+				t.Fatalf("missing source for %s on %s: %+v", user.Username, tc.node.Code, user)
+			}
+		}
+		clients := states[tc.node.ID].Users[tc.inbound.Tag]
+		if !slices.Equal(names, tc.names) || len(clients) != 2 {
+			t.Fatalf("node %s: users=%v clients=%v", tc.node.Code, names, clients)
+		}
+	}
+}
 
 func TestDirectNodeGrantAndNodeAccessView(t *testing.T) {
 	f := newFixture(t)

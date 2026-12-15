@@ -8,6 +8,23 @@ import (
 	nodev1 "github.com/vyto4ka/vynel/internal/proto/vynel/node/v1"
 )
 
+func TestDelayedTrafficAfterUserDeletion(t *testing.T) {
+	f := newFixture(t)
+	node, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl"}))
+	a := must(f.s.CreateUser(f.ctx, ActorCLI, CreateUserInput{Username: "alice"}))
+	batch := &nodev1.StatsBatch{Epoch: "before", Seq: 1, Ts: f.now.Unix(),
+		Users: []*nodev1.UserTraffic{{Email: UserEmail(a.ID), Down: 999}}}
+	f.now = f.now.Add(time.Hour)
+	must0(t, f.s.DeleteUser(f.ctx, ActorCLI, a.ID))
+	limit := int64(100)
+	b := must(f.s.CreateUser(f.ctx, ActorCLI, CreateUserInput{Username: "bob", TrafficLimitBytes: &limit}))
+	must0(t, f.s.IngestStats(f.ctx, node.ID, batch))
+	got := must(f.s.User(f.ctx, b.ID))
+	if got.LifetimeUsedBytes != 0 {
+		t.Errorf("old/new id=%d/%d lifetime=%d usage=%d status=%s", a.ID, b.ID, got.LifetimeUsedBytes, got.TrafficUsedBytes, got.Status)
+	}
+}
+
 func TestIngestStatsIdempotentAndLimits(t *testing.T) {
 	f := newFixture(t)
 	nl, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl"}))

@@ -173,10 +173,7 @@ type change struct {
 }
 
 func (s *Service) mutate(ctx context.Context, c change, fn func(q store.DBTX) error) error {
-	if err := s.syncTemplates(ctx); err != nil {
-		return err
-	}
-	err := s.st.Tx(ctx, func(q store.DBTX) error {
+	write := func(q store.DBTX) error {
 		if err := fn(q); err != nil {
 			return err
 		}
@@ -201,27 +198,43 @@ func (s *Service) mutate(ctx context.Context, c change, fn func(q store.DBTX) er
 			return store.AddEvent(ctx, q, c.event, id, nil)
 		}
 		return nil
-	})
-	if err == nil {
-		s.Invalidate()
 	}
-	if err == nil && s.OnChange != nil {
+	if q, ok := s.st.DB.Transaction(ctx); ok {
+		return write(q)
+	}
+	if err := s.syncTemplates(ctx); err != nil {
+		return err
+	}
+	if err := s.st.Tx(ctx, write); err != nil {
+		return err
+	}
+	s.changed()
+	return nil
+}
+
+func (s *Service) changed() {
+	s.Invalidate()
+	if s.OnChange != nil {
 		s.OnChange()
 	}
-	return err
 }
 
 func idOf(p *int64) func() int64 { return func() int64 { return *p } }
 
 // Settings keys.
 const (
-	SettingXrayAPIPort = "node.xray_api_port" // Xray API port on every node (127.0.0.1)
-	SettingGatewayAddr = "gateway.addr"       // host:port nodes dial (goes into join tokens)
-	SettingGatewaySNI  = "gateway.sni"        // required TLS server name of the gateway
+	SettingXrayAPIPort   = "node.xray_api_port" // Xray API port on every node (127.0.0.1)
+	SettingGatewayAddr   = "gateway.addr"       // host:port nodes dial (goes into join tokens)
+	SettingGatewayListen = "gateway.listen"     // local address from --gateway-listen
+	SettingGatewaySNI    = "gateway.sni"        // required TLS server name of the gateway
 )
 
 // Setting returns a setting or its default.
 func (s *Service) Setting(ctx context.Context, key, def string) (string, error) {
+	// CLI changes must reach both cookie creation and verification immediately.
+	if key == SettingWebLogin || key == settingWebPassword || key == settingWebSessionKy {
+		return s.settingFresh(ctx, key, def)
+	}
 	m, err := s.settingsMap(ctx)
 	if err != nil {
 		return def, err

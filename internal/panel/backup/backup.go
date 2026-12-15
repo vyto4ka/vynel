@@ -13,8 +13,10 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -42,21 +44,23 @@ type CreateOptions struct {
 // SetupInfo holds the server and panel configuration read from a backup archive so the installer
 // can recreate the installation 1-in-1 without asking the admin to re-enter settings.
 type SetupInfo struct {
-	Meta         Meta
-	Mode         string // "aio" when the backup has a local node, else "panel"
-	Domain       string // primary server domain (local node domain for aio, else panel/sub domain)
-	SubDomain    string // subscription domain
-	WebDomain    string // explicit panel domain (web.domain), if set
-	Email        string // ACME email (caddy.email)
-	NodeName     string // local node display name (aio)
-	Country      string // local node 2-letter country code (aio)
-	AdminLogin   string // web.login
-	LoginMode    string // password | link | miniapp
-	SessionPaths bool   // random path per session in link mode
-	SubPrefix    string // sub.prefix
-	WebPath      string // web.path
-	HasBot       bool   // Telegram bot token is configured
-	RemoteNodes  int    // external (non-local) nodes in the backup
+	Meta             Meta
+	Mode             string // "aio" when the backup has a local node, else "panel"
+	Domain           string // primary server domain (local node domain for aio, else panel/sub domain)
+	SubDomain        string // subscription domain
+	WebDomain        string // explicit panel domain (web.domain), if set
+	GatewayListen    string // address the node gateway binds (gateway.listen)
+	GatewayIPMissing bool   // a specific archived bind address is unavailable on this host
+	Email            string // ACME email (caddy.email)
+	NodeName         string // local node display name (aio)
+	Country          string // local node 2-letter country code (aio)
+	AdminLogin       string // web.login
+	LoginMode        string // password | link | miniapp
+	SessionPaths     bool   // random path per session in link mode
+	SubPrefix        string // sub.prefix
+	WebPath          string // web.path
+	HasBot           bool   // Telegram bot token is configured
+	RemoteNodes      int    // external (non-local) nodes in the backup
 }
 
 const format = 1
@@ -119,7 +123,7 @@ func CreateWithOptions(ctx context.Context, st *store.Store, dataDir, version st
 }
 
 func openSnapshotDB(ctx context.Context, snap string) (*sql.DB, error) {
-	dsn := "file:" + snap + "?_pragma=busy_timeout(10000)&_pragma=foreign_keys(1)&_pragma=journal_mode(DELETE)&_txlock=immediate"
+	dsn := store.SQLiteURI(snap) + "?_pragma=busy_timeout(10000)&_pragma=foreign_keys(1)&_pragma=journal_mode(DELETE)&_txlock=immediate"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -585,6 +589,23 @@ func InspectSetup(ctx context.Context, archive, password string) (*SetupInfo, er
 		WebPath:    strings.TrimSpace(settings["web.path"]),
 		HasBot:     strings.TrimSpace(settings["bot.token"]) != "",
 	}
+	host, port, listenErr := net.SplitHostPort(strings.TrimSpace(settings["gateway.listen"]))
+	if listenErr != nil {
+		// Older full backups recorded only the public address; its port is still usable.
+		_, port, _ = net.SplitHostPort(strings.TrimSpace(settings["gateway.addr"]))
+		host = ""
+	}
+	ip := net.ParseIP(host)
+	if n, err := strconv.ParseUint(port, 10, 16); err == nil && n > 0 &&
+		(host == "" || host == "localhost" || ip != nil) {
+		if ip != nil {
+			host = ip.String()
+			if !ip.IsLoopback() && !ip.IsUnspecified() {
+				info.GatewayIPMissing = !localGatewayIP(ip)
+			}
+		}
+		info.GatewayListen = net.JoinHostPort(host, strconv.FormatUint(n, 10))
+	}
 	for _, n := range nodes {
 		if n.Local {
 			info.Mode = "aio"
@@ -622,4 +643,19 @@ func InspectSetup(ctx context.Context, archive, password string) (*SetupInfo, er
 	info.LoginMode = loginMode
 	info.SessionPaths = loginMode == "link" && strings.TrimSpace(settings["web.session_paths"]) == "true"
 	return info, nil
+}
+
+func localGatewayIP(ip net.IP) bool {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return false
+	}
+	for _, addr := range addrs {
+		host, _, _ := strings.Cut(addr.String(), "/")
+		host, _, _ = strings.Cut(host, "%")
+		if ip.Equal(net.ParseIP(host)) {
+			return true
+		}
+	}
+	return false
 }

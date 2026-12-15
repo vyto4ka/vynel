@@ -183,7 +183,7 @@ func ValidateAdminPassword(password string) error {
 func (s *Service) SetAdminPassword(ctx context.Context, actor Actor, login, password string) error {
 	login = strings.TrimSpace(login)
 	if login == "" {
-		login, _ = s.Setting(ctx, SettingWebLogin, "")
+		login, _ = s.settingFresh(ctx, SettingWebLogin, "")
 	}
 	if login == "" {
 		login = "admin"
@@ -214,8 +214,8 @@ var dummyHash = sync.OnceValue(func() []byte {
 
 // CheckAdmin verifies the credentials.
 func (s *Service) CheckAdmin(ctx context.Context, login, password string) error {
-	want, _ := s.Setting(ctx, SettingWebLogin, "")
-	hash, _ := s.Setting(ctx, settingWebPassword, "")
+	want, _ := s.settingFresh(ctx, SettingWebLogin, "")
+	hash, _ := s.settingFresh(ctx, settingWebPassword, "")
 	if hash == "" {
 		// Spend the same time as a real check so the absence of a password is not observable.
 		_ = bcrypt.CompareHashAndPassword(dummyHash(), []byte(password))
@@ -231,21 +231,27 @@ func (s *Service) CheckAdmin(ctx context.Context, login, password string) error 
 // SessionKey returns the key for signing admin sessions: the stored random key bound to the
 // current password hash and login, so changing either logs every session out.
 func (s *Service) SessionKey(ctx context.Context) ([]byte, error) {
-	k, err := s.Setting(ctx, settingWebSessionKy, "")
+	k, err := s.settingFresh(ctx, settingWebSessionKy, "")
 	if err != nil {
 		return nil, err
 	}
 	if k == "" {
 		return nil, errors.New("session key is not initialized")
 	}
-	hash, _ := s.Setting(ctx, settingWebPassword, "")
-	login, _ := s.Setting(ctx, SettingWebLogin, "")
+	hash, err := s.settingFresh(ctx, settingWebPassword, "")
+	if err != nil {
+		return nil, err
+	}
+	login, err := s.settingFresh(ctx, SettingWebLogin, "")
+	if err != nil {
+		return nil, err
+	}
 	return []byte(k + "|" + hash + "|" + login), nil
 }
 
 // HasAdmin reports whether admin credentials are set.
 func (s *Service) HasAdmin(ctx context.Context) bool {
-	h, _ := s.Setting(ctx, settingWebPassword, "")
+	h, _ := s.settingFresh(ctx, settingWebPassword, "")
 	return h != ""
 }
 

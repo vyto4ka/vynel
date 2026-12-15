@@ -9,10 +9,10 @@ import (
 	"github.com/vyto4ka/vynel/internal/panel/store"
 )
 
-// NodeAccessRuleRef describes a non-direct group access rule that covers a node.
+// NodeAccessRuleRef describes an indirect access rule that covers a node.
 type NodeAccessRuleRef struct {
-	Kind  string `json:"kind"`  // xray_template | template_inbound | profile | node_inbound
-	Label string `json:"label"` // template title, profile name, or inbound tag
+	Kind  string `json:"kind"`
+	Label string `json:"label"`
 }
 
 // NodeAccessGroup describes one group's access to a specific node.
@@ -38,14 +38,15 @@ type NodeDirectUser struct {
 
 // NodeAccessUser is an effective user who has access to the node (via groups or direct grant).
 type NodeAccessUser struct {
-	ID             int64   `json:"id"`
-	Username       string  `json:"username"`
-	Status         string  `json:"status"`
-	OnlineAt       *int64  `json:"onlineAt"`
-	Groups         []int64 `json:"groups"`         // accessing groups this user belongs to
-	DirectGrantID  int64   `json:"directGrantId"`  // 0 if no direct grant
-	DirectExpireAt *int64  `json:"directExpireAt"` // nil if permanent or no direct grant
-	DirectActive   bool    `json:"directActive"`
+	ID             int64               `json:"id"`
+	Username       string              `json:"username"`
+	Status         string              `json:"status"`
+	OnlineAt       *int64              `json:"onlineAt"`
+	Groups         []int64             `json:"groups"`         // accessing groups this user belongs to
+	DirectGrantID  int64               `json:"directGrantId"`  // 0 if no direct grant
+	DirectExpireAt *int64              `json:"directExpireAt"` // nil if permanent or no direct grant
+	DirectActive   bool                `json:"directActive"`
+	Via            []NodeAccessRuleRef `json:"via,omitempty"`
 }
 
 // NodeAccessView aggregates group access, direct user grants and effective users for a node.
@@ -102,6 +103,24 @@ func (s *Service) NodeAccess(ctx context.Context, nodeID int64, search string, l
 	grants, err := store.ListGrants(ctx, q)
 	if err != nil {
 		return nil, err
+	}
+	sources, err := s.nodeExtraAccess(ctx, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	now := s.now().Unix()
+	extraUsers := map[int64][]NodeAccessRuleRef{}
+	extraGroups := map[int64][]NodeAccessRuleRef{}
+	for _, g := range grants {
+		ref, ok := sources[grantKey{g.Kind, g.RefID}]
+		if !ok || (g.ExpireAt != nil && *g.ExpireAt <= now) {
+			continue
+		}
+		if g.UserID != nil {
+			extraUsers[*g.UserID] = append(extraUsers[*g.UserID], ref)
+		} else if g.GroupID != nil {
+			extraGroups[*g.GroupID] = append(extraGroups[*g.GroupID], ref)
+		}
 	}
 
 	profileName := make(map[int64]string, len(profiles))
@@ -200,6 +219,9 @@ func (s *Service) NodeAccess(ctx context.Context, nodeID int64, search string, l
 				}
 			}
 		}
+		for _, ref := range extraGroups[g.ID] {
+			addInh(ref.Kind, ref.Label)
+		}
 		gv.HasAccess = gv.Direct || gv.ViaAll || len(gv.Inherited) > 0
 		if gv.HasAccess {
 			accessGroupSet[g.ID] = true
@@ -208,7 +230,6 @@ func (s *Service) NodeAccess(ctx context.Context, nodeID int64, search string, l
 		groupViews = append(groupViews, gv)
 	}
 
-	now := s.now().Unix()
 	directByUser := map[int64]*store.Grant{}
 	var allNeededUIDs []int64
 	seenUID := map[int64]bool{}
@@ -224,6 +245,9 @@ func (s *Service) NodeAccess(ctx context.Context, nodeID int64, search string, l
 			directByUser[*g.UserID] = g
 			addUID(*g.UserID)
 		}
+	}
+	for uid := range extraUsers {
+		addUID(uid)
 	}
 
 	groupUIDs, err := store.GroupMemberUserIDs(ctx, q, accessGroupIDs)
@@ -285,7 +309,15 @@ func (s *Service) NodeAccess(ctx context.Context, nodeID int64, search string, l
 				}
 			}
 		}
-		if len(effGroups) == 0 && !directActive {
+		via := slices.Clone(extraUsers[u.ID])
+		for _, gid := range effGroups {
+			for _, ref := range extraGroups[gid] {
+				if !slices.Contains(via, ref) {
+					via = append(via, ref)
+				}
+			}
+		}
+		if len(effGroups) == 0 && !directActive && len(via) == 0 {
 			continue
 		}
 		if effGroups == nil {
@@ -300,6 +332,7 @@ func (s *Service) NodeAccess(ctx context.Context, nodeID int64, search string, l
 			Status:   u.Status,
 			OnlineAt: u.OnlineAt,
 			Groups:   effGroups,
+			Via:      via,
 		}
 		if g != nil {
 			eu.DirectGrantID = g.ID
@@ -353,4 +386,50 @@ func (s *Service) NodeAccess(ctx context.Context, nodeID int64, search string, l
 		FilteredUsers: filteredUsers,
 		ActiveUsers:   activeUsers,
 	}, nil
+}
+
+func (s *Service) nodeExtraAccess(ctx context.Context, nodeID int64) (map[grantKey]NodeAccessRuleRef, error) {
+	q := s.st.DB
+	cascades, err := store.ListCascades(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	balancers, err := store.ListBalancers(ctx, q)
+	if err != nil || len(cascades)+len(balancers) == 0 {
+		return nil, err
+	}
+	inbounds, err := store.ListNodeInbounds(ctx, q, 0, 0)
+	if err != nil {
+		return nil, err
+	}
+	nodes, err := store.ListNodes(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	nodeOn := make(map[int64]bool, len(nodes))
+	for _, n := range nodes {
+		nodeOn[n.ID] = n.Enabled
+	}
+	byID := make(map[int64]*store.NodeInbound, len(inbounds))
+	for _, ni := range inbounds {
+		byID[ni.ID] = ni
+	}
+	out := map[grantKey]NodeAccessRuleRef{}
+	for _, c := range cascades {
+		entry, exit := cascadeEnds(c, byID, nodeOn)
+		if entry == nil || entry.NodeID != nodeID {
+			continue
+		}
+		if _, err := s.HostFor(ctx, exit); err == nil {
+			out[grantKey{store.GrantCascade, c.ID}] = NodeAccessRuleRef{Kind: store.GrantCascade, Label: c.Name}
+		}
+	}
+	for _, b := range balancers {
+		inboundIDs, cascadeIDs := balancerTargets(b, byID, nodeOn)
+		if slices.ContainsFunc(inboundIDs, func(id int64) bool { return byID[id].NodeID == nodeID }) ||
+			slices.ContainsFunc(cascadeIDs, func(id int64) bool { return out[grantKey{store.GrantCascade, id}].Kind != "" }) {
+			out[grantKey{store.GrantBalancer, b.ID}] = NodeAccessRuleRef{Kind: store.GrantBalancer, Label: b.Name}
+		}
+	}
+	return out, nil
 }

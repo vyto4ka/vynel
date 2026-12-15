@@ -6,12 +6,50 @@ import (
 	"log/slog"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/vyto4ka/vynel/internal/panel/service"
 	"github.com/vyto4ka/vynel/internal/panel/store"
 	nodev1 "github.com/vyto4ka/vynel/internal/proto/vynel/node/v1"
 	"github.com/vyto4ka/vynel/internal/xrayconf"
 )
+
+func TestStatsFailureStopsCumulativeAcknowledgments(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	st, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	svc := service.New(st)
+	if err := svc.EnsureDefaults(ctx); err != nil {
+		t.Fatal(err)
+	}
+	n, _, err := svc.CreateNode(ctx, service.ActorCLI, service.NodeInput{Name: "FI", Country: "fi"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB.Exec("CREATE TEMP TRIGGER fail_cursor BEFORE UPDATE OF stats_seq ON nodes WHEN NEW.stats_seq=1 BEGIN SELECT RAISE(ABORT,'write failure'); END"); err != nil {
+		t.Fatal(err)
+	}
+	r := New(svc, slog.New(slog.DiscardHandler))
+	close(r.ready)
+	p, a := Pipe(ctx)
+	defer a.Close()
+	for _, seq := range []uint64{1, 2} {
+		if err := a.Send(&nodev1.NodeMessage{Msg: &nodev1.NodeMessage_Stats{Stats: &nodev1.StatsBatch{Epoch: "before", Seq: seq, Ts: time.Now().Unix()}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.Serve(n.ID, p); err == nil || ctx.Err() != nil {
+		t.Fatalf("expected session to stop on write error, got %v", err)
+	}
+	got, err := store.GetNode(ctx, st.DB, n.ID)
+	if err != nil || got.StatsSeq != 0 {
+		t.Fatalf("advanced cursor after failed write: %v", err)
+	}
+}
 
 func TestDelta(t *testing.T) {
 	in := []service.DesiredInbound{{Tag: "VLESS_NL", Protocol: "vless", Flow: "xtls-rprx-vision"}}

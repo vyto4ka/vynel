@@ -143,6 +143,33 @@ func TestDuplicateInboundInStoredConfig(t *testing.T) {
 	}
 }
 
+func TestDuplicateAndDetachInboundClients(t *testing.T) {
+	for _, client := range []string{`{"config":"inbound"}`, ""} {
+		t.Run(firstNonEmpty(client, "empty override"), func(t *testing.T) {
+			f := newFixture(t)
+			n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Country: "nl", Domain: "nl.example.com"}))
+			nc, orig := f.storeRealityInbound(t, n)
+			nc.ClientJSON = `{"config":"node"}`
+			nc.InboundClients = map[string]string{orig.Tag: client}
+			must0(t, store.SaveNodeConfig(f.ctx, f.s.st.DB, nc))
+
+			dup := must(f.s.DuplicateInbound(f.ctx, ActorCLI, orig.ID))
+			nc = must(store.GetNodeConfig(f.ctx, f.s.st.DB, n.ID))
+			if got := nc.ClientForInbound(dup.Tag); got != client {
+				t.Errorf("duplicate client = %q, want %q", got, client)
+			}
+			must0(t, f.s.DetachInbound(f.ctx, ActorCLI, orig.ID))
+			nc = must(store.GetNodeConfig(f.ctx, f.s.st.DB, n.ID))
+			if _, ok := nc.InboundClients[orig.Tag]; ok {
+				t.Errorf("detached tag %q still has a client override", orig.Tag)
+			}
+			if got := nc.ClientForInbound(dup.Tag); got != client {
+				t.Errorf("remaining client = %q, want %q", got, client)
+			}
+		})
+	}
+}
+
 func TestDuplicateMigratedInboundPreservesRoutingAndAccess(t *testing.T) {
 	for _, templateTag := range []string{"original-template-tag", ""} {
 		t.Run(firstNonEmpty(templateTag, "fallback to source tag"), func(t *testing.T) {

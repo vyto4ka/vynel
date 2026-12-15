@@ -148,18 +148,15 @@ func (s *Service) Statistics(ctx context.Context, key string) (*Stats, error) {
 		return nil, err
 	}
 	cpu, mem := map[int64]map[int64]float64{}, map[int64]map[int64]float64{}
-	online := map[int64]float64{}
-	onlineHas := map[int64]bool{}
+	online, err := store.OnlineSeries(ctx, q, mfrom, mend, mb)
+	if err != nil {
+		return nil, err
+	}
 	for _, p := range mp {
 		if cpu[p.NodeID] == nil {
 			cpu[p.NodeID], mem[p.NodeID] = map[int64]float64{}, map[int64]float64{}
 		}
 		cpu[p.NodeID][p.T], mem[p.NodeID][p.T] = p.CPU, p.Mem
-		online[p.T] += float64(p.Online)
-		onlineHas[p.T] = true
-		if p.Online > st.PeakOnline {
-			st.PeakOnline = p.Online
-		}
 	}
 	for id, ns := range byID {
 		ns.Traffic = fill(traffic[id], nil, from, to, rg.Bucket, true)
@@ -170,7 +167,7 @@ func (s *Service) Statistics(ctx context.Context, key string) (*Stats, error) {
 		ns.Mem = fill(mem[id], mem[id], mfrom, mend, mb, false)
 	}
 	sort.SliceStable(st.Nodes, func(i, j int) bool { return st.Nodes[i].Total > st.Nodes[j].Total })
-	st.Online = fill(online, onlineMarks(onlineHas), mfrom, mend, mb, false)
+	st.Online = fill(online, online, mfrom, mend, mb, false)
 	for _, p := range st.Online {
 		if int64(p.V) > st.PeakOnline {
 			st.PeakOnline = int64(p.V)
@@ -210,14 +207,6 @@ func (s *Service) Statistics(ctx context.Context, key string) (*Stats, error) {
 		return nil, err
 	}
 	return st, nil
-}
-
-func onlineMarks(has map[int64]bool) map[int64]float64 {
-	m := map[int64]float64{}
-	for t := range has {
-		m[t] = 1
-	}
-	return m
 }
 
 // fill lays values onto every bucket of [from, to). present marks buckets with data; with

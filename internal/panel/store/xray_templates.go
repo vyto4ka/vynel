@@ -100,18 +100,27 @@ type NodeXrayConfig struct {
 	ConfigJSON      string
 	Ports           []xrayconf.PortRule
 	ClientJSON      string
+	InboundClients  map[string]string // by inbound tag, including empty overrides of ClientJSON
 	TemplateID      string
 	TemplateVersion int
 	AppliedHash     string
 	UpdatedAt       int64
 }
 
-const nodeConfigCols = `node_id, config_json, ports_json, client_json, template_id, template_version, applied_hash, updated_at`
+// ClientForInbound falls back to the node's client profile when the inbound has no override.
+func (nc *NodeXrayConfig) ClientForInbound(tag string) string {
+	if client, ok := nc.InboundClients[tag]; ok {
+		return client
+	}
+	return nc.ClientJSON
+}
+
+const nodeConfigCols = `node_id, config_json, ports_json, client_json, inbound_clients_json, template_id, template_version, applied_hash, updated_at`
 
 func scanNodeConfig(sc interface{ Scan(...any) error }) (*NodeXrayConfig, error) {
 	nc := &NodeXrayConfig{}
-	var portsRaw string
-	if err := sc.Scan(&nc.NodeID, &nc.ConfigJSON, &portsRaw, &nc.ClientJSON, &nc.TemplateID, &nc.TemplateVersion, &nc.AppliedHash, &nc.UpdatedAt); err != nil {
+	var portsRaw, clientsRaw string
+	if err := sc.Scan(&nc.NodeID, &nc.ConfigJSON, &portsRaw, &nc.ClientJSON, &clientsRaw, &nc.TemplateID, &nc.TemplateVersion, &nc.AppliedHash, &nc.UpdatedAt); err != nil {
 		return nil, mapErr(err)
 	}
 	if portsRaw != "" {
@@ -121,6 +130,11 @@ func scanNodeConfig(sc interface{ Scan(...any) error }) (*NodeXrayConfig, error)
 	}
 	if nc.Ports == nil {
 		nc.Ports = []xrayconf.PortRule{}
+	}
+	if clientsRaw != "" {
+		if err := json.Unmarshal([]byte(clientsRaw), &nc.InboundClients); err != nil {
+			return nil, err
+		}
 	}
 	return nc, nil
 }
@@ -156,17 +170,26 @@ func SaveNodeConfig(ctx context.Context, q DBTX, nc *NodeXrayConfig) error {
 	if err != nil {
 		return err
 	}
-	_, err = q.ExecContext(ctx, `INSERT INTO node_configs (node_id, config_json, ports_json, client_json, template_id, template_version, applied_hash, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	clientsRaw := "{}"
+	if len(nc.InboundClients) > 0 {
+		data, err := json.Marshal(nc.InboundClients)
+		if err != nil {
+			return err
+		}
+		clientsRaw = string(data)
+	}
+	_, err = q.ExecContext(ctx, `INSERT INTO node_configs (node_id, config_json, ports_json, client_json, inbound_clients_json, template_id, template_version, applied_hash, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (node_id) DO UPDATE SET
 			config_json=excluded.config_json,
 			ports_json=excluded.ports_json,
 			client_json=excluded.client_json,
+			inbound_clients_json=excluded.inbound_clients_json,
 			template_id=excluded.template_id,
 			template_version=excluded.template_version,
 			applied_hash=excluded.applied_hash,
 			updated_at=excluded.updated_at`,
-		nc.NodeID, nc.ConfigJSON, string(portsBytes), nc.ClientJSON, nc.TemplateID, nc.TemplateVersion, nc.AppliedHash, now)
+		nc.NodeID, nc.ConfigJSON, string(portsBytes), nc.ClientJSON, clientsRaw, nc.TemplateID, nc.TemplateVersion, nc.AppliedHash, now)
 	return mapErr(err)
 }
 

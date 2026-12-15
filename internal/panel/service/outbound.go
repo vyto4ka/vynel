@@ -1,6 +1,7 @@
 package service
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -46,7 +47,8 @@ func HostOutbound(h Host, uuid, tag string) map[string]any {
 		}
 		ss["tlsSettings"] = tls
 	}
-	if h.Network == "xhttp" {
+	switch h.Network {
+	case "xhttp":
 		xs := map[string]any{"path": h.Path, "mode": h.Mode}
 		if h.HostHeader != "" {
 			xs["host"] = h.HostHeader
@@ -55,16 +57,38 @@ func HostOutbound(h Host, uuid, tag string) map[string]any {
 			xs["extra"] = h.Extra
 		}
 		ss["xhttpSettings"] = xs
+	case "ws", "httpupgrade":
+		t := map[string]any{"path": h.Path}
+		if h.HostHeader != "" {
+			t["host"] = h.HostHeader
+		}
+		ss[h.Network+"Settings"] = t
+	case "grpc":
+		ss["grpcSettings"] = map[string]any{"serviceName": h.Path}
+	}
+	protocol := h.Protocol
+	if protocol == "" {
+		protocol = "vless"
+	}
+	server := map[string]any{"address": h.Address, "port": h.Port}
+	settings := map[string]any{"vnext": []any{server}}
+	switch protocol {
+	case "vmess":
+		server["users"] = []any{map[string]any{"id": uuid, "security": "auto"}}
+	case "trojan":
+		server["password"] = uuid
+		settings = map[string]any{"servers": []any{server}}
+	default:
+		server["users"] = []any{user}
 	}
 	return map[string]any{
-		"tag": tag, "protocol": "vless",
-		"settings":       map[string]any{"vnext": []any{map[string]any{"address": h.Address, "port": h.Port, "users": []any{user}}}},
+		"tag": tag, "protocol": protocol,
+		"settings":       settings,
 		"streamSettings": ss,
 	}
 }
 
-// HostLink renders a vless:// link, or hysteria2:// for Hysteria2 hosts (the UUID is the
-// password); a server from another subscription that is not one of those keeps its own link.
+// HostLink renders the connection point's protocol or passes through an external link.
 func HostLink(h Host, uuid string) string {
 	if h.Raw != "" {
 		return h.Raw
@@ -80,8 +104,29 @@ func HostLink(h Host, uuid string) string {
 		q.Set("insecure", "0")
 		return fmt.Sprintf("hysteria2://%s@%s/?%s#%s", uuid, net.JoinHostPort(h.Address, strconv.Itoa(h.Port)), encodeQuery(q), url.PathEscape(h.Remark))
 	}
+	if h.Protocol == "vmess" {
+		if !h.SupportsLink() {
+			return ""
+		}
+		tls := ""
+		if h.Security == "tls" {
+			tls = "tls"
+		}
+		b, _ := json.Marshal(map[string]string{
+			"v": "2", "ps": h.Remark, "add": h.Address, "port": strconv.Itoa(h.Port),
+			"id": uuid, "aid": "0", "scy": "auto", "net": h.Network, "type": "none",
+			"host": h.HostHeader, "path": h.Path, "tls": tls, "sni": h.SNI,
+			"alpn": strings.Join(h.ALPN, ","), "fp": h.Fingerprint,
+		})
+		return "vmess://" + base64.StdEncoding.EncodeToString(b)
+	}
 	q := url.Values{}
-	q.Set("encryption", "none")
+	scheme := "vless"
+	if h.Protocol == "trojan" {
+		scheme = "trojan"
+	} else {
+		q.Set("encryption", "none")
+	}
 	q.Set("type", h.Network)
 	q.Set("security", h.Security)
 	if h.SNI != "" {
@@ -108,7 +153,8 @@ func HostLink(h Host, uuid string) string {
 	if h.Flow != "" {
 		q.Set("flow", h.Flow)
 	}
-	if h.Network == "xhttp" {
+	switch h.Network {
+	case "xhttp":
 		if h.HostHeader != "" {
 			q.Set("host", h.HostHeader)
 		}
@@ -120,8 +166,21 @@ func HostLink(h Host, uuid string) string {
 			b, _ := json.Marshal(h.Extra)
 			q.Set("extra", string(b))
 		}
+	case "ws", "httpupgrade":
+		q.Set("path", h.Path)
+		if h.HostHeader != "" {
+			q.Set("host", h.HostHeader)
+		}
+	case "grpc":
+		q.Set("serviceName", h.Path)
 	}
-	return fmt.Sprintf("vless://%s@%s?%s#%s", uuid, net.JoinHostPort(h.Address, strconv.Itoa(h.Port)), encodeQuery(q), url.PathEscape(h.Remark))
+	return fmt.Sprintf("%s://%s@%s?%s#%s", scheme, url.User(uuid), net.JoinHostPort(h.Address, strconv.Itoa(h.Port)), encodeQuery(q), url.PathEscape(h.Remark))
+}
+
+// SupportsLink reports whether the endpoint can be shared as a URI.
+func (h Host) SupportsLink() bool {
+	return h.Raw != "" || h.Protocol != "vmess" ||
+		(h.Security != "reality" && (h.Network == "tcp" || h.Network == "ws" || h.Network == "grpc"))
 }
 
 func encodeQuery(q url.Values) string {

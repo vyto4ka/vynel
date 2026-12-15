@@ -251,21 +251,23 @@ func restoreCmd() *cobra.Command {
 					sessPaths = "yes"
 				}
 				return writeShellKV(cmd.OutOrStdout(), map[string]string{
-					"BACKUP_ADMIN_LOGIN":   info.AdminLogin,
-					"BACKUP_COUNTRY":       info.Country,
-					"BACKUP_DOMAIN":        info.Domain,
-					"BACKUP_EMAIL":         info.Email,
-					"BACKUP_HAS_BOT":       bool01(info.HasBot),
-					"BACKUP_LOGIN_MODE":    info.LoginMode,
-					"BACKUP_MIGRATION":     bool01(info.Meta.Migration),
-					"BACKUP_MODE":          info.Mode,
-					"BACKUP_NAME":          info.NodeName,
-					"BACKUP_PASSWORD":      password,
-					"BACKUP_REMOTE_NODES":  strconv.Itoa(info.RemoteNodes),
-					"BACKUP_SESSION_PATHS": sessPaths,
-					"BACKUP_SUB_DOMAIN":    info.SubDomain,
-					"BACKUP_USERS":         strconv.Itoa(info.Meta.Users),
-					"BACKUP_WEB_DOMAIN":    info.WebDomain,
+					"BACKUP_ADMIN_LOGIN":        info.AdminLogin,
+					"BACKUP_COUNTRY":            info.Country,
+					"BACKUP_DOMAIN":             info.Domain,
+					"BACKUP_EMAIL":              info.Email,
+					"BACKUP_GATEWAY_LISTEN":     info.GatewayListen,
+					"BACKUP_GATEWAY_IP_MISSING": bool01(info.GatewayIPMissing),
+					"BACKUP_HAS_BOT":            bool01(info.HasBot),
+					"BACKUP_LOGIN_MODE":         info.LoginMode,
+					"BACKUP_MIGRATION":          bool01(info.Meta.Migration),
+					"BACKUP_MODE":               info.Mode,
+					"BACKUP_NAME":               info.NodeName,
+					"BACKUP_PASSWORD":           password,
+					"BACKUP_REMOTE_NODES":       strconv.Itoa(info.RemoteNodes),
+					"BACKUP_SESSION_PATHS":      sessPaths,
+					"BACKUP_SUB_DOMAIN":         info.SubDomain,
+					"BACKUP_USERS":              strconv.Itoa(info.Meta.Users),
+					"BACKUP_WEB_DOMAIN":         info.WebDomain,
 				})
 			}
 			if isDefaultPanelDir(dataDir) && exec.CommandContext(cmd.Context(), "systemctl", "is-active", "--quiet", "vynel.service").Run() == nil {

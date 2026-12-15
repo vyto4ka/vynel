@@ -338,7 +338,7 @@ func (im *Importer) inspectGroupsDryRun(ctx context.Context, names []string) {
 // applyGroups maps group names to this panel's groups; names it does not have are either
 // auto-created with AccessAll (when CreateGroups is set) or recorded in the report.
 func (im *Importer) applyGroups(ctx context.Context, q store.DBTX, userID int64, names []string) error {
-	if len(names) == 0 {
+	if names == nil {
 		return nil
 	}
 	var ids []int64

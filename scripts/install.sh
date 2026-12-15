@@ -24,6 +24,7 @@
 # Without a downloadable release vynel can be built from source (slow on small servers). Updates
 # keep all data.
 set -euo pipefail
+# vynel: transactional update
 
 # CI fills these in when it publishes this file as a release asset (scripts/release-assets.sh) and
 # they are empty in the repository: the copy that came from a release follows that release. A
@@ -36,6 +37,9 @@ REF="${VYNEL_REF:-${BUILT_REF:-main}}"
 # --ref (or VYNEL_REF) without --channel means the dev channel of that branch, as before channels existed.
 REF_SET=0 CHANNEL="${VYNEL_CHANNEL:-}" LOCAL_BIN=""
 [[ -n "${VYNEL_REF:-}" ]] && REF_SET=1
+PROXY_SET=0
+[[ -v VYNEL_GH_PROXY ]] && PROXY_SET=1
+INSTALL_ENV=/etc/vynel/install.env
 SRC=/opt/vynel-src
 DATA=/var/lib/vynel
 NODE_DATA=/var/lib/vynel-node
@@ -44,7 +48,7 @@ NODE_UNIT=/etc/systemd/system/vynel-node.service
 
 MODE="" DOMAIN="" SUB_DOMAIN="" EMAIL="" NAME="" COUNTRY="" PUBLIC_IP="" GATEWAY_LISTEN=":9443"
 ADMIN_LOGIN="admin" TOKEN="" BOT_TOKEN="" RESTORE="" BACKUP_PASSWORD="" USERS_FILE="" ASSUME_YES=0 PURGE=0 WIZARD=0
-DOMAIN_SET=0 SUB_DOMAIN_SET=0 ADMIN_LOGIN_SET=0
+DOMAIN_SET=0 SUB_DOMAIN_SET=0 ADMIN_LOGIN_SET=0 GATEWAY_SET=0
 BACKUP_MODE="" BACKUP_DOMAIN="" BACKUP_SUB_DOMAIN="" BACKUP_WEB_DOMAIN="" BACKUP_EMAIL="" BACKUP_NAME=""
 BACKUP_COUNTRY="" BACKUP_ADMIN_LOGIN="" BACKUP_LOGIN_MODE="" BACKUP_SESSION_PATHS="" BACKUP_REMOTE_NODES="" BACKUP_INSPECTED=0
 GH_PROXY="${VYNEL_GH_PROXY:-}" FROM_SOURCE=0 ALLOW_UNSIGNED="${VYNEL_ALLOW_UNSIGNED_UPDATES:-0}"
@@ -129,7 +133,7 @@ while [[ $# -gt 0 ]]; do
     --firewall) FIREWALL="${2:-}"; shift 2 ;;
     --ssh-keys-only) SSH_KEYS_ONLY=yes; shift ;;
     --ssh-port) SSH_PORT="${2:-}"; shift 2 ;;
-    --gateway-listen) GATEWAY_LISTEN="${2:-}"; shift 2 ;;
+    --gateway-listen) GATEWAY_LISTEN="${2:-}"; GATEWAY_SET=1; shift 2 ;;
     --admin-login) ADMIN_LOGIN="${2:-}"; ADMIN_LOGIN_SET=1; shift 2 ;;
     --login-mode) LOGIN_MODE="${2:-}"; shift 2 ;;
     --session-paths) SESSION_PATHS=yes; shift ;;
@@ -144,7 +148,7 @@ while [[ $# -gt 0 ]]; do
     --ref) REF="${2:-}"; REF_SET=1; shift 2 ;;
     --channel) CHANNEL="${2:-}"; shift 2 ;;
     --binary) LOCAL_BIN="${2:-}"; shift 2 ;;
-    --gh-proxy) GH_PROXY="${2:-}"; shift 2 ;;
+    --gh-proxy) GH_PROXY="${2:-}"; PROXY_SET=1; shift 2 ;;
     --allow-unsigned-updates) ALLOW_UNSIGNED=1; shift ;;
     --build-from-source) FROM_SOURCE=1; shift ;;
     --yes|-y) ASSUME_YES=1; shift ;;
@@ -274,6 +278,14 @@ PANEL_INSTALLED=0 PANEL_WITH_NODE=0 NODE_INSTALLED=0
 [[ -f "$PANEL_UNIT" ]] && PANEL_INSTALLED=1
 [[ $PANEL_INSTALLED -eq 1 ]] && grep -q -- "--with-node" "$PANEL_UNIT" && PANEL_WITH_NODE=1
 [[ -f "$NODE_UNIT" ]] && NODE_INSTALLED=1
+
+installed_node_mode() {
+  if grep -Eq '^ExecStart=.*[[:space:]]--manual(=true)?([[:space:]]|$)' "$NODE_UNIT" 2>/dev/null; then
+    echo node-manual
+  else
+    echo node
+  fi
+}
 
 installed_text() {
   if [[ $PANEL_WITH_NODE -eq 1 ]]; then echo "панель + нода (all-in-one)"
@@ -846,7 +858,7 @@ gateway_port_spec() {
   port="${addr##*:}"
   [[ "$port" =~ ^[0-9]+$ ]] || port=9443
   case "$addr" in
-    127.0.0.1:*|localhost:*) bind="loopback" ;;
+    127.*:*|localhost:*) bind="loopback" ;;
     '[::1]:'*) bind="loopback6" ;;
   esac
   printf '%s:%s\n' "$port" "$bind"
@@ -856,6 +868,19 @@ gateway_port() {
   local spec
   spec="$(gateway_port_spec "$1")"
   printf '%s\n' "${spec%%:*}"
+}
+
+ask_gateway() {
+  [[ $GATEWAY_SET -eq 0 ]] || return 0
+  local spec port default=n
+  spec="$(gateway_port_spec "$GATEWAY_LISTEN")"
+  port="${spec%%:*}"
+  if [[ "$spec" == *:any ]]; then default=y; fi
+  if ask_yes "Подключать к этой панели другие серверы (ноды) в будущем? Откроет порт $port" "$default"; then
+    if [[ "$default" == n ]]; then GATEWAY_LISTEN=":$port"; fi
+  elif [[ "$default" == y ]]; then
+    GATEWAY_LISTEN="127.0.0.1:$port"
+  fi
 }
 
 # mode_ports MODE [GATEWAY_LISTEN] -> prints "PORT[/udp]:BIND:ROLE" lines required by MODE.
@@ -1030,7 +1055,7 @@ check_ports() {
   preflight_system
   [[ "$MODE" == node-manual ]] && return 0
   if [[ "$MODE" == node ]]; then
-    systemctl stop vynel-node 2>/dev/null || true
+    if [[ $NODE_INSTALLED -eq 1 ]]; then systemctl stop vynel-node; fi
   else
     systemctl stop vynel 2>/dev/null || true
   fi
@@ -1055,26 +1080,66 @@ preflight_ports() {
 #   dev     the pre-release CI builds of a branch on every push (.github/workflows/edge.yml), for
 #           trying a commit on your own server before it is released.
 # Building from source is the fallback only: on a 1 vCPU / 1 GB VPS it takes 10–20 minutes.
-case "$CHANNEL" in
-  "") ;;
-  stable|dev) ;;
-  *) die "unknown channel '$CHANNEL' (stable or dev)" ;;
-esac
-if [[ -n "${VYNEL_RELEASE:-}" ]]; then
-  RELEASE="$VYNEL_RELEASE"
-elif [[ "$CHANNEL" == dev || ( -z "$CHANNEL" && $REF_SET -eq 1 ) ]]; then
-  RELEASE="edge-${REF//\//-}"
-elif [[ "$CHANNEL" == stable ]]; then
-  RELEASE=latest
-else
-  RELEASE="${BUILT_RELEASE:-latest}"
-fi
+edge_tag() {
+  if [[ "$1" != *[-/]* ]]; then printf 'edge-%s\n' "$1"; return; fi
+  local slug="${1//\//-}" hash
+  hash="$(printf '%s' "$1" | sha256sum)"
+  printf 'edge--%.72s-%.16s\n' "$slug" "$hash"
+}
+
 # release_dir RELEASE: where the files of a release are downloaded from.
 release_dir() {
   if [[ "$1" == latest ]]; then echo "https://github.com/vyto4ka/vynel/releases/latest/download"
   else echo "https://github.com/vyto4ka/vynel/releases/download/$1"; fi
 }
-RELEASE_URL="${VYNEL_RELEASE_URL:-$(release_dir "$RELEASE")}"
+configure_release() {
+  case "$CHANNEL" in
+    ""|stable|dev) ;;
+    *) die "unknown channel '$CHANNEL' (stable or dev)" ;;
+  esac
+  [[ "$REF" =~ ^[A-Za-z0-9._/-]{1,100}$ ]] || die "bad branch name '$REF'"
+  if [[ -n "${VYNEL_RELEASE:-}" ]]; then
+    RELEASE="$VYNEL_RELEASE"
+  elif [[ "$CHANNEL" == dev || ( -z "$CHANNEL" && $REF_SET -eq 1 ) ]]; then
+    RELEASE="$(edge_tag "$REF")"
+  elif [[ "$CHANNEL" == stable ]]; then
+    RELEASE=latest
+  else
+    RELEASE="${BUILT_RELEASE:-latest}"
+  fi
+  [[ "$RELEASE" =~ ^[A-Za-z0-9._+-]{1,110}$ ]] || die "bad release name '$RELEASE'"
+  if [[ "$RELEASE" == "${SAVED_RELEASE:-}" && ! -v VYNEL_RELEASE_URL && -n "${SAVED_RELEASE_URL:-}" ]]; then
+    VYNEL_RELEASE_URL="$SAVED_RELEASE_URL"
+  fi
+  RELEASE_URL="${VYNEL_RELEASE_URL:-$(release_dir "$RELEASE")}"
+}
+
+load_update_source() {
+  local key value old_ref="" old_release="" old_url="" old_proxy=""
+  [[ -f "$INSTALL_ENV" ]] || return 0
+  while IFS='=' read -r key value || [[ -n "$key$value" ]]; do
+    value="${value%$'\r'}"
+    value="${value#\"}"; value="${value%\"}"
+    value="${value#\'}"; value="${value%\'}"
+    case "$key" in
+      VYNEL_REF) [[ "$value" =~ ^[A-Za-z0-9._/-]{1,100}$ ]] && old_ref="$value" ;;
+      VYNEL_RELEASE) [[ "$value" =~ ^[A-Za-z0-9._+-]{1,110}$ ]] && old_release="$value" ;;
+      VYNEL_RELEASE_URL) [[ "$value" =~ $PROXY_URL_RE ]] && old_url="$value" ;;
+      VYNEL_GH_PROXY) [[ "$value" =~ $PROXY_URL_RE ]] && old_proxy="$value" ;;
+    esac
+  done <"$INSTALL_ENV"
+  if [[ $REF_SET -eq 0 && -n "$old_ref" ]]; then REF="$old_ref"; fi
+  if [[ $PROXY_SET -eq 0 && -n "$old_proxy" ]]; then GH_PROXY="${old_proxy%/}/"; fi
+  if [[ -n "$old_ref" && ( -z "$old_release" || "$old_release" == "edge-${old_ref//\//-}" ) ]]; then
+    old_release="$(edge_tag "$old_ref")"
+  fi
+  SAVED_RELEASE="$old_release" SAVED_RELEASE_URL="$old_url"
+  if [[ $REF_SET -eq 0 && -z "$CHANNEL" && ! -v VYNEL_RELEASE ]]; then
+    VYNEL_RELEASE="$old_release"
+  fi
+}
+
+[[ "$MODE" == update ]] || configure_release
 TEMP_SWAP=0
 # Releases are signed (Ed25519, SHA256SUMS.signed): stable releases with RELEASE_PUBKEY and dev
 # builds (edge-*) with EDGE_PUBKEY, so switching between stable and dev or across branches works
@@ -1144,10 +1209,11 @@ ensure_memory() {
   if (( mem + swap < 2000 )) && [[ ! -e /swapfile-vynel ]]; then
     info "only ${mem} MB RAM: adding a 2 GB swap file for the build"
     fallocate -l 2G /swapfile-vynel 2>/dev/null || dd if=/dev/zero of=/swapfile-vynel bs=1M count=2048 status=none
+    TEMP_SWAP=1
     chmod 600 /swapfile-vynel
     mkswap /swapfile-vynel >/dev/null
     swapon /swapfile-vynel
-    TEMP_SWAP=1
+    TEMP_SWAP=2
   fi
 }
 
@@ -1303,7 +1369,7 @@ install_release_binary() {
   fi
   want="$(awk -v f="vynel-linux-$GOARCH" '$2 == f {print $1}' "$tmp/SHA256SUMS")"
   [[ -n "$want" ]] || { rm -rf "$tmp"; return 1; }
-  have="$(sha256sum /usr/local/bin/vynel 2>/dev/null | awk '{print $1}' || true)"
+  have="$(sha256sum "$VYNEL_BIN" 2>/dev/null | awk '{print $1}' || true)"
   if [[ "$have" == "$want" ]]; then
     rm -rf "$tmp"
     return 2
@@ -1313,8 +1379,8 @@ install_release_binary() {
     rm -rf "$tmp"
     return $rc
   fi
-  [[ ! -t 1 ]] && echo "  → установка нового бинарника /usr/local/bin/vynel..."
-  if ! install_vynel_binary "$tmp/vynel" /usr/local/bin/vynel; then
+  [[ ! -t 1 ]] && echo "  → установка нового бинарника $VYNEL_BIN..."
+  if ! install_vynel_binary "$tmp/vynel" "$VYNEL_TARGET"; then
     rm -rf "$tmp"
     die "could not install the verified vynel binary"
   fi
@@ -1352,15 +1418,17 @@ build_from_source() {
   commit="$(git -C "$SRC" rev-parse --short HEAD)"
   with_progress "building vynel $commit from source (10–20 minutes on a small VPS)" \
     bash -c "cd '$SRC' && CGO_ENABLED=0 go build -trimpath -ldflags '-s -w -X github.com/vyto4ka/vynel/internal/buildinfo.Version=$commit -X github.com/vyto4ka/vynel/internal/buildinfo.Commit=$commit' -o bin/vynel ./cmd/vynel"
-  install_vynel_binary "$SRC/bin/vynel" /usr/local/bin/vynel || die "could not install the compiled vynel binary"
+  install_vynel_binary "$SRC/bin/vynel" "$VYNEL_TARGET" || die "could not install the compiled vynel binary"
   red "  note: a source build has no web UI inside (it is built in CI); the panel will say so. Use the release when it is available."
 }
 
 # save_install_env: where this server takes its updates from. `vynel update` (and the panel's
 # «Обновить») runs this script again with the same branch, release and GitHub mirror.
-INSTALL_ENV=/etc/vynel/install.env
 save_install_env() {
-  mkdir -p "$(dirname "$INSTALL_ENV")"
+  local dir tmp
+  dir="$(dirname "$INSTALL_ENV")"
+  mkdir -p "$dir"
+  tmp="$(mktemp -- "$dir/.install.env.XXXXXX")"
   {
     echo "# written by scripts/install.sh; read by \`vynel update\`"
     printf 'VYNEL_REF=%s\n' "$REF"
@@ -1368,22 +1436,21 @@ save_install_env() {
     [[ -n "${VYNEL_RELEASE_URL:-}" ]] && printf 'VYNEL_RELEASE_URL=%s\n' "$VYNEL_RELEASE_URL"
     [[ -n "$GH_PROXY" ]] && printf 'VYNEL_GH_PROXY=%s\n' "$GH_PROXY"
     true
-  } >"$INSTALL_ENV.new" && mv -f "$INSTALL_ENV.new" "$INSTALL_ENV"
+  } >"$tmp" && chmod 644 "$tmp" && mv -fT -- "$tmp" "$INSTALL_ENV" || { rm -f -- "$tmp"; return 1; }
 }
 
 # install_vynel: VYNEL_CHANGED=1 when a new binary was put in place.
+VYNEL_BIN=/usr/local/bin/vynel VYNEL_TARGET=/usr/local/bin/vynel
 VYNEL_CHANGED=0
 install_vynel() {
-  # A binary you give is a trial: the channel this server follows stays as it is.
-  if [[ -z "$LOCAL_BIN" || ! -f "$INSTALL_ENV" ]]; then save_install_env; fi
   if [[ -n "$LOCAL_BIN" ]]; then
     [[ -f "$LOCAL_BIN" ]] || die "--binary: no such file: $LOCAL_BIN"
     local ver
     ver="$(chmod 755 "$LOCAL_BIN" 2>/dev/null; "$LOCAL_BIN" version 2>/dev/null)" || die "--binary: $LOCAL_BIN does not run here (wrong architecture?)"
     info "vynel: installing the binary you gave ($ver); the next \`vynel update\` returns this server to its channel"
-    install_vynel_binary "$LOCAL_BIN" /usr/local/bin/vynel || die "could not install $LOCAL_BIN"
+    install_vynel_binary "$LOCAL_BIN" "$VYNEL_TARGET" || die "could not install $LOCAL_BIN"
     VYNEL_CHANGED=1
-    green "  installed $(/usr/local/bin/vynel version)"
+    green "  ready: $("$VYNEL_TARGET" version)"
     return 0
   fi
   info "vynel: checking the release $RELEASE"
@@ -1393,8 +1460,8 @@ install_vynel() {
     rc=0
     install_release_binary || rc=$?
     case $rc in
-      0) VYNEL_CHANGED=1; green "  installed $(/usr/local/bin/vynel version)"; return 0 ;;
-      2) green "  already the latest: $(/usr/local/bin/vynel version)"; return 0 ;;
+      0) VYNEL_CHANGED=1; green "  ready: $("$VYNEL_TARGET" version)"; return 0 ;;
+      2) green "  already the latest: $("$VYNEL_BIN" version)"; return 0 ;;
       3) netfail=$((netfail + 1))
          if [[ $netfail -ge 2 ]]; then
            red "  GitHub does not answer from this server (timeouts)."
@@ -1407,7 +1474,7 @@ install_vynel() {
       sleep 20
     fi
   done
-  if [[ -x /usr/local/bin/vynel && $FROM_SOURCE -eq 0 ]]; then
+  if [[ -x "$VYNEL_BIN" && $FROM_SOURCE -eq 0 ]]; then
     red "  cannot download the release: nothing changed, vynel keeps running."
     red "  Check https://github.com/vyto4ka/vynel/releases and run the update again;"
     red "  if GitHub is slow from this server, add --gh-proxy https://ghfast.top/"
@@ -1455,18 +1522,19 @@ xray_digest_ok() {
   fi
 }
 
+XRAY_DIR=/usr/local/share/xray XRAY_LINK=/usr/local/bin/xray
 install_xray() {
-  if [[ -x /usr/local/share/xray/xray && "${1:-}" != force ]]; then
-    ln -sf /usr/local/share/xray/xray /usr/local/bin/xray
+  if [[ -x "$XRAY_DIR/xray" && "${1:-}" != force ]]; then
+    ln -sf "$XRAY_DIR/xray" "$XRAY_LINK"
     return 0
   fi
   info "Xray: checking the latest release"
   local asset tmp latest have
   case "$GOARCH" in amd64) asset=Xray-linux-64.zip ;; arm64) asset=Xray-linux-arm64-v8a.zip ;; esac
   latest="$(gh_latest XTLS/Xray-core "$asset")"
-  have="$(/usr/local/share/xray/xray version 2>/dev/null | awk 'NR==1 {print "v"$2}' || true)"
+  have="$("$XRAY_DIR/xray" version 2>/dev/null | awk 'NR==1 {print "v"$2}' || true)"
   if [[ -n "$latest" && "$latest" == "$have" ]]; then
-    ln -sf /usr/local/share/xray/xray /usr/local/bin/xray
+    ln -sf "$XRAY_DIR/xray" "$XRAY_LINK"
     green "  already the latest: Xray ${have#v}"
     return 0
   fi
@@ -1478,19 +1546,19 @@ install_xray() {
     local dir
     dir="$(mktemp -d)"
     unzip -o -q "$tmp" -d "$dir"
-    mkdir -p /usr/local/share/xray
+    mkdir -p "$XRAY_DIR"
     local f
-    for f in "$dir"/*; do install -m "$([[ "$(basename "$f")" == xray ]] && echo 755 || echo 644)" "$f" /usr/local/share/xray/; done
+    for f in "$dir"/*; do install -m "$([[ "$(basename "$f")" == xray ]] && echo 755 || echo 644)" "$f" "$XRAY_DIR/"; done
     rm -rf "$dir"
-  elif [[ -x /usr/local/share/xray/xray ]]; then
+  elif [[ -x "$XRAY_DIR/xray" ]]; then
     red "  Xray download failed, keeping the installed one"
   else
     rm -f "$tmp"
     die "cannot download Xray (slow GitHub? try --gh-proxy https://ghfast.top/)"
   fi
   rm -f "$tmp"
-  ln -sf /usr/local/share/xray/xray /usr/local/bin/xray
-  green "  $(/usr/local/bin/xray version 2>/dev/null | head -1)"
+  ln -sf "$XRAY_DIR/xray" "$XRAY_LINK"
+  green "  $("$XRAY_LINK" version 2>/dev/null | head -1)"
 }
 
 # disable_sctp_autoload: blocks unprivileged autoloading of the kernel sctp module (used in
@@ -1715,8 +1783,13 @@ install_caddy() {
 }
 
 drop_temp_swap() {
+  if [[ $TEMP_SWAP -eq 2 ]]; then
+    swapoff /swapfile-vynel || return
+    TEMP_SWAP=1
+  fi
   if [[ $TEMP_SWAP -eq 1 ]]; then
-    swapoff /swapfile-vynel && rm -f /swapfile-vynel
+    rm -f /swapfile-vynel || return
+    TEMP_SWAP=0
   fi
 }
 
@@ -1924,18 +1997,23 @@ web_admin() {
   WEB_URL="$(awk '$1=="url" {print $2}' <<<"$out")"
   WEB_LOGIN="$(awk '$1=="login" {print $2}' <<<"$out")"
   WEB_PASSWORD="$(awk '$1=="password" && NF==2 {print $2}' <<<"$out")"
+  if [[ -z "$LOGIN_MODE" ]]; then
+    LOGIN_MODE="$(awk '$1=="mode" {print $2}' <<<"$out")"
+    if awk '$1=="paths" && $2=="random" {found=1} END {exit !found}' <<<"$out"; then SESSION_PATHS=yes; fi
+  fi
 }
 
 # login_mode: how admins sign in (after setup_bot: the Mini App mode needs the bot).
 login_mode() {
-  case "${LOGIN_MODE:-password}" in
-    password) return 0 ;;
-    link|miniapp) ;;
+  case "$LOGIN_MODE" in
+    "") return 0 ;;
+    password|link|miniapp) ;;
     *) die "--login-mode: password, link or miniapp" ;;
   esac
   local args=("$LOGIN_MODE")
   [[ "$SESSION_PATHS" == yes && "$LOGIN_MODE" == link ]] && args+=(--session-paths)
   if ! admin web mode "${args[@]}" >/dev/null; then
+    [[ "$LOGIN_MODE" == miniapp ]] || die "could not set web login mode to $LOGIN_MODE"
     red "  вход только через Telegram требует бота: включён вход по одноразовой ссылке"
     LOGIN_MODE="link"
     admin web mode link >/dev/null
@@ -1957,6 +2035,35 @@ ask_bot_and_restore() {
   fi
   if [[ -z "$RESTORE" && -z "$USERS_FILE" && ! -f "$DATA/panel.db" ]] && ask_yes "Перенести пользователей из файла экспорта (только пользователи, без нод)?" n; then
     ask USERS_FILE "Путь к файлу экспорта (users-export.json)" ""
+  fi
+}
+
+# Pick a bind that is usable on this host while keeping remote access an explicit choice.
+restore_gateway() {
+  [[ ${GATEWAY_SET:-0} -eq 0 && -n "${BACKUP_GATEWAY_LISTEN:-}" ]] || return 0
+  local address="$BACKUP_GATEWAY_LISTEN" host port missing="${BACKUP_GATEWAY_IP_MISSING:-}"
+  port="$(gateway_port "$address")"
+  if [[ -z "$missing" ]]; then
+    # Older inspection binaries did not report whether the address is assigned locally.
+    host="${address%:*}"
+    host="${host#[}"; host="${host%]}"
+    case "$host" in
+      ""|localhost|127.*|::1|0.0.0.0|::) ;;
+      *)
+        if ! ip -o addr show 2>/dev/null | awk -v host="$host" '
+          $3 == "inet" || $3 == "inet6" { split($4, a, "/"); if (a[1] == host) found=1 }
+          END { exit !found }
+        '; then missing=1; fi
+        ;;
+    esac
+  fi
+  if [[ "$missing" != 1 ]]; then
+    GATEWAY_LISTEN="$address"
+  elif [[ "$MODE" != aio || "${BACKUP_REMOTE_NODES:-0}" =~ ^[1-9][0-9]*$ ]]; then
+    die "шлюз $address недоступен на этом сервере. Укажите --gateway-listen IP:$port с адресом нового сервера, доступным нодам"
+  else
+    GATEWAY_LISTEN="127.0.0.1:$port"
+    red "  шлюз $address недоступен на этом сервере, используется $GATEWAY_LISTEN. Для внешних нод укажите --gateway-listen IP:$port"
   fi
 }
 
@@ -1998,6 +2105,7 @@ inspect_backup() {
     fi
   fi
   [[ -z "$EMAIL" ]] && EMAIL="$BACKUP_EMAIL"
+  restore_gateway
   [[ -z "$NAME" ]] && NAME="$BACKUP_NAME"
   [[ -z "$COUNTRY" ]] && COUNTRY="$BACKUP_COUNTRY"
   [[ $ADMIN_LOGIN_SET -eq 0 && -n "$BACKUP_ADMIN_LOGIN" ]] && ADMIN_LOGIN="$BACKUP_ADMIN_LOGIN"
@@ -2135,7 +2243,7 @@ do_aio() {
   detect_ip
   detect_country
   if [[ $WIZARD -eq 1 ]]; then
-    preflight_ports
+    preflight_system
     echo
     green "Всё на одном сервере: панель + VPN-нода"
     echo "  Enter — оставить значение в скобках."
@@ -2160,13 +2268,10 @@ do_aio() {
     COUNTRY="$(printf '%s' "$COUNTRY" | tr '[:lower:]' '[:upper:]')"
     [[ -z "$COUNTRY" || "$COUNTRY" =~ ^[A-Z]{2}$ ]] || die "код страны — две латинские буквы, например NL"
     ask NAME "Название сервера в клиентах" "${NAME:-$(country_name "$COUNTRY")}"
-    if ask_yes "Подключать к этой панели другие серверы (ноды) в будущем? Откроет порт 9443" y; then
-      GATEWAY_LISTEN=":9443"
-    else
-      GATEWAY_LISTEN="127.0.0.1:9443"
-    fi
-    ask ADMIN_LOGIN "Логин для веб-панели (пароль сгенерируется сам)" "$ADMIN_LOGIN"
     ask_bot_and_restore
+    inspect_backup
+    ask_gateway
+    ask ADMIN_LOGIN "Логин для веб-панели (пароль сгенерируется сам)" "$ADMIN_LOGIN"
     ask_security
     SUB_DOMAIN="${SUB_DOMAIN:-$DOMAIN}"
     echo
@@ -2215,7 +2320,6 @@ do_aio() {
   fi
 
   restore_backup
-  import_users
   info "configuring the panel"
   default_email "$DOMAIN"
   local setup_args=(--domain "$DOMAIN" --sub-domain "$SUB_DOMAIN" --name "$NAME")
@@ -2223,14 +2327,15 @@ do_aio() {
   [[ -n "$EMAIL" ]] && setup_args+=(--email "$EMAIL")
   setup_args+=(--vpn-ip "$VPN_IP" --sub-ip "$SUB_IP")
   admin setup "${setup_args[@]}"
+  import_users
   if [[ -n "$RESTORE" && $DOMAIN_SET -eq 0 && $SUB_DOMAIN_SET -eq 0 && -n "$BACKUP_WEB_DOMAIN" ]]; then
     admin setting web.domain "$BACKUP_WEB_DOMAIN" >/dev/null
   fi
   admin setting install.command "$(script_command)" >/dev/null
   set_paths
-  web_admin
   setup_bot
   login_mode
+  web_admin
 
   ensure_ntp
   write_panel_unit " --with-node"
@@ -2356,7 +2461,6 @@ do_panel() {
   open_ports 80 443 "$(gateway_port "$GATEWAY_LISTEN")"
 
   restore_backup
-  import_users
   info "configuring the panel"
   admin setting sub.domain "$SUB_DOMAIN" >/dev/null
   if [[ -n "$RESTORE" && $DOMAIN_SET -eq 0 && $SUB_DOMAIN_SET -eq 0 && -n "$BACKUP_WEB_DOMAIN" ]]; then
@@ -2374,9 +2478,10 @@ do_panel() {
   if ! awk 'NR>1 {print $2}' <<<"$(admin profile list 2>/dev/null || true)" | grep -qx Reality; then
     admin profile add --name Reality >/dev/null
   fi
-  web_admin
+  import_users
   setup_bot
   login_mode
+  web_admin
 
   write_panel_unit ""
   start_unit vynel
@@ -2421,7 +2526,7 @@ do_panel() {
 }
 
 # ================================================================== node
-do_node() {
+do_node() (
   detect_ip
   local joined=0
   [[ -f "$NODE_DATA/node.crt" ]] && joined=1
@@ -2442,7 +2547,56 @@ do_node() {
   preflight_ports
   ensure_ntp
   ensure_packages "${BASE_PKGS[@]}"
-  [[ "$MODE" != node-manual ]] && check_ports
+
+  local stage was_active=0 was_enabled=0 stop_attempted=0 swapping=0 writing_unit=0 committed=0 new_join=0 f
+  local files=(node.key ca.crt panel.json node.crt)
+  mkdir -p -m 700 -- "$NODE_DATA"
+  stage="$(mktemp -d -- "$NODE_DATA/.join.XXXXXX")"
+  node_install_exit() {
+    local rc=$? recovered=1
+    drop_temp_swap || red "  could not remove temporary swap /swapfile-vynel"
+    if [[ $rc -ne 0 && $committed -eq 0 ]]; then
+      if [[ $writing_unit -eq 1 ]]; then
+        systemctl stop vynel-node || recovered=0
+        if [[ $was_enabled -eq 0 ]]; then systemctl disable vynel-node || recovered=0; fi
+        if [[ -f "$stage/unit" ]]; then
+          cp -p -- "$stage/unit" "$NODE_UNIT" || recovered=0
+        else
+          rm -f -- "$NODE_UNIT" || recovered=0
+        fi
+        systemctl daemon-reload || recovered=0
+      fi
+      if [[ $swapping -eq 1 ]]; then
+        for f in "${files[@]}"; do
+          if [[ -f "$stage/old/$f" ]]; then
+            cp -p -- "$stage/old/$f" "$NODE_DATA/$f" || recovered=0
+          else
+            rm -f -- "$NODE_DATA/$f" || recovered=0
+          fi
+        done
+      fi
+      if [[ $VYNEL_CHANGED -eq 1 && -x "$VYNEL_BIN.prev" && $NODE_INSTALLED -eq 1 ]]; then
+        install_vynel_binary "$VYNEL_BIN.prev" "$VYNEL_BIN" || recovered=0
+      fi
+      if [[ $was_active -eq 1 && $stop_attempted -eq 1 && $recovered -eq 1 ]]; then
+        systemctl start vynel-node && wait_active vynel-node 30 || recovered=0
+      fi
+    fi
+    if [[ $recovered -eq 0 ]]; then
+      red "  could not restore the previous node setup; copies kept in $stage"
+    elif [[ $rc -ne 0 && $committed -eq 0 && $new_join -eq 1 ]]; then
+      red "  the panel has issued new credentials; recovery copies kept in $stage"
+    else
+      rm -rf -- "$stage"
+    fi
+    exit "$rc"
+  }
+  trap node_install_exit EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  if systemctl is-active --quiet vynel-node; then was_active=1; fi
+  if systemctl is-enabled --quiet vynel-node; then was_enabled=1; fi
+  if [[ -f "$NODE_UNIT" ]]; then cp -p -- "$NODE_UNIT" "$stage/unit"; fi
 
   install_vynel
   install_xray
@@ -2455,24 +2609,42 @@ do_node() {
   drop_temp_swap
   if [[ "$MODE" != node-manual ]]; then
     open_ports 80 443 443/udp
+    stop_attempted=1
+    check_ports
   fi
 
   if [[ -n "$TOKEN" ]]; then
+    mkdir "$stage/old"
+    for f in "${files[@]}"; do
+      if [[ -e "$NODE_DATA/$f" ]]; then cp -p -- "$NODE_DATA/$f" "$stage/old/$f"; fi
+    done
     info "joining the panel"
-    if [[ $joined -eq 1 ]]; then
-      rm -f "$NODE_DATA/node.crt" "$NODE_DATA/node.key" "$NODE_DATA/ca.crt" "$NODE_DATA/panel.json"
-    fi
     detect_country
-    vynel node join --data-dir "$NODE_DATA" ${COUNTRY:+--country "$COUNTRY"} "$TOKEN" || die "не удалось подключить ноду к панели (см. причину выше)"
+    vynel node join --data-dir "$stage/new" ${COUNTRY:+--country "$COUNTRY"} "$TOKEN" || die "не удалось подключить ноду к панели (см. причину выше)"
+    new_join=1
+    for f in "${files[@]}"; do [[ -s "$stage/new/$f" ]] || die "node registration did not return $f"; done
+    local cert_pub key_pub
+    cert_pub="$(openssl x509 -in "$stage/new/node.crt" -noout -pubkey)"
+    key_pub="$(openssl pkey -in "$stage/new/node.key" -pubout)"
+    [[ -n "$cert_pub" && "$cert_pub" == "$key_pub" ]] || die "node certificate does not match its key"
+    openssl verify -CAfile "$stage/new/ca.crt" "$stage/new/node.crt" >/dev/null
   fi
+
+  if [[ "$MODE" == node-manual && $was_active -eq 1 ]]; then
+    stop_attempted=1
+    systemctl stop vynel-node
+  fi
+  if [[ -n "$TOKEN" ]]; then
+    cp -a -- "$stage/new" "$stage/activate"
+    swapping=1
+    for f in "${files[@]}"; do mv -fT -- "$stage/activate/$f" "$NODE_DATA/$f"; done
+  fi
+  writing_unit=1
   write_node_unit
   start_unit vynel-node
   info "starting the node"
-  local ok=0
-  for _ in $(seq 1 15); do
-    if systemctl is-active --quiet vynel-node; then ok=1; break; fi
-    sleep 2
-  done
+  wait_active vynel-node 30 || die "vynel-node did not start: journalctl -u vynel-node -e"
+  committed=1
   if [[ "$MODE" != node-manual ]]; then
     apply_firewall
     apply_ssh
@@ -2483,7 +2655,7 @@ do_node() {
   echo
   line "Версия" "$(vynel version 2>/dev/null | awk '{print $2}')"
   line "Сервер" "$PUBLIC_IP"
-  line "Служба" "$([[ $ok -eq 1 ]] && echo "запущена" || echo "не запустилась — journalctl -u vynel-node -e")"
+  line "Служба" "запущена"
   line "Данные" "$NODE_DATA"
   echo
   print_security_block
@@ -2502,17 +2674,19 @@ do_node() {
   line "  ещё один IP" "vynel net add-ip 203.0.113.12"
   line "  обновить / удалить" "запустить установщик ещё раз и выбрать пункт"
   echo
-}
+)
 
 # ================================================================== update
 # wait_active UNIT SECONDS: the unit is active and stays up (a crash loop would flip it back).
 wait_active() {
-  local i
+  local i before after
   for ((i = 0; i < $2; i++)); do
     sleep 1
     if [[ "$(systemctl is-active "$1" 2>/dev/null)" == active ]] && (( i >= 4 )); then
+      before="$(systemctl show -p MainPID --value "$1")" || continue
       sleep 2
-      [[ "$(systemctl is-active "$1" 2>/dev/null)" == active ]] && return 0
+      after="$(systemctl show -p MainPID --value "$1")" || continue
+      [[ "$before" =~ ^[1-9][0-9]*$ && "$before" == "$after" && "$(systemctl is-active "$1" 2>/dev/null)" == active ]] && return 0
     fi
   done
   return 1
@@ -2523,72 +2697,174 @@ wait_active() {
 backup_before_update() {
   [[ $PANEL_INSTALLED -eq 1 ]] || return 0
   info "создание бэкапа перед обновлением"
-  local dir="$DATA/backups" out
+  local dir="$DATA/backups"
   mkdir -p "$dir"
-  if out="$(cd "$dir" && vynel admin --data-dir "$DATA" backup --out "pre-update-$(date +%Y%m%d-%H%M%S).tar.gz" 2>&1)"; then
-    green "  backup: $dir/${out%%:*}"
-  else
-    red "  could not write a backup before the update: $out"
-    ask_yes "Продолжить без бэкапа?" n || die "отменено"
-  fi
+  UPDATE_BACKUP="$dir/pre-update-$(date +%Y%m%d-%H%M%S)-$$.tar.gz"
+  "$VYNEL_BIN" admin --data-dir "$DATA" backup --out "$UPDATE_BACKUP" ||
+    die "could not back up the panel before the update"
 }
 
-do_update() {
+do_update() (
+  local lock_file="$INSTALL_ENV.lock"
+  mkdir -p "$(dirname "$lock_file")"
+  if [[ "$lock_file" -ef /proc/self/fd/3 ]]; then
+    flock -n 3 || die "an update is already running"
+  else
+    (umask 077; : >>"$lock_file")
+    exec 3<>"$lock_file"
+    flock -n 3 || die "an update is already running"
+    if systemctl is-active --quiet vynel-update; then die "an update is already running"; fi
+  fi
+  load_update_source
+  configure_release
   echo "  installed: $(installed_text) · $(vynel version 2>/dev/null || echo '?')"
   if [[ $WIZARD -eq 1 ]]; then
     ask_yes "Обновить vynel, Xray и nginx? Данные сохранятся" y || die "отменено"
   fi
+  local stage xray_stage="" db_stage="" UPDATE_BACKUP="" switched=0 xray_switched=0 units_changed=0
+  local restarting=0 db_maybe_changed=0 committed=0 u uf
+  local units=() stopped=() db_files=(panel.db panel.db-wal panel.db-shm panel.db-journal) f failed_data
+  stage="$(mktemp -d -- "$(dirname "$VYNEL_BIN")/.vynel-update.XXXXXX")"
+  update_exit() {
+    local rc=$? recovered=1
+    drop_temp_swap || red "  could not remove temporary swap /swapfile-vynel"
+    if [[ $rc -ne 0 && $committed -eq 0 ]]; then
+      if [[ $restarting -eq 1 ]]; then
+        red "  rolling back the update"
+        for u in "${units[@]}"; do systemctl stop "$u" || recovered=0; done
+      fi
+      if [[ $switched -eq 1 ]]; then
+        mv -fT -- "$stage/previous" "$VYNEL_BIN" || recovered=0
+      fi
+      if [[ $xray_switched -eq 1 ]]; then
+        if [[ ! -d "$xray_stage/new" && ( -e "$XRAY_DIR" || -L "$XRAY_DIR" ) ]]; then
+          mv -T -- "$XRAY_DIR" "$xray_stage/failed" || recovered=0
+        fi
+        if [[ -e "$xray_stage/previous" || -L "$xray_stage/previous" ]]; then
+          mv -T -- "$xray_stage/previous" "$XRAY_DIR" || recovered=0
+        fi
+        if [[ -e "$stage/xray-link.previous" || -L "$stage/xray-link.previous" ]]; then
+          mv -fT -- "$stage/xray-link.previous" "$XRAY_LINK" || recovered=0
+        elif [[ ! -L "$stage/xray-link" ]]; then
+          rm -f -- "$XRAY_LINK" || recovered=0
+        fi
+      fi
+      if [[ $units_changed -eq 1 ]]; then
+        for uf in "$PANEL_UNIT" "$NODE_UNIT"; do
+          if [[ -f "$stage/${uf##*/}" ]]; then cp -p -- "$stage/${uf##*/}" "$uf" || recovered=0; fi
+        done
+        systemctl daemon-reload || recovered=0
+      fi
+      if [[ $db_maybe_changed -eq 1 && $recovered -eq 1 ]]; then
+        if failed_data="$(mktemp -d -- "$DATA/.before-update.XXXXXX")"; then
+          for f in "${db_files[@]}"; do
+            if [[ -e "$DATA/$f" ]]; then mv -T -- "$DATA/$f" "$failed_data/$f" || { recovered=0; break; }; fi
+            if [[ -e "$db_stage/before/$f" ]]; then
+              mv -T -- "$db_stage/before/$f" "$DATA/$f" || { recovered=0; break; }
+            fi
+          done
+          red "  database from the failed start kept in $failed_data"
+        else
+          recovered=0
+        fi
+      fi
+      if [[ $recovered -eq 1 ]]; then
+        for u in "${stopped[@]}"; do
+          systemctl start "$u" && wait_active "$u" 30 || recovered=0
+        done
+      fi
+    fi
+    if [[ $recovered -eq 1 ]]; then
+      rm -rf -- "$stage"
+      if [[ -n "$xray_stage" ]]; then rm -rf -- "$xray_stage"; fi
+      if [[ -n "$db_stage" ]]; then rm -rf -- "$db_stage"; fi
+    else
+      red "  rollback incomplete; recovery copies kept in $stage $xray_stage $db_stage $UPDATE_BACKUP"
+    fi
+    exit "$rc"
+  }
+  trap update_exit EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
   ensure_ntp
   ensure_packages "${BASE_PKGS[@]}"
-  backup_before_update
+  VYNEL_TARGET="$stage/new"
   install_vynel
-  if [[ $PANEL_WITH_NODE -eq 1 || $NODE_INSTALLED -eq 1 ]]; then install_xray force; fi
   # nginx replaces Caddy: the new agent switches as soon as it runs; Caddy's binary and
   # certificates stay for a rollback to the previous vynel.
-  if [[ $PANEL_INSTALLED -eq 1 ]] || ! grep -q -- '--manual' "$NODE_UNIT" 2>/dev/null; then
+  if [[ $PANEL_INSTALLED -eq 1 || "$(installed_node_mode)" != node-manual ]]; then
     install_nginx
+  fi
+  if [[ $PANEL_WITH_NODE -eq 1 || $NODE_INSTALLED -eq 1 ]]; then
+    mkdir -p -- "$(dirname "$XRAY_DIR")"
+    xray_stage="$(mktemp -d -- "$(dirname "$XRAY_DIR")/.vynel-update.XXXXXX")"
+    mkdir -- "$xray_stage/new"
+    if [[ -d "$XRAY_DIR" ]]; then cp -a -- "$XRAY_DIR/." "$xray_stage/new/"; fi
+    XRAY_DIR="$xray_stage/new" XRAY_LINK="$stage/xray-check" install_xray force
+    if [[ -e "$XRAY_LINK" || -L "$XRAY_LINK" ]]; then cp -a -- "$XRAY_LINK" "$stage/xray-link.previous"; fi
+    ln -s -- "$XRAY_DIR/xray" "$stage/xray-link"
   fi
   drop_temp_swap
 
-  local unit_changed=0 uf
-  for uf in "$PANEL_UNIT" "$NODE_UNIT"; do
-    if [[ -f "$uf" ]] && ! grep -q 'time-sync\.target' "$uf"; then
-      sed -i -e 's/^After=network-online\.target$/After=network-online.target time-sync.target/' \
-             -e 's/^Wants=network-online\.target$/Wants=network-online.target time-sync.target/' "$uf"
-      unit_changed=1
-    fi
-  done
-  [[ $unit_changed -eq 1 ]] && systemctl daemon-reload
-  if [[ $PANEL_WITH_NODE -eq 1 ]] || { [[ $NODE_INSTALLED -eq 1 ]] && ! grep -q -- '--manual' "$NODE_UNIT" 2>/dev/null; }; then
-    ensure_ntp
-  fi
-
-  local units=() u failed=()
   [[ $PANEL_INSTALLED -eq 1 ]] && units+=(vynel)
   [[ $NODE_INSTALLED -eq 1 ]] && units+=(vynel-node)
-  if [[ $PANEL_INSTALLED -eq 1 ]]; then
-    admin setting install.command "$(script_command)" >/dev/null || true
-  fi
   for u in "${units[@]}"; do
-    info "restarting $u"
-    systemctl restart "$u" || true
-    if wait_active "$u" 30; then
-      green "  ✓ $u active"
-    else
-      failed+=("$u")
+    if systemctl is-active --quiet "$u"; then stopped+=("$u"); fi
+    systemctl stop "$u"
+  done
+  backup_before_update
+  if [[ $VYNEL_CHANGED -eq 1 ]]; then
+    if [[ $PANEL_INSTALLED -eq 1 ]]; then
+      # The durable backup can be encrypted; keep the rollback database beside the live one.
+      db_stage="$(mktemp -d -- "$DATA/.update.XXXXXX")"
+      mkdir -- "$db_stage/before" "$db_stage/probe"
+      for f in "${db_files[@]}"; do
+        if [[ -e "$DATA/$f" ]]; then cp -p -- "$DATA/$f" "$db_stage/before/$f"; fi
+      done
+      [[ -s "$db_stage/before/panel.db" ]] || die "could not snapshot the stopped panel database"
+      cp -a -- "$db_stage/before/." "$db_stage/probe/"
+      "$VYNEL_TARGET" admin --data-dir "$db_stage/probe" setting install.command >/dev/null ||
+        die "the new version could not open a copy of the panel data"
+      rm -rf -- "$db_stage/probe"
+    fi
+    cp -p -- "$VYNEL_BIN" "$stage/previous"
+    switched=1
+    install_vynel_binary "$VYNEL_TARGET" "$VYNEL_BIN" || die "could not switch to the new vynel binary"
+  fi
+  if [[ -n "$xray_stage" ]]; then
+    xray_switched=1
+    if [[ -e "$XRAY_DIR" || -L "$XRAY_DIR" ]]; then
+      mv -T -- "$XRAY_DIR" "$xray_stage/previous"
+    fi
+    mv -T -- "$xray_stage/new" "$XRAY_DIR"
+    mv -fT -- "$stage/xray-link" "$XRAY_LINK"
+  fi
+  for uf in "$PANEL_UNIT" "$NODE_UNIT"; do
+    if [[ -f "$uf" ]] && ! grep -q 'time-sync\.target' "$uf"; then
+      cp -p -- "$uf" "$stage/${uf##*/}"
+      units_changed=1
+      sed -i -e 's/^After=network-online\.target$/After=network-online.target time-sync.target/' \
+             -e 's/^Wants=network-online\.target$/Wants=network-online.target time-sync.target/' "$uf"
     fi
   done
-  if [[ ${#failed[@]} -gt 0 ]]; then
-    red "  did not start: ${failed[*]}"
-    journalctl -u "${failed[0]}" -n 15 --no-pager 2>/dev/null | sed 's/^/    /' || true
-    if [[ $VYNEL_CHANGED -eq 1 && -x /usr/local/bin/vynel.prev ]]; then
-      red "  rolling back to the previous vynel"
-      cp -f /usr/local/bin/vynel.prev /usr/local/bin/vynel.new && mv -f /usr/local/bin/vynel.new /usr/local/bin/vynel
-      for u in "${units[@]}"; do systemctl restart "$u" || true; done
-      for u in "${units[@]}"; do wait_active "$u" 30 || die "$u does not start even with the previous version: journalctl -u $u -n 50"; done
-      die "the new version did not start and was rolled back ($(vynel version 2>/dev/null)); send the log above"
+  if [[ $units_changed -eq 1 ]]; then systemctl daemon-reload; fi
+
+  restarting=1
+  for u in "${units[@]}"; do
+    info "starting $u"
+    if [[ "$u" == vynel && $switched -eq 1 ]]; then db_maybe_changed=1; fi
+    if ! systemctl start "$u" || ! wait_active "$u" 30; then
+      journalctl -u "$u" -n 15 --no-pager 2>/dev/null | sed 's/^/    /' || true
+      die "$u did not start: journalctl -u $u -n 50"
     fi
-    die "${failed[*]} not running: journalctl -u ${failed[0]} -n 50"
+    green "  ✓ $u active"
+  done
+  if [[ -z "$LOCAL_BIN" || ! -f "$INSTALL_ENV" ]]; then save_install_env; fi
+  committed=1
+  if [[ $PANEL_INSTALLED -eq 1 && -z "$LOCAL_BIN" ]] &&
+     ! admin setting install.command "$(script_command)" >/dev/null; then
+    red "  vynel updated, but could not refresh the installer command for new nodes"
   fi
   echo
   pink "══════════════════════════  vynel обновлён  ══════════════════════════"
@@ -2598,7 +2874,7 @@ do_update() {
   line "nginx" "$(nginx -v 2>&1 | sed 's|^nginx version: nginx/||' || echo —)"
   if [[ $PANEL_INSTALLED -eq 1 ]]; then
     line "Панель" "$(systemctl is-active vynel 2>/dev/null || true)"
-    WEB_URL="$(admin web 2>/dev/null | awk '$1=="url" {print $2}')"
+    WEB_URL="$(admin web 2>/dev/null | awk '$1=="url" {print $2}' || true)"
     line "Адрес панели" "$WEB_URL"
   fi
   [[ $NODE_INSTALLED -eq 1 ]] && line "Нода" "$(systemctl is-active vynel-node 2>/dev/null || true)"
@@ -2607,7 +2883,7 @@ do_update() {
   echo
   print_security_block
   echo
-}
+)
 
 # ================================================================== harden
 do_harden() {
@@ -2649,6 +2925,7 @@ do_harden() {
 # ================================================================== the form
 SETUP_DIR=""
 cleanup_setup_dir() {
+  drop_temp_swap || red "  could not remove temporary swap /swapfile-vynel"
   if [[ -n "$SETUP_DIR" ]]; then
     rm -rf "$SETUP_DIR"
   fi
@@ -2706,10 +2983,10 @@ run_tui() {
   setup_binary || return 1
   detect_ip
   detect_country
-  local installed="" version="" out rc=0
+  local installed="" version="" out rc=0 gateway="$GATEWAY_LISTEN"
   [[ $PANEL_WITH_NODE -eq 1 ]] && installed=aio
   [[ $PANEL_WITH_NODE -eq 0 && $PANEL_INSTALLED -eq 1 ]] && installed=panel
-  [[ $NODE_INSTALLED -eq 1 ]] && installed=node
+  [[ $NODE_INSTALLED -eq 1 ]] && installed="$(installed_node_mode)"
   [[ -n "$installed" ]] && version="$(vynel version 2>/dev/null || true)"
   out="$(mktemp)"
   clear_screen
@@ -2726,6 +3003,7 @@ run_tui() {
   # shellcheck disable=SC1090
   source "$out"
   rm -f "$out"
+  [[ $GATEWAY_SET -eq 1 ]] && GATEWAY_LISTEN="$gateway"
   [[ -n "${BACKUP_PASSWORD:-}" ]] && export VYNEL_BACKUP_PASSWORD="$BACKUP_PASSWORD"
   TUI=1 ASSUME_YES=1 WIZARD=0
   [[ -z "$SUB_DOMAIN" ]] && SUB_DOMAIN="$DOMAIN"
@@ -2744,7 +3022,7 @@ fi
 
 if [[ "$MODE" == restore ]]; then
   if [[ $WIZARD -eq 1 && -z "$RESTORE" ]]; then
-    preflight_ports
+    preflight_system
     echo
     green "Восстановление и переезд из бэкапа (1 в 1)"
     ask RESTORE "Путь к файлу бэкапа (.tar.gz или .age)" ""
@@ -2769,4 +3047,8 @@ case "$MODE" in
   update) do_update ;;
   harden) do_harden ;;
 esac
+# A local trial binary keeps any saved channel.
+if [[ "$MODE" == aio || "$MODE" == panel || "$MODE" == node || "$MODE" == node-manual ]]; then
+  if [[ -z "$LOCAL_BIN" || ! -f "$INSTALL_ENV" ]]; then save_install_env; fi
+fi
 rm -f "$STATE_FILE"

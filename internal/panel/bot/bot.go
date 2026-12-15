@@ -247,6 +247,14 @@ func (b *Bot) watch(ctx context.Context) {
 	for {
 		b.checkNodes(ctx)
 		b.checkApply(ctx)
+		if api := b.client(); api != nil {
+			if err := b.svc.DeliverPayments(ctx, func(chat int64, text string) error {
+				_, err := api.send(ctx, chat, text, nil)
+				return err
+			}); err != nil {
+				b.log.Warn("payment reminder delivery", "err", err)
+			}
+		}
 		b.checkWebURL(ctx)
 		b.maybeBackup(ctx)
 		b.maybeSummary(ctx)
