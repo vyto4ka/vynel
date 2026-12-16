@@ -55,7 +55,20 @@ message NodeMessage {
     UpdateStatus update = 6;
     OnlineIPs online_ips = 7;
     CertStatusReport certs = 8;
+    VycheckStatus vycheck = 9;
   }
+}
+
+// VycheckStatus carries the live or final result of an on-demand vycheck run on the node.
+message VycheckStatus {
+  string run_id = 1;
+  string state = 2; // downloading, running, done, error, canceled
+  string stage = 3;
+  int64 started_at = 4;
+  int64 finished_at = 5;
+  string vycheck_version = 6;
+  string error = 7;
+  bytes report_json = 8;
 }
 
 // CertStatusReport reports the TLS certificates managed by the node's web server (nginx/certs).
@@ -161,6 +174,8 @@ message Command {
     ACTION_WARP_PROVISION = 7; // register Cloudflare WARP account or bind WARP+ license from the node
     ACTION_WARP_CHECK = 8;     // live-check WARP tunnel via cdn-cgi/trace from the node
     ACTION_INVENTORY = 9;      // collect fresh OS, hardware, disk and network interface inventory
+    ACTION_VYCHECK_START = 10; // download and run vycheck from GitHub Releases in tmpfs
+    ACTION_VYCHECK_CANCEL = 11; // cancel an active vycheck run on this node
   }
   string id = 1;
   Action action = 2;
@@ -171,7 +186,7 @@ message Command {
   string ref = 4;
   // ACTION_RENEW_CERTS: domain to force-renew; empty = all certificate domains of the node.
   string domain = 5;
-  // JSON payload for structured commands (ACTION_WARP_PROVISION, ACTION_WARP_CHECK).
+  // JSON payload for structured commands (ACTION_WARP_PROVISION, ACTION_WARP_CHECK, ACTION_VYCHECK_*).
   bytes payload = 6;
 }
 

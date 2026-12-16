@@ -1751,5 +1751,67 @@ input[type="time"], input[type="date"] { color-scheme: dark; }
   .bal-member-row > .grow { flex: 1 1 120px; min-width: 120px; }
 }
 
+/* ---- vycheck batch audit ---- */
+.vycheck-controls {
+  display: flex; flex-wrap: wrap; align-items: flex-end; gap: 16px;
+}
+.vycheck-seg {
+  display: inline-flex; gap: 4px; padding: 4px;
+  border-radius: var(--shape-sm);
+  border: 1px solid var(--outline-variant);
+  background: var(--container-low);
+}
+.vycheck-seg button {
+  border: 0; background: transparent; color: var(--on-surface-variant);
+  padding: 6px 12px; border-radius: calc(var(--shape-sm) - 4px);
+  font: inherit; font-size: 13px; font-weight: 500; cursor: pointer;
+  transition: background-color .15s var(--ease), color .15s var(--ease);
+}
+.vycheck-seg button:hover:not(:disabled) { color: var(--on-surface); }
+.vycheck-seg button.active {
+  background: var(--surface); color: var(--on-surface);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .08);
+}
+.vycheck-seg button:disabled { opacity: .55; cursor: not-allowed; }
+.vycheck-node-picks {
+  display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px;
+}
+.vycheck-pick {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 6px 10px; border-radius: var(--shape-sm);
+  border: 1px solid var(--outline-variant); background: var(--container-low);
+  color: var(--on-surface); font-size: 13px; cursor: pointer;
+  transition: border-color .15s var(--ease), background-color .15s var(--ease), opacity .15s var(--ease);
+}
+.vycheck-pick.selected {
+  border-color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 10%, var(--container-low));
+}
+.vycheck-pick.dim { opacity: .55; }
+.vycheck-pick input { margin: 0; accent-color: var(--primary); }
+.vycheck-row-clickable { cursor: pointer; }
+.vycheck-row-clickable:hover td { background: var(--container-low); }
+.vycheck-row-selected td { background: color-mix(in srgb, var(--primary) 8%, transparent); }
+.vycheck-svc-chips {
+  display: flex; flex-wrap: wrap; gap: 4px;
+}
+.vycheck-svc-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(175px, 1fr)); gap: 8px;
+}
+.vycheck-svc-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 8px 10px; border-radius: var(--shape-sm);
+  border: 1px solid var(--outline-variant); background: var(--container-low);
+  font-size: 13px;
+}
+.vycheck-detail-head {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px;
+}
+.vycheck-hop-row td {
+  background: var(--container-low);
+  font-size: 12px;
+}
+
+
 
 

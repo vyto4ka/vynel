@@ -30,4 +30,5 @@ export default {
   onboarding_basic: 'Calm everyday dashboard: servers, users, groups, tariffs and subscription settings.',
   onboarding_engineer: 'Full access to per-node Xray & nginx configs, protocol blueprints, client YAML/JSON configs and API.',
   onboarding_migrant: 'I moved from another panel (Remnawave, 3x-ui) — help me transfer users',
+  nodes_vycheck: 'Fleet check',
 }

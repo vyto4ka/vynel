@@ -1347,4 +1347,359 @@ export interface BackupInfo {
   domain: string
 }
 
+export type VycheckMode = 'min' | 'med' | 'full'
+export type VycheckFamily = 'both' | 'v4' | 'v6'
+export type VycheckState = '' | 'queued' | 'downloading' | 'running' | 'done' | 'error' | 'canceled' | 'offline' | 'unsupported'
+
+export interface VycheckFinding {
+  id: string
+  severity: 'info' | 'warn' | 'alert' | string
+  title: string
+  detail: string
+  hint?: string
+}
+
+export interface VycheckIdentity {
+  ip: string
+  masked_ip?: string
+  ptr?: string
+  asn?: number
+  as_name?: string
+  as_country?: string
+  bgp_prefix?: string
+  nat_detected: boolean
+  local_ip?: string
+}
+
+export interface VycheckGoogleSignal {
+  id: string
+  name: string
+  country?: string
+  detail?: string
+  error?: string
+}
+
+export interface VycheckGoogleGeo {
+  primary_country?: string
+  sub_region?: string
+  ggc_iata?: string
+  ggc_country?: string
+  ggc_city?: string
+  ggc_prefix?: string
+  drift_detected: boolean
+  drift_from?: string
+  drift_to?: string
+  drift_note?: string
+  signals?: VycheckGoogleSignal[]
+}
+
+export interface VycheckGeoEntry {
+  id: string
+  name: string
+  group: string
+  country?: string
+  detail?: string
+}
+
+export interface VycheckGeoConsensus {
+  country?: string
+  total_answered: number
+  agree_count: number
+  agreement_pct: number
+  matches_expected?: boolean
+  outliers?: VycheckGeoEntry[]
+  entries?: VycheckGeoEntry[]
+}
+
+export interface VycheckRiskSource {
+  name: string
+  score: number
+  type?: string
+  detail?: string
+}
+
+export interface VycheckDNSBL {
+  checked: number
+  clean: number
+  listed: number
+  listed_zones?: string[]
+}
+
+export interface VycheckReputation {
+  space_type: string
+  double_isp: boolean
+  asn_type?: string
+  company_type?: string
+  risk_score: number
+  risk_level: string
+  flags?: string[]
+  operator?: string
+  sources?: VycheckRiskSource[]
+  dnsbl?: VycheckDNSBL
+}
+
+export interface VycheckServiceResult {
+  id: string
+  name: string
+  category: string
+  state: 'available' | 'restricted' | 'blocked' | 'challenged' | 'error' | string
+  region?: string
+  detail?: string
+}
+
+export interface VycheckCheburcheck {
+  reachable: boolean
+  blocked: boolean
+  rkn_listed: boolean
+  blocked_subnets?: string[]
+  cdn_restricted?: string[]
+  whitelisted: boolean
+  complaints_30d: number
+  scanner_verdicts?: string[]
+}
+
+export interface VycheckRUProbe {
+  source: string
+  role: string
+  city?: string
+  network: string
+  asn?: number
+  state: string
+  rtt_ms?: number
+}
+
+export interface VycheckRUAccess {
+  ssh_port: number
+  ssh_port_source: string
+  local_ssh_open: boolean
+  ssh_banner?: string
+  verdict: string
+  summary: string
+  eu_control_ok: boolean
+  ru_total: number
+  ru_open: number
+  cheburcheck: VycheckCheburcheck
+  subnet_status?: string
+  probes?: VycheckRUProbe[]
+}
+
+export interface VycheckMTRHop {
+  ttl: number
+  address?: string
+  asn?: number
+  as_name?: string
+  as_country?: string
+  best_ms?: number
+  avg_ms?: number
+  jitter_ms?: number
+  loss_pct: number
+  responded: boolean
+}
+
+export interface VycheckMTRTarget {
+  id: string
+  name: string
+  group: string
+  host: string
+  resolved_ip?: string
+  method: string
+  verdict: string
+  score: number
+  rtt_ms: number
+  excess_ms: number
+  jitter_ms: number
+  loss_pct: number
+  hop_count: number
+  transits?: string[]
+  note?: string
+  hops?: VycheckMTRHop[]
+}
+
+export interface VycheckMTRSummary {
+  method: string
+  path_visible: boolean
+  capability_hint?: string
+  score: number
+  floor_ms: number
+  median_rtt_ms: number
+  direct_count: number
+  peered_count: number
+  transit_count: number
+  detour_count: number
+  unreachable_count: number
+  targets?: VycheckMTRTarget[]
+}
+
+export interface VycheckStackReport {
+  family: string
+  online: boolean
+  identity: VycheckIdentity
+  google_geo: VycheckGoogleGeo
+  geo: VycheckGeoConsensus
+  reputation?: VycheckReputation
+  ru_access?: VycheckRUAccess
+  services?: VycheckServiceResult[]
+  mtr?: VycheckMTRSummary
+}
+
+export interface VycheckDNSResult {
+  id: string
+  name: string
+  family: string
+  address: string
+  udp_ms_min: number
+  udp_ms_avg: number
+  jitter_ms: number
+  loss_pct: number
+  tcp_dot_ms?: number
+  reachable: boolean
+}
+
+export interface VycheckKernelAudit {
+  congestion_control: string
+  available_congestion_controls?: string[]
+  default_qdisc: string
+  bbr_enabled: boolean
+  fq_enabled: boolean
+  rmem_max: number
+  wmem_max: number
+  udp_buffers_optimal: boolean
+  ipv4_forwarding: boolean
+  ipv6_forwarding: boolean
+  primary_iface?: string
+  mtu?: number
+  port25_outbound?: string
+  bbr_command_hint?: string
+  udp_buf_command_hint?: string
+}
+
+export interface VycheckSpeedNode {
+  id: string
+  name: string
+  region_group: string
+  location: string
+  protocol: string
+  server_used: string
+  download_mbps: number
+  upload_mbps: number
+  rtt_ms: number
+  retransmits: number
+  status: string
+  error?: string
+}
+
+export interface VycheckSpeedReport {
+  nodes?: VycheckSpeedNode[]
+  diagnostic?: string
+}
+
+export interface VycheckSysInfo {
+  cpu_model: string
+  cpu_cores: number
+  cpu_mhz?: number
+  cpu_cache?: string
+  aes_hardware: boolean
+  avx2: boolean
+  pmull: boolean
+  crypto_flags?: string[]
+  virtualization: string
+  os: string
+  kernel: string
+  arch: string
+  uptime_sec: number
+  load_avg?: string
+  ram_total_bytes: number
+  ram_avail_bytes: number
+  swap_total_bytes: number
+  swap_used_bytes: number
+  disk_total_bytes: number
+  disk_free_bytes: number
+}
+
+export interface VycheckDiskBlock {
+  block_size: string
+  mode: string
+  read_mbps: number
+  write_mbps: number
+  total_mbps: number
+  read_iops: number
+  write_iops: number
+  total_iops: number
+  avg_lat_ms: number
+}
+
+export interface VycheckHWBench {
+  cpu_single_events_sec: number
+  cpu_multi_events_sec: number
+  cpu_scaling_ratio: number
+  cpu_steal_pct: number
+  cgroup_quota_pct?: number
+  estimated_core_pct: number
+  cpu_allocation_grade: string
+  reference_baseline: string
+  aes128_gcm_single_gbps: number
+  aes128_gcm_multi_gbps: number
+  chacha20_single_gbps: number
+  chacha20_multi_gbps: number
+  ram_read_mbps: number
+  ram_write_mbps: number
+  disk_mechanism: string
+  disk_blocks?: VycheckDiskBlock[]
+  disk_skipped_reason?: string
+}
+
+export interface VycheckReport {
+  schema_version: string
+  version: string
+  mode: VycheckMode | string
+  lang: string
+  started_at: string
+  duration_ms: number
+  expected_country?: string
+  interface?: string
+  findings?: VycheckFinding[]
+  kernel_net?: VycheckKernelAudit
+  ipv4?: VycheckStackReport
+  ipv6?: VycheckStackReport
+  dns_ping?: VycheckDNSResult[]
+  speedtest?: VycheckSpeedReport
+  sysinfo?: VycheckSysInfo
+  hwbench?: VycheckHWBench
+}
+
+export interface VycheckNodeRow {
+  nodeId: number
+  code: string
+  name: string
+  flag: string
+  country: string
+  primaryIp?: string
+  local: boolean
+  manual: boolean
+  enabled: boolean
+  online: boolean
+  supported: boolean
+  included: boolean
+  state?: VycheckState
+  stage?: string
+  startedAt?: number
+  finishedAt?: number
+  vycheckVersion?: string
+  error?: string
+  report?: VycheckReport
+}
+
+export interface VycheckBatchView {
+  runId: string
+  mode: VycheckMode | string
+  family: VycheckFamily | string
+  lang: string
+  running: boolean
+  startedAt?: number
+  finishedAt?: number
+  timeoutSec: number
+  nodes: VycheckNodeRow[]
+}
+
+
 

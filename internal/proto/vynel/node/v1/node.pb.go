@@ -28,30 +28,34 @@ type Command_Action int32
 
 const (
 	Command_ACTION_UNSPECIFIED    Command_Action = 0
-	Command_ACTION_RESTART_XRAY   Command_Action = 1 // restart Xray with the applied config
-	Command_ACTION_RESTART_CADDY  Command_Action = 2 // restart Caddy with the applied config
-	Command_ACTION_RESTART_AGENT  Command_Action = 3 // restart the vynel service (systemd starts it again)
-	Command_ACTION_REBOOT         Command_Action = 4 // reboot the server
-	Command_ACTION_UPDATE         Command_Action = 5 // update vynel, Xray and nginx (`vynel update`, in the background)
-	Command_ACTION_RENEW_CERTS    Command_Action = 6 // force-renew TLS certificates (all or one domain)
-	Command_ACTION_WARP_PROVISION Command_Action = 7 // register Cloudflare WARP account or bind WARP+ license from the node
-	Command_ACTION_WARP_CHECK     Command_Action = 8 // live-check WARP tunnel via cdn-cgi/trace from the node
-	Command_ACTION_INVENTORY      Command_Action = 9 // collect fresh OS, hardware, disk and network interface inventory
+	Command_ACTION_RESTART_XRAY   Command_Action = 1  // restart Xray with the applied config
+	Command_ACTION_RESTART_CADDY  Command_Action = 2  // restart Caddy with the applied config
+	Command_ACTION_RESTART_AGENT  Command_Action = 3  // restart the vynel service (systemd starts it again)
+	Command_ACTION_REBOOT         Command_Action = 4  // reboot the server
+	Command_ACTION_UPDATE         Command_Action = 5  // update vynel, Xray and nginx (`vynel update`, in the background)
+	Command_ACTION_RENEW_CERTS    Command_Action = 6  // force-renew TLS certificates (all or one domain)
+	Command_ACTION_WARP_PROVISION Command_Action = 7  // register Cloudflare WARP account or bind WARP+ license from the node
+	Command_ACTION_WARP_CHECK     Command_Action = 8  // live-check WARP tunnel via cdn-cgi/trace from the node
+	Command_ACTION_INVENTORY      Command_Action = 9  // collect fresh OS, hardware, disk and network interface inventory
+	Command_ACTION_VYCHECK_START  Command_Action = 10 // download and run vycheck from GitHub Releases in tmpfs
+	Command_ACTION_VYCHECK_CANCEL Command_Action = 11 // cancel an active vycheck run on this node
 )
 
 // Enum value maps for Command_Action.
 var (
 	Command_Action_name = map[int32]string{
-		0: "ACTION_UNSPECIFIED",
-		1: "ACTION_RESTART_XRAY",
-		2: "ACTION_RESTART_CADDY",
-		3: "ACTION_RESTART_AGENT",
-		4: "ACTION_REBOOT",
-		5: "ACTION_UPDATE",
-		6: "ACTION_RENEW_CERTS",
-		7: "ACTION_WARP_PROVISION",
-		8: "ACTION_WARP_CHECK",
-		9: "ACTION_INVENTORY",
+		0:  "ACTION_UNSPECIFIED",
+		1:  "ACTION_RESTART_XRAY",
+		2:  "ACTION_RESTART_CADDY",
+		3:  "ACTION_RESTART_AGENT",
+		4:  "ACTION_REBOOT",
+		5:  "ACTION_UPDATE",
+		6:  "ACTION_RENEW_CERTS",
+		7:  "ACTION_WARP_PROVISION",
+		8:  "ACTION_WARP_CHECK",
+		9:  "ACTION_INVENTORY",
+		10: "ACTION_VYCHECK_START",
+		11: "ACTION_VYCHECK_CANCEL",
 	}
 	Command_Action_value = map[string]int32{
 		"ACTION_UNSPECIFIED":    0,
@@ -64,6 +68,8 @@ var (
 		"ACTION_WARP_PROVISION": 7,
 		"ACTION_WARP_CHECK":     8,
 		"ACTION_INVENTORY":      9,
+		"ACTION_VYCHECK_START":  10,
+		"ACTION_VYCHECK_CANCEL": 11,
 	}
 )
 
@@ -91,7 +97,7 @@ func (x Command_Action) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use Command_Action.Descriptor instead.
 func (Command_Action) EnumDescriptor() ([]byte, []int) {
-	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{17, 0}
+	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{18, 0}
 }
 
 type UserOp_Kind int32
@@ -140,7 +146,7 @@ func (x UserOp_Kind) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use UserOp_Kind.Descriptor instead.
 func (UserOp_Kind) EnumDescriptor() ([]byte, []int) {
-	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{28, 0}
+	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{29, 0}
 }
 
 type GeoAsset struct {
@@ -441,6 +447,7 @@ type NodeMessage struct {
 	//	*NodeMessage_Update
 	//	*NodeMessage_OnlineIps
 	//	*NodeMessage_Certs
+	//	*NodeMessage_Vycheck
 	Msg           isNodeMessage_Msg `protobuf_oneof:"msg"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -555,6 +562,15 @@ func (x *NodeMessage) GetCerts() *CertStatusReport {
 	return nil
 }
 
+func (x *NodeMessage) GetVycheck() *VycheckStatus {
+	if x != nil {
+		if x, ok := x.Msg.(*NodeMessage_Vycheck); ok {
+			return x.Vycheck
+		}
+	}
+	return nil
+}
+
 type isNodeMessage_Msg interface {
 	isNodeMessage_Msg()
 }
@@ -591,6 +607,10 @@ type NodeMessage_Certs struct {
 	Certs *CertStatusReport `protobuf:"bytes,8,opt,name=certs,proto3,oneof"`
 }
 
+type NodeMessage_Vycheck struct {
+	Vycheck *VycheckStatus `protobuf:"bytes,9,opt,name=vycheck,proto3,oneof"`
+}
+
 func (*NodeMessage_Hello) isNodeMessage_Msg() {}
 
 func (*NodeMessage_Ack) isNodeMessage_Msg() {}
@@ -607,6 +627,109 @@ func (*NodeMessage_OnlineIps) isNodeMessage_Msg() {}
 
 func (*NodeMessage_Certs) isNodeMessage_Msg() {}
 
+func (*NodeMessage_Vycheck) isNodeMessage_Msg() {}
+
+// VycheckStatus carries the live or final result of an on-demand vycheck run on the node.
+type VycheckStatus struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	RunId          string                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
+	State          string                 `protobuf:"bytes,2,opt,name=state,proto3" json:"state,omitempty"` // downloading, running, done, error, canceled
+	Stage          string                 `protobuf:"bytes,3,opt,name=stage,proto3" json:"stage,omitempty"`
+	StartedAt      int64                  `protobuf:"varint,4,opt,name=started_at,json=startedAt,proto3" json:"started_at,omitempty"`
+	FinishedAt     int64                  `protobuf:"varint,5,opt,name=finished_at,json=finishedAt,proto3" json:"finished_at,omitempty"`
+	VycheckVersion string                 `protobuf:"bytes,6,opt,name=vycheck_version,json=vycheckVersion,proto3" json:"vycheck_version,omitempty"`
+	Error          string                 `protobuf:"bytes,7,opt,name=error,proto3" json:"error,omitempty"`
+	ReportJson     []byte                 `protobuf:"bytes,8,opt,name=report_json,json=reportJson,proto3" json:"report_json,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *VycheckStatus) Reset() {
+	*x = VycheckStatus{}
+	mi := &file_vynel_node_v1_node_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *VycheckStatus) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*VycheckStatus) ProtoMessage() {}
+
+func (x *VycheckStatus) ProtoReflect() protoreflect.Message {
+	mi := &file_vynel_node_v1_node_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use VycheckStatus.ProtoReflect.Descriptor instead.
+func (*VycheckStatus) Descriptor() ([]byte, []int) {
+	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *VycheckStatus) GetRunId() string {
+	if x != nil {
+		return x.RunId
+	}
+	return ""
+}
+
+func (x *VycheckStatus) GetState() string {
+	if x != nil {
+		return x.State
+	}
+	return ""
+}
+
+func (x *VycheckStatus) GetStage() string {
+	if x != nil {
+		return x.Stage
+	}
+	return ""
+}
+
+func (x *VycheckStatus) GetStartedAt() int64 {
+	if x != nil {
+		return x.StartedAt
+	}
+	return 0
+}
+
+func (x *VycheckStatus) GetFinishedAt() int64 {
+	if x != nil {
+		return x.FinishedAt
+	}
+	return 0
+}
+
+func (x *VycheckStatus) GetVycheckVersion() string {
+	if x != nil {
+		return x.VycheckVersion
+	}
+	return ""
+}
+
+func (x *VycheckStatus) GetError() string {
+	if x != nil {
+		return x.Error
+	}
+	return ""
+}
+
+func (x *VycheckStatus) GetReportJson() []byte {
+	if x != nil {
+		return x.ReportJson
+	}
+	return nil
+}
+
 // CertStatusReport reports the TLS certificates managed by the node's web server (nginx/certs).
 type CertStatusReport struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -617,7 +740,7 @@ type CertStatusReport struct {
 
 func (x *CertStatusReport) Reset() {
 	*x = CertStatusReport{}
-	mi := &file_vynel_node_v1_node_proto_msgTypes[6]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -629,7 +752,7 @@ func (x *CertStatusReport) String() string {
 func (*CertStatusReport) ProtoMessage() {}
 
 func (x *CertStatusReport) ProtoReflect() protoreflect.Message {
-	mi := &file_vynel_node_v1_node_proto_msgTypes[6]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -642,7 +765,7 @@ func (x *CertStatusReport) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CertStatusReport.ProtoReflect.Descriptor instead.
 func (*CertStatusReport) Descriptor() ([]byte, []int) {
-	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{6}
+	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *CertStatusReport) GetCerts() []*CertInfo {
@@ -667,7 +790,7 @@ type CertInfo struct {
 
 func (x *CertInfo) Reset() {
 	*x = CertInfo{}
-	mi := &file_vynel_node_v1_node_proto_msgTypes[7]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -679,7 +802,7 @@ func (x *CertInfo) String() string {
 func (*CertInfo) ProtoMessage() {}
 
 func (x *CertInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_vynel_node_v1_node_proto_msgTypes[7]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -692,7 +815,7 @@ func (x *CertInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CertInfo.ProtoReflect.Descriptor instead.
 func (*CertInfo) Descriptor() ([]byte, []int) {
-	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{7}
+	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *CertInfo) GetDomain() string {
@@ -756,7 +879,7 @@ type OnlineIPs struct {
 
 func (x *OnlineIPs) Reset() {
 	*x = OnlineIPs{}
-	mi := &file_vynel_node_v1_node_proto_msgTypes[8]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -768,7 +891,7 @@ func (x *OnlineIPs) String() string {
 func (*OnlineIPs) ProtoMessage() {}
 
 func (x *OnlineIPs) ProtoReflect() protoreflect.Message {
-	mi := &file_vynel_node_v1_node_proto_msgTypes[8]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -781,7 +904,7 @@ func (x *OnlineIPs) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OnlineIPs.ProtoReflect.Descriptor instead.
 func (*OnlineIPs) Descriptor() ([]byte, []int) {
-	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{8}
+	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *OnlineIPs) GetUsers() []*OnlineUser {
@@ -807,7 +930,7 @@ type UpdateStatus struct {
 
 func (x *UpdateStatus) Reset() {
 	*x = UpdateStatus{}
-	mi := &file_vynel_node_v1_node_proto_msgTypes[9]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -819,7 +942,7 @@ func (x *UpdateStatus) String() string {
 func (*UpdateStatus) ProtoMessage() {}
 
 func (x *UpdateStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_vynel_node_v1_node_proto_msgTypes[9]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -832,7 +955,7 @@ func (x *UpdateStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateStatus.ProtoReflect.Descriptor instead.
 func (*UpdateStatus) Descriptor() ([]byte, []int) {
-	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{9}
+	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *UpdateStatus) GetRunning() bool {
@@ -900,7 +1023,7 @@ type Hello struct {
 
 func (x *Hello) Reset() {
 	*x = Hello{}
-	mi := &file_vynel_node_v1_node_proto_msgTypes[10]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -912,7 +1035,7 @@ func (x *Hello) String() string {
 func (*Hello) ProtoMessage() {}
 
 func (x *Hello) ProtoReflect() protoreflect.Message {
-	mi := &file_vynel_node_v1_node_proto_msgTypes[10]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -925,7 +1048,7 @@ func (x *Hello) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Hello.ProtoReflect.Descriptor instead.
 func (*Hello) Descriptor() ([]byte, []int) {
-	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{10}
+	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *Hello) GetAgentVersion() string {
@@ -1016,7 +1139,7 @@ type Address struct {
 
 func (x *Address) Reset() {
 	*x = Address{}
-	mi := &file_vynel_node_v1_node_proto_msgTypes[11]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1028,7 +1151,7 @@ func (x *Address) String() string {
 func (*Address) ProtoMessage() {}
 
 func (x *Address) ProtoReflect() protoreflect.Message {
-	mi := &file_vynel_node_v1_node_proto_msgTypes[11]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1041,7 +1164,7 @@ func (x *Address) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Address.ProtoReflect.Descriptor instead.
 func (*Address) Descriptor() ([]byte, []int) {
-	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{11}
+	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *Address) GetIp() string {
@@ -1074,7 +1197,7 @@ type Addresses struct {
 
 func (x *Addresses) Reset() {
 	*x = Addresses{}
-	mi := &file_vynel_node_v1_node_proto_msgTypes[12]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1086,7 +1209,7 @@ func (x *Addresses) String() string {
 func (*Addresses) ProtoMessage() {}
 
 func (x *Addresses) ProtoReflect() protoreflect.Message {
-	mi := &file_vynel_node_v1_node_proto_msgTypes[12]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1099,7 +1222,7 @@ func (x *Addresses) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Addresses.ProtoReflect.Descriptor instead.
 func (*Addresses) Descriptor() ([]byte, []int) {
-	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{12}
+	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *Addresses) GetAddresses() []*Address {
@@ -1121,7 +1244,7 @@ type Ack struct {
 
 func (x *Ack) Reset() {
 	*x = Ack{}
-	mi := &file_vynel_node_v1_node_proto_msgTypes[13]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1133,7 +1256,7 @@ func (x *Ack) String() string {
 func (*Ack) ProtoMessage() {}
 
 func (x *Ack) ProtoReflect() protoreflect.Message {
-	mi := &file_vynel_node_v1_node_proto_msgTypes[13]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1146,7 +1269,7 @@ func (x *Ack) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Ack.ProtoReflect.Descriptor instead.
 func (*Ack) Descriptor() ([]byte, []int) {
-	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{13}
+	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *Ack) GetRevision() int64 {
@@ -1186,7 +1309,7 @@ type PanelMessage struct {
 
 func (x *PanelMessage) Reset() {
 	*x = PanelMessage{}
-	mi := &file_vynel_node_v1_node_proto_msgTypes[14]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1198,7 +1321,7 @@ func (x *PanelMessage) String() string {
 func (*PanelMessage) ProtoMessage() {}
 
 func (x *PanelMessage) ProtoReflect() protoreflect.Message {
-	mi := &file_vynel_node_v1_node_proto_msgTypes[14]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1211,7 +1334,7 @@ func (x *PanelMessage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PanelMessage.ProtoReflect.Descriptor instead.
 func (*PanelMessage) Descriptor() ([]byte, []int) {
-	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{14}
+	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *PanelMessage) GetMsg() isPanelMessage_Msg {
@@ -1312,7 +1435,7 @@ type IPBlocks struct {
 
 func (x *IPBlocks) Reset() {
 	*x = IPBlocks{}
-	mi := &file_vynel_node_v1_node_proto_msgTypes[15]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1324,7 +1447,7 @@ func (x *IPBlocks) String() string {
 func (*IPBlocks) ProtoMessage() {}
 
 func (x *IPBlocks) ProtoReflect() protoreflect.Message {
-	mi := &file_vynel_node_v1_node_proto_msgTypes[15]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1337,7 +1460,7 @@ func (x *IPBlocks) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use IPBlocks.ProtoReflect.Descriptor instead.
 func (*IPBlocks) Descriptor() ([]byte, []int) {
-	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{15}
+	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *IPBlocks) GetBlocks() []*IPBlock {
@@ -1357,7 +1480,7 @@ type IPBlock struct {
 
 func (x *IPBlock) Reset() {
 	*x = IPBlock{}
-	mi := &file_vynel_node_v1_node_proto_msgTypes[16]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1369,7 +1492,7 @@ func (x *IPBlock) String() string {
 func (*IPBlock) ProtoMessage() {}
 
 func (x *IPBlock) ProtoReflect() protoreflect.Message {
-	mi := &file_vynel_node_v1_node_proto_msgTypes[16]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1382,7 +1505,7 @@ func (x *IPBlock) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use IPBlock.ProtoReflect.Descriptor instead.
 func (*IPBlock) Descriptor() ([]byte, []int) {
-	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{16}
+	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *IPBlock) GetUserId() int64 {
@@ -1411,7 +1534,7 @@ type Command struct {
 	Ref     string `protobuf:"bytes,4,opt,name=ref,proto3" json:"ref,omitempty"`
 	// ACTION_RENEW_CERTS: domain to force-renew; empty = all certificate domains of the node.
 	Domain string `protobuf:"bytes,5,opt,name=domain,proto3" json:"domain,omitempty"`
-	// JSON payload for structured commands (ACTION_WARP_PROVISION, ACTION_WARP_CHECK).
+	// JSON payload for structured commands (ACTION_WARP_PROVISION, ACTION_WARP_CHECK, ACTION_VYCHECK_*).
 	Payload       []byte `protobuf:"bytes,6,opt,name=payload,proto3" json:"payload,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1419,7 +1542,7 @@ type Command struct {
 
 func (x *Command) Reset() {
 	*x = Command{}
-	mi := &file_vynel_node_v1_node_proto_msgTypes[17]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1431,7 +1554,7 @@ func (x *Command) String() string {
 func (*Command) ProtoMessage() {}
 
 func (x *Command) ProtoReflect() protoreflect.Message {
-	mi := &file_vynel_node_v1_node_proto_msgTypes[17]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1444,7 +1567,7 @@ func (x *Command) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Command.ProtoReflect.Descriptor instead.
 func (*Command) Descriptor() ([]byte, []int) {
-	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{17}
+	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *Command) GetId() string {
@@ -1501,7 +1624,7 @@ type CommandResult struct {
 
 func (x *CommandResult) Reset() {
 	*x = CommandResult{}
-	mi := &file_vynel_node_v1_node_proto_msgTypes[18]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1513,7 +1636,7 @@ func (x *CommandResult) String() string {
 func (*CommandResult) ProtoMessage() {}
 
 func (x *CommandResult) ProtoReflect() protoreflect.Message {
-	mi := &file_vynel_node_v1_node_proto_msgTypes[18]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1526,7 +1649,7 @@ func (x *CommandResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommandResult.ProtoReflect.Descriptor instead.
 func (*CommandResult) Descriptor() ([]byte, []int) {
-	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{18}
+	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *CommandResult) GetId() string {
@@ -1568,7 +1691,7 @@ type StatsBatch struct {
 
 func (x *StatsBatch) Reset() {
 	*x = StatsBatch{}
-	mi := &file_vynel_node_v1_node_proto_msgTypes[19]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1580,7 +1703,7 @@ func (x *StatsBatch) String() string {
 func (*StatsBatch) ProtoMessage() {}
 
 func (x *StatsBatch) ProtoReflect() protoreflect.Message {
-	mi := &file_vynel_node_v1_node_proto_msgTypes[19]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1593,7 +1716,7 @@ func (x *StatsBatch) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StatsBatch.ProtoReflect.Descriptor instead.
 func (*StatsBatch) Descriptor() ([]byte, []int) {
-	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{19}
+	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *StatsBatch) GetEpoch() string {
@@ -1663,7 +1786,7 @@ type UserTraffic struct {
 
 func (x *UserTraffic) Reset() {
 	*x = UserTraffic{}
-	mi := &file_vynel_node_v1_node_proto_msgTypes[20]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1675,7 +1798,7 @@ func (x *UserTraffic) String() string {
 func (*UserTraffic) ProtoMessage() {}
 
 func (x *UserTraffic) ProtoReflect() protoreflect.Message {
-	mi := &file_vynel_node_v1_node_proto_msgTypes[20]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1688,7 +1811,7 @@ func (x *UserTraffic) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UserTraffic.ProtoReflect.Descriptor instead.
 func (*UserTraffic) Descriptor() ([]byte, []int) {
-	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{20}
+	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *UserTraffic) GetEmail() string {
@@ -1723,7 +1846,7 @@ type OnlineUser struct {
 
 func (x *OnlineUser) Reset() {
 	*x = OnlineUser{}
-	mi := &file_vynel_node_v1_node_proto_msgTypes[21]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1735,7 +1858,7 @@ func (x *OnlineUser) String() string {
 func (*OnlineUser) ProtoMessage() {}
 
 func (x *OnlineUser) ProtoReflect() protoreflect.Message {
-	mi := &file_vynel_node_v1_node_proto_msgTypes[21]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1748,7 +1871,7 @@ func (x *OnlineUser) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OnlineUser.ProtoReflect.Descriptor instead.
 func (*OnlineUser) Descriptor() ([]byte, []int) {
-	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{21}
+	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *OnlineUser) GetEmail() string {
@@ -1788,7 +1911,7 @@ type Metrics struct {
 
 func (x *Metrics) Reset() {
 	*x = Metrics{}
-	mi := &file_vynel_node_v1_node_proto_msgTypes[22]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1800,7 +1923,7 @@ func (x *Metrics) String() string {
 func (*Metrics) ProtoMessage() {}
 
 func (x *Metrics) ProtoReflect() protoreflect.Message {
-	mi := &file_vynel_node_v1_node_proto_msgTypes[22]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1813,7 +1936,7 @@ func (x *Metrics) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Metrics.ProtoReflect.Descriptor instead.
 func (*Metrics) Descriptor() ([]byte, []int) {
-	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{22}
+	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *Metrics) GetCpu() float64 {
@@ -1882,7 +2005,7 @@ type StatsAck struct {
 
 func (x *StatsAck) Reset() {
 	*x = StatsAck{}
-	mi := &file_vynel_node_v1_node_proto_msgTypes[23]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1894,7 +2017,7 @@ func (x *StatsAck) String() string {
 func (*StatsAck) ProtoMessage() {}
 
 func (x *StatsAck) ProtoReflect() protoreflect.Message {
-	mi := &file_vynel_node_v1_node_proto_msgTypes[23]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1907,7 +2030,7 @@ func (x *StatsAck) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StatsAck.ProtoReflect.Descriptor instead.
 func (*StatsAck) Descriptor() ([]byte, []int) {
-	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{23}
+	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *StatsAck) GetEpoch() string {
@@ -1950,7 +2073,7 @@ type Snapshot struct {
 
 func (x *Snapshot) Reset() {
 	*x = Snapshot{}
-	mi := &file_vynel_node_v1_node_proto_msgTypes[24]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1962,7 +2085,7 @@ func (x *Snapshot) String() string {
 func (*Snapshot) ProtoMessage() {}
 
 func (x *Snapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_vynel_node_v1_node_proto_msgTypes[24]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1975,7 +2098,7 @@ func (x *Snapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Snapshot.ProtoReflect.Descriptor instead.
 func (*Snapshot) Descriptor() ([]byte, []int) {
-	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{24}
+	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *Snapshot) GetRevision() int64 {
@@ -2060,7 +2183,7 @@ type InboundUsers struct {
 
 func (x *InboundUsers) Reset() {
 	*x = InboundUsers{}
-	mi := &file_vynel_node_v1_node_proto_msgTypes[25]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2072,7 +2195,7 @@ func (x *InboundUsers) String() string {
 func (*InboundUsers) ProtoMessage() {}
 
 func (x *InboundUsers) ProtoReflect() protoreflect.Message {
-	mi := &file_vynel_node_v1_node_proto_msgTypes[25]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2085,7 +2208,7 @@ func (x *InboundUsers) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InboundUsers.ProtoReflect.Descriptor instead.
 func (*InboundUsers) Descriptor() ([]byte, []int) {
-	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{25}
+	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *InboundUsers) GetTag() string {
@@ -2126,7 +2249,7 @@ type User struct {
 
 func (x *User) Reset() {
 	*x = User{}
-	mi := &file_vynel_node_v1_node_proto_msgTypes[26]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2138,7 +2261,7 @@ func (x *User) String() string {
 func (*User) ProtoMessage() {}
 
 func (x *User) ProtoReflect() protoreflect.Message {
-	mi := &file_vynel_node_v1_node_proto_msgTypes[26]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2151,7 +2274,7 @@ func (x *User) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use User.ProtoReflect.Descriptor instead.
 func (*User) Descriptor() ([]byte, []int) {
-	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{26}
+	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *User) GetEmail() string {
@@ -2181,7 +2304,7 @@ type Delta struct {
 
 func (x *Delta) Reset() {
 	*x = Delta{}
-	mi := &file_vynel_node_v1_node_proto_msgTypes[27]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2193,7 +2316,7 @@ func (x *Delta) String() string {
 func (*Delta) ProtoMessage() {}
 
 func (x *Delta) ProtoReflect() protoreflect.Message {
-	mi := &file_vynel_node_v1_node_proto_msgTypes[27]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2206,7 +2329,7 @@ func (x *Delta) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Delta.ProtoReflect.Descriptor instead.
 func (*Delta) Descriptor() ([]byte, []int) {
-	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{27}
+	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *Delta) GetRevision() int64 {
@@ -2249,7 +2372,7 @@ type UserOp struct {
 
 func (x *UserOp) Reset() {
 	*x = UserOp{}
-	mi := &file_vynel_node_v1_node_proto_msgTypes[28]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2261,7 +2384,7 @@ func (x *UserOp) String() string {
 func (*UserOp) ProtoMessage() {}
 
 func (x *UserOp) ProtoReflect() protoreflect.Message {
-	mi := &file_vynel_node_v1_node_proto_msgTypes[28]
+	mi := &file_vynel_node_v1_node_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2274,7 +2397,7 @@ func (x *UserOp) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UserOp.ProtoReflect.Descriptor instead.
 func (*UserOp) Descriptor() ([]byte, []int) {
-	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{28}
+	return file_vynel_node_v1_node_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *UserOp) GetKind() UserOp_Kind {
@@ -2327,7 +2450,7 @@ const file_vynel_node_v1_node_proto_rawDesc = "" +
 	"\bcert_der\x18\x01 \x01(\fR\acertDer\x12\x15\n" +
 	"\x06ca_der\x18\x02 \x01(\fR\x05caDer\x12\x17\n" +
 	"\anode_id\x18\x03 \x01(\x03R\x06nodeId\x12\x1b\n" +
-	"\tnode_code\x18\x04 \x01(\tR\bnodeCode\"\xba\x03\n" +
+	"\tnode_code\x18\x04 \x01(\tR\bnodeCode\"\xf4\x03\n" +
 	"\vNodeMessage\x12,\n" +
 	"\x05hello\x18\x01 \x01(\v2\x14.vynel.node.v1.HelloH\x00R\x05hello\x12&\n" +
 	"\x03ack\x18\x02 \x01(\v2\x12.vynel.node.v1.AckH\x00R\x03ack\x128\n" +
@@ -2337,8 +2460,21 @@ const file_vynel_node_v1_node_proto_rawDesc = "" +
 	"\x06update\x18\x06 \x01(\v2\x1b.vynel.node.v1.UpdateStatusH\x00R\x06update\x129\n" +
 	"\n" +
 	"online_ips\x18\a \x01(\v2\x18.vynel.node.v1.OnlineIPsH\x00R\tonlineIps\x127\n" +
-	"\x05certs\x18\b \x01(\v2\x1f.vynel.node.v1.CertStatusReportH\x00R\x05certsB\x05\n" +
-	"\x03msg\"A\n" +
+	"\x05certs\x18\b \x01(\v2\x1f.vynel.node.v1.CertStatusReportH\x00R\x05certs\x128\n" +
+	"\avycheck\x18\t \x01(\v2\x1c.vynel.node.v1.VycheckStatusH\x00R\avycheckB\x05\n" +
+	"\x03msg\"\xf2\x01\n" +
+	"\rVycheckStatus\x12\x15\n" +
+	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12\x14\n" +
+	"\x05state\x18\x02 \x01(\tR\x05state\x12\x14\n" +
+	"\x05stage\x18\x03 \x01(\tR\x05stage\x12\x1d\n" +
+	"\n" +
+	"started_at\x18\x04 \x01(\x03R\tstartedAt\x12\x1f\n" +
+	"\vfinished_at\x18\x05 \x01(\x03R\n" +
+	"finishedAt\x12'\n" +
+	"\x0fvycheck_version\x18\x06 \x01(\tR\x0evycheckVersion\x12\x14\n" +
+	"\x05error\x18\a \x01(\tR\x05error\x12\x1f\n" +
+	"\vreport_json\x18\b \x01(\fR\n" +
+	"reportJson\"A\n" +
 	"\x10CertStatusReport\x12-\n" +
 	"\x05certs\x18\x01 \x03(\v2\x17.vynel.node.v1.CertInfoR\x05certs\"\xc3\x01\n" +
 	"\bCertInfo\x12\x16\n" +
@@ -2395,14 +2531,14 @@ const file_vynel_node_v1_node_proto_rawDesc = "" +
 	"\x06blocks\x18\x01 \x03(\v2\x16.vynel.node.v1.IPBlockR\x06blocks\"4\n" +
 	"\aIPBlock\x12\x17\n" +
 	"\auser_id\x18\x01 \x01(\x03R\x06userId\x12\x10\n" +
-	"\x03ips\x18\x02 \x03(\tR\x03ips\"\xa4\x03\n" +
+	"\x03ips\x18\x02 \x03(\tR\x03ips\"\xd9\x03\n" +
 	"\aCommand\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x125\n" +
 	"\x06action\x18\x02 \x01(\x0e2\x1d.vynel.node.v1.Command.ActionR\x06action\x12\x18\n" +
 	"\arelease\x18\x03 \x01(\tR\arelease\x12\x10\n" +
 	"\x03ref\x18\x04 \x01(\tR\x03ref\x12\x16\n" +
 	"\x06domain\x18\x05 \x01(\tR\x06domain\x12\x18\n" +
-	"\apayload\x18\x06 \x01(\fR\apayload\"\xf3\x01\n" +
+	"\apayload\x18\x06 \x01(\fR\apayload\"\xa8\x02\n" +
 	"\x06Action\x12\x16\n" +
 	"\x12ACTION_UNSPECIFIED\x10\x00\x12\x17\n" +
 	"\x13ACTION_RESTART_XRAY\x10\x01\x12\x18\n" +
@@ -2413,7 +2549,10 @@ const file_vynel_node_v1_node_proto_rawDesc = "" +
 	"\x12ACTION_RENEW_CERTS\x10\x06\x12\x19\n" +
 	"\x15ACTION_WARP_PROVISION\x10\a\x12\x15\n" +
 	"\x11ACTION_WARP_CHECK\x10\b\x12\x14\n" +
-	"\x10ACTION_INVENTORY\x10\t\"M\n" +
+	"\x10ACTION_INVENTORY\x10\t\x12\x18\n" +
+	"\x14ACTION_VYCHECK_START\x10\n" +
+	"\x12\x19\n" +
+	"\x15ACTION_VYCHECK_CANCEL\x10\v\"M\n" +
 	"\rCommandResult\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\tR\x05error\x12\x16\n" +
@@ -2504,7 +2643,7 @@ func file_vynel_node_v1_node_proto_rawDescGZIP() []byte {
 }
 
 var file_vynel_node_v1_node_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_vynel_node_v1_node_proto_msgTypes = make([]protoimpl.MessageInfo, 29)
+var file_vynel_node_v1_node_proto_msgTypes = make([]protoimpl.MessageInfo, 30)
 var file_vynel_node_v1_node_proto_goTypes = []any{
 	(Command_Action)(0),          // 0: vynel.node.v1.Command.Action
 	(UserOp_Kind)(0),             // 1: vynel.node.v1.UserOp.Kind
@@ -2514,70 +2653,72 @@ var file_vynel_node_v1_node_proto_goTypes = []any{
 	(*JoinRequest)(nil),          // 5: vynel.node.v1.JoinRequest
 	(*JoinResponse)(nil),         // 6: vynel.node.v1.JoinResponse
 	(*NodeMessage)(nil),          // 7: vynel.node.v1.NodeMessage
-	(*CertStatusReport)(nil),     // 8: vynel.node.v1.CertStatusReport
-	(*CertInfo)(nil),             // 9: vynel.node.v1.CertInfo
-	(*OnlineIPs)(nil),            // 10: vynel.node.v1.OnlineIPs
-	(*UpdateStatus)(nil),         // 11: vynel.node.v1.UpdateStatus
-	(*Hello)(nil),                // 12: vynel.node.v1.Hello
-	(*Address)(nil),              // 13: vynel.node.v1.Address
-	(*Addresses)(nil),            // 14: vynel.node.v1.Addresses
-	(*Ack)(nil),                  // 15: vynel.node.v1.Ack
-	(*PanelMessage)(nil),         // 16: vynel.node.v1.PanelMessage
-	(*IPBlocks)(nil),             // 17: vynel.node.v1.IPBlocks
-	(*IPBlock)(nil),              // 18: vynel.node.v1.IPBlock
-	(*Command)(nil),              // 19: vynel.node.v1.Command
-	(*CommandResult)(nil),        // 20: vynel.node.v1.CommandResult
-	(*StatsBatch)(nil),           // 21: vynel.node.v1.StatsBatch
-	(*UserTraffic)(nil),          // 22: vynel.node.v1.UserTraffic
-	(*OnlineUser)(nil),           // 23: vynel.node.v1.OnlineUser
-	(*Metrics)(nil),              // 24: vynel.node.v1.Metrics
-	(*StatsAck)(nil),             // 25: vynel.node.v1.StatsAck
-	(*Snapshot)(nil),             // 26: vynel.node.v1.Snapshot
-	(*InboundUsers)(nil),         // 27: vynel.node.v1.InboundUsers
-	(*User)(nil),                 // 28: vynel.node.v1.User
-	(*Delta)(nil),                // 29: vynel.node.v1.Delta
-	(*UserOp)(nil),               // 30: vynel.node.v1.UserOp
+	(*VycheckStatus)(nil),        // 8: vynel.node.v1.VycheckStatus
+	(*CertStatusReport)(nil),     // 9: vynel.node.v1.CertStatusReport
+	(*CertInfo)(nil),             // 10: vynel.node.v1.CertInfo
+	(*OnlineIPs)(nil),            // 11: vynel.node.v1.OnlineIPs
+	(*UpdateStatus)(nil),         // 12: vynel.node.v1.UpdateStatus
+	(*Hello)(nil),                // 13: vynel.node.v1.Hello
+	(*Address)(nil),              // 14: vynel.node.v1.Address
+	(*Addresses)(nil),            // 15: vynel.node.v1.Addresses
+	(*Ack)(nil),                  // 16: vynel.node.v1.Ack
+	(*PanelMessage)(nil),         // 17: vynel.node.v1.PanelMessage
+	(*IPBlocks)(nil),             // 18: vynel.node.v1.IPBlocks
+	(*IPBlock)(nil),              // 19: vynel.node.v1.IPBlock
+	(*Command)(nil),              // 20: vynel.node.v1.Command
+	(*CommandResult)(nil),        // 21: vynel.node.v1.CommandResult
+	(*StatsBatch)(nil),           // 22: vynel.node.v1.StatsBatch
+	(*UserTraffic)(nil),          // 23: vynel.node.v1.UserTraffic
+	(*OnlineUser)(nil),           // 24: vynel.node.v1.OnlineUser
+	(*Metrics)(nil),              // 25: vynel.node.v1.Metrics
+	(*StatsAck)(nil),             // 26: vynel.node.v1.StatsAck
+	(*Snapshot)(nil),             // 27: vynel.node.v1.Snapshot
+	(*InboundUsers)(nil),         // 28: vynel.node.v1.InboundUsers
+	(*User)(nil),                 // 29: vynel.node.v1.User
+	(*Delta)(nil),                // 30: vynel.node.v1.Delta
+	(*UserOp)(nil),               // 31: vynel.node.v1.UserOp
 }
 var file_vynel_node_v1_node_proto_depIdxs = []int32{
-	12, // 0: vynel.node.v1.NodeMessage.hello:type_name -> vynel.node.v1.Hello
-	15, // 1: vynel.node.v1.NodeMessage.ack:type_name -> vynel.node.v1.Ack
-	14, // 2: vynel.node.v1.NodeMessage.addresses:type_name -> vynel.node.v1.Addresses
-	21, // 3: vynel.node.v1.NodeMessage.stats:type_name -> vynel.node.v1.StatsBatch
-	20, // 4: vynel.node.v1.NodeMessage.result:type_name -> vynel.node.v1.CommandResult
-	11, // 5: vynel.node.v1.NodeMessage.update:type_name -> vynel.node.v1.UpdateStatus
-	10, // 6: vynel.node.v1.NodeMessage.online_ips:type_name -> vynel.node.v1.OnlineIPs
-	8,  // 7: vynel.node.v1.NodeMessage.certs:type_name -> vynel.node.v1.CertStatusReport
-	9,  // 8: vynel.node.v1.CertStatusReport.certs:type_name -> vynel.node.v1.CertInfo
-	23, // 9: vynel.node.v1.OnlineIPs.users:type_name -> vynel.node.v1.OnlineUser
-	13, // 10: vynel.node.v1.Hello.addresses:type_name -> vynel.node.v1.Address
-	13, // 11: vynel.node.v1.Addresses.addresses:type_name -> vynel.node.v1.Address
-	26, // 12: vynel.node.v1.PanelMessage.snapshot:type_name -> vynel.node.v1.Snapshot
-	29, // 13: vynel.node.v1.PanelMessage.delta:type_name -> vynel.node.v1.Delta
-	25, // 14: vynel.node.v1.PanelMessage.stats_ack:type_name -> vynel.node.v1.StatsAck
-	19, // 15: vynel.node.v1.PanelMessage.command:type_name -> vynel.node.v1.Command
-	17, // 16: vynel.node.v1.PanelMessage.ip_blocks:type_name -> vynel.node.v1.IPBlocks
-	18, // 17: vynel.node.v1.IPBlocks.blocks:type_name -> vynel.node.v1.IPBlock
-	0,  // 18: vynel.node.v1.Command.action:type_name -> vynel.node.v1.Command.Action
-	22, // 19: vynel.node.v1.StatsBatch.users:type_name -> vynel.node.v1.UserTraffic
-	23, // 20: vynel.node.v1.StatsBatch.online:type_name -> vynel.node.v1.OnlineUser
-	24, // 21: vynel.node.v1.StatsBatch.metrics:type_name -> vynel.node.v1.Metrics
-	27, // 22: vynel.node.v1.Snapshot.inbounds:type_name -> vynel.node.v1.InboundUsers
-	2,  // 23: vynel.node.v1.Snapshot.geo_assets:type_name -> vynel.node.v1.GeoAsset
-	28, // 24: vynel.node.v1.InboundUsers.users:type_name -> vynel.node.v1.User
-	30, // 25: vynel.node.v1.Delta.ops:type_name -> vynel.node.v1.UserOp
-	1,  // 26: vynel.node.v1.UserOp.kind:type_name -> vynel.node.v1.UserOp.Kind
-	28, // 27: vynel.node.v1.UserOp.user:type_name -> vynel.node.v1.User
-	5,  // 28: vynel.node.v1.NodeGateway.Join:input_type -> vynel.node.v1.JoinRequest
-	7,  // 29: vynel.node.v1.NodeGateway.Connect:input_type -> vynel.node.v1.NodeMessage
-	3,  // 30: vynel.node.v1.NodeGateway.FetchGeoAsset:input_type -> vynel.node.v1.FetchGeoAssetRequest
-	6,  // 31: vynel.node.v1.NodeGateway.Join:output_type -> vynel.node.v1.JoinResponse
-	16, // 32: vynel.node.v1.NodeGateway.Connect:output_type -> vynel.node.v1.PanelMessage
-	4,  // 33: vynel.node.v1.NodeGateway.FetchGeoAsset:output_type -> vynel.node.v1.GeoAssetChunk
-	31, // [31:34] is the sub-list for method output_type
-	28, // [28:31] is the sub-list for method input_type
-	28, // [28:28] is the sub-list for extension type_name
-	28, // [28:28] is the sub-list for extension extendee
-	0,  // [0:28] is the sub-list for field type_name
+	13, // 0: vynel.node.v1.NodeMessage.hello:type_name -> vynel.node.v1.Hello
+	16, // 1: vynel.node.v1.NodeMessage.ack:type_name -> vynel.node.v1.Ack
+	15, // 2: vynel.node.v1.NodeMessage.addresses:type_name -> vynel.node.v1.Addresses
+	22, // 3: vynel.node.v1.NodeMessage.stats:type_name -> vynel.node.v1.StatsBatch
+	21, // 4: vynel.node.v1.NodeMessage.result:type_name -> vynel.node.v1.CommandResult
+	12, // 5: vynel.node.v1.NodeMessage.update:type_name -> vynel.node.v1.UpdateStatus
+	11, // 6: vynel.node.v1.NodeMessage.online_ips:type_name -> vynel.node.v1.OnlineIPs
+	9,  // 7: vynel.node.v1.NodeMessage.certs:type_name -> vynel.node.v1.CertStatusReport
+	8,  // 8: vynel.node.v1.NodeMessage.vycheck:type_name -> vynel.node.v1.VycheckStatus
+	10, // 9: vynel.node.v1.CertStatusReport.certs:type_name -> vynel.node.v1.CertInfo
+	24, // 10: vynel.node.v1.OnlineIPs.users:type_name -> vynel.node.v1.OnlineUser
+	14, // 11: vynel.node.v1.Hello.addresses:type_name -> vynel.node.v1.Address
+	14, // 12: vynel.node.v1.Addresses.addresses:type_name -> vynel.node.v1.Address
+	27, // 13: vynel.node.v1.PanelMessage.snapshot:type_name -> vynel.node.v1.Snapshot
+	30, // 14: vynel.node.v1.PanelMessage.delta:type_name -> vynel.node.v1.Delta
+	26, // 15: vynel.node.v1.PanelMessage.stats_ack:type_name -> vynel.node.v1.StatsAck
+	20, // 16: vynel.node.v1.PanelMessage.command:type_name -> vynel.node.v1.Command
+	18, // 17: vynel.node.v1.PanelMessage.ip_blocks:type_name -> vynel.node.v1.IPBlocks
+	19, // 18: vynel.node.v1.IPBlocks.blocks:type_name -> vynel.node.v1.IPBlock
+	0,  // 19: vynel.node.v1.Command.action:type_name -> vynel.node.v1.Command.Action
+	23, // 20: vynel.node.v1.StatsBatch.users:type_name -> vynel.node.v1.UserTraffic
+	24, // 21: vynel.node.v1.StatsBatch.online:type_name -> vynel.node.v1.OnlineUser
+	25, // 22: vynel.node.v1.StatsBatch.metrics:type_name -> vynel.node.v1.Metrics
+	28, // 23: vynel.node.v1.Snapshot.inbounds:type_name -> vynel.node.v1.InboundUsers
+	2,  // 24: vynel.node.v1.Snapshot.geo_assets:type_name -> vynel.node.v1.GeoAsset
+	29, // 25: vynel.node.v1.InboundUsers.users:type_name -> vynel.node.v1.User
+	31, // 26: vynel.node.v1.Delta.ops:type_name -> vynel.node.v1.UserOp
+	1,  // 27: vynel.node.v1.UserOp.kind:type_name -> vynel.node.v1.UserOp.Kind
+	29, // 28: vynel.node.v1.UserOp.user:type_name -> vynel.node.v1.User
+	5,  // 29: vynel.node.v1.NodeGateway.Join:input_type -> vynel.node.v1.JoinRequest
+	7,  // 30: vynel.node.v1.NodeGateway.Connect:input_type -> vynel.node.v1.NodeMessage
+	3,  // 31: vynel.node.v1.NodeGateway.FetchGeoAsset:input_type -> vynel.node.v1.FetchGeoAssetRequest
+	6,  // 32: vynel.node.v1.NodeGateway.Join:output_type -> vynel.node.v1.JoinResponse
+	17, // 33: vynel.node.v1.NodeGateway.Connect:output_type -> vynel.node.v1.PanelMessage
+	4,  // 34: vynel.node.v1.NodeGateway.FetchGeoAsset:output_type -> vynel.node.v1.GeoAssetChunk
+	32, // [32:35] is the sub-list for method output_type
+	29, // [29:32] is the sub-list for method input_type
+	29, // [29:29] is the sub-list for extension type_name
+	29, // [29:29] is the sub-list for extension extendee
+	0,  // [0:29] is the sub-list for field type_name
 }
 
 func init() { file_vynel_node_v1_node_proto_init() }
@@ -2594,8 +2735,9 @@ func file_vynel_node_v1_node_proto_init() {
 		(*NodeMessage_Update)(nil),
 		(*NodeMessage_OnlineIps)(nil),
 		(*NodeMessage_Certs)(nil),
+		(*NodeMessage_Vycheck)(nil),
 	}
-	file_vynel_node_v1_node_proto_msgTypes[14].OneofWrappers = []any{
+	file_vynel_node_v1_node_proto_msgTypes[15].OneofWrappers = []any{
 		(*PanelMessage_Snapshot)(nil),
 		(*PanelMessage_Delta)(nil),
 		(*PanelMessage_StatsAck)(nil),
@@ -2608,7 +2750,7 @@ func file_vynel_node_v1_node_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_vynel_node_v1_node_proto_rawDesc), len(file_vynel_node_v1_node_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   29,
+			NumMessages:   30,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
