@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -388,5 +389,52 @@ func TestRunKeepsWritingLogWhenStdoutFails(t *testing.T) {
 	st := LocalStatus()
 	if st == nil || !st.OK || !strings.Contains(st.Log, "line after broken stdout") {
 		t.Fatalf("expected log to be written despite broken stdout, got %+v", st)
+	}
+}
+
+func TestRunPassesInheritedLockOnFD3(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix flock fd handoff")
+	}
+	if _, err := exec.LookPath("flock"); err != nil {
+		t.Skip("flock not available")
+	}
+	withUnsignedBuiltIn(t)
+	dir := t.TempDir()
+	oldEnv, oldResult, oldLog := EnvFile, ResultFile, LogFile
+	t.Cleanup(func() { EnvFile, ResultFile, LogFile = oldEnv, oldResult, oldLog })
+	EnvFile = filepath.Join(dir, "install.env")
+	ResultFile = filepath.Join(dir, "r", "last.json")
+	LogFile = filepath.Join(dir, "update.log")
+	t.Setenv("TEST_LOCK_FILE", EnvFile+".lock")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/rel/install.sh" {
+			_, _ = w.Write([]byte("#!/usr/bin/env bash\n" + updateTransactionMarker + "\nset -euo pipefail\n" +
+				"[[ \"$TEST_LOCK_FILE\" -ef /proc/self/fd/3 ]]\n" +
+				"flock -n 3\n" +
+				"if flock -n \"$TEST_LOCK_FILE\" true; then exit 2; fi\n" +
+				"echo \"inherited lock ok\"\n"))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	t.Setenv("VYNEL_UPDATE_WORKER", "1")
+	t.Setenv("VYNEL_REF", "main")
+	t.Setenv("VYNEL_RELEASE", ReleaseLatest)
+	t.Setenv("VYNEL_RELEASE_URL", srv.URL+"/rel")
+	t.Setenv("VYNEL_GH_PROXY", "")
+
+	var out strings.Builder
+	if err := RunWithUnsigned(t.Context(), &out, true); err != nil {
+		t.Fatalf("RunWithUnsigned: %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "inherited lock ok") {
+		t.Fatalf("expected inherited lock verification output, got:\n%s", out.String())
+	}
+	if st := LocalStatus(); st == nil || !st.OK || st.Running {
+		t.Fatalf("unexpected status: %+v", st)
 	}
 }
