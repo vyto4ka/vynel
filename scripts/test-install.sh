@@ -317,6 +317,43 @@ TEST
     grep -qx 'start vynel-node' "$CASE_DIR/systemctl"
 ) || bad "failed join did not preserve the previous credentials and service"
 
+# Older vynel-update workers launch bash directly, without passing a locked fd 3.
+# Stop at the first installer step after locking, before touching the installation.
+(
+  export INSTALL_ENV="$tmp/worker.env"
+  {
+    sed -n '/^do_update()/,/^)/p' scripts/install.sh
+    cat <<'TEST'
+set -euo pipefail
+die() { echo "$*" >&2; exit 1; }
+systemctl() {
+  case "$*" in
+    "is-active --quiet vynel-update") [[ -n "$WORKER_PID" ]] ;;
+    "show -p MainPID --value vynel-update") [[ "$WORKER_PID" != unknown ]] && echo "$WORKER_PID" ;;
+    *) die "unexpected systemctl call: $*" ;;
+  esac
+}
+load_update_source() {
+  if flock -n "$INSTALL_ENV.lock" true; then die "installer did not hold the lock"; fi
+  exit 0
+}
+do_update
+TEST
+  } >"$tmp/worker.sh"
+  export WORKER_PID=$BASHPID
+  bash "$tmp/worker.sh" 3>&- || exit 1
+  if WORKER_PID=1 bash "$tmp/worker.sh" 3>&- 2>"$tmp/busy"; then exit 1; fi
+  grep -qx 'an update is already running' "$tmp/busy" || exit 1
+  if WORKER_PID=unknown bash "$tmp/worker.sh" 3>&- 2>"$tmp/busy"; then exit 1; fi
+  grep -qx 'cannot identify the active vynel-update process' "$tmp/busy" || exit 1
+  WORKER_PID="" bash "$tmp/worker.sh" 3>&- || exit 1
+  exec 3<>"$INSTALL_ENV.lock"
+  flock -n 3 || exit 1
+  if bash "$tmp/worker.sh" 3>&- 2>"$tmp/busy"; then exit 1; fi
+  grep -qx 'an update is already running' "$tmp/busy" || exit 1
+  bash "$tmp/worker.sh"
+) || bad "update lock did not distinguish its own worker from a competing update"
+
 # A dependency failure leaves the live binary intact. A failing candidate restores the
 # previously working binary, data, Xray and service after its attempted startup.
 (

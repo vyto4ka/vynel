@@ -2713,7 +2713,13 @@ do_update() (
     (umask 077; : >>"$lock_file")
     exec 3<>"$lock_file"
     flock -n 3 || die "an update is already running"
-    if systemctl is-active --quiet vynel-update; then die "an update is already running"; fi
+    # Older workers start this script directly without passing the lock on fd 3.
+    # Only the installer launched by the active unit may take the lock on its behalf.
+    if systemctl is-active --quiet vynel-update; then
+      local worker_pid
+      worker_pid="$(systemctl show -p MainPID --value vynel-update)" || die "cannot identify the active vynel-update process"
+      [[ "$worker_pid" == "$PPID" ]] || die "an update is already running"
+    fi
   fi
   load_update_source
   configure_release
