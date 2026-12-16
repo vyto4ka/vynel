@@ -16,6 +16,7 @@ import { Users } from './pages/Users'
 import { Groups } from './pages/Groups'
 import { Templates } from './pages/Templates'
 import { Nodes } from './pages/Nodes'
+import { NodesVycheck } from './pages/NodesVycheck'
 import { XrayTemplatesPage } from './pages/Profiles'
 import { BalancerList, CascadeList } from './extras'
 import { Xray } from './pages/Xray'
@@ -243,8 +244,10 @@ function UsersHub({ initialTab, onSubChange }: { initialTab?: string; onSubChang
 }
 
 function NodesHub({ initialTab, onSubChange }: { initialTab?: string; onSubChange?: (sub?: string) => void }) {
+  const valid = new Set(['servers', 'vycheck', 'billing'])
   const saved = getUIState('hub.nodes', 'servers')
-  const [tab, setTabState] = useState(initialTab === 'billing' ? 'billing' : initialTab ? 'servers' : saved)
+  const initTab = initialTab === 'billing' ? 'billing' : initialTab === 'vycheck' ? 'vycheck' : initialTab ? 'servers' : (valid.has(saved) ? saved : 'servers')
+  const [tab, setTabState] = useState(initTab)
   useSyncSavedTab('nodes', initialTab, tab, 'servers', onSubChange)
   const prevInitial = useRef(initialTab)
   const pick = (next: string) => {
@@ -257,9 +260,9 @@ function NodesHub({ initialTab, onSubChange }: { initialTab?: string; onSubChang
   useEffect(() => {
     const changed = prevInitial.current !== initialTab
     prevInitial.current = initialTab
-    if (initialTab === 'billing') {
-      setUIState('hub.nodes', 'billing')
-      setTabState('billing')
+    if (initialTab === 'billing' || initialTab === 'vycheck') {
+      setUIState('hub.nodes', initialTab)
+      setTabState(initialTab)
     } else if (initialTab || (changed && !initialTab)) {
       setUIState('hub.nodes', 'servers')
       setTabState('servers')
@@ -272,14 +275,18 @@ function NodesHub({ initialTab, onSubChange }: { initialTab?: string; onSubChang
         onChange={pick}
         onHover={(id) => {
           if (id === 'servers') prefetchSection('nodes')
+          if (id === 'vycheck') prefetch('nodes-vycheck', () => get('nodes/vycheck'), 2000)
           if (id === 'billing') prefetch('billing', () => get('billing'), 20000)
         }}
         items={[
           { id: 'servers', label: t('common.nodes') },
+          { id: 'vycheck', label: t('main.nodes_vycheck') },
           { id: 'billing', label: t('main.billing') },
         ]}
       />
-      {tab === 'servers' ? <Nodes /> : <Billing />}
+      {tab === 'servers' && <Nodes />}
+      {tab === 'vycheck' && <NodesVycheck />}
+      {tab === 'billing' && <Billing />}
     </>
   )
 }

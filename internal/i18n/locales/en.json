@@ -542,5 +542,10 @@
  "строка %d: неверный идентификатор сервера %q": "row %d: invalid server identifier %q",
  "строка %d: сервер %q указан дважды": "row %d: server %q is listed twice",
  "строка %d: название слишком длинное (максимум 120 символов)": "row %d: name is too long (maximum 120 characters)",
- "«Серверы»": "“Servers”"
+ "«Серверы»": "“Servers”",
+ "нет добавленных нод для проверки": "no nodes added to check",
+ "не выбрано ни одной ноды для проверки": "no nodes selected for the check",
+ "общая проверка уже выполняется": "a batch check is already running",
+ "панель была перезапущена во время проверки": "panel was restarted during the check",
+ "превышен таймаут проверки (%d мин)": "check timed out (%d min)"
 }

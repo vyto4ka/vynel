@@ -27,6 +27,7 @@ import (
 	"github.com/vyto4ka/vynel/internal/panel/store"
 	nodev1 "github.com/vyto4ka/vynel/internal/proto/vynel/node/v1"
 	"github.com/vyto4ka/vynel/internal/update"
+	"github.com/vyto4ka/vynel/internal/vycheck"
 	"github.com/vyto4ka/vynel/internal/xrayconf"
 )
 
@@ -488,6 +489,19 @@ func (s *session) handle(ctx context.Context, msg *nodev1.NodeMessage) error {
 		s.r.mu.Lock()
 		s.r.certs[s.nodeID] = cs
 		s.r.mu.Unlock()
+		return nil
+	case *nodev1.NodeMessage_Vycheck:
+		v := m.Vycheck
+		svc.RecordVycheckStatus(ctx, s.nodeID, &vycheck.Status{
+			RunID:          v.RunId,
+			State:          v.State,
+			Stage:          v.Stage,
+			StartedAt:      v.StartedAt,
+			FinishedAt:     v.FinishedAt,
+			VycheckVersion: v.VycheckVersion,
+			Error:          v.Error,
+			Report:         append(json.RawMessage(nil), v.ReportJson...),
+		})
 		return nil
 	case *nodev1.NodeMessage_Result:
 		s.mu.Lock()

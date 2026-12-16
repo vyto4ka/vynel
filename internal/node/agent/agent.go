@@ -40,6 +40,7 @@ import (
 	"github.com/vyto4ka/vynel/internal/node/sysctl"
 	nodev1 "github.com/vyto4ka/vynel/internal/proto/vynel/node/v1"
 	"github.com/vyto4ka/vynel/internal/update"
+	"github.com/vyto4ka/vynel/internal/vycheck"
 	"github.com/vyto4ka/vynel/internal/xray"
 	"github.com/vyto4ka/vynel/internal/xrayconf"
 )
@@ -100,6 +101,8 @@ type Config struct {
 	Inventory func(ctx context.Context) inventory.Snapshot
 	// FetchGeo streams panel-managed .dat files (gRPC FetchGeoAsset or direct local read).
 	FetchGeo GeoFetcher
+	// Vycheck overrides the on-demand vycheck runner in tests.
+	Vycheck *vycheck.Runner
 }
 
 // Agent applies the panel's desired state to Xray.
@@ -129,6 +132,8 @@ type Agent struct {
 	statsCh      chan struct{} // a batch was queued
 	certKick     chan struct{} // a new web config may need certificates: issue now, not at the next tick
 	certReportCh chan struct{} // certificate statuses changed: push a CertStatusReport to the panel
+	vycheck      *vycheck.Runner
+	vycheckCh    chan struct{} // vycheck status changed: push a VycheckStatus to the panel
 	certs        *certBridge
 	certDoms     []string // domains whose certificates the running Xray config uses
 	caddyCfg     []byte   // the config Caddy runs now (it may be ahead of a.cur when Xray fails)
@@ -194,6 +199,9 @@ func New(cfg Config) (*Agent, error) {
 	if cfg.Reboot == nil {
 		cfg.Reboot = func() error { return exec.Command("systemctl", "reboot").Run() }
 	}
+	if cfg.Vycheck == nil {
+		cfg.Vycheck = vycheck.NewRunner()
+	}
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return nil, err
 	}
@@ -216,6 +224,7 @@ func New(cfg Config) (*Agent, error) {
 			CaddyStorage: filepath.Join(web, "caddy", "caddy")},
 		instanceID: hex.EncodeToString(instBytes[:]), startedAt: time.Now(),
 		statsCh: make(chan struct{}, 1), certKick: make(chan struct{}, 1), certReportCh: make(chan struct{}, 1),
+		vycheck: cfg.Vycheck, vycheckCh: make(chan struct{}, 1),
 		ipWake: make(chan struct{}, 1)}
 	a.proc.RestartAfterCrash = a.recoverXray
 	if err := a.ensureGeoDir(a.geoDir(nil)); err != nil {
@@ -252,6 +261,9 @@ func New(cfg Config) (*Agent, error) {
 
 // Close stops Xray and closes the state.
 func (a *Agent) Close() {
+	if a.vycheck != nil {
+		a.vycheck.Cancel("")
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.routesMu.Lock()
@@ -387,7 +399,7 @@ func (a *Agent) buildHelloWith(refresh bool) *nodev1.Hello {
 		CaddyVersion: a.caddyVer, Warnings: warnings, NginxVersion: nginxVer,
 		InventoryJson: invJSON,
 	}
-	hello.Capabilities = append(hello.Capabilities, CapChunks, CapIPLimit, CapGeo, CapWarp, CapInventory, CapOutageReport)
+	hello.Capabilities = append(hello.Capabilities, CapChunks, CapIPLimit, CapGeo, CapWarp, CapInventory, CapOutageReport, vycheck.CapVycheck)
 	if !a.cfg.Manual && nginxVer != "" {
 		hello.Capabilities = append(hello.Capabilities, CapNginx, CapCerts)
 	}
@@ -407,6 +419,33 @@ func (a *Agent) notifyCerts() {
 	select {
 	case a.certReportCh <- struct{}{}:
 	default:
+	}
+}
+
+func (a *Agent) notifyVycheck() {
+	select {
+	case a.vycheckCh <- struct{}{}:
+	default:
+	}
+}
+
+func (a *Agent) vycheckProto() *nodev1.VycheckStatus {
+	if a.vycheck == nil {
+		return nil
+	}
+	st := a.vycheck.Status()
+	if st == nil {
+		return nil
+	}
+	return &nodev1.VycheckStatus{
+		RunId:          st.RunID,
+		State:          st.State,
+		Stage:          st.Stage,
+		StartedAt:      st.StartedAt,
+		FinishedAt:     st.FinishedAt,
+		VycheckVersion: st.VycheckVersion,
+		Error:          st.Error,
+		ReportJson:     append([]byte(nil), st.Report...),
 	}
 }
 
@@ -651,6 +690,21 @@ func (a *Agent) session(parentCtx context.Context) error {
 	if err := sendCerts(); err != nil {
 		return err
 	}
+	var lastVycheck *nodev1.VycheckStatus
+	sendVycheck := func() error {
+		msg := a.vycheckProto()
+		if msg == nil {
+			return nil
+		}
+		if lastVycheck != nil && proto.Equal(lastVycheck, msg) {
+			return nil
+		}
+		lastVycheck = msg
+		return conn.Send(&nodev1.NodeMessage{Msg: &nodev1.NodeMessage_Vycheck{Vycheck: msg}})
+	}
+	if err := sendVycheck(); err != nil {
+		return err
+	}
 	updTick := time.NewTicker(a.cfg.UpdateEvery)
 	defer updTick.Stop()
 	onlineTick := time.NewTicker(a.cfg.OnlineInterval)
@@ -695,6 +749,10 @@ func (a *Agent) session(parentCtx context.Context) error {
 			if err := sendCerts(); err != nil {
 				return err
 			}
+		case <-a.vycheckCh:
+			if err := sendVycheck(); err != nil {
+				return err
+			}
 		case err := <-errs:
 			return err
 		case <-a.statsCh:
@@ -727,6 +785,11 @@ func (a *Agent) session(parentCtx context.Context) error {
 				}
 				if c.Command.Action == nodev1.Command_ACTION_RENEW_CERTS {
 					if err := sendCerts(); err != nil {
+						return err
+					}
+				}
+				if c.Command.Action == nodev1.Command_ACTION_VYCHECK_START || c.Command.Action == nodev1.Command_ACTION_VYCHECK_CANCEL {
+					if err := sendVycheck(); err != nil {
 						return err
 					}
 				}
@@ -838,6 +901,22 @@ func (a *Agent) command(ctx context.Context, c *nodev1.Command) (res *nodev1.Com
 		raw, err = a.collectInventoryJSON(ctx)
 		if err == nil {
 			res.Detail = string(raw)
+		}
+	case nodev1.Command_ACTION_VYCHECK_START:
+		var req vycheck.Request
+		if err = json.Unmarshal(c.Payload, &req); err == nil {
+			if err = a.vycheck.Start(req, func(vycheck.Status) { a.notifyVycheck() }); err == nil {
+				res.Detail = "vycheck started"
+			}
+		}
+	case nodev1.Command_ACTION_VYCHECK_CANCEL:
+		var req vycheck.CancelRequest
+		if len(c.Payload) > 0 {
+			err = json.Unmarshal(c.Payload, &req)
+		}
+		if err == nil {
+			a.vycheck.Cancel(req.RunID)
+			res.Detail = "vycheck canceled"
 		}
 	case nodev1.Command_ACTION_REBOOT:
 		res.Detail = "the server reboots now"

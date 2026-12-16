@@ -236,6 +236,9 @@ export function Nodes() {
     <>
       <div className="toolbar">
         <div className="grow" />
+        <a className="btn" href="#/nodes/vycheck">
+          <Icon name="search" />{' '}{t('nodes.vycheck_btn')}
+        </a>
         <button
           className="btn"
           disabled={checkUpd.checking}

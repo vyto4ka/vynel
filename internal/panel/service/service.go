@@ -16,6 +16,7 @@ import (
 	"github.com/vyto4ka/vynel/internal/i18n"
 	"github.com/vyto4ka/vynel/internal/node/inventory"
 	"github.com/vyto4ka/vynel/internal/panel/store"
+	"github.com/vyto4ka/vynel/internal/vycheck"
 	"github.com/vyto4ka/vynel/internal/warp"
 )
 
@@ -139,6 +140,14 @@ type Service struct {
 	WarpCheck func(ctx context.Context, nodeID int64, req warp.CheckRequest) (*warp.CheckResult, error)
 	// NodeInventoryFetch collects a fresh host inventory snapshot from a connected node.
 	NodeInventoryFetch func(ctx context.Context, nodeID int64) (*inventory.Snapshot, error)
+	// NodeVycheckStart asks a connected node agent to run vycheck in the background.
+	NodeVycheckStart func(ctx context.Context, nodeID int64, req vycheck.Request) error
+	// NodeVycheckCancel asks a connected node agent to stop an active vycheck run.
+	NodeVycheckCancel func(ctx context.Context, nodeID int64, runID string) error
+	// LocalVycheck runs vycheck directly for a local node when no in-process agent session is connected.
+	LocalVycheck *vycheck.Runner
+
+	vycheck vycheckState
 }
 
 // New creates a service over a store.

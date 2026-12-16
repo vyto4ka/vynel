@@ -32,6 +32,7 @@ import (
 	"github.com/vyto4ka/vynel/internal/panel/webapi"
 	nodev1 "github.com/vyto4ka/vynel/internal/proto/vynel/node/v1"
 	"github.com/vyto4ka/vynel/internal/update"
+	"github.com/vyto4ka/vynel/internal/vycheck"
 	"github.com/vyto4ka/vynel/internal/warp"
 	"github.com/vyto4ka/vynel/internal/xray"
 )
@@ -125,6 +126,8 @@ func Open(ctx context.Context, cfg Config) (*Panel, func(), error) {
 	svc.WarpProvision = nodeWarpProvision(rec)
 	svc.WarpCheck = nodeWarpCheck(rec)
 	svc.NodeInventoryFetch = nodeInventoryFetch(rec)
+	svc.NodeVycheckStart = nodeVycheckStart(rec)
+	svc.NodeVycheckCancel = nodeVycheckCancel(rec)
 
 	geoDir := filepath.Join(cfg.DataDir, "geo")
 	sysAssetDir := cfg.Xray.AssetDir
@@ -209,6 +212,41 @@ func nodeInventoryFetch(rec *reconciler.Reconciler) func(ctx context.Context, no
 			return nil, fmt.Errorf("parse node inventory: %w", err)
 		}
 		return &snap, nil
+	}
+}
+
+func nodeVycheckStart(rec *reconciler.Reconciler) func(ctx context.Context, nodeID int64, req vycheck.Request) error {
+	return func(ctx context.Context, nodeID int64, req vycheck.Request) error {
+		payload, err := json.Marshal(req)
+		if err != nil {
+			return err
+		}
+		cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		res, err := rec.Command(cctx, nodeID, &nodev1.Command{Action: nodev1.Command_ACTION_VYCHECK_START, Payload: payload})
+		if err != nil {
+			return err
+		}
+		if res.Error != "" {
+			return errors.New(res.Error)
+		}
+		return nil
+	}
+}
+
+func nodeVycheckCancel(rec *reconciler.Reconciler) func(ctx context.Context, nodeID int64, runID string) error {
+	return func(ctx context.Context, nodeID int64, runID string) error {
+		payload, _ := json.Marshal(vycheck.CancelRequest{RunID: runID})
+		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		res, err := rec.Command(cctx, nodeID, &nodev1.Command{Action: nodev1.Command_ACTION_VYCHECK_CANCEL, Payload: payload})
+		if err != nil {
+			return err
+		}
+		if res.Error != "" {
+			return errors.New(res.Error)
+		}
+		return nil
 	}
 }
 
