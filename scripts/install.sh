@@ -2704,6 +2704,26 @@ backup_before_update() {
     die "could not back up the panel before the update"
 }
 
+# update_unit_cgroup [FILE]: true when FILE lists vynel-update.service.
+update_unit_cgroup() {
+  local f="${1:-/proc/self/cgroup}"
+  [[ -r "$f" ]] && grep -qE '(^|:|/)vynel-update\.service($|/)' "$f"
+}
+
+# has_ancestor_pid TARGET: true when this installer (or any ancestor above PID 1) has PID TARGET.
+has_ancestor_pid() {
+  local target="$1" pid="${BASHPID:-$$}" ppid
+  [[ "$target" =~ ^[1-9][0-9]*$ && "$target" -gt 1 ]] || return 1
+  [[ "$target" == "$PPID" ]] && return 0
+  while [[ "$pid" =~ ^[1-9][0-9]*$ && "$pid" -gt 1 ]]; do
+    [[ "$pid" == "$target" ]] && return 0
+    ppid="$(awk '$1=="PPid:" {print $2; exit}' "/proc/$pid/status" 2>/dev/null || true)"
+    [[ -n "$ppid" && "$ppid" != "$pid" ]] || break
+    pid="$ppid"
+  done
+  return 1
+}
+
 do_update() (
   local lock_file="$INSTALL_ENV.lock"
   mkdir -p "$(dirname "$lock_file")"
@@ -2713,7 +2733,13 @@ do_update() (
     (umask 077; : >>"$lock_file")
     exec 3<>"$lock_file"
     flock -n 3 || die "an update is already running"
-    if systemctl is-active --quiet vynel-update; then die "an update is already running"; fi
+    # Older workers start this script without passing the lock on fd 3.
+    # Allow taking the lock only when this process runs inside the active vynel-update unit.
+    if systemctl is-active --quiet vynel-update && ! update_unit_cgroup; then
+      local worker_pid
+      worker_pid="$(systemctl show -p MainPID --value vynel-update)" || die "cannot identify the active vynel-update process"
+      has_ancestor_pid "$worker_pid" || die "an update is already running"
+    fi
   fi
   load_update_source
   configure_release
