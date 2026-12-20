@@ -547,5 +547,22 @@
  "не выбрано ни одной ноды для проверки": "no nodes selected for the check",
  "общая проверка уже выполняется": "a batch check is already running",
  "панель была перезапущена во время проверки": "panel was restarted during the check",
- "превышен таймаут проверки (%d мин)": "check timed out (%d min)"
+ "превышен таймаут проверки (%d мин)": "check timed out (%d min)",
+ "Порт, на котором отвечают ссылки подписок. Порты 2096, 2097 и 8443 разводятся автоматически; перед сохранением панель проверяет, свободен ли порт в системе.": "The port that serves subscription links. Ports 2096, 2097, and 8443 are relocated automatically; before saving, the panel checks whether the port is free on the server.",
+ "Пусто — 443. Удобно для переноса ссылок с 3x-ui (например 2096)": "Empty — 443. Useful when migrating subscription links from 3x-ui (for example 2096)",
+ "внутренний сервис vynel освободит этот порт автоматически": "vynel’s internal listener will free this port automatically",
+ "неизвестная настройка порта": "unknown port setting",
+ "порт будет разделён с локальным инбаундом через nginx": "port will be shared with a local inbound through nginx",
+ "порт будет разделён с панелью и подписками": "port will be shared between the panel and subscriptions",
+ "порт должен быть числом от 1 до 65535": "port must be a number from 1 to 65535",
+ "порт занят HTTP для выдачи сертификатов": "port is used by HTTP for certificate issuance",
+ "порт занят в системе": "port is already in use on the server",
+ "порт занят в системе: %s": "port is already in use on the server: %s",
+ "порт занят инбаундом %s без локального target": "port is used by inbound %s without a local target",
+ "порт занят инбаундом %s на сервере панели": "port is used by inbound %s on the panel server",
+ "порт занят шлюзом подключения нод": "port is used by the node gateway",
+ "порт зарезервирован для локального API Caddy": "port is reserved for the local Caddy API",
+ "порт зарезервирован для локального API Xray": "port is reserved for the local Xray API",
+ "порт свободен": "port is free",
+ "текущий порт": "current port"
 }

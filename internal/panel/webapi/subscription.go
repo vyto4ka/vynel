@@ -48,9 +48,36 @@ func (s *Server) subConfig(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	subDomain, _ := s.svc.Setting(ctx, service.SettingSubDomain, "")
+	subPortRaw, _ := s.svc.Setting(ctx, service.SettingSubPort, "")
+	subPort, _ := s.svc.SubPort(ctx)
+	if subPort <= 0 {
+		subPort = 443
+	}
+	subAddress, _ := s.svc.Setting(ctx, service.SettingSubAddress, "")
+	webPortRaw, _ := s.svc.Setting(ctx, service.SettingWebPort, "")
+	webDomain, _ := s.svc.Setting(ctx, service.SettingWebDomain, "")
+	webAddress, _ := s.svc.Setting(ctx, service.SettingWebAddress, "")
+	subDomain = strings.TrimSpace(subDomain)
+	webDomain = strings.TrimSpace(webDomain)
+	subAddress = strings.TrimSpace(subAddress)
+	webAddress = strings.TrimSpace(webAddress)
+	panelShared := strings.TrimSpace(webPortRaw) == "" &&
+		(webDomain == "" || strings.EqualFold(webDomain, subDomain)) &&
+		(webAddress == "" || webAddress == subAddress)
 	return localize(r, map[string]any{
 		"routing": routing, "defaultRouting": service.DefaultClientRouting(),
 		"basics": s.svc.SubBasicsGet(ctx), "headers": hs, "page": page, "servers": servers,
+		"endpoint": map[string]any{
+			"domain":        subDomain,
+			"port":          strings.TrimSpace(subPortRaw),
+			"effectivePort": subPort,
+			"prefix":        s.svc.SubPrefix(ctx),
+			"address":       subAddress,
+			"webPort":       strings.TrimSpace(webPortRaw),
+			"webDomain":     webDomain,
+			"panelShared":   panelShared,
+		},
 		"headerCatalog": service.SubHeaderCatalog, "appCatalog": service.SubAppCatalog,
 		"defaultHeaders": service.DefaultSubHeaders(), "defaultPage": service.DefaultSubPage(),
 		"variables": service.SubVariables, "rules": rules, "defaultRules": service.DefaultSubRules(), "formats": service.SubFormats,

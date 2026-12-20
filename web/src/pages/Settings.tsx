@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { BackupInfo, get, Network, NetRole, post, put, Setting, UpdateInfo } from '../api'
-import { getCacheEntry, setCacheEntry } from '../cache'
+import { getCacheEntry, invalidateCache, setCacheEntry } from '../cache'
 import { fmtVersion } from '../format'
+import { PortCheckStatus, PortSettingKey, usePortCheck } from '../portcheck'
 import { LogTarget, UpdateChip, UpdateLog, useCheckUpdates, useRunUpdate, useUpdates } from '../updates'
 import { Badge, CopyField, Field, Icon, Info, Loading, Modal, Select, Switch, useAction, useConfirm, useLoad, useToast } from '../ui'
 import { t, Trans } from '../i18n'
@@ -233,17 +234,23 @@ function NetworkCard({ data, error, reload }: { data: Network | null; error: str
 function SettingRow({ s, hasLocalNode, onSaved }: { s: Setting; hasLocalNode: boolean; onSaved: () => void }) {
   const initial = s.value ?? ''
   const [val, setValue] = useState(initial)
+  const [checkedPort, setCheckedPort] = useState(false)
   const act = useAction()
   const confirm = useConfirm()
   const dirty = val !== initial
   const effective = s.set ? initial : s.default ?? ''
   const ip = s.key === 'web.address' || s.key === 'sub.address'
   const decoyLink = s.key === 'web.decoy' || s.key === 'sub.decoy'
+  const portKey: PortSettingKey | null = s.key === 'sub.port' || s.key === 'web.port' ? s.key : null
+  const portCheck = usePortCheck(portKey ?? 'sub.port', val, !!portKey && (dirty || checkedPort))
+  const portBlocked = !!portKey && dirty && (portCheck.checking || !!portCheck.error || !portCheck.result?.available)
 
   const save = async (v: string) => {
+    if (portKey && portBlocked) return
     if (s.movesPanel && !(await confirm(t('settings.the_panel_will_move_to_2'), t('common.change'), false))) return
     const r = await act(() => put<{ webUrl: string }>('settings', { key: s.key, value: v }), t('common.saved'))
     if (r === undefined) return
+    if (portKey) invalidateCache(['subscription', 'settings', 'network'])
     if (s.movesPanel && r.webUrl && r.webUrl !== location.origin + location.pathname) {
       location.href = r.webUrl + '#/settings'
       return
@@ -287,13 +294,22 @@ function SettingRow({ s, hasLocalNode, onSaved }: { s: Setting; hasLocalNode: bo
             {s.options?.map((o) => <option key={o} value={o}>{o}</option>)}
           </Select>
         ) : (
-          <input className="input" value={val} inputMode={s.type === 'int' ? 'numeric' : undefined}
-            onChange={(e) => setValue(e.target.value)} placeholder={s.default ? t('common.default_3', { default: s.default }) : ''}
-            onKeyDown={(e) => e.key === 'Enter' && dirty && save(val)} />
+          <input className={'input' + (portKey ? ' mono' : '')} value={val} inputMode={s.type === 'int' ? 'numeric' : undefined}
+            style={portKey ? { fontVariantNumeric: 'tabular-nums' } : undefined}
+            onChange={(e) => setValue(portKey ? e.target.value.replace(/[^\d]/g, '') : e.target.value)}
+            placeholder={s.default ? t('common.default_3', { default: s.default }) : ''}
+            onKeyDown={(e) => e.key === 'Enter' && dirty && !portBlocked && save(val)} />
         )}
-        {dirty && <button className="btn primary" onClick={() => save(val)}>{t('common.save')}</button>}
-        {dirty && <button className="btn ghost" onClick={() => setValue(initial)}>{t('common.cancel')}</button>}
+        {portKey && (
+          <button type="button" className="btn ghost" disabled={portCheck.checking}
+            onClick={() => { setCheckedPort(true); portCheck.recheck() }}>
+            {t('settings.port_check_btn')}
+          </button>
+        )}
+        {dirty && <button className="btn primary" disabled={portBlocked} onClick={() => save(val)}>{t('common.save')}</button>}
+        {dirty && <button className="btn ghost" onClick={() => { setValue(initial); setCheckedPort(false) }}>{t('common.cancel')}</button>}
       </div>
+      {portKey && <PortCheckStatus state={portCheck} />}
     </Field>
   )
 }

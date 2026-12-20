@@ -626,7 +626,7 @@ func (s *Service) SubscriptionURL(ctx context.Context, u *store.User) (string, e
 	if domain == "" {
 		return "", fmt.Errorf("subscription domain is not set: `vynel admin setting %s sub.example.com`", SettingSubDomain)
 	}
-	port, _ := s.Setting(ctx, SettingSubPort, "443")
+	port := s.subPortStr(ctx)
 	prefix := s.SubPrefix(ctx)
 	host := domain
 	if port != "" && port != "443" {

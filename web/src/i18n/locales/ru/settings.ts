@@ -72,5 +72,13 @@ export default {
   backup_restore_cmd_label: 'Команда развёртывания 1 в 1 на сервере',
   backup_restore_cmd_migration_help: 'Загрузите файл в /root на новом сервере и выполните команду: домены, пользователи, подписки и настройки подставятся сами. Перед стартом остановите старую панель (systemctl stop vynel), чтобы не дублировать Telegram-бота, затем переведите A-запись в DNS.',
   backup_restore_cmd_full_help: 'Загрузите файл в /root и выполните команду: установщик сам прочитает режим, домены и все настройки из бэкапа.',
+  port_check_btn: 'Проверить',
+  port_checking: 'Проверяю порт…',
+  port_status_free: 'Свободен',
+  port_status_current: 'Текущий',
+  port_status_shared: 'Общий',
+  port_status_busy: 'Занят',
+  port_invalid_range: 'Порт должен быть числом от 1 до 65535',
 }
+
 

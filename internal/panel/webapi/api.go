@@ -1,6 +1,7 @@
 package webapi
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -116,6 +117,7 @@ func (s *Server) routes() {
 
 	s.handle("GET /api/settings", s.settings)
 	s.handle("PUT /api/settings", s.setSetting)
+	s.handle("GET /api/settings/check-port", s.checkSettingPort)
 	s.handle("POST /api/settings/stealth", s.stealth)
 	s.handle("GET /api/network", s.network)
 }
@@ -1733,10 +1735,12 @@ func (s *Server) setSetting(r *http.Request) (any, error) {
 		}
 		in.Value = strings.ToLower(in.Value)
 	case service.SettingWebPort, service.SettingSubPort:
-		if in.Value != "" {
-			if p, _ := strconv.Atoi(in.Value); p < 1 || p > 65535 || p == 80 {
-				return nil, badRequest("порт: от 1 до 65535, кроме 80 (он нужен для сертификатов)")
+		chk := s.svc.CheckPublicPort(r.Context(), in.Key, in.Value, "")
+		if !chk.Available {
+			if chk.Owner != "" {
+				return nil, badRequest(fmt.Sprintf("%s: %s", chk.Reason, chk.Owner))
 			}
+			return nil, badRequest(chk.Reason)
 		}
 	case service.SettingWebAddress, service.SettingSubAddress:
 		if in.Value != "" && net.ParseIP(in.Value) == nil {
@@ -1774,6 +1778,20 @@ func (s *Server) setSetting(r *http.Request) (any, error) {
 	}
 	url, _ := s.svc.WebURL(r.Context())
 	return map[string]string{"webUrl": url}, nil
+}
+
+// checkSettingPort checks whether a port is valid and free on the panel host for sub.port or web.port.
+func (s *Server) checkSettingPort(r *http.Request) (any, error) {
+	q := r.URL.Query()
+	key := strings.TrimSpace(q.Get("key"))
+	if key == "" {
+		key = service.SettingSubPort
+	}
+	if key != service.SettingSubPort && key != service.SettingWebPort {
+		return nil, badRequest("неизвестная настройка порта")
+	}
+	res := s.svc.CheckPublicPort(r.Context(), key, q.Get("port"), q.Get("bind"))
+	return localize(r, res, "reason"), nil
 }
 
 // localIPs lists the addresses of the panel's own server.
@@ -1836,7 +1854,15 @@ func (s *Server) usersImport(r *http.Request) (any, error) {
 	if err := decodeImport(r, &in); err != nil {
 		return nil, err
 	}
-	f, err := usertransfer.Unmarshal(in.File)
+	raw := bytes.TrimSpace(in.File)
+	if len(raw) > 0 && raw[0] == '"' {
+		var text string
+		if err := json.Unmarshal(raw, &text); err != nil {
+			return nil, badRequest(err.Error())
+		}
+		raw = []byte(text)
+	}
+	f, err := usertransfer.Unmarshal(raw)
 	if err != nil {
 		return nil, badRequest(err.Error())
 	}

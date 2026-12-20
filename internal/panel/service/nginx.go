@@ -275,6 +275,16 @@ func (s *Service) nginxSpecWithRules(ctx context.Context, n *store.Node, inbound
 		sites = withPanelSites(sites, ps, nginxSites)
 	}
 
+	publicLoopbackConflicts := map[int]bool{}
+	for _, site := range sites {
+		if site.LocalPort == 0 && xrayconf.ListenAddressesOverlap(site.Bind, "127.0.0.1") {
+			sp := site.Port
+			if sp == 0 {
+				sp = 443
+			}
+			publicLoopbackConflicts[sp] = true
+		}
+	}
 	localPorts := map[int]bool{}
 	for _, site := range sites {
 		if site.LocalPort > 0 {
@@ -296,11 +306,53 @@ func (s *Service) nginxSpecWithRules(ctx context.Context, n *store.Node, inbound
 	}
 	allocLoopback := func(basePort int) int {
 		internal := 10000 + basePort
+		if internal > 60000 {
+			internal = 18443
+		}
 		for {
-			if _, busy := xrayPortOwner("127.0.0.1", internal, ""); !busy && !localPorts[internal] && internal != spec.HTTPPort {
+			if _, busy := xrayPortOwner("127.0.0.1", internal, ""); !busy && !localPorts[internal] && !publicLoopbackConflicts[internal] && internal != spec.HTTPPort {
 				return internal
 			}
 			internal++
+		}
+	}
+	allocFallbackPort := func(base int) int {
+		p := 18443
+		if base != 8443 && 10000+base <= 60000 {
+			p = 10000 + base
+		}
+		for {
+			if _, busy := xrayPortOwner("127.0.0.1", p, ""); !busy && !localPorts[p] && !publicLoopbackConflicts[p] && p != spec.HTTPPort {
+				localPorts[p] = true
+				return p
+			}
+			p++
+		}
+	}
+	// If a public site binds 0.0.0.0:<P> (for example sub.port = 8443) and a Reality fallback or
+	// cert-only site was placed on 127.0.0.1:<P>, move the local fallback port so nginx can bind both.
+	relocatedFallback := map[int]int{}
+	for _, f := range fronts {
+		if f.localPort > 0 && publicLoopbackConflicts[f.localPort] {
+			oldLP := f.localPort
+			newLP, ok := relocatedFallback[oldLP]
+			if !ok {
+				newLP = allocFallbackPort(oldLP)
+				relocatedFallback[oldLP] = newLP
+			}
+			f.localPort = newLP
+			setRealityLocalTargetPort(f.inbound, newLP)
+		}
+	}
+	for i := range sites {
+		if sites[i].LocalPort > 0 {
+			if newLP, ok := relocatedFallback[sites[i].LocalPort]; ok {
+				sites[i].LocalPort = newLP
+			} else if publicLoopbackConflicts[sites[i].LocalPort] {
+				newLP := allocFallbackPort(sites[i].LocalPort)
+				relocatedFallback[sites[i].LocalPort] = newLP
+				sites[i].LocalPort = newLP
+			}
 		}
 	}
 	httpsDefaults := map[string]int{}
@@ -315,14 +367,14 @@ func (s *Service) nginxSpecWithRules(ctx context.Context, n *store.Node, inbound
 		if p, ok := httpsDefaults[k]; ok {
 			return p
 		}
-		if _, busy := xrayPortOwner("127.0.0.1", 8443, ""); len(httpsDefaults) == 0 && !busy && !localPorts[8443] && spec.HTTPPort != 8443 {
+		if _, busy := xrayPortOwner("127.0.0.1", 8443, ""); len(httpsDefaults) == 0 && !busy && !localPorts[8443] && !publicLoopbackConflicts[8443] && spec.HTTPPort != 8443 {
 			localPorts[8443] = true
 			httpsDefaults[k] = 8443
 			return 8443
 		}
 		p := 18443
 		for {
-			if _, busy := xrayPortOwner("127.0.0.1", p, ""); !busy && !localPorts[p] && p != spec.HTTPPort {
+			if _, busy := xrayPortOwner("127.0.0.1", p, ""); !busy && !localPorts[p] && !publicLoopbackConflicts[p] && p != spec.HTTPPort {
 				localPorts[p] = true
 				httpsDefaults[k] = p
 				return p

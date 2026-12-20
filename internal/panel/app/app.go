@@ -350,13 +350,24 @@ func Run(ctx context.Context, cfg Config) error {
 			}
 		}()
 	}
-	subListen, err := p.Service.Setting(ctx, service.SettingSubListen, service.DefaultSubListen)
-	if err != nil {
-		return err
-	}
-	webListen, err := p.Service.Setting(ctx, service.SettingWebListen, service.DefaultWebListen)
-	if err != nil {
-		return err
+	subHTTP := newRebindableHTTP("subscriptions", p.Subscriptions, p.Service.EffectiveSubListen, cfg.Log.With("component", "subscriptions"))
+	webHTTP := newRebindableHTTP("web panel", p.Web, p.Service.EffectiveWebListen, cfg.Log.With("component", "web"))
+	panelWebKick := make(chan struct{}, 1)
+	prevOnChange := p.Service.OnChange
+	p.Service.OnChange = func() {
+		if err := subHTTP.Sync(ctx); err != nil {
+			cfg.Log.Error("rebind subscriptions listener", "err", err)
+		}
+		if err := webHTTP.Sync(ctx); err != nil {
+			cfg.Log.Error("rebind web listener", "err", err)
+		}
+		if prevOnChange != nil {
+			prevOnChange()
+		}
+		select {
+		case panelWebKick <- struct{}{}:
+		default:
+		}
 	}
 	var fw *firewall.Manager
 	var trustedVPN func() []string // set once the local node exists
@@ -409,9 +420,14 @@ func Run(ctx context.Context, cfg Config) error {
 			return st, err == nil
 		}
 		p.Service.SelfCertRenew = m.ForceRenewCerts
-		run("nginx", func() error { return panelNginxLoop(ctx, p.Service, m, cfg.Log) })
+		gw := gatewayPorts(ctx, p.Service, cfg.GatewayListen)
+		var onApplied func(string)
 		if fw != nil {
-			gw := gatewayPorts(ctx, p.Service, cfg.GatewayListen)
+			onApplied = func(conf string) {
+				if err := fw.Sync(ctx, append(firewall.NginxPorts(conf), gw()...)); err != nil {
+					cfg.Log.Warn("firewall sync", "err", err)
+				}
+			}
 			run("firewall", func() error {
 				fw.Loop(ctx, 15*time.Second, func() []firewall.Port {
 					c, _ := p.Service.PanelNginxConfig(ctx)
@@ -420,13 +436,19 @@ func Run(ctx context.Context, cfg Config) error {
 				return nil
 			})
 		}
+		run("nginx", func() error { return panelNginxLoop(ctx, p.Service, m, panelWebKick, onApplied, cfg.Log) })
 	} else {
 		// Without nginx (not installed yet): Caddy, as before.
 		m := &caddy.Manager{Bin: cfg.CaddyBin, DataDir: web, DecoySeed: decoySeed, Log: cfg.Log.With("component", "caddy")}
 		defer m.Close()
-		run("caddy", func() error { return panelCaddyLoop(ctx, p.Service, m, cfg.Log) })
+		gw := gatewayPorts(ctx, p.Service, cfg.GatewayListen)
+		var onApplied func([]byte)
 		if fw != nil {
-			gw := gatewayPorts(ctx, p.Service, cfg.GatewayListen)
+			onApplied = func(cfgBytes []byte) {
+				if err := fw.Sync(ctx, append(firewall.CaddyPorts(cfgBytes), gw()...)); err != nil {
+					cfg.Log.Warn("firewall sync", "err", err)
+				}
+			}
 			run("firewall", func() error {
 				fw.Loop(ctx, 15*time.Second, func() []firewall.Port {
 					c, _ := p.Service.PanelCaddyConfig(ctx)
@@ -435,6 +457,7 @@ func Run(ctx context.Context, cfg Config) error {
 				return nil
 			})
 		}
+		run("caddy", func() error { return panelCaddyLoop(ctx, p.Service, m, panelWebKick, onApplied, cfg.Log) })
 	}
 	// Requests can read the certificate callbacks as soon as the listeners start.
 	// Initialize the local node or web server above before exposing the service.
@@ -442,8 +465,8 @@ func Run(ctx context.Context, cfg Config) error {
 	run("reconciler", func() error { return p.Reconciler.Run(ctx) })
 	run("webhooks", func() error { return p.Service.RunWebhooks(ctx) })
 	run("gateway", func() error { return p.Gateway.Serve(ctx, cfg.GatewayListen) })
-	run("subscriptions", func() error { return p.Subscriptions.Serve(ctx, subListen) })
-	run("web", func() error { return p.Web.Serve(ctx, webListen) })
+	run("subscriptions", func() error { return subHTTP.Run(ctx) })
+	run("web", func() error { return webHTTP.Run(ctx) })
 	run("bot", func() error { return p.Bot.Run(ctx) })
 	run("web sessions", func() error { p.Service.WebSessionsLoop(ctx, 5*time.Second); return nil })
 	cfg.Log.Info("panel started", "data", cfg.DataDir, "gateway", cfg.GatewayListen)
@@ -487,7 +510,7 @@ func LocalDialer(ctx context.Context, rec *reconciler.Reconciler, nodeID int64) 
 
 // panelNginxLoop keeps the panel's own nginx in line with the subscription and panel settings
 // and renews its certificates.
-func panelNginxLoop(ctx context.Context, svc *service.Service, m *nginx.Manager, log *slog.Logger) error {
+func panelNginxLoop(ctx context.Context, svc *service.Service, m *nginx.Manager, kick <-chan struct{}, onApplied func(string), log *slog.Logger) error {
 	t := time.NewTicker(5 * time.Second)
 	defer t.Stop()
 	certKick := make(chan struct{}, 1)
@@ -512,6 +535,9 @@ func panelNginxLoop(ctx context.Context, svc *service.Service, m *nginx.Manager,
 		}
 		if err == nil && conf != "" && conf != lastConf {
 			lastConf = conf
+			if onApplied != nil {
+				onApplied(conf)
+			}
 			select {
 			case certKick <- struct{}{}:
 			default:
@@ -527,16 +553,17 @@ func panelNginxLoop(ctx context.Context, svc *service.Service, m *nginx.Manager,
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-kick:
 		case <-t.C:
 		}
 	}
 }
 
 // panelCaddyLoop keeps the panel's own Caddy in line with the subscription settings.
-func panelCaddyLoop(ctx context.Context, svc *service.Service, m *caddy.Manager, log *slog.Logger) error {
+func panelCaddyLoop(ctx context.Context, svc *service.Service, m *caddy.Manager, kick <-chan struct{}, onApplied func([]byte), log *slog.Logger) error {
 	t := time.NewTicker(5 * time.Second)
 	defer t.Stop()
-	var lastErr string
+	var lastConf, lastErr string
 	for {
 		cfg, err := svc.PanelCaddyConfig(ctx)
 		if err == nil && len(cfg) > 0 && !m.Available() {
@@ -544,6 +571,12 @@ func panelCaddyLoop(ctx context.Context, svc *service.Service, m *caddy.Manager,
 		}
 		if err == nil {
 			err = m.Apply(ctx, cfg)
+		}
+		if err == nil && len(cfg) > 0 && string(cfg) != lastConf {
+			lastConf = string(cfg)
+			if onApplied != nil {
+				onApplied(cfg)
+			}
 		}
 		if err != nil && err.Error() != lastErr {
 			log.Error("panel caddy", "err", err)
@@ -555,6 +588,7 @@ func panelCaddyLoop(ctx context.Context, svc *service.Service, m *caddy.Manager,
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-kick:
 		case <-t.C:
 		}
 	}

@@ -146,6 +146,8 @@ type Service struct {
 	NodeVycheckCancel func(ctx context.Context, nodeID int64, runID string) error
 	// LocalVycheck runs vycheck directly for a local node when no in-process agent session is connected.
 	LocalVycheck *vycheck.Runner
+	// PortProbe checks whether a host TCP port is free to bind; nil uses live net.Listen + ss.
+	PortProbe PortProbe
 
 	vycheck vycheckState
 }
@@ -269,6 +271,12 @@ func (s *Service) settingFresh(ctx context.Context, key, def string) (string, er
 
 // SetSetting stores a setting, redacting secret keys in the audit log.
 func (s *Service) SetSetting(ctx context.Context, actor Actor, key, value string) error {
+	if key == SettingSubPort || key == SettingWebPort {
+		value = strings.TrimSpace(value)
+		if err := s.validatePublicPortSetting(ctx, key, value); err != nil {
+			return err
+		}
+	}
 	shown := value
 	if IsSecretSetting(key) && value != "" {
 		shown = "***"

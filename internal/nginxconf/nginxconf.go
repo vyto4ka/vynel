@@ -651,7 +651,7 @@ func location(w func(int, string, ...any), r Route, dt *decoyTarget, seen map[st
 }
 
 func proxyHeaders(w func(int, string, ...any), indent int) {
-	w(indent, "proxy_set_header Host $host;")
+	w(indent, "proxy_set_header Host $http_host;")
 	w(indent, "proxy_set_header X-Real-IP $remote_addr;")
 	w(indent, "proxy_set_header X-Forwarded-For $remote_addr;")
 	w(indent, "proxy_set_header X-Forwarded-Proto https;")

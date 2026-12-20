@@ -150,8 +150,7 @@ func (s *Service) webPort(ctx context.Context) string {
 	if p, _ := s.Setting(ctx, SettingWebPort, ""); strings.TrimSpace(p) != "" {
 		return strings.TrimSpace(p)
 	}
-	p, _ := s.Setting(ctx, SettingSubPort, "443")
-	return p
+	return s.subPortStr(ctx)
 }
 
 // SetAdminCredentials sets the admin login and a new generated password, which it returns.

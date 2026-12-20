@@ -644,6 +644,18 @@ export interface Setting {
   movesPanel?: boolean
 }
 
+export interface PortCheckResult {
+  key: string
+  port: number
+  bind?: string
+  available: boolean
+  current?: boolean
+  shared?: boolean
+  autoRelocate?: boolean
+  owner?: string
+  reason?: string
+}
+
 export interface NetRole { kind: 'panel' | 'sub' | 'gateway' | 'inbound' | 'egress'; tag?: string; all?: boolean }
 
 export interface Network {
@@ -751,6 +763,17 @@ export interface SubBasics {
   pageUrl: string
 }
 
+export interface SubEndpoint {
+  domain: string
+  port: string
+  effectivePort: number
+  prefix: string
+  address: string
+  webPort: string
+  webDomain: string
+  panelShared: boolean
+}
+
 export interface SubServerItem {
   key: string
   kind: 'node_inbound' | 'balancer' | 'cascade' | 'external'
@@ -767,6 +790,7 @@ export interface SubServerItem {
 
 export interface SubConfig {
   basics: SubBasics
+  endpoint?: SubEndpoint
   headers: SubHeader[]
   page: SubPage
   servers: SubServerItem[]
