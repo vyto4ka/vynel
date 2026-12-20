@@ -196,4 +196,11 @@ export default {
   with_unsaved_changes: 'With unsaved changes',
   xray_json_mihomo_and_sing: 'Xray JSON, Mihomo, sing-box; links in Happ, INCY and KeqDroid 0.34+ use the Routing header',
   your_own_expression: 'your own expression…',
+  endpoint_title: 'Subscription port and address',
+  endpoint_no_domain: 'Subscription domain is not set yet — configure it in Settings.',
+  endpoint_port_label: 'Subscription port',
+  endpoint_port_help: 'Empty — 443. Useful when migrating links from 3x-ui (for example 2096).',
+  endpoint_port_info: 'Subscription links are served on this port. Ports 2096, 2097, and 8443 are relocated automatically; before applying, the panel checks whether the port is free on the server.',
+  endpoint_apply: 'Apply',
+  endpoint_panel_shared_warn: 'The web panel currently shares this port and will move as well after applying.',
 }

@@ -196,4 +196,11 @@ export default {
   with_unsaved_changes: 'С несохранёнными изменениями',
   xray_json_mihomo_and_sing: 'Xray JSON, Mihomo, sing-box; для ссылок в Happ, INCY и KeqDroid 0.34+ — заголовок Routing',
   your_own_expression: 'своё выражение…',
+  endpoint_title: 'Порт и адрес подписки',
+  endpoint_no_domain: 'Домен подписок ещё не задан — укажите его в «Настройках».',
+  endpoint_port_label: 'Порт подписок',
+  endpoint_port_help: 'Пусто — 443. Удобно для переноса ссылок с 3x-ui (например 2096).',
+  endpoint_port_info: 'На этом порту отвечают ссылки подписок. Порты 2096, 2097 и 8443 разводятся автоматически; перед применением панель проверяет, свободен ли порт в системе.',
+  endpoint_apply: 'Применить',
+  endpoint_panel_shared_warn: 'Веб-панель сейчас работает на этом же порту и тоже переедет после применения.',
 }

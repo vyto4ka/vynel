@@ -1,8 +1,9 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
-import { ClientFragment, ClientRouting, ExternalSub, get, post, Profile, put, SubApp, SubBasics, SubConfig, SubHeader, SubPage, SubRule, SubServerItem, TemplateInfo, User } from '../api'
+import { ClientFragment, ClientRouting, ExternalSub, get, post, Profile, put, SubApp, SubBasics, SubConfig, SubEndpoint, SubHeader, SubPage, SubRule, SubServerItem, TemplateInfo, User } from '../api'
 import { getUIState, invalidateCache, prefetch, setUIState } from '../cache'
 import { CodeEditor } from '../code'
 import { ExternalList } from '../extras'
+import { PortCheckStatus, usePortCheck } from '../portcheck'
 import { RoutingChain, RoutingForm } from '../routing'
 import { Badge, ComboInput, Empty, Field, Icon, Info, Loading, Modal, Select, Switch, Tabs, useAction, useConfirm, useLoad } from '../ui'
 import { lang, t, Trans } from '../i18n'
@@ -218,7 +219,7 @@ export function Subscription({ initialTab, onSubChange }: { initialTab?: string;
       {tab === 'externals' ? <ExternalList onChanged={cfg.reload} /> : (
         <div className={showPreview ? 'sub-split' : ''}>
           <div className="cards">
-            {tab === 'basics' && <BasicsTab b={basics} set={setBasics} />}
+            {tab === 'basics' && <BasicsTab b={basics} set={setBasics} endpoint={c.endpoint} onEndpointSaved={cfg.reload} />}
             {tab === 'servers' && <ServersTab items={servers} set={setServers} onReset={() => reset('servers')} />}
             {tab === 'page' && <PageTab p={page} set={setPage} onReset={() => reset('page')} />}
             {tab === 'apps' && <AppsTab p={page} set={setPage} catalog={c.appCatalog} />}
@@ -452,12 +453,111 @@ function FragmentCard({ f, set }: { f: ClientFragment; set: (f: ClientFragment) 
   )
 }
 
-function BasicsTab({ b, set }: { b: SubBasics; set: (b: SubBasics) => void }) {
+function SubPortCard({ endpoint, onSaved }: { endpoint: SubEndpoint; onSaved: () => void }) {
+  const initial = endpoint.port ?? ''
+  const [portVal, setPortVal] = useState(initial)
+  const [checkedOnce, setCheckedOnce] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const act = useAction()
+  const confirm = useConfirm()
+
+  useEffect(() => {
+    setPortVal(endpoint.port ?? '')
+    setCheckedOnce(false)
+  }, [endpoint.port])
+
+  const trimmed = portVal.trim()
+  const dirty = trimmed !== initial.trim()
+  const check = usePortCheck('sub.port', portVal, dirty || checkedOnce, endpoint.address || undefined)
+  const canApply = dirty && !saving && !check.checking && !check.error && !!check.result?.available
+
+  const previewPort = trimmed === '' ? 443 : (/^\d+$/.test(trimmed) ? Number(trimmed) : endpoint.effectivePort)
+  const previewUrl = endpoint.domain
+    ? `https://${endpoint.domain}${previewPort && previewPort !== 443 ? `:${previewPort}` : ''}${endpoint.prefix || '/s/'}…`
+    : ''
+
+  const apply = async () => {
+    if (!canApply) return
+    if (endpoint.panelShared && !(await confirm(t('settings.the_panel_will_move_to_2'), t('common.change'), false))) return
+    setSaving(true)
+    try {
+      const r = await act(() => put<{ webUrl: string }>('settings', { key: 'sub.port', value: trimmed }), t('common.saved'))
+      if (r === undefined) return
+      invalidateCache(['settings', 'session', 'subscription', 'network'])
+      if (endpoint.panelShared && r.webUrl && r.webUrl !== location.origin + location.pathname) {
+        location.href = r.webUrl + '#/subscription'
+        return
+      }
+      onSaved()
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <div className="card">
+      <div className="card-head">
+        <div>
+          <h3>{t('subscription.endpoint_title')}</h3>
+          <div className="card-sub">
+            {previewUrl
+              ? <span className="mono" style={{ fontVariantNumeric: 'tabular-nums' }}>{previewUrl}</span>
+              : t('subscription.endpoint_no_domain')}
+          </div>
+        </div>
+      </div>
+      <div className="card-pad">
+        <Field
+          label={<><span>{t('subscription.endpoint_port_label')}</span><span className="muted mono" style={{ fontWeight: 400 }}>sub.port</span></>}
+          help={t('subscription.endpoint_port_help')}
+          info={t('subscription.endpoint_port_info')}
+        >
+          <div className="input-row">
+            <input
+              className="input mono"
+              inputMode="numeric"
+              style={{ fontVariantNumeric: 'tabular-nums' }}
+              value={portVal}
+              onChange={(e) => setPortVal(e.target.value.replace(/[^\d]/g, ''))}
+              placeholder="443"
+              onKeyDown={(e) => e.key === 'Enter' && canApply && apply()}
+            />
+            <button
+              type="button"
+              className="btn ghost"
+              disabled={check.checking}
+              onClick={() => { setCheckedOnce(true); check.recheck() }}
+            >
+              {t('settings.port_check_btn')}
+            </button>
+            {dirty && (
+              <button type="button" className="btn primary" disabled={!canApply} onClick={apply}>
+                {t('subscription.endpoint_apply')}
+              </button>
+            )}
+            {dirty && (
+              <button type="button" className="btn ghost" onClick={() => { setPortVal(initial); setCheckedOnce(false) }}>
+                {t('common.cancel')}
+              </button>
+            )}
+          </div>
+          <PortCheckStatus state={check} />
+          {endpoint.panelShared && dirty && (
+            <div className="amber-text small" style={{ marginTop: 8 }}>{t('subscription.endpoint_panel_shared_warn')}</div>
+          )}
+        </Field>
+      </div>
+    </div>
+  )
+}
+
+function BasicsTab({ b, set, endpoint, onEndpointSaved }: { b: SubBasics; set: (b: SubBasics) => void; endpoint?: SubEndpoint; onEndpointSaved: () => void }) {
   const pro = useEngineer()
   const f = (k: keyof SubBasics) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) =>
     set({ ...b, [k]: k === 'updateHours' ? Number(e.target.value.replace(/\D/g, '')) || 0 : e.target.value })
   return (
     <>
+      {endpoint && <SubPortCard endpoint={endpoint} onSaved={onEndpointSaved} />}
       <div className="card card-pad">
         <Field label={t('subscription.subscription_name')} info={t('subscription.this_is_how_the_subscription')}>
           <input className="input" value={b.title} onChange={f('title')} placeholder="VPN" />

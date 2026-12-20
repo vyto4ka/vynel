@@ -353,8 +353,14 @@ function TransferUsers({ onClose, onImported }: { onClose: () => void; onImporte
     if (tab === 'file') {
       if (!file) return
       const text = await file.text()
+      let filePayload: unknown = text
+      try {
+        filePayload = JSON.parse(text)
+      } catch {
+        // Invalid JSON still goes to the backend so the server reports a uniform 400 error.
+      }
       const r = await act(() => post<TransferReport>('users/import', {
-        file: text,
+        file: filePayload,
         mode,
         reissueTokens: reissue,
         createGroups,

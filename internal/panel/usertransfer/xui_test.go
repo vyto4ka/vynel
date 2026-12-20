@@ -136,6 +136,41 @@ func TestXUIFileImports(t *testing.T) {
 	}
 }
 
+// subId is carried into SubToken for both classic JSON and v3 clients.sub_id layouts,
+// and v2 day-based reset periods (7 / 30) map to week / month.
+func TestFetchXUIPreservesSubIDAndResetDays(t *testing.T) {
+	v2 := xuiDB(t, `
+CREATE TABLE inbounds (id INTEGER PRIMARY KEY, settings TEXT);
+INSERT INTO inbounds (settings) VALUES ('{"clients":[
+  {"id":"uuid-a","email":"alice","subId":"subTokenV2_123","enable":true,"reset":30},
+  {"id":"uuid-b","email":"bob","subId":"subTokenV2_456","enable":true,"reset":7}
+]}');
+`)
+	f2, err := FetchXUI(context.Background(), v2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f2.Users) != 2 || f2.Users[0].SubToken != "subTokenV2_123" || f2.Users[0].ResetStrategy != "month" {
+		t.Fatalf("v2 alice: %+v", f2.Users)
+	}
+	if f2.Users[1].SubToken != "subTokenV2_456" || f2.Users[1].ResetStrategy != "week" {
+		t.Fatalf("v2 bob: %+v", f2.Users)
+	}
+
+	v3 := xuiDB(t, `
+CREATE TABLE clients (email TEXT, uuid TEXT, enable INTEGER, total_gb INTEGER, expiry_time INTEGER,
+  limit_ip INTEGER, tg_id INTEGER, comment TEXT, reset INTEGER, sub_id TEXT);
+INSERT INTO clients VALUES ('carl','uuid-carl',1,0,0,0,0,'',30,'subTokenV3_789');
+`)
+	f3, err := FetchXUI(context.Background(), v3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f3.Users) != 1 || f3.Users[0].SubToken != "subTokenV3_789" || f3.Users[0].ResetStrategy != "month" {
+		t.Fatalf("v3 carl: %+v", f3.Users)
+	}
+}
+
 // xuiDB makes a throwaway sqlite file with the given SQL (raw, as 3x-ui would have left it).
 func xuiDB(t *testing.T, schema string) string {
 	t.Helper()

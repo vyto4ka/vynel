@@ -277,7 +277,7 @@ func (s *Service) Stealth(ctx context.Context, actor Actor, port, path bool) (st
 		return "", invalid("nothing to change")
 	}
 	if port {
-		subPort, _ := s.Setting(ctx, SettingSubPort, "443")
+		subPort := s.subPortStr(ctx)
 		var p int64
 		for {
 			n, err := rand.Int(rand.Reader, big.NewInt(40000))

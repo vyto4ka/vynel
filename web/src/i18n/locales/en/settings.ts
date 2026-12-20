@@ -72,5 +72,13 @@ export default {
   backup_restore_cmd_label: '1-in-1 restore command on the target server',
   backup_restore_cmd_migration_help: 'Upload the file to /root on the new server and run the command: domains, users, subscriptions and settings are restored automatically. Stop the old panel first (systemctl stop vynel) so the Telegram bot does not run twice, then point the DNS A record to the new IP.',
   backup_restore_cmd_full_help: 'Upload the file to /root and run the command: the installer reads the mode, domains and all settings straight from the archive.',
+  port_check_btn: 'Check',
+  port_checking: 'Checking port…',
+  port_status_free: 'Available',
+  port_status_current: 'Current',
+  port_status_shared: 'Shared',
+  port_status_busy: 'Unavailable',
+  port_invalid_range: 'Port must be a number from 1 to 65535',
 }
+
 

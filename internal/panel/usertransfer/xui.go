@@ -20,8 +20,8 @@ const SourceXUI = "3x-ui"
 //
 // A 3x-ui "client" is one (email, uuid) entry of one inbound: the same person on two inbounds
 // is two clients there. They merge here: one user, uuid of the first, traffic summed, the
-// tightest expiry and limit win. The 3x-ui subscription token (subId) is not a vynel token;
-// import mints a fresh link.
+// tightest expiry and limit win. When a valid subId is present, it is preserved as SubToken so
+// existing client subscription URLs keep working unless ReissueTokens is requested.
 func FetchXUI(ctx context.Context, path string) (*ExportFile, error) {
 	if _, err := os.Stat(path); err != nil {
 		return nil, fmt.Errorf("cannot open %s: %w", path, err)
@@ -46,6 +46,7 @@ func FetchXUI(ctx context.Context, path string) (*ExportFile, error) {
 type xuiClient struct {
 	Email      string
 	UUID       string
+	SubID      string
 	Enable     bool
 	TotalGB    int64 // bytes; 0 = unlimited
 	ExpiryTime int64 // ms since epoch, 3x-ui style; 0 = never
@@ -93,6 +94,9 @@ func mergeXUI(a, b *xuiClient) {
 	if a.ExpiryTime == 0 || (b.ExpiryTime != 0 && b.ExpiryTime < a.ExpiryTime) {
 		a.ExpiryTime = b.ExpiryTime
 	}
+	if a.SubID == "" && b.SubID != "" {
+		a.SubID = b.SubID
+	}
 	if b.LimitIP != 0 {
 		a.LimitIP = b.LimitIP
 	}
@@ -109,6 +113,7 @@ func xuiToTransfer(c *xuiClient) TransferUser {
 	t := TransferUser{
 		Username:         c.Email,
 		UUID:             c.UUID,
+		SubToken:         strings.TrimSpace(c.SubID),
 		Status:           store.StatusActive,
 		TrafficUsedBytes: c.Up + c.Down,
 		ResetStrategy:    xuiReset(c.Reset),
@@ -140,29 +145,50 @@ func xuiReset(r int64) string {
 	switch r {
 	case 1:
 		return "day"
-	case 2:
+	case 2, 7:
 		return "week"
-	case 3:
+	case 3, 28, 29, 30, 31:
 		return "month"
 	}
 	return "no"
 }
 
+func xuiClientsHasSubID(ctx context.Context, db *sql.DB) bool {
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(clients)`)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, typ string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err == nil && strings.EqualFold(name, "sub_id") {
+			return true
+		}
+	}
+	return false
+}
+
 // xuiClients reads the clients of both layouts: the normalized tables first (3x-ui v3), the
 // settings JSON of every inbound as the fallback (the classic layout).
 func xuiClients(ctx context.Context, db *sql.DB) ([]xuiClient, error) {
-	rows, err := db.QueryContext(ctx, `SELECT email, uuid, enable, total_gb, expiry_time, limit_ip, tg_id, comment, reset FROM clients`)
+	query := `SELECT email, uuid, enable, total_gb, expiry_time, limit_ip, tg_id, comment, reset, '' FROM clients`
+	if xuiClientsHasSubID(ctx, db) {
+		query = `SELECT email, uuid, enable, total_gb, expiry_time, limit_ip, tg_id, comment, reset, COALESCE(sub_id, '') FROM clients`
+	}
+	rows, err := db.QueryContext(ctx, query)
 	if err == nil {
 		defer rows.Close()
 		var out []xuiClient
 		for rows.Next() {
 			var c xuiClient
 			var tg, reset sql.NullInt64
-			var comment sql.NullString
-			if err := rows.Scan(&c.Email, &c.UUID, &c.Enable, &c.TotalGB, &c.ExpiryTime, &c.LimitIP, &tg, &comment, &reset); err != nil {
+			var comment, subID sql.NullString
+			if err := rows.Scan(&c.Email, &c.UUID, &c.Enable, &c.TotalGB, &c.ExpiryTime, &c.LimitIP, &tg, &comment, &reset, &subID); err != nil {
 				return nil, err
 			}
-			c.TgID, c.Comment, c.Reset = tg.Int64, comment.String, reset.Int64
+			c.TgID, c.Comment, c.Reset, c.SubID = tg.Int64, comment.String, reset.Int64, subID.String
 			out = append(out, c)
 		}
 		if err := rows.Err(); err != nil {
@@ -203,7 +229,7 @@ func xuiClients(ctx context.Context, db *sql.DB) ([]xuiClient, error) {
 			continue // an inbound without clients or of another shape
 		}
 		for _, cl := range doc.Clients {
-			c := xuiClient{Email: cl.Email, UUID: firstNonEmptyStr(cl.ID, cl.Password), Enable: cl.Enable,
+			c := xuiClient{Email: cl.Email, UUID: firstNonEmptyStr(cl.ID, cl.Password), SubID: cl.SubID, Enable: cl.Enable,
 				TotalGB: cl.TotalGB, ExpiryTime: cl.ExpiryTime, LimitIP: cl.LimitIP, Comment: cl.Comment, Reset: cl.Reset}
 			c.TgID = tgOfAny(cl.TgID)
 			out = append(out, c)

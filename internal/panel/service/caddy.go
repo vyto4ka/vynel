@@ -166,6 +166,16 @@ func (s *Service) caddySpecWithRules(ctx context.Context, n *store.Node, inbound
 		sites = withPanelSites(sites, panelSites, slices.Clone)
 	}
 
+	publicLoopbackConflicts := map[int]bool{}
+	for _, site := range sites {
+		if site.LocalPort == 0 && xrayconf.ListenAddressesOverlap(site.Bind, "127.0.0.1") {
+			sp := site.Port
+			if sp == 0 {
+				sp = 443
+			}
+			publicLoopbackConflicts[sp] = true
+		}
+	}
 	localPorts := map[int]bool{}
 	for _, site := range sites {
 		if site.LocalPort > 0 {
@@ -184,6 +194,48 @@ func (s *Service) caddySpecWithRules(ctx context.Context, n *store.Node, inbound
 			}
 		}
 		return "", false
+	}
+	allocFreeLoopback := func(base int) int {
+		p := 10000 + base
+		if base == 8443 || p > 60000 {
+			p = 18443
+		}
+		for {
+			if _, busy := xrayPortOwner("127.0.0.1", p, ""); !busy && !localPorts[p] && !publicLoopbackConflicts[p] && p != spec.HTTPPort {
+				localPorts[p] = true
+				return p
+			}
+			p++
+		}
+	}
+	// If a public site binds 0.0.0.0:<P> (for example sub.port = 8443) and a Reality fallback or
+	// cert-only site was placed on 127.0.0.1:<P>, move the loopback target to a free port.
+	relocatedFallback := map[int]int{}
+	for i := range fronts {
+		f := &fronts[i]
+		if f.localPort > 0 && publicLoopbackConflicts[f.localPort] {
+			oldLP := f.localPort
+			newLP, ok := relocatedFallback[oldLP]
+			if !ok {
+				newLP = allocFreeLoopback(oldLP)
+				relocatedFallback[oldLP] = newLP
+			}
+			f.localPort = newLP
+			if r := byTag[f.tag]; r != nil {
+				setRealityLocalTargetPort(r.Inbound, newLP)
+			}
+		}
+	}
+	for i := range sites {
+		if sites[i].LocalPort > 0 {
+			if newLP, ok := relocatedFallback[sites[i].LocalPort]; ok {
+				sites[i].LocalPort = newLP
+			} else if publicLoopbackConflicts[sites[i].LocalPort] {
+				newLP := allocFreeLoopback(sites[i].LocalPort)
+				relocatedFallback[sites[i].LocalPort] = newLP
+				sites[i].LocalPort = newLP
+			}
+		}
 	}
 	for _, tc := range tlsCandidates {
 		shared := false
@@ -216,11 +268,12 @@ func (s *Service) caddySpecWithRules(ctx context.Context, n *store.Node, inbound
 		origPort := tc.port
 		internal := 10000 + origPort
 		for {
-			if _, busy := xrayPortOwner("127.0.0.1", internal, ""); !busy && !localPorts[internal] && internal != spec.HTTPPort {
+			if _, busy := xrayPortOwner("127.0.0.1", internal, ""); !busy && !localPorts[internal] && !publicLoopbackConflicts[internal] && internal != spec.HTTPPort {
 				break
 			}
 			internal++
 		}
+		localPorts[internal] = true
 		tc.inbound["listen"] = "127.0.0.1"
 		tc.inbound["port"] = internal
 		ss, _ := tc.inbound["streamSettings"].(map[string]any)
@@ -368,14 +421,13 @@ func (s *Service) panelSites(ctx context.Context) ([]caddyconf.Site, []string, e
 		return nil, nil, nil
 	}
 	bind, _ := s.Setting(ctx, SettingSubAddress, "")
-	portStr, _ := s.Setting(ctx, SettingSubPort, "443")
-	port, err := strconv.Atoi(portStr)
+	port, err := s.SubPort(ctx)
 	if err != nil {
-		return nil, nil, invalid("sub.port %q is not a number", portStr)
+		return nil, nil, err
 	}
-	webPort, err := strconv.Atoi(s.webPort(ctx))
-	if err != nil || webPort <= 0 || webPort > 65535 {
-		return nil, nil, invalid("web.port %q is not a port", s.webPort(ctx))
+	webPort, err := s.WebPort(ctx)
+	if err != nil {
+		return nil, nil, err
 	}
 	webBind, _ := s.Setting(ctx, SettingWebAddress, "")
 	if webBind == "" {
@@ -396,7 +448,7 @@ func (s *Service) panelSites(ctx context.Context) ([]caddyconf.Site, []string, e
 	}
 	var webRoute *caddyconf.Route
 	if path, _ := s.WebPath(ctx); path != "" {
-		listen, _ := s.Setting(ctx, SettingWebListen, DefaultWebListen)
+		listen := s.EffectiveWebListen(ctx)
 		webRoute = &caddyconf.Route{Kind: caddyconf.KindProxy, Upstream: listen, PathPrefix: path}
 		if s.SessionPaths(ctx) {
 			// Every login link opens its own random path: the panel gets the whole domain and
@@ -414,7 +466,7 @@ func (s *Service) panelSites(ctx context.Context) ([]caddyconf.Site, []string, e
 	var sites []caddyconf.Site
 	if domain != "" {
 		prefix := s.SubPrefix(ctx)
-		listen, _ := s.Setting(ctx, SettingSubListen, DefaultSubListen)
+		listen := s.EffectiveSubListen(ctx)
 		subRoute := caddyconf.Route{Kind: caddyconf.KindProxy, Upstream: listen, PathPrefix: prefix, InterceptErrors: true}
 		routes := []caddyconf.Route{subRoute}
 		if webRoute != nil && shared {
