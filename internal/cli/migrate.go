@@ -183,10 +183,10 @@ func migrateCmd() *cobra.Command {
 	pull.Flags().StringVar(&sourceIP, "source-ip", "", "connect to this source IP directly (keeps TLS SNI and Host)")
 	pull.Flags().StringVar(&overrideURL, "url", "", "override source panel URL from the token")
 
-	var newIP, commitSourceIP, commitURL string
+	var newIP, gatewayAddr, commitSourceIP, commitURL string
 	commit := &cobra.Command{
 		Use:   "commit TOKEN",
-		Short: "Confirm migration completion on the source panel and pause its Telegram bot",
+		Short: "Confirm migration completion on the source panel, pause its Telegram bot, and switch external nodes",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			tok, err := migratetoken.Parse(args[0])
@@ -194,23 +194,32 @@ func migrateCmd() *cobra.Command {
 				return err
 			}
 			res, err := backup.CommitMigration(cmd.Context(), tok, backup.CommitOptions{
-				NewIP:    newIP,
-				SourceIP: commitSourceIP,
-				URL:      commitURL,
+				NewIP:       newIP,
+				GatewayAddr: gatewayAddr,
+				SourceIP:    commitSourceIP,
+				URL:         commitURL,
 			})
 			if err != nil {
 				return err
 			}
 			w := cmd.OutOrStdout()
 			if res.BotPaused {
-				fmt.Fprintln(w, "handoff committed: source Telegram bot paused")
+				fmt.Fprint(w, "handoff committed: source Telegram bot paused")
 			} else {
-				fmt.Fprintln(w, "handoff committed")
+				fmt.Fprint(w, "handoff committed")
 			}
+			if res.NodesSwitched > 0 {
+				fmt.Fprintf(w, "; nodes switched: %d", res.NodesSwitched)
+			}
+			if len(res.NodesFailed) > 0 {
+				fmt.Fprintf(w, "; manual set-panel needed: %s", strings.Join(res.NodesFailed, ", "))
+			}
+			fmt.Fprintln(w)
 			return nil
 		},
 	}
 	commit.Flags().StringVar(&newIP, "new-ip", "", "public IP of this new server (recorded in source audit log)")
+	commit.Flags().StringVar(&gatewayAddr, "gateway-addr", "", "public host:port of this server's node gateway (auto-switches external nodes)")
 	commit.Flags().StringVar(&commitSourceIP, "source-ip", "", "connect to this source IP directly")
 	commit.Flags().StringVar(&commitURL, "url", "", "override source panel URL from the token")
 

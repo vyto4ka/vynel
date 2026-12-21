@@ -47,12 +47,12 @@ func TestMigrationTokenLifecycle(t *testing.T) {
 
 	// Commit consumes the token and pauses the bot.
 	now = now.Add(time.Minute)
-	botPaused, err := f.s.CommitMigration(f.ctx, secret, "203.0.113.50")
+	outcome, err := f.s.CommitMigration(f.ctx, secret, "203.0.113.50")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !botPaused {
-		t.Fatal("expected bot to be paused on commit")
+	if !outcome.BotPaused || !outcome.KeepRemoteNodes {
+		t.Fatalf("unexpected commit outcome: %+v", outcome)
 	}
 	if !f.s.BotPaused(f.ctx) {
 		t.Fatal("BotPaused returned false after commit")

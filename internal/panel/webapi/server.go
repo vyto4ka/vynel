@@ -48,6 +48,8 @@ type Config struct {
 	CertStatus func(nodeID int64) []*nodev1.CertInfo
 	// RenewCerts force-renews TLS certificates on a connected node (empty domain = all).
 	RenewCerts func(ctx context.Context, nodeID int64, domain string) (detail string, err error)
+	// SwitchNodes tells connected external nodes to point panel.json to a moved panel's gateway.
+	SwitchNodes func(ctx context.Context, gatewayAddr string) (switched int, failed []string)
 	// XrayTest lets the Xray binary of this server read a config (`xray run -test`); nil = this
 	// server has none, and the «Xray» page checks the structure only.
 	XrayTest func(ctx context.Context, cfg []byte) error

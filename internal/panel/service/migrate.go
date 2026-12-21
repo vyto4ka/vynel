@@ -186,19 +186,25 @@ func (s *Service) VerifyMigrationPull(ctx context.Context, secret string) (Migra
 	return out, err
 }
 
+// CommitMigrationOutcome summarizes what CommitMigration did on the source panel.
+type CommitMigrationOutcome struct {
+	BotPaused       bool
+	KeepRemoteNodes bool
+}
+
 // CommitMigration marks the migration token as consumed (one-time) and pauses the local Telegram
 // bot so the new server takes over cleanly without getUpdates 409 conflicts.
-func (s *Service) CommitMigration(ctx context.Context, secret, newIP string) (bool, error) {
+func (s *Service) CommitMigration(ctx context.Context, secret, newIP string) (CommitMigrationOutcome, error) {
 	secret = strings.TrimSpace(secret)
 	if len(secret) < 16 {
-		return false, ErrMigrationTokenInvalid
+		return CommitMigrationOutcome{}, ErrMigrationTokenInvalid
 	}
 	newIP = strings.TrimSpace(newIP)
 	if newIP != "" && net.ParseIP(newIP) == nil {
 		newIP = ""
 	}
 	gotHash := hashMigrationSecret(secret)
-	botPaused := false
+	var out CommitMigrationOutcome
 	err := s.mutate(ctx, change{
 		actor:  ActorSystem,
 		action: "migrate.commit",
@@ -215,6 +221,7 @@ func (s *Service) CommitMigration(ctx context.Context, secret, newIP string) (bo
 		if subtle.ConstantTimeCompare([]byte(rec.Hash), []byte(gotHash)) != 1 {
 			return ErrMigrationTokenInvalid
 		}
+		out.KeepRemoteNodes = rec.KeepRemoteNodes
 		rec.Hash = ""
 		rec.CommittedAt = s.now().Unix()
 		rec.NewIP = newIP
@@ -233,11 +240,11 @@ func (s *Service) CommitMigration(ctx context.Context, secret, newIP string) (bo
 			if err := store.SetSetting(ctx, tx, SettingBotPaused, "true"); err != nil {
 				return err
 			}
-			botPaused = true
+			out.BotPaused = true
 		}
 		return nil
 	})
-	return botPaused, err
+	return out, err
 }
 
 // MigrationPanelURL returns the HTTPS base URL (including fixed web.path) for pull migration,

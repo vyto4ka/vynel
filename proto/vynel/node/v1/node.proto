@@ -176,6 +176,7 @@ message Command {
     ACTION_INVENTORY = 9;      // collect fresh OS, hardware, disk and network interface inventory
     ACTION_VYCHECK_START = 10; // download and run vycheck from GitHub Releases in tmpfs
     ACTION_VYCHECK_CANCEL = 11; // cancel an active vycheck run on this node
+    ACTION_SET_PANEL = 12;     // update panel.json gateway address and restart agent (panel move)
   }
   string id = 1;
   Action action = 2;
@@ -186,7 +187,7 @@ message Command {
   string ref = 4;
   // ACTION_RENEW_CERTS: domain to force-renew; empty = all certificate domains of the node.
   string domain = 5;
-  // JSON payload for structured commands (ACTION_WARP_PROVISION, ACTION_WARP_CHECK, ACTION_VYCHECK_*).
+  // JSON payload for structured commands (ACTION_WARP_PROVISION, ACTION_WARP_CHECK, ACTION_VYCHECK_*, ACTION_SET_PANEL).
   bytes payload = 6;
 }
 

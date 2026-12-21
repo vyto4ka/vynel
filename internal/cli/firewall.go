@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"slices"
@@ -208,25 +209,7 @@ func firewallStatus(ctx context.Context, cmd *cobra.Command) error {
 		return nil
 	}
 	script, _ := os.ReadFile(firewall.AppliedPath())
-	ssh := firewall.SSHPortsString(string(script))
-	fmt.Fprintf(w, "ssh        %s (new connections limited per address)\n", ssh)
-	seenOpen := map[string]bool{}
-	for _, l := range strings.Split(string(script), "\n") {
-		l = strings.TrimSpace(l)
-		if strings.HasSuffix(l, " accept") && !strings.Contains(l, "meter") && !strings.Contains(l, "update") && !strings.Contains(l, "add @") &&
-			(strings.HasPrefix(l, "tcp dport") || strings.HasPrefix(l, "udp dport")) {
-			proto, rest, _ := strings.Cut(l, " dport ")
-			if rest = strings.TrimSuffix(rest, " accept"); proto == "tcp" && rest == ssh {
-				continue
-			}
-			key := proto + " " + rest
-			if seenOpen[key] {
-				continue
-			}
-			seenOpen[key] = true
-			fmt.Fprintf(w, "open %s   %s\n", proto, rest)
-		}
-	}
+	writeFirewallScriptStatus(w, conf, string(script))
 	if len(conf.Allow) > 0 {
 		fmt.Fprintf(w, "by hand    %s\n", strings.Join(conf.Allow, " "))
 	}
@@ -249,4 +232,73 @@ func firewallStatus(ctx context.Context, cmd *cobra.Command) error {
 	n := len(banned)
 	fmt.Fprintf(w, "scanners   %d banned for 30m; lift: vynel firewall unblock IP|all\n", n)
 	return nil
+}
+
+func writeFirewallScriptStatus(w io.Writer, conf firewall.Conf, script string) {
+	ssh := firewall.SSHPortsString(script)
+	fmt.Fprintf(w, "ssh        %s (new connections limited per address)\n", ssh)
+	seenOpen := map[string]bool{}
+	var limitedOrder []string
+	limitedIPs := map[string][]string{}
+	for _, l := range strings.Split(script, "\n") {
+		l = strings.TrimSpace(l)
+		if !strings.HasSuffix(l, " accept") || strings.Contains(l, "meter") || strings.Contains(l, "update") || strings.Contains(l, "add @") {
+			continue
+		}
+		if strings.HasPrefix(l, "tcp dport") || strings.HasPrefix(l, "udp dport") {
+			proto, rest, _ := strings.Cut(l, " dport ")
+			if rest = strings.TrimSuffix(rest, " accept"); proto == "tcp" && rest == ssh {
+				continue
+			}
+			key := proto + " " + rest
+			if seenOpen[key] {
+				continue
+			}
+			seenOpen[key] = true
+			fmt.Fprintf(w, "open %s   %s\n", proto, rest)
+			continue
+		}
+		if portKey, ips, ok := parseLimitedPortRule(l); ok {
+			if _, exists := limitedIPs[portKey]; !exists {
+				limitedOrder = append(limitedOrder, portKey)
+			}
+			limitedIPs[portKey] = append(limitedIPs[portKey], ips...)
+		}
+	}
+	for _, portKey := range limitedOrder {
+		fmt.Fprintf(w, "nodes only %s (from %s)\n", portKey, strings.Join(limitedIPs[portKey], ", "))
+	}
+	if conf.GatewayOpen {
+		fmt.Fprintln(w, "gateway    open to everyone (restrict: vynel firewall gateway nodes)")
+	}
+}
+
+func parseLimitedPortRule(line string) (portKey string, ips []string, ok bool) {
+	var rest string
+	switch {
+	case strings.HasPrefix(line, "ip saddr { "):
+		rest = strings.TrimPrefix(line, "ip saddr { ")
+	case strings.HasPrefix(line, "ip6 saddr { "):
+		rest = strings.TrimPrefix(line, "ip6 saddr { ")
+	default:
+		return "", nil, false
+	}
+	addrList, tail, found := strings.Cut(rest, " } ")
+	if !found || !strings.HasSuffix(tail, " accept") {
+		return "", nil, false
+	}
+	tail = strings.TrimSuffix(tail, " accept")
+	proto, port, found := strings.Cut(tail, " dport ")
+	if !found || (proto != "tcp" && proto != "udp") || strings.TrimSpace(port) == "" {
+		return "", nil, false
+	}
+	for _, raw := range strings.Split(addrList, ",") {
+		if a := strings.TrimSpace(raw); a != "" {
+			ips = append(ips, a)
+		}
+	}
+	if len(ips) == 0 {
+		return "", nil, false
+	}
+	return port + "/" + proto, ips, true
 }

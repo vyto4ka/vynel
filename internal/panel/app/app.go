@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -147,7 +148,8 @@ func Open(ctx context.Context, cfg Config) (*Panel, func(), error) {
 		Log: cfg.Log.With("component", "bot"), API: os.Getenv("VYNEL_TELEGRAM_API")}) // own Bot API server / proxy if api.telegram.org is blocked
 	p.Web = webapi.New(webapi.Config{Service: svc, DataDir: cfg.DataDir, CAFingerprint: authority.Fingerprint, Connected: rec.Connected,
 		Version: cfg.Version, Commit: cfg.Commit, Log: cfg.Log.With("component", "web"), Bot: p.Bot, NodeAction: nodeAction(rec),
-		UpdateStatus: rec.UpdateStatus, CertStatus: rec.CertStatus, RenewCerts: nodeRenewCerts(rec), XrayTest: xrayTester(testerBin)})
+		UpdateStatus: rec.UpdateStatus, CertStatus: rec.CertStatus, RenewCerts: nodeRenewCerts(rec),
+		SwitchNodes: switchRemoteNodes(svc, rec), XrayTest: xrayTester(testerBin)})
 	if st := update.LocalStatus(); st != nil {
 		_ = svc.RecordUpdateStatus(ctx, 0, st)
 	}
@@ -284,6 +286,53 @@ func nodeRenewCerts(rec *reconciler.Reconciler) func(ctx context.Context, nodeID
 			return "", errors.New(res.Error)
 		}
 		return res.Detail, nil
+	}
+}
+
+// switchRemoteNodes tells connected external nodes to update panel.json to gatewayAddr and restart
+// so they reconnect to the moved panel without manual SSH intervention.
+func switchRemoteNodes(svc *service.Service, rec *reconciler.Reconciler) func(ctx context.Context, gatewayAddr string) (int, []string) {
+	return func(ctx context.Context, gatewayAddr string) (int, []string) {
+		nodes, err := svc.Nodes(ctx)
+		if err != nil {
+			return 0, nil
+		}
+		payload, _ := json.Marshal(map[string]string{"addr": gatewayAddr})
+		var (
+			mu       sync.Mutex
+			wg       sync.WaitGroup
+			switched int
+			failed   []string
+		)
+		for _, n := range nodes {
+			if n.Local || !n.Enabled || n.CertSerial == "" {
+				continue
+			}
+			if !rec.Connected(n.ID) {
+				failed = append(failed, n.Code)
+				continue
+			}
+			wg.Add(1)
+			go func(id int64, code string) {
+				defer wg.Done()
+				cctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+				defer cancel()
+				res, err := rec.Command(cctx, id, &nodev1.Command{
+					Action:  nodev1.Command_ACTION_SET_PANEL,
+					Payload: payload,
+				})
+				mu.Lock()
+				defer mu.Unlock()
+				if err != nil || (res != nil && res.Error != "") {
+					failed = append(failed, code)
+					return
+				}
+				switched++
+			}(n.ID, n.Code)
+		}
+		wg.Wait()
+		slices.Sort(failed)
+		return switched, failed
 	}
 }
 
