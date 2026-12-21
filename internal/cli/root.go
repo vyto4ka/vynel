@@ -34,7 +34,7 @@ func newRootCommand() *cobra.Command {
 		},
 	}
 	root.PersistentFlags().StringVar(&logLevel, "log-level", "info", "debug|info|warn|error")
-	root.AddCommand(versionCmd(), panelCmd(), nodeCmd(), adminCmd(), installCmd(), restoreCmd(), firewallCmd(), netCmd(), setupTUICmd(), updateCmd())
+	root.AddCommand(versionCmd(), panelCmd(), nodeCmd(), adminCmd(), installCmd(), restoreCmd(), migrateCmd(), firewallCmd(), netCmd(), setupTUICmd(), updateCmd())
 	return root
 }
 

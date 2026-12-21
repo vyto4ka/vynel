@@ -7,7 +7,8 @@ import { t, Trans } from '../i18n'
 
 interface BotInfo {
   hasToken: boolean
-  status: { running: boolean; username?: string; error?: string }
+  paused?: boolean
+  status: { running: boolean; paused?: boolean; username?: string; error?: string }
   admins: { id: number; name: string; username?: string; boundAt: number }[]
   backupTime: string
   summaryTime: string
@@ -37,6 +38,7 @@ export function Telegram() {
     return r
   }
   const st = d.status
+  const paused = !!(d.paused || st.paused)
 
   return (
     <div className="settings-grid">
@@ -46,10 +48,20 @@ export function Telegram() {
           <div>
             <h3>{t('telegram.bot')}{' '}<Info>{t('telegram.user_management_passwordless')}</Info></h3>
           </div>
-          {!d.hasToken ? <Badge>{t('telegram.not_set_up')}</Badge> : st.running ? <Badge color="green" dot>@{st.username}</Badge> : st.error ? <Badge color="pink" dot>{t('common.error')}</Badge> : <Badge color="amber" dot>{t('telegram.starting')}</Badge>}
+          {!d.hasToken ? <Badge>{t('telegram.not_set_up')}</Badge> : paused ? <Badge color="amber" dot>{t('telegram.paused')}</Badge> : st.running ? <Badge color="green" dot>@{st.username}</Badge> : st.error ? <Badge color="pink" dot>{t('common.error')}</Badge> : <Badge color="amber" dot>{t('telegram.starting')}</Badge>}
         </div>
         <div className="card-pad">
           {st.error && <div className="alert pink" style={{ marginBottom: 14 }}>{st.error}</div>}
+          {d.hasToken && paused && (
+            <div className="alert amber" style={{ marginBottom: 14 }}>
+              <div>{t('telegram.paused_notice')}</div>
+              <div className="row" style={{ marginTop: 10 }}>
+                <button type="button" className="btn sm primary" onClick={() => save({ paused: false }, t('telegram.resumed'))}>
+                  {t('telegram.resume')}
+                </button>
+              </div>
+            </div>
+          )}
           {!d.hasToken && (
             <ol className="list-plain small text-2" style={{ marginTop: 0 }}>
               <li><Trans k="telegram.in_telegram_open_newbot_the" v={{ v: <a href="https://t.me/BotFather" target="_blank" rel="noreferrer">@BotFather</a> }} /></li>

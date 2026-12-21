@@ -1,0 +1,185 @@
+package webapi
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/vyto4ka/vynel/internal/migratetoken"
+	"github.com/vyto4ka/vynel/internal/panel/backup"
+	"github.com/vyto4ka/vynel/internal/panel/ca"
+	"github.com/vyto4ka/vynel/internal/panel/service"
+	"github.com/vyto4ka/vynel/internal/panel/store"
+)
+
+func TestMigratePullAndCommitEndToEnd(t *testing.T) {
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(srcDir, "panel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	svc := service.New(st)
+	if err := svc.EnsureDefaults(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.EnsureWebDefaults(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SetAdminPassword(ctx, service.ActorCLI, "admin", "password123"); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SetBotToken(ctx, service.ActorCLI, "123456789:AABBCCDDEEFFGGHHIIJJKKLL"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.SetupAllInOne(ctx, service.ActorCLI, service.SetupInput{
+		NodeName: "NL", Country: "NL", Domain: "vpn.example.com", SubDomain: "sub.example.com",
+		VPNIP: "198.51.100.10", SubIP: "198.51.100.11",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.CreateNode(ctx, service.ActorCLI, service.NodeInput{
+		Name: "DE", Country: "DE", Domain: "de.example.com",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	oldCA, err := ca.LoadOrCreate(filepath.Join(srcDir, "ca"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed a real ACME cert on source panel.
+	certDir := filepath.Join(srcDir, "node", "web", "tls", "vpn.example.com")
+	if err := os.MkdirAll(certDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(certDir, "fullchain.pem"), []byte("CERT-DATA"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(certDir, "privkey.pem"), []byte("KEY-DATA"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := New(Config{Service: svc, DataDir: srcDir, Version: "v1.0.0-test"})
+	ts := httptest.NewTLSServer(srv)
+	defer ts.Close()
+
+	webPath, err := svc.WebPath(ctx)
+	if err != nil || webPath == "" {
+		t.Fatalf("web path: %q %v", webPath, err)
+	}
+	// Sign in as admin to issue a migration token via HTTP API.
+	loginBody, _ := json.Marshal(map[string]string{"login": "admin", "password": "password123"})
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+webPath+"api/login", bytes.NewReader(loginBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(csrfHeader, "1")
+	resp, err := ts.Client().Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("login failed: err=%v resp=%v", err, resp)
+	}
+	cookies := resp.Cookies()
+	resp.Body.Close()
+
+	createBody, _ := json.Marshal(map[string]any{
+		"keepRemoteNodes": true,
+		"includeCerts":    true,
+		"url":             ts.URL + webPath,
+	})
+	req, _ = http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+webPath+"api/migrate/token", bytes.NewReader(createBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(csrfHeader, "1")
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	resp, err = ts.Client().Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("create token failed: err=%v resp=%v", err, resp)
+	}
+	var created struct {
+		Token  string                  `json:"token"`
+		Status service.MigrationStatus `json:"status"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if !created.Status.Active || created.Token == "" {
+		t.Fatalf("unexpected token response: %+v", created)
+	}
+
+	tok, err := migratetoken.Parse(created.Token)
+	if err != nil {
+		t.Fatalf("parse issued token: %v", err)
+	}
+	// Pin the httptest TLS certificate fingerprint and simulate DNS moved elsewhere while IP points
+	// to the real source server (tests both TLS leaf pinning and IP fallback dialer).
+	leafSum := sha256.Sum256(ts.Certificate().Raw)
+	tok.CertSHA256 = hex.EncodeToString(leafSum[:])
+	parsedTS, _ := url.Parse(ts.URL)
+	tsHost, tsPort, _ := net.SplitHostPort(parsedTS.Host)
+	tok.URL = "https://moved-dns.invalid:" + tsPort + webPath
+	tok.IP = tsHost
+
+	outArchive := filepath.Join(t.TempDir(), "pulled.tar.gz")
+	pullRes, err := backup.PullMigration(ctx, tok, backup.PullOptions{OutPath: outArchive})
+	if err != nil {
+		t.Fatalf("PullMigration: %v", err)
+	}
+	if pullRes.UsedIP != tsHost || pullRes.Meta == nil || !pullRes.Meta.KeepRemoteNodes || !pullRes.Meta.HasCerts {
+		t.Fatalf("unexpected pull result: %+v", pullRes)
+	}
+
+	// Restore pulled snapshot into a fresh server directory.
+	dstDir := t.TempDir()
+	if _, _, err := backup.Restore(outArchive, dstDir, ""); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	newCA, err := ca.LoadOrCreate(filepath.Join(dstDir, "ca"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if newCA.Fingerprint() != oldCA.Fingerprint() {
+		t.Fatal("CA fingerprint changed after pull migration with KeepRemoteNodes")
+	}
+	if b, err := os.ReadFile(filepath.Join(dstDir, "node", "web", "tls", "vpn.example.com", "fullchain.pem")); err != nil || string(b) != "CERT-DATA" {
+		t.Fatalf("ACME cert not restored from pull archive: %q %v", b, err)
+	}
+	dstStore, err := store.Open(ctx, filepath.Join(dstDir, "panel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dstStore.Close()
+	dstSvc := service.New(dstStore)
+	if !dstSvc.BotPaused(ctx) {
+		t.Fatal("expected restored snapshot to boot with bot paused")
+	}
+
+	// Commit handoff: pauses source bot and consumes the token.
+	commitRes, err := backup.CommitMigration(ctx, tok, backup.CommitOptions{NewIP: "203.0.113.99"})
+	if err != nil {
+		t.Fatalf("CommitMigration: %v", err)
+	}
+	if !commitRes.OK || !commitRes.BotPaused {
+		t.Fatalf("unexpected commit result: %+v", commitRes)
+	}
+	if !svc.BotPaused(ctx) {
+		t.Fatal("source panel bot was not paused on commit")
+	}
+
+	// Replay pull & commit must be rejected.
+	if _, err := backup.PullMigration(ctx, tok, backup.PullOptions{OutPath: filepath.Join(t.TempDir(), "again.tar.gz")}); err == nil {
+		t.Fatal("expected replay pull after commit to fail")
+	}
+	if _, err := backup.CommitMigration(ctx, tok, backup.CommitOptions{NewIP: "203.0.113.99"}); err == nil {
+		t.Fatal("expected replay commit to fail")
+	}
+}

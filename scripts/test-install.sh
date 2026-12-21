@@ -146,6 +146,10 @@ got_mode="$(MODE="" TOKEN="vyn1.abc" DOMAIN="" MANUAL=1 bash -c "$manual_block; 
 [[ "$got_mode" == node-manual ]] || bad "--token --manual: got '$got_mode', want 'node-manual'"
 got_mode="$(MODE="" TOKEN="" DOMAIN="" RESTORE="/tmp/b.tar.gz" WIZARD=0 MANUAL=0 bash -c "$manual_block; echo \$MODE")"
 [[ "$got_mode" == restore ]] || bad "--restore alone: got '$got_mode', want 'restore'"
+got_mode="$(MODE="" TOKEN="" DOMAIN="new.example.com" MIGRATE_FROM="vynm1.abc" WIZARD=0 MANUAL=0 bash -c "$manual_block; echo \$MODE")"
+[[ "$got_mode" == restore ]] || bad "--migrate-from with --domain: got '$got_mode', want 'restore'"
+got_mode="$(MODE="" TOKEN="" DOMAIN="new.example.com" RESTORE="/tmp/b.tar.gz" WIZARD=0 MANUAL=0 bash -c "$manual_block; echo \$MODE")"
+[[ "$got_mode" == restore ]] || bad "--restore with --domain: got '$got_mode', want 'restore'"
 
 # ---- inspect_backup fills 1-in-1 settings and respects explicit CLI flags ----
 inspect_fn="$(sed -n '/^inspect_backup()/,/^}/p' scripts/install.sh)"
@@ -161,6 +165,8 @@ BACKUP_DOMAIN='vpn.example.com'
 BACKUP_EMAIL='ops@example.com'
 BACKUP_GATEWAY_LISTEN='127.0.0.1:10443'
 BACKUP_HAS_BOT='1'
+BACKUP_HAS_CERTS='1'
+BACKUP_KEEP_REMOTE_NODES='0'
 BACKUP_LOGIN_MODE='link'
 BACKUP_MIGRATION='1'
 BACKUP_MODE='aio'
@@ -177,19 +183,52 @@ chmod +x "$tmp/fake-vynel"
 
 got_restore="$(
   RESTORE="$tmp/fake-backup.tar.gz" SETUP_BIN="$tmp/fake-vynel" BACKUP_INSPECTED=0 \
-  MODE="restore" DOMAIN="" SUB_DOMAIN="" EMAIL="" NAME="" COUNTRY="" ADMIN_LOGIN="admin" \
-  LOGIN_MODE="" SESSION_PATHS="" DOMAIN_SET=0 SUB_DOMAIN_SET=0 ADMIN_LOGIN_SET=0 \
-  bash -c "$valid_fn; $gateway_fns; $inspect_fn; inspect_backup; printf '%s|%s|%s|%s|%s|%s|%s|%s|%s' \"\$MODE\" \"\$DOMAIN\" \"\$SUB_DOMAIN\" \"\$EMAIL\" \"\$COUNTRY\" \"\$ADMIN_LOGIN\" \"\$LOGIN_MODE\" \"\$SESSION_PATHS\" \"\$GATEWAY_LISTEN\""
+  MODE="restore" DOMAIN="" SUB_DOMAIN="" WEB_DOMAIN="" EMAIL="" NAME="" COUNTRY="" ADMIN_LOGIN="admin" \
+  LOGIN_MODE="" SESSION_PATHS="" DOMAIN_SET=0 SUB_DOMAIN_SET=0 WEB_DOMAIN_SET=0 ADMIN_LOGIN_SET=0 \
+  bash -c "$valid_fn; $gateway_fns; $inspect_fn; inspect_backup; printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \"\$MODE\" \"\$DOMAIN\" \"\$SUB_DOMAIN\" \"\$WEB_DOMAIN\" \"\$EMAIL\" \"\$COUNTRY\" \"\$ADMIN_LOGIN\" \"\$LOGIN_MODE\" \"\$SESSION_PATHS\" \"\$GATEWAY_LISTEN\""
 )"
-expect "inspect_backup 1-in-1 defaults" "aio|vpn.example.com|sub.example.com|ops@example.com|NL|chief|link|yes|127.0.0.1:10443" "$got_restore"
+expect "inspect_backup 1-in-1 defaults" "aio|vpn.example.com|sub.example.com|vpn.example.com|ops@example.com|NL|chief|link|yes|127.0.0.1:10443" "$got_restore"
 
 got_override="$(
   RESTORE="$tmp/fake-backup.tar.gz" SETUP_BIN="$tmp/fake-vynel" BACKUP_INSPECTED=0 \
-  MODE="restore" DOMAIN="new.example.com" SUB_DOMAIN="newsub.example.com" EMAIL="" NAME="" COUNTRY="" ADMIN_LOGIN="boss" \
-  LOGIN_MODE="" SESSION_PATHS="" DOMAIN_SET=1 SUB_DOMAIN_SET=1 ADMIN_LOGIN_SET=1 GATEWAY_SET=1 GATEWAY_LISTEN=":11443" \
-  bash -c "$valid_fn; $gateway_fns; $inspect_fn; inspect_backup; printf '%s|%s|%s|%s|%s' \"\$MODE\" \"\$DOMAIN\" \"\$SUB_DOMAIN\" \"\$ADMIN_LOGIN\" \"\$GATEWAY_LISTEN\""
+  MODE="restore" DOMAIN="new.example.com" SUB_DOMAIN="newsub.example.com" WEB_DOMAIN="" EMAIL="" NAME="" COUNTRY="" ADMIN_LOGIN="boss" \
+  LOGIN_MODE="" SESSION_PATHS="" DOMAIN_SET=1 SUB_DOMAIN_SET=1 WEB_DOMAIN_SET=0 ADMIN_LOGIN_SET=1 GATEWAY_SET=1 GATEWAY_LISTEN=":11443" \
+  bash -c "$valid_fn; $gateway_fns; $inspect_fn; inspect_backup; printf '%s|%s|%s|%s|%s|%s' \"\$MODE\" \"\$DOMAIN\" \"\$SUB_DOMAIN\" \"\$WEB_DOMAIN\" \"\$ADMIN_LOGIN\" \"\$GATEWAY_LISTEN\""
 )"
-expect "inspect_backup CLI overrides win" "aio|new.example.com|newsub.example.com|boss|:11443" "$got_override"
+expect "inspect_backup CLI overrides win" "aio|new.example.com|newsub.example.com||boss|:11443" "$got_override"
+
+# Dedicated 3rd panel domain survives overriding only the node domain.
+cat >"$tmp/fake-vynel-3dom" <<'EOF'
+#!/usr/bin/env bash
+cat <<'ENV'
+BACKUP_ADMIN_LOGIN='admin'
+BACKUP_COUNTRY='NL'
+BACKUP_DOMAIN='vpn.example.com'
+BACKUP_EMAIL='ops@example.com'
+BACKUP_GATEWAY_LISTEN=':9443'
+BACKUP_HAS_BOT='1'
+BACKUP_HAS_CERTS='1'
+BACKUP_KEEP_REMOTE_NODES='1'
+BACKUP_LOGIN_MODE='password'
+BACKUP_MIGRATION='1'
+BACKUP_MODE='aio'
+BACKUP_NAME='NL'
+BACKUP_PASSWORD=''
+BACKUP_REMOTE_NODES='2'
+BACKUP_SESSION_PATHS=''
+BACKUP_SUB_DOMAIN='sub.example.com'
+BACKUP_USERS='5'
+BACKUP_WEB_DOMAIN='panel.example.com'
+ENV
+EOF
+chmod +x "$tmp/fake-vynel-3dom"
+got_3dom="$(
+  RESTORE="$tmp/fake-backup.tar.gz" SETUP_BIN="$tmp/fake-vynel-3dom" BACKUP_INSPECTED=0 \
+  MODE="restore" DOMAIN="vpn2.example.com" SUB_DOMAIN="" WEB_DOMAIN="" EMAIL="" NAME="" COUNTRY="" ADMIN_LOGIN="admin" \
+  LOGIN_MODE="" SESSION_PATHS="" DOMAIN_SET=1 SUB_DOMAIN_SET=0 WEB_DOMAIN_SET=0 ADMIN_LOGIN_SET=0 GATEWAY_SET=0 GATEWAY_LISTEN=":9443" \
+  bash -c "$valid_fn; $gateway_fns; $inspect_fn; inspect_backup; printf '%s|%s|%s|%s' \"\$MODE\" \"\$DOMAIN\" \"\$SUB_DOMAIN\" \"\$WEB_DOMAIN\""
+)"
+expect "inspect_backup keeps dedicated sub and panel domains on node domain override" "aio|vpn2.example.com|sub.example.com|panel.example.com" "$got_3dom"
 
 (
   eval "$gateway_fns"

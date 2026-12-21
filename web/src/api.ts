@@ -1364,11 +1364,35 @@ export interface FleetUpdateResult {
   skipped: string[]
 }
 
+export interface MigrationStatus {
+  active: boolean
+  expiresAt?: number
+  keepRemoteNodes?: boolean
+  includeCerts?: boolean
+  pulledAt?: number
+  committedAt?: number
+  newIp?: string
+}
+
+export interface MigrationTokenResponse {
+  token: string
+  status: MigrationStatus
+  url: string
+  ip?: string
+}
+
 export interface BackupInfo {
   installCommand: string
   backupEncrypted: boolean
   remoteNodes: number
+  mode?: 'aio' | 'panel'
   domain: string
+  localDomain?: string
+  subDomain?: string
+  webDomain?: string
+  webUrl?: string
+  hasCerts?: boolean
+  migration?: MigrationStatus
 }
 
 export type VycheckMode = 'min' | 'med' | 'full'

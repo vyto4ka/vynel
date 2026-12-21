@@ -564,5 +564,9 @@
  "порт зарезервирован для локального API Caddy": "port is reserved for the local Caddy API",
  "порт зарезервирован для локального API Xray": "port is reserved for the local Xray API",
  "порт свободен": "port is free",
- "текущий порт": "current port"
+ "текущий порт": "current port",
+ "неверный URL панели (ожидается https://домен[:порт]/путь/)": "invalid panel URL (expected https://domain[:port]/path/)",
+ "не задан домен панели: укажите URL вручную или настройте домен": "panel domain is not configured: enter the URL manually or configure a domain",
+ "неверный IP-адрес источника": "invalid source IP address",
+ "токен переезда недействителен, просрочен или уже использован": "migration token is invalid, expired, or already used"
 }

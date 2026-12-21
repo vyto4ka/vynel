@@ -30,6 +30,10 @@ func (s *Server) botRoutes() {
 	s.handle("POST /api/bot/backup", s.botBackup)
 	s.handle("GET /api/backup/info", s.backupInfo)
 	s.handle("GET /api/backup", s.downloadBackup)
+	s.handle("POST /api/migrate/token", s.migrateCreateToken)
+	s.handle("DELETE /api/migrate/token", s.migrateRevokeToken)
+	s.api.HandleFunc("GET /api/migrate/pull", s.migratePull)
+	s.api.HandleFunc("POST /api/migrate/commit", s.migrateCommit)
 }
 
 // magicLogin exchanges a one-time token from the Telegram bot (or `vynel admin login-link`) for
@@ -73,8 +77,10 @@ func (s *Server) botInfo(r *http.Request) (any, error) {
 		return nil, err
 	}
 	get := func(k, def string) string { v, _ := s.svc.Setting(ctx, k, def); return v }
+	paused := s.svc.BotPaused(ctx)
 	out := map[string]any{
 		"hasToken": s.svc.BotToken(ctx) != "", "admins": admins,
+		"paused":            paused,
 		"backupTime":        get(service.SettingBotBackupTime, service.DefaultBackupTime),
 		"summaryTime":       get(service.SettingBotSummaryTime, service.DefaultSummaryTime),
 		"timezone":          get(service.SettingBotTimezone, service.DefaultTimezone),
@@ -83,10 +89,12 @@ func (s *Server) botInfo(r *http.Request) (any, error) {
 		"miniAppFullscreen": get(service.SettingBotMiniAppFullscreen, "false") == "true",
 		// Only whether backups are encrypted; the password never leaves the server.
 		"backupEncrypted": s.svc.BackupPassword(ctx) != "",
-		"status":          map[string]any{"running": false},
+		"status":          map[string]any{"running": false, "paused": paused},
 	}
 	if s.cfg.Bot != nil {
-		out["status"] = s.cfg.Bot.Status()
+		st := s.cfg.Bot.Status()
+		st.Paused = st.Paused || paused
+		out["status"] = st
 	}
 	return out, nil
 }
@@ -94,6 +102,7 @@ func (s *Server) botInfo(r *http.Request) (any, error) {
 func (s *Server) botSave(r *http.Request) (any, error) {
 	var in struct {
 		Token             *string `json:"token"`
+		Paused            *bool   `json:"paused"`
 		BackupTime        *string `json:"backupTime"`
 		SummaryTime       *string `json:"summaryTime"`
 		Timezone          *string `json:"timezone"`
@@ -115,6 +124,14 @@ func (s *Server) botSave(r *http.Request) (any, error) {
 	if in.Token != nil {
 		if err := s.svc.SetBotToken(ctx, a, *in.Token); err != nil {
 			return nil, err
+		}
+	}
+	if in.Paused != nil {
+		if err := s.svc.SetBotPaused(ctx, a, *in.Paused); err != nil {
+			return nil, err
+		}
+		if s.cfg.Bot != nil {
+			s.cfg.Bot.SyncNow()
 		}
 	}
 	if in.BackupTime != nil {
@@ -210,42 +227,66 @@ func (s *Server) backupInfo(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	mode := "panel"
 	remoteNodes := 0
 	localDomain := ""
 	for _, n := range nodes {
 		if n.Local {
+			mode = "aio"
 			localDomain = strings.TrimSpace(n.Domain)
 		} else {
 			remoteNodes++
 		}
 	}
-	domain, _ := s.svc.Setting(ctx, service.SettingSubDomain, "")
+	subDomain, _ := s.svc.Setting(ctx, service.SettingSubDomain, "")
+	webDomain, _ := s.svc.Setting(ctx, service.SettingWebDomain, "")
+	subDomain = strings.TrimSpace(subDomain)
+	webDomain = strings.TrimSpace(webDomain)
+	domain := subDomain
 	if domain == "" {
-		domain, _ = s.svc.Setting(ctx, service.SettingWebDomain, "")
+		domain = webDomain
 	}
 	if domain == "" {
 		domain = localDomain
 	}
+	webURL, _ := s.svc.MigrationPanelURL(ctx)
+	migStatus, _ := s.svc.MigrationTokenStatus(ctx)
 	return map[string]any{
 		"installCommand":  s.svc.InstallCommand(ctx),
 		"backupEncrypted": s.svc.BackupPassword(ctx) != "",
 		"remoteNodes":     remoteNodes,
+		"mode":            mode,
 		"domain":          domain,
+		"localDomain":     localDomain,
+		"subDomain":       subDomain,
+		"webDomain":       webDomain,
+		"webUrl":          webURL,
+		"hasCerts":        backup.HasRealCerts(s.cfg.DataDir),
+		"migration":       migStatus,
 	}, nil
 }
 
 func (s *Server) downloadBackup(r *http.Request) (any, error) {
 	ctx := r.Context()
-	q := r.URL.Query().Get("migration")
-	migration := q == "1" || q == "true"
+	qBool := func(k string) bool {
+		v := r.URL.Query().Get(k)
+		return v == "1" || v == "true"
+	}
+	migration := qBool("migration")
+	keepNodes := qBool("keepNodes")
+	includeCerts := qBool("certs")
 	var name string
 	var data []byte
 	var err error
-	if !migration && s.cfg.Bot != nil {
+	if !migration && !includeCerts && s.cfg.Bot != nil {
 		name, data, _, err = s.cfg.Bot.Backup(ctx)
 	} else {
 		var buf bytes.Buffer
-		meta, cerr := backup.CreateWithOptions(ctx, s.svc.Store(), s.cfg.DataDir, s.cfg.Version, &buf, backup.CreateOptions{Migration: migration})
+		meta, cerr := backup.CreateWithOptions(ctx, s.svc.Store(), s.cfg.DataDir, s.cfg.Version, &buf, backup.CreateOptions{
+			Migration:       migration,
+			KeepRemoteNodes: keepNodes,
+			IncludeCerts:    includeCerts,
+		})
 		if cerr != nil {
 			return nil, cerr
 		}
