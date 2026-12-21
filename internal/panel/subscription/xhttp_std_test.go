@@ -67,9 +67,17 @@ func newXHTTPStdEnv(t *testing.T, values map[string]any, port int) *xhttpStdEnv 
 // type=xhttp, path=/, mode=auto, extra={"mode":"auto","xPaddingBytes":"100-1342"}, fp=firefox.
 func TestXHTTPStdLink(t *testing.T) {
 	e := newXHTTPStdEnv(t, nil, 0)
-	ls := links(t, e.get(e.path(), "Happ/3.1.0", "hw-1"))
+	var happCfgs []map[string]any
+	if err := json.Unmarshal(e.get(e.path(), "Happ/3.1.0", "hw-1").Body.Bytes(), &happCfgs); err != nil || len(happCfgs) != 1 {
+		t.Fatalf("happ json: %v", err)
+	}
+	validateXrayConfigInProcess(t, happCfgs[0])
+	ls := links(t, e.get(e.path()+"/base64", "Happ/3.1.0", "hw-1"))
 	if len(ls) != 1 {
 		t.Fatalf("links %v", ls)
+	}
+	if keq := links(t, e.get(e.path(), "keqwrt/0.2.2 (Xray)", "hw-1")); len(keq) != 1 || keq[0] != ls[0] {
+		t.Fatalf("keqwrt link mismatch: %v vs %v", keq, ls)
 	}
 	l := ls[0]
 	for _, want := range []string{"@example.test:443", "encryption=none", "type=xhttp", "path=%2F", "mode=auto",

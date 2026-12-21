@@ -3,6 +3,7 @@ package subscription
 import (
 	"encoding/base64"
 	"encoding/json"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
@@ -270,17 +271,25 @@ func TestHappFragmentHeadersAndDoHBootstrap(t *testing.T) {
 	if err := e.svc.SetClientRouting(e.ctx, actor, &r); err != nil {
 		t.Fatal(err)
 	}
-	w := e.get(e.path(), "Happ/4.8.0", "hp-1")
+	// Default Happ rule returns Happ JSON with FinalMask inside streamSettings and Routing DoH bootstrap.
+	wJSON := e.get(e.path(), "Happ/4.8.0", "hp-1")
+	if !strings.Contains(wJSON.Body.String(), `"finalmask"`) || !strings.Contains(wJSON.Body.String(), `"10-30"`) {
+		t.Fatalf("Happ JSON missing finalmask fragmentation: %s", wJSON.Body.String())
+	}
+	// In links mode (/base64), Happ also receives fragmentation-* HTTP headers.
+	w := e.get(e.path()+"/base64", "Happ/4.8.0", "hp-1")
 	if w.Header().Get("fragmentation-enable") != "true" || w.Header().Get("fragmentation-interval") != "5-15" || w.Header().Get("fragmentation-length") != "10-30" {
 		t.Fatalf("missing Happ fragmentation headers: %v", w.Header())
 	}
-	p := decodeHapp(t, w.Header().Get("Routing"))
-	if p["DomesticDNSIP"] != "77.88.8.8" || p["RemoteDNSIP"] != "1.1.1.1" || p["RouteOrder"] != "block-proxy-direct" {
-		t.Fatalf("unexpected Happ routing DNS/order: %v", p)
-	}
-	hosts, _ := p["DnsHosts"].(map[string]any)
-	if hosts["cloudflare-dns.com"] != "1.1.1.1" || hosts["common.dot.dns.yandex.net"] != "77.88.8.8" {
-		t.Fatalf("missing DnsHosts bootstrap entries: %v", hosts)
+	for _, rec := range []*httptest.ResponseRecorder{wJSON, w} {
+		p := decodeHapp(t, rec.Header().Get("Routing"))
+		if p["DomesticDNSIP"] != "77.88.8.8" || p["RemoteDNSIP"] != "1.1.1.1" || p["RouteOrder"] != "block-proxy-direct" {
+			t.Fatalf("unexpected Happ routing DNS/order: %v", p)
+		}
+		hosts, _ := p["DnsHosts"].(map[string]any)
+		if hosts["cloudflare-dns.com"] != "1.1.1.1" || hosts["common.dot.dns.yandex.net"] != "77.88.8.8" {
+			t.Fatalf("missing DnsHosts bootstrap entries: %v", hosts)
+		}
 	}
 }
 

@@ -273,13 +273,24 @@ func ReadTemplate(format, text string) (*TemplateInfo, error) {
 				info.Skipped = append(info.Skipped, string(raw))
 			}
 		}
-	case "xray":
+	case "xray", "happ":
 		cfg, _ := service.ParseClientConfig(text)
 		outbounds, _ := cfg["outbounds"].([]any)
 		routing, _ := cfg["routing"].(map[string]any)
 		rules, _ := routing["rules"].([]any)
-		info.Summary = append(info.Summary, fmt.Sprintf("outbounds: %d — сервер встанет вместо outbound с тегом proxy (или первым)", len(outbounds)),
-			fmt.Sprintf("правил маршрутизации: %d", len(rules)))
+		info.Summary = append(info.Summary, fmt.Sprintf("outbounds: %d — сервер встанет вместо outbound с тегом proxy (или первым)", len(outbounds)))
+		if format == "happ" {
+			if meta, ok := cfg["meta"].(map[string]any); ok {
+				if desc, _ := meta["serverDescription"].(string); strings.TrimSpace(desc) != "" {
+					info.Summary = append(info.Summary, fmt.Sprintf("подпись сервера (meta.serverDescription): %s", strings.TrimSpace(desc)))
+				}
+			}
+		}
+		if format == "happ" && len(rules) == 0 {
+			info.Summary = append(info.Summary, "правил маршрутизации в шаблоне нет — автоматически подставятся маршруты из вкладки «Маршруты»")
+		} else {
+			info.Summary = append(info.Summary, fmt.Sprintf("правил маршрутизации: %d", len(rules)))
+		}
 		for _, x := range rules {
 			m, _ := x.(map[string]any)
 			if !xrayRuleToEntries(m, put) {

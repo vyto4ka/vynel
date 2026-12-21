@@ -223,13 +223,41 @@ func TestAllClientsSubscriptionMatrix(t *testing.T) {
 		}
 	})
 
-	// ---- 2. Happ (base64 + /json) ----
-	t.Run("Happ_base64_and_json", func(t *testing.T) {
-		w := f.e.get(f.e.path(), "Happ/4.8.0", "happ-b64")
+	// ---- 2. Happ (Happ JSON default + /base64 links + /json Xray JSON) ----
+	t.Run("Happ_json_and_base64", func(t *testing.T) {
+		wHapp := f.e.get(f.e.path(), "Happ/4.8.0", "happ-default")
+		checkCommonHeaders(t, wHapp, true)
+		assertHappOrIncyRouting(t, wHapp.Header().Get("Routing"), "happ", "happ")
+		var happCfgs []map[string]any
+		if err := json.Unmarshal(wHapp.Body.Bytes(), &happCfgs); err != nil || len(happCfgs) < 6 {
+			t.Fatalf("Happ default JSON invalid: err=%v count=%d", err, len(happCfgs))
+		}
+		if happCfgs[0]["remarks"] != "🇪🇺 Европа Авто" || happCfgs[0]["stats"] == nil {
+			t.Fatalf("Happ balancer config must include stats:{} and remarks: %+v", happCfgs[0])
+		}
+		hasVMess := false
+		for i, cfg := range happCfgs {
+			validateXrayConfigInProcess(t, cfg)
+			raw, _ := json.Marshal(cfg)
+			s := string(raw)
+			for _, want := range []string{"geosite:category-ru", "geoip:ru", "domain:openai.com", "domain:corp.local", "domain:ads.bad.example"} {
+				if !strings.Contains(s, want) {
+					t.Fatalf("Happ JSON config #%d missing routing rule %q", i, want)
+				}
+			}
+			if strings.Contains(s, `"protocol":"vmess"`) {
+				hasVMess = true
+			}
+		}
+		if !hasVMess {
+			t.Fatal("Happ JSON did not convert external raw vmess:// into an Xray outbound")
+		}
+
+		w := f.e.get(f.e.path()+"/base64", "Happ/4.8.0", "happ-b64")
 		checkCommonHeaders(t, w, true)
 		assertHappOrIncyRouting(t, w.Header().Get("Routing"), "happ", "happ")
 		if w.Header().Get("fragmentation-enable") != "true" {
-			t.Fatalf("Happ missing fragmentation-enable: %v", w.Header())
+			t.Fatalf("Happ /base64 missing fragmentation-enable: %v", w.Header())
 		}
 		wJSON := f.e.get(f.e.path()+"/json", "Happ/4.8.0", "happ-json")
 		checkCommonHeaders(t, wJSON, true)
@@ -413,6 +441,22 @@ func TestAllClientsSubscriptionMatrix(t *testing.T) {
 			}
 		})
 	}
+
+	// ---- 9. keqwrt (OpenWrt Xray/Hy2/AWG base64 links; filters out unsupported vmess://) ----
+	t.Run("keqwrt_openwrt", func(t *testing.T) {
+		w := f.e.get(f.e.path(), "keqwrt/0.2.2 (Xray)", "keqwrt-router", "X-Device-Os", "OpenWrt")
+		checkCommonHeaders(t, w, true)
+		if w.Header().Get("Routing") != "" {
+			t.Fatalf("keqwrt should not receive Happ/KeqDroid Routing header: %q", w.Header().Get("Routing"))
+		}
+		uris := decodeB64Links(t, w.Body.String())
+		assertURIRemarksOrder(t, uris, []string{"🇩🇪 Берлин Основной", "🛡️ Каскад NL-DE", "🇳🇱 Амстердам", "🇫🇮 Хельсинки Hy2", "🇳🇱 Амстердам XHTTP"})
+		for _, uri := range uris {
+			if strings.HasPrefix(uri, "vmess://") || strings.HasPrefix(uri, "trojan://") || strings.Contains(uri, "fm=") {
+				t.Fatalf("keqwrt received unsupported link or fm= param: %s", uri)
+			}
+		}
+	})
 }
 
 func contains(list []string, target string) bool {

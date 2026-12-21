@@ -114,7 +114,7 @@ func links(t *testing.T, rec *httptest.ResponseRecorder) []string {
 
 func TestBase64WithBothTemplates(t *testing.T) {
 	e := newEnv(t)
-	rec := e.get(e.path(), "Happ/3.1.0", "hw-1")
+	rec := e.get(e.path()+"/base64", "Happ/3.1.0", "hw-1")
 	if rec.Code != 200 {
 		t.Fatalf("status %d", rec.Code)
 	}
@@ -141,16 +141,19 @@ func TestBase64WithBothTemplates(t *testing.T) {
 
 func TestHWIDLimitAndMissing(t *testing.T) {
 	e := newEnv(t)
-	if ls := links(t, e.get(e.path(), "Happ/3", "")); !strings.Contains(ls[0], StubUUID) {
+	if body := e.get(e.path(), "Happ/3", "").Body.String(); !strings.Contains(body, StubUUID) {
+		t.Fatalf("missing hwid in Happ JSON must give a stub: %s", body)
+	}
+	if ls := links(t, e.get(e.path()+"/base64", "Happ/3", "")); !strings.Contains(ls[0], StubUUID) {
 		t.Fatalf("missing hwid must give a stub: %v", ls)
 	}
-	e.get(e.path(), "Happ/3", "hw-1")
-	e.get(e.path(), "Happ/3", "hw-2")
-	ls := links(t, e.get(e.path(), "Happ/3", "hw-3"))
+	e.get(e.path()+"/base64", "Happ/3", "hw-1")
+	e.get(e.path()+"/base64", "Happ/3", "hw-2")
+	ls := links(t, e.get(e.path()+"/base64", "Happ/3", "hw-3"))
 	if len(ls) != 1 || !strings.Contains(ls[0], StubUUID) || !strings.Contains(ls[0], "2%2F2") {
 		t.Fatalf("third device must be refused with a reason: %v", ls)
 	}
-	if ls := links(t, e.get(e.path(), "Happ/3", "hw-1")); len(ls) != 2 {
+	if ls := links(t, e.get(e.path()+"/base64", "Happ/3", "hw-1")); len(ls) != 2 {
 		t.Fatal("a known device keeps working")
 	}
 	devs, _ := e.svc.Devices(e.ctx, e.user.ID)
@@ -161,7 +164,7 @@ func TestHWIDLimitAndMissing(t *testing.T) {
 	if err := e.svc.DeleteDevice(e.ctx, actor, e.user.ID, devs[0].ID); err != nil {
 		t.Fatal(err)
 	}
-	if ls := links(t, e.get(e.path(), "Happ/3", "hw-3")); len(ls) != 2 {
+	if ls := links(t, e.get(e.path()+"/base64", "Happ/3", "hw-3")); len(ls) != 2 {
 		t.Fatal("freed slot not reused")
 	}
 	// The checkbox that lets clients without HWID through.
@@ -227,7 +230,11 @@ func TestStubsForInactiveUsers(t *testing.T) {
 	if _, err := e.svc.SetUserExpiry(e.ctx, actor, e.user.ID, &past); err != nil {
 		t.Fatal(err)
 	}
-	ls := links(t, e.get(e.path(), "Happ/3", "hw-1"))
+	var happStub []map[string]any
+	if err := json.Unmarshal(e.get(e.path(), "Happ/3", "hw-1").Body.Bytes(), &happStub); err != nil || len(happStub) != 1 || !strings.Contains(happStub[0]["remarks"].(string), "истекла") {
+		t.Fatalf("expired Happ JSON stub: %v %v", err, happStub)
+	}
+	ls := links(t, e.get(e.path()+"/base64", "Happ/3", "hw-1"))
 	if len(ls) != 1 || !strings.Contains(ls[0], StubUUID) || !strings.Contains(ls[0], "%D0%B8%D1%81%D1%82%D0%B5%D0%BA%D0%BB%D0%B0") { // "истекла"
 		t.Fatalf("expired stub: %v", ls)
 	}
@@ -252,9 +259,18 @@ func TestFormatsByUserAgent(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &sb); err != nil || len(sb["outbounds"].([]any)) != 3 {
 		t.Fatalf("sing-box: %v %s", err, rec.Body.String())
 	}
+	// Happ gets Happ JSON by default, and keqwrt gets base64 links by default.
+	rec = e.get(e.path(), "Happ/4.8.0", "hw-1")
+	var xs []map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &xs); err != nil || len(xs) != 2 {
+		t.Fatalf("happ json: %v %s", err, rec.Body.String())
+	}
+	if ls := links(t, e.get(e.path(), "keqwrt/0.2.2 (Xray)", "hw-2")); len(ls) != 2 {
+		t.Fatalf("keqwrt links: %v", ls)
+	}
 	// Explicit format in the URL wins over the UA.
 	rec = e.get(e.path()+"/json", "Happ/3", "hw-1")
-	var xs []map[string]any
+	xs = nil
 	if err := json.Unmarshal(rec.Body.Bytes(), &xs); err != nil || len(xs) != 2 {
 		t.Fatalf("xray json: %v %s", err, rec.Body.String())
 	}
@@ -455,14 +471,21 @@ func TestNoDeviceLimitGivesLinksWithoutHWID(t *testing.T) {
 	if err := e.svc.SetSetting(e.ctx, actor, service.SettingHWIDLimit, "2"); err != nil {
 		t.Fatal(err)
 	}
-	if ls := links(t, e.get(e.path(), "Happ/3", "")); !strings.Contains(ls[0], StubUUID) {
+	if body := e.get(e.path(), "Happ/3", "").Body.String(); !strings.Contains(body, StubUUID) {
+		t.Fatal("with a device limit an app without HWID must get the stub in Happ JSON")
+	}
+	if ls := links(t, e.get(e.path()+"/base64", "Happ/3", "")); !strings.Contains(ls[0], StubUUID) {
 		t.Fatal("with a device limit an app without HWID must get the stub")
 	}
 	zero := int64(0)
 	if _, err := e.svc.SetUserDetails(e.ctx, actor, e.user.ID, service.UserDetailsInput{HWIDLimit: &zero}); err != nil {
 		t.Fatal(err)
 	}
-	if ls := links(t, e.get(e.path(), "Happ/3", "")); len(ls) != 2 || strings.Contains(ls[0], StubUUID) {
+	var happCfgs []map[string]any
+	if err := json.Unmarshal(e.get(e.path(), "Happ/3", "").Body.Bytes(), &happCfgs); err != nil || len(happCfgs) != 2 || strings.Contains(e.get(e.path(), "Happ/3", "").Body.String(), StubUUID) {
+		t.Fatalf("the user's own limit 0 must let Happ JSON in: %v", err)
+	}
+	if ls := links(t, e.get(e.path()+"/base64", "Happ/3", "")); len(ls) != 2 || strings.Contains(ls[0], StubUUID) {
 		t.Fatalf("the user's own limit 0 must let it in: %v", ls)
 	}
 	mihomo := "mihomo"

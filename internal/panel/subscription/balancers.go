@@ -42,18 +42,26 @@ func compatibleMembers(f Format, b *service.BalancerSpec) []service.BalancerMemb
 // section for a balancer host. If fewer than 2 compatible members remain, balancer and observatory
 // are nil and outbounds contains the single degraded "proxy" outbound (if any).
 func buildXrayBalancerParts(h service.Host, uuid string) (outbounds []any, balancer map[string]any, observatory map[string]any) {
+	return buildXrayBalancerPartsFor(FormatXray, h, uuid)
+}
+
+func buildXrayBalancerPartsFor(f Format, h service.Host, uuid string) (outbounds []any, balancer map[string]any, observatory map[string]any) {
 	b := h.Balancer
-	members := compatibleMembers(FormatXray, b)
+	members := compatibleMembers(f, b)
+	makeOutbound := XrayOutboundWithTag
+	if f == FormatHapp {
+		makeOutbound = happOutboundWithTag
+	}
 	if len(members) == 0 {
 		return nil, nil, nil
 	}
 	if len(members) == 1 {
-		return []any{XrayOutboundWithTag(members[0].Host, uuid, "proxy")}, nil, nil
+		return []any{makeOutbound(members[0].Host, uuid, "proxy")}, nil, nil
 	}
 	outbounds = make([]any, 0, len(members))
 	for i, m := range members {
 		tag := fmt.Sprintf("proxy-%d", i+1)
-		outbounds = append(outbounds, XrayOutboundWithTag(m.Host, uuid, tag))
+		outbounds = append(outbounds, makeOutbound(m.Host, uuid, tag))
 	}
 	strategy := map[string]any{"type": b.Strategy}
 	if b.Strategy == "" {
@@ -160,11 +168,15 @@ func withBalancer(cfg map[string]any, h service.Host, uuid string) map[string]an
 	if bal == nil {
 		return withProxy(cfg, proxies[0].(map[string]any), h.Remark)
 	}
+	return withBalancerParts(cfg, h.Remark, proxies, bal, obs)
+}
+
+func withBalancerParts(cfg map[string]any, remark string, proxies []any, bal, obs map[string]any) map[string]any {
 	out := make(map[string]any, len(cfg)+2)
 	for k, v := range cfg {
 		out[k] = v
 	}
-	out["remarks"] = h.Remark
+	out["remarks"] = remark
 	delete(out, "observatory")
 	out["burstObservatory"] = obs
 

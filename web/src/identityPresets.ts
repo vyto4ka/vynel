@@ -13,11 +13,11 @@ export const uaPresets: PresetGroup[] = [
     'V2Box/10.1.7', 'Hiddify/4.1.1 (ios)', 'SFI/1.14.0 (1; sing-box 1.14.0)', 'Quantumult%20X/1.7.0', 'Loon/3.5.0', 'Stash/3.4.1', 'Surge/5.22.0'] },
   { title: t('extras.ua_desktop'), items: ['keqdroid/0.43.0', 'Happ/3.3.6', 'INCY/3.8.6', 'clash-verge/v2.5.2', 'Koala Clash/1.4.1', 'Prizrak-Box/1.0.21', 'Mihomo Party/2.0.2',
     'Sparkle/1.26.8', 'ClashX Meta/1.4.44', 'v2rayN/7.24.9', 'v2RayTun/3.10.15', 'Hiddify/4.1.1 (windows)', 'Throne/1.2.4', 'SFM/1.14.0 (1; sing-box 1.14.0)'] },
-  { title: t('extras.ua_cores'), items: ['sing-box', 'sing-box 1.14.0', 'mihomo/1.19.30', 'Xray/26.9.9', 'v2ray/5.53.0', 'curl/8.22.0', 'Go-http-client/2.0'] },
+  { title: t('extras.ua_cores'), items: ['keqwrt/0.2.2 (Xray)', 'sing-box', 'sing-box 1.14.0', 'mihomo/1.19.30', 'Xray/26.9.9', 'v2ray/5.53.0', 'curl/8.22.0', 'Go-http-client/2.0'] },
 ]
 
 export const osPresets: PresetGroup[] = [
-  { title: t('extras.id_os'), items: ['Android', 'iOS', 'iPadOS', 'Windows', 'macOS', 'Linux', 'Android TV'] },
+  { title: t('extras.id_os'), items: ['Android', 'iOS', 'iPadOS', 'Windows', 'macOS', 'Linux', 'OpenWrt', 'Android TV'] },
 ]
 
 export const modelPresets: PresetGroup[] = [

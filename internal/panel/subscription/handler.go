@@ -24,6 +24,7 @@ var singBoxCore = regexp.MustCompile(`(?i)sing-?box|\bSF[AIMT]\b`)
 
 var karingClient = regexp.MustCompile(`(?i)karing`)
 var keqClient = regexp.MustCompile(`(?i)keqdroid|keqdis`)
+var keqwrtClient = regexp.MustCompile(`(?i)keqwrt`)
 var v2rayTunClient = regexp.MustCompile(`(?i)v2raytun`)
 
 // ruleRes caches compiled rule patterns; rules change rarely and are few.
@@ -269,15 +270,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(header.Name, header.Value)
 	}
 	hosts = service.WithFragment(hosts, routing.Fragment)
-	hs, _ := h.svc.SubHeaders(ctx)
-	if LinkRouting(format, r.UserAgent(), hosts) {
-		for _, hv := range RoutingHeaders(hs, nil, r.UserAgent(), h.svc.SubBasicsGet(ctx).Title, routing) {
-			w.Header().Set(hv.Name, hv.Value)
-		}
-	}
-	for _, hv := range FragmentHeaders(hs, nil, r.UserAgent(), format, routing) {
-		w.Header().Set(hv.Name, hv.Value)
-	}
 	var subURL string
 	if format == FormatKaring {
 		subURL, err = h.svc.SubscriptionURL(ctx, u)
@@ -292,6 +284,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.log.Error("render subscription", "err", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
+	}
+	hs, _ := h.svc.SubHeaders(ctx)
+	if LinkRouting(format, r.UserAgent(), hosts) {
+		for _, hv := range RoutingHeadersForBody(hs, nil, r.UserAgent(), h.svc.SubBasicsGet(ctx).Title, format, routing, body) {
+			w.Header().Set(hv.Name, hv.Value)
+		}
+	}
+	for _, hv := range FragmentHeaders(hs, nil, r.UserAgent(), format, routing) {
+		w.Header().Set(hv.Name, hv.Value)
 	}
 	w.Header().Set("Content-Type", contentType)
 	_, _ = w.Write(body)
@@ -317,6 +318,12 @@ func RenderBody(format Format, hosts []service.Host, reason, uuid, ua, subURL st
 	switch {
 	case format == FormatKaring:
 		body, err = Karing(hosts, uuid, subURL, routing)
+		contentType = "application/json"
+	case format == FormatHapp && tpl != "":
+		body, err = HappJSONFromTemplate(hosts, uuid, tpl, routing)
+		contentType = "application/json"
+	case format == FormatHapp:
+		body, err = HappJSON(hosts, uuid, routing)
 		contentType = "application/json"
 	case format == FormatXray && keqClient.MatchString(ua) && hasRawHosts(hosts):
 		// KeqDroid accepts full configs and URI links in one text payload. Keeping the

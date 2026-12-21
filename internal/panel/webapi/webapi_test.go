@@ -196,7 +196,7 @@ func TestSubscriptionAPI(t *testing.T) {
 		t.Fatal("login")
 	}
 	w := c.do("GET", "/api/subscription", "", false)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `"keqdroid"`) || !strings.Contains(w.Body.String(), "Subscription-Userinfo") {
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"keqdroid"`) || !strings.Contains(w.Body.String(), `"keqwrt"`) || !strings.Contains(w.Body.String(), "Subscription-Userinfo") {
 		t.Fatalf("config: %d %.200s", w.Code, w.Body.String())
 	}
 	body := `{"basics":{"title":"Мику","updateHours":3},"headers":[{"name":"Hide-Settings","value":"1","clients":"(?i)happ","enabled":true},{"name":"Profile-Title","value":"{title}","base64":true,"enabled":true}]}`
@@ -204,7 +204,7 @@ func TestSubscriptionAPI(t *testing.T) {
 		t.Fatalf("save: %d %s", w.Code, w.Body.String())
 	}
 	w = c.do("POST", "/api/subscription/test", `{"userAgent":"Happ/4.1.0"}`, true)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `"Hide-Settings"`) || !strings.Contains(w.Body.String(), `"format":"base64"`) {
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"Hide-Settings"`) || !strings.Contains(w.Body.String(), `"format":"happ"`) {
 		t.Fatalf("test: %d %s", w.Code, w.Body.String())
 	}
 	// A routing draft must be visible before saving, even with an old saved header list.

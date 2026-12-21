@@ -344,15 +344,17 @@ HWID действует только на этапе получения подп
 | Клиент | Формат по умолчанию | Особенности |
 |--------|---------------------|-------------|
 | KeqDroid, KeqDis | `base64` | Ссылки `vless://` и внешние ссылки плюс заголовок `Routing` с правилами маршрутизации. При ручном выборе `xray` поддерживается смешанный текст (JSON + ссылки) |
+| keqwrt | `base64` | Ссылки `vless://` и `hysteria2://` (а также `hy2://` и INI WireGuard/AmneziaWG) с поддержкой `X-Hwid`, `Profile-Title`, `Subscription-Userinfo` и `Profile-Update-Interval` |
+| Happ | `happ` | JSON-массив полных конфигов в формате Happ с маршрутами панели (включая Рунет напрямую и раздельный DNS), балансировщиками, полем `meta` и синхронизированным заголовком `Routing` |
 | Karing | `karing` | Профиль импорта sing-box (outbounds и удалённые `rule_set` по `/s/<token>/karing-rules/<name>` без ключей серверов) |
 | Clash, Mihomo, Stash, FlClash, Koala | `mihomo` | Конфиг Mihomo YAML |
 | sing-box (`SFA`, `SFI`, `SFM`, `SFT`) | `singbox` | Конфиг sing-box JSON (XHTTP-точки исключаются автоматически) |
-| Happ, v2RayTun, Hiddify, v2rayNG, v2rayN, Streisand, INCY, Shadowrocket, NekoBox, NekoRay, V2Box, FoXray | `base64` | Заголовок `Routing` для Happ, INCY и v2RayTun, заголовки фрагментации ClientHello для Happ и INCY при включённой опции |
-| Явный суффикс `/json` или `xray` | `xray` | Полный клиентский Xray JSON |
+| v2RayTun, Hiddify, v2rayNG, v2rayN, Streisand, INCY, Shadowrocket, NekoBox, NekoRay, V2Box, FoXray | `base64` | Заголовок `Routing` для INCY и v2RayTun, заголовки фрагментации ClientHello для INCY при включённой опции |
+| Явный суффикс `/happ`, `/json` или `xray` | `happ` / `xray` | Полный клиентский Happ JSON или Xray JSON |
 | Браузер (`Accept: text/html` + `Mozilla`) | `html` | Адаптивная веб-страница подписки |
 | Остальные | `base64` | Стандартный список URI в base64 |
 
-Поле `user.client_type` переопределяет автоопределение для конкретного пользователя. В правилах также можно задать собственный шаблон конфига (Mihomo YAML, sing-box JSON или Xray JSON).
+Поле `user.client_type` переопределяет автоопределение для конкретного пользователя. В правилах также можно задать собственный шаблон конфига (Mihomo YAML, sing-box JSON, Happ JSON или Xray JSON).
 
 ### 8.4 HTML-страница подписки
 

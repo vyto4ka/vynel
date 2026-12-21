@@ -18,7 +18,7 @@ import (
 
 // LinkRouting reports whether routing must travel separately in HTTP headers.
 func LinkRouting(format Format, ua string, hosts []service.Host) bool {
-	if format == FormatBase64 {
+	if format == FormatBase64 || format == FormatHapp {
 		return true
 	}
 	if format == FormatXray && keqClient.MatchString(ua) && hasRawHosts(hosts) {
@@ -32,7 +32,14 @@ func LinkRouting(format Format, ua string, hosts []service.Host) bool {
 // (including a disabled one) is an explicit override; a custom Autorouting takes precedence too.
 // This also works with saved header lists from before automatic routing was introduced.
 func RoutingHeaders(hs []service.SubHeader, rendered []HeaderValue, ua, title string, r service.ClientRouting) []HeaderValue {
-	if !keqClient.MatchString(ua) && !clientRe(`(?i)\b(happ|incy)\b`).MatchString(ua) && !v2rayTunClient.MatchString(ua) {
+	return RoutingHeadersForBody(hs, rendered, ua, title, FormatBase64, r, nil)
+}
+
+// RoutingHeadersForBody behaves like RoutingHeaders and also ensures any geoip:/geosite: tags used
+// inside a rendered Happ/Xray JSON body are present in Happ's Routing header (for useChunkFiles).
+func RoutingHeadersForBody(hs []service.SubHeader, rendered []HeaderValue, ua, title string, format Format, r service.ClientRouting, body []byte) []HeaderValue {
+	isHappOrIncy := format == FormatHapp || clientRe(`(?i)\b(happ|incy)\b`).MatchString(ua)
+	if !keqClient.MatchString(ua) && !isHappOrIncy && !v2rayTunClient.MatchString(ua) {
 		return rendered
 	}
 	for _, h := range hs {
@@ -46,7 +53,11 @@ func RoutingHeaders(hs []service.SubHeader, rendered []HeaderValue, ua, title st
 			return rendered
 		}
 	}
-	value := providerRouting(ua, title, r)
+	var extraSites, extraIPs []string
+	if format == FormatHapp || format == FormatXray {
+		extraSites, extraIPs = collectHappGeoTags(body)
+	}
+	value := providerRoutingWithExtras(ua, title, format, r, extraSites, extraIPs)
 	return append(rendered, HeaderValue{Name: "Routing", Value: value})
 }
 
@@ -100,25 +111,25 @@ func FragmentHeaders(hs []service.SubHeader, rendered []HeaderValue, ua string, 
 	return rendered
 }
 
-func providerRouting(ua, title string, r service.ClientRouting) string {
+func providerRoutingWithExtras(ua, title string, format Format, r service.ClientRouting, extraSites, extraIPs []string) string {
 	if title == "" {
 		title = "vynel"
 	}
-	if keqClient.MatchString(ua) {
+	if format != FormatHapp && keqClient.MatchString(ua) {
 		// Since 0.34.0 KeqDroid accepts base64 Xray rules in Routing. Unlike its Happ
 		// importer, this retains rule order: explicit proxy rules precede RU/direct.
 		// The app ignores unsupported process/protocol/DNS rules rather than widening them.
 		b, _ := json.Marshal(map[string]any{"name": title, "rules": xrayRules(r)})
 		return base64.StdEncoding.EncodeToString(b)
 	}
-	if v2rayTunClient.MatchString(ua) {
+	if format != FormatHapp && v2rayTunClient.MatchString(ua) {
 		return v2rayTunRouting(title, r)
 	}
 	scheme := "happ"
-	if clientRe(`(?i)\bincy\b`).MatchString(ua) {
+	if format != FormatHapp && clientRe(`(?i)\bincy\b`).MatchString(ua) {
 		scheme = "incy"
 	}
-	return buildHappRouting(scheme, title, r)
+	return buildHappRouting(scheme, title, r, extraSites, extraIPs)
 }
 
 // v2rayTunRouting renders a Base64-encoded v2RayTun routing JSON object.

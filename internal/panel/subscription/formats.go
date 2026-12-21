@@ -19,10 +19,11 @@ type Format string
 
 // Supported formats.
 const (
-	FormatBase64  Format = "base64"  // vless:// and hysteria2:// links, one per line, base64 (v2rayN/NG, Happ, v2RayTun, Streisand, Hiddify)
+	FormatBase64  Format = "base64"  // vless:// and hysteria2:// links, one per line, base64 (v2rayN/NG, v2RayTun, Streisand, Hiddify, keqwrt)
 	FormatMihomo  Format = "mihomo"  // Clash Meta / Mihomo / FlClash / Stash YAML
 	FormatSingBox Format = "singbox" // full sing-box JSON (SFA/SFI)
 	FormatKaring  Format = "karing"  // sing-box outbounds + remote rule sets imported by Karing
+	FormatHapp    Format = "happ"    // JSON array of full Xray configs in Happ format (meta, split DNS, routing, balancers)
 	FormatXray    Format = "xray"    // JSON array of full Xray client configs
 	FormatHTML    Format = "html"    // page for browsers
 )
@@ -38,6 +39,8 @@ func ParseFormat(s string) (Format, bool) {
 		return FormatSingBox, true
 	case "karing":
 		return FormatKaring, true
+	case "happ", "happ-json":
+		return FormatHapp, true
 	case "xray", "json", "xray-json":
 		return FormatXray, true
 	case "html":
@@ -53,7 +56,7 @@ func ParseFormat(s string) (Format, bool) {
 func (f Format) Supports(h service.Host) bool {
 	if h.Balancer != nil {
 		switch f {
-		case FormatXray, FormatMihomo, FormatSingBox:
+		case FormatXray, FormatHapp, FormatMihomo, FormatSingBox:
 			return len(compatibleMembers(f, h.Balancer)) > 0
 		default:
 			return false
@@ -79,6 +82,12 @@ func (f Format) Supports(h service.Host) bool {
 			return ok
 		}
 		return h.PQV == "" && (h.Network == "tcp" || h.Network == "hysteria" || h.Network == "xhttp")
+	case FormatHapp:
+		if h.Raw != "" {
+			_, _, ok := xrayRawOutbound(h.Raw, "proxy")
+			return ok
+		}
+		return true
 	}
 	return h.Raw == ""
 }

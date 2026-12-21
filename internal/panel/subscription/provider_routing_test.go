@@ -45,12 +45,17 @@ func TestKeqDroidMixedExternalServers(t *testing.T) {
 	if err := e.svc.SetClientRouting(e.ctx, actor, &r); err != nil {
 		t.Fatal(err)
 	}
-	// Default rule gives KeqDroid base64 links (local + external) and Routing header.
-	for _, ua := range []string{"KeqDroid/0.34.1", "Happ/4.1", "INCY/3.6.5"} {
-		rec := e.get(e.path(), ua, "hw-1")
+	// Default rule gives KeqDroid and INCY base64 links (local + external) and Routing header;
+	// Happ gets base64 on /base64 and Happ JSON (converting Xray-compatible external links) by default.
+	for _, req := range []struct{ path, ua string }{
+		{e.path(), "KeqDroid/0.34.1"},
+		{e.path() + "/base64", "Happ/4.1"},
+		{e.path(), "INCY/3.6.5"},
+	} {
+		rec := e.get(req.path, req.ua, "hw-1")
 		ls := links(t, rec)
 		if len(ls) != 12 {
-			t.Fatalf("%s: got %d links", ua, len(ls))
+			t.Fatalf("%s: got %d links", req.ua, len(ls))
 		}
 		for _, link := range external {
 			if !slices.Contains(ls, link) {
@@ -58,8 +63,19 @@ func TestKeqDroidMixedExternalServers(t *testing.T) {
 			}
 		}
 		if rec.Header().Get("Routing") == "" {
-			t.Fatalf("%s: missing Routing header", ua)
+			t.Fatalf("%s: missing Routing header", req.ua)
 		}
+	}
+	happRec := e.get(e.path(), "Happ/4.1", "hw-1")
+	if happRec.Header().Get("Routing") == "" {
+		t.Fatal("Happ JSON missing Routing header")
+	}
+	var happCfgs []map[string]any
+	if err := json.Unmarshal(happRec.Body.Bytes(), &happCfgs); err != nil || len(happCfgs) != 9 {
+		t.Fatalf("Happ JSON expected 9 Xray v26-compatible configs (2 local + 7 external; tuic/anytls/insecure=1 excluded), got %d err=%v", len(happCfgs), err)
+	}
+	for _, cfg := range happCfgs {
+		validateXrayConfigInProcess(t, cfg)
 	}
 	// When the admin switches KeqDroid's rule to Xray JSON, mixed payload preserves both local JSON configs and external links.
 	rules, _ := e.svc.SubRules(e.ctx)
