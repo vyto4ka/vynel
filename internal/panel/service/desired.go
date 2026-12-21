@@ -655,6 +655,9 @@ func (s *Service) EnsureDefaults(ctx context.Context) error {
 		if err := migrateKeqDroidRule(ctx, q); err != nil {
 			return err
 		}
+		if err := migrateHappAndKeqwrtRules(ctx, q); err != nil {
+			return err
+		}
 		if err := migrateKeqDroidMacOS(ctx, q); err != nil {
 			return err
 		}

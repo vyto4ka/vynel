@@ -287,11 +287,23 @@ func (s *Server) subTest(r *http.Request) (any, error) {
 		return nil, err
 	}
 	subURL := s.subURLFor(r, u)
+	var renderedBody string
+	var decodedUris string
+	var bodyBytes []byte
+	if format != subscription.FormatHTML {
+		var uris string
+		bodyBytes, _, uris, err = subscription.RenderBody(format, selection.Hosts, selection.Reason, u.UUID, in.UserAgent, subURL, rule, routing)
+		if err != nil {
+			return nil, err
+		}
+		renderedBody = string(bodyBytes)
+		decodedUris = uris
+	}
 	vars := subscription.UserVars(u, subURL, b, time.Now())
 	headers := subscription.RenderClientHeaders(hs, vars, in.UserAgent, format, routing)
-	// Automatic provider routing for link-based subscriptions (Happ, INCY, KeqDroid, v2RayTun).
+	// Automatic provider routing for link-based and Happ/INCY JSON subscriptions.
 	if subscription.LinkRouting(format, in.UserAgent, selection.Hosts) {
-		headers = subscription.RoutingHeaders(hs, headers, in.UserAgent, b.Title, routing)
+		headers = subscription.RoutingHeadersForBody(hs, headers, in.UserAgent, b.Title, format, routing, bodyBytes)
 	}
 	headers = subscription.FragmentHeaders(hs, headers, in.UserAgent, format, routing)
 	page, err := s.svc.SubPage(ctx)
@@ -328,16 +340,6 @@ func (s *Server) subTest(r *http.Request) (any, error) {
 			client = rule.Pattern
 		}
 		ownTemplate = rule.Template != "" && rule.Format == string(format)
-	}
-	var renderedBody string
-	var decodedUris string
-	if format != subscription.FormatHTML {
-		bodyBytes, _, uris, err := subscription.RenderBody(format, selection.Hosts, selection.Reason, u.UUID, in.UserAgent, subURL, rule, routing)
-		if err != nil {
-			return nil, err
-		}
-		renderedBody = string(bodyBytes)
-		decodedUris = uris
 	}
 	return localize(r, map[string]any{
 		"user": u.Username, "format": format, "headers": headers, "client": client,

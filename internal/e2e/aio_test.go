@@ -3,6 +3,7 @@ package e2e_test
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -155,7 +156,7 @@ func TestAllInOneOneIPOneDomain(t *testing.T) {
 	if err != nil || !strings.HasPrefix(subURL, base+"/s/") {
 		t.Fatalf("sub url %q %v", subURL, err)
 	}
-	req, _ := http.NewRequest(http.MethodGet, subURL, nil)
+	req, _ := http.NewRequest(http.MethodGet, subURL+"/base64", nil)
 	req.Header.Set("User-Agent", "Happ/3")
 	req.Header.Set("x-hwid", "phone-1")
 	resp, err = web.Do(req)
@@ -269,6 +270,19 @@ func TestAllInOneOneIPOneDomain(t *testing.T) {
 		t.Fatalf("an unknown path must be the decoy: %d %.80q", resp.StatusCode, b)
 	}
 	req, _ = http.NewRequest(http.MethodGet, subURL, nil)
+	req.Header.Set("User-Agent", "Happ/3")
+	req.Header.Set("x-hwid", "phone-1")
+	resp, err = web.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	var happCfgs []map[string]any
+	if resp.StatusCode != 200 || json.Unmarshal(b, &happCfgs) != nil || len(happCfgs) != 1 {
+		t.Fatalf("the Happ JSON subscription next to a whole-domain panel: %d %.80q", resp.StatusCode, b)
+	}
+	req, _ = http.NewRequest(http.MethodGet, subURL+"/base64", nil)
 	req.Header.Set("User-Agent", "Happ/3")
 	req.Header.Set("x-hwid", "phone-1")
 	resp, err = web.Do(req)

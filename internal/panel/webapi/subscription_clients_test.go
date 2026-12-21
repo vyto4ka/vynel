@@ -158,6 +158,32 @@ func TestSubscriptionTestBodyAndDecodedUris(t *testing.T) {
 		t.Fatalf("xray test: %d %+v", w.Code, xray)
 	}
 
+	// Happ JSON (explicit format and User-Agent match, including RU direct and custom template)
+	w = c.do("POST", "/api/subscription/test", fmt.Sprintf(`{"userId":%d,"userAgent":"Happ/4.8.0"}`, u.ID), true)
+	var happResp testResp
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &happResp) != nil || happResp.Format != "happ" || !strings.Contains(happResp.Body, `"geosite:category-ru"`) || !strings.Contains(happResp.Body, `"geoip:ru"`) || happResp.DecodedUris != "" {
+		t.Fatalf("happ test: %d %+v", w.Code, happResp)
+	}
+	w = c.do("POST", "/api/subscription/template", `{"format":"happ","text":"{\"meta\":{\"serverDescription\":\"Reality\"},\"inbounds\":[{\"tag\":\"socks\",\"listen\":\"127.0.0.1\",\"port\":10808,\"protocol\":\"socks\"}]}"}`, true)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"summary"`) || !strings.Contains(w.Body.String(), "Reality") {
+		t.Fatalf("happ template check failed: %d %s", w.Code, w.Body.String())
+	}
+	w = c.do("POST", "/api/subscription/template", `{"format":"happ","text":"{\"inbounds\":[{\"tag\":\"mixed\",\"listen\":\"127.0.0.1\",\"port\":10808,\"protocol\":\"mixed\"}]}"}`, true)
+	if w.Code != 400 || !strings.Contains(w.Body.String(), "mixed") {
+		t.Fatalf("happ mixed inbound template must fail check: %d %s", w.Code, w.Body.String())
+	}
+	w = c.do("POST", "/api/subscription/test", fmt.Sprintf(`{"userId":%d,"userAgent":"Happ/4.8.0","rules":[{"pattern":"(?i)\\bhapp\\b","format":"happ","enabled":true,"note":"Happ","template":"{\"meta\":{\"serverDescription\":\"Custom Happ\"},\"outbounds\":[{\"tag\":\"proxy\"}]}"}]}`, u.ID), true)
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &happResp) != nil || !strings.Contains(happResp.Body, `"Custom Happ"`) || !strings.Contains(happResp.Body, `"geosite:category-ru"`) {
+		t.Fatalf("happ custom template preview missing meta or RU direct: %d %+v", w.Code, happResp)
+	}
+
+	// keqwrt User-Agent matches base64 links
+	w = c.do("POST", "/api/subscription/test", fmt.Sprintf(`{"userId":%d,"userAgent":"keqwrt/0.2.2 (Xray)","os":"OpenWrt"}`, u.ID), true)
+	var keqResp testResp
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &keqResp) != nil || keqResp.Format != "base64" || !strings.Contains(keqResp.DecodedUris, "vless://") {
+		t.Fatalf("keqwrt test: %d %+v", w.Code, keqResp)
+	}
+
 	// Karing JSON
 	w = c.do("POST", "/api/subscription/test", fmt.Sprintf(`{"userId":%d,"format":"karing"}`, u.ID), true)
 	var karing testResp

@@ -182,13 +182,13 @@ func TestHysteria2NextToReality(t *testing.T) {
 		b, _ := io.ReadAll(resp.Body)
 		return b
 	}
-	links := decodeLinks(t, sub("Happ/3", ""))
+	links := decodeLinks(t, sub("Happ/3", "/base64"))
 	if len(links) != 2 || !strings.HasPrefix(links[1], "hysteria2://"+alice.UUID+"@"+domain+":"+strconv.Itoa(port)+"/?") {
 		t.Fatalf("links %v", links)
 	}
 
 	var configs []map[string]any
-	if err := json.Unmarshal(sub("x", "/json"), &configs); err != nil || len(configs) != 2 {
+	if err := json.Unmarshal(sub("Happ/3", ""), &configs); err != nil || len(configs) != 2 {
 		t.Fatalf("json subscription: %v", err)
 	}
 	cfg := configs[1]

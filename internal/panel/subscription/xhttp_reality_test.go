@@ -78,9 +78,17 @@ func newXHTTPRealityEnv(t *testing.T, values map[string]any, port int) *xhttpRea
 
 func TestXHTTPRealityLinkAndMihomo(t *testing.T) {
 	e := newXHTTPRealityEnv(t, map[string]any{"XHTTP_PATH": "/assets/sync", "XHTTP_OBFS": "cookie", "FINGERPRINT": "safari"}, 0)
-	ls := links(t, e.get(e.path(), "Happ/3.1.0", "hw-1"))
+	var happCfgs []map[string]any
+	if err := json.Unmarshal(e.get(e.path(), "Happ/3.1.0", "hw-1").Body.Bytes(), &happCfgs); err != nil || len(happCfgs) != 1 {
+		t.Fatalf("happ json: %v", err)
+	}
+	validateXrayConfigInProcess(t, happCfgs[0])
+	ls := links(t, e.get(e.path()+"/base64", "Happ/3.1.0", "hw-1"))
 	if len(ls) != 1 {
 		t.Fatalf("links %v", ls)
+	}
+	if keq := links(t, e.get(e.path(), "keqwrt/0.2.2 (Xray)", "hw-1")); len(keq) != 1 || keq[0] != ls[0] {
+		t.Fatalf("keqwrt link mismatch: %v vs %v", keq, ls)
 	}
 	l := ls[0]
 	for _, want := range []string{"@example.test:443", "type=xhttp", "security=reality", "sni=example.test", "host=example.test",
@@ -345,10 +353,18 @@ func TestHysteria2Formats(t *testing.T) {
 	u, _ := svc.CreateUser(ctx, actor, service.CreateUserInput{Username: "alice"})
 	e := &env{ctx: ctx, svc: svc, h: NewHandler(svc, nil), user: u}
 
-	ls := links(t, e.get(e.path(), "Happ/3.1.0", "hw-1"))
+	var happCfgs []map[string]any
+	if err := json.Unmarshal(e.get(e.path(), "Happ/3.1.0", "hw-1").Body.Bytes(), &happCfgs); err != nil || len(happCfgs) != 1 {
+		t.Fatalf("happ json hy2: %v", err)
+	}
+	validateXrayConfigInProcess(t, happCfgs[0])
+	ls := links(t, e.get(e.path()+"/base64", "Happ/3.1.0", "hw-1"))
 	if len(ls) != 1 || !strings.HasPrefix(ls[0], "hysteria2://"+u.UUID+"@nl.example.com:443/?") ||
 		!strings.Contains(ls[0], "sni=nl.example.com") || !strings.Contains(ls[0], "alpn=h3") || !strings.Contains(ls[0], "#%F0%9F%87%B3%F0%9F%87%B1") {
 		t.Fatalf("links %v", ls)
+	}
+	if keq := links(t, e.get(e.path(), "keqwrt/0.2.2 (Xray)", "hw-1")); len(keq) != 1 || keq[0] != ls[0] {
+		t.Fatalf("keqwrt hy2 link mismatch: %v vs %v", keq, ls)
 	}
 	var doc struct {
 		Proxies []map[string]any `yaml:"proxies"`

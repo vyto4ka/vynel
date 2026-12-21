@@ -132,6 +132,7 @@ func selectHosts(ctx context.Context, svc *service.Service, u *store.User, r *ht
 	}
 	ua := r.UserAgent()
 	oldKaring := karingClient.MatchString(ua) && karingOlderThan(ua, 1, 2, 26)
+	isKeqwrt := keqwrtClient.MatchString(ua) && out.Format == FormatBase64
 	sbCore := singBoxCore.MatchString(ua) && (out.Format == FormatSingBox || (out.Format == FormatBase64 && mayLink))
 	for _, host := range hosts {
 		s := ServerSummary{Name: host.Remark, Node: host.NodeCode, Protocol: host.Protocol, Network: host.Network}
@@ -146,6 +147,12 @@ func selectHosts(ctx context.Context, svc *service.Service, u *store.User, r *ht
 			s.Excluded = "xhttp"
 		case host.Network == "xhttp" && oldKaring && karingNeeds1226(host):
 			s.Excluded = "xhttp"
+		case isKeqwrt && !keqwrtSupportsHost(host):
+			if host.Raw != "" {
+				s.Excluded = "raw"
+			} else {
+				s.Excluded = "format"
+			}
 		case host.Raw != "" && !out.Format.Supports(host) && !mixed:
 			s.Excluded = "raw"
 		case !out.Format.Supports(host) && !mixed:
@@ -171,4 +178,18 @@ func selectHosts(ctx context.Context, svc *service.Service, u *store.User, r *ht
 		}
 	}
 	return out, nil
+}
+
+// keqwrtSupportsHost reports whether Lemonochka/keqwrt can import the host as a subscription link
+// (VLESS, Hysteria2 / hy2, or WireGuard / AmneziaWG INI).
+func keqwrtSupportsHost(h service.Host) bool {
+	if h.Raw != "" {
+		low := strings.ToLower(strings.TrimSpace(h.Raw))
+		return strings.HasPrefix(low, "vless://") ||
+			strings.HasPrefix(low, "hysteria2://") ||
+			strings.HasPrefix(low, "hy2://") ||
+			strings.HasPrefix(low, "hysteria://") ||
+			(strings.Contains(h.Raw, "[Interface]") && strings.Contains(h.Raw, "[Peer]"))
+	}
+	return h.Protocol == "" || h.Protocol == "vless" || h.Protocol == "hysteria"
 }

@@ -27,30 +27,38 @@ const (
 	SettingSubRules         = "sub.ua_rules"          // JSON []SubRule; empty = DefaultSubRules
 	SettingSubKeqDroidLinks = "sub.keqdroid_links_v1" // "1" once untouched KeqDroid xray default moved to base64
 	SettingSubKeqDroidMacOS = "sub.keqdroid_macos_v1" // "1" once untouched KeqDroid app platforms gained macos
+	SettingSubHappKeqwrtV1  = "sub.happ_keqwrt_v1"    // "1" once untouched rules split out Happ JSON and added keqwrt
 )
 
 // SubRule maps a User-Agent to a subscription format; the first enabled match wins.
 type SubRule struct {
 	Pattern string `json:"pattern"` // regexp on the User-Agent
-	Format  string `json:"format"`  // base64 | mihomo | singbox | xray | html
+	Format  string `json:"format"`  // base64 | mihomo | singbox | karing | happ | xray | html
 	Enabled bool   `json:"enabled"`
 	Note    string `json:"note,omitempty"`
-	// Template is the client's own config to put the servers into (Mihomo YAML, sing-box JSON
-	// or Xray JSON, as in Remnawave); "" = the panel's own, with the subscription routing.
+	// Template is the client's own config to put the servers into (Mihomo YAML, sing-box JSON,
+	// Happ JSON or Xray JSON, as in Remnawave); "" = the panel's own, with the subscription routing.
 	Template string `json:"template,omitempty"`
 }
 
 // SubFormats are the formats a rule may pick.
-var SubFormats = []string{"base64", "mihomo", "singbox", "karing", "xray", "html"}
+var SubFormats = []string{"base64", "mihomo", "singbox", "karing", "happ", "xray", "html"}
+
+const (
+	legacyXrayAppsPattern = `(?i)happ|v2raytun|v2rayn|v2rayng|streisand|hiddify|incy|shadowrocket|nekobox|nekoray|v2box|foxray`
+	xrayAppsPattern       = `(?i)v2raytun|v2rayn|v2rayng|streisand|hiddify|incy|shadowrocket|nekobox|nekoray|v2box|foxray`
+)
 
 // DefaultSubRules are the built-in rules (docs/ARCHITECTURE.md §8.3).
 func DefaultSubRules() []SubRule {
 	return []SubRule{
 		{Pattern: `(?i)keqdroid|keqdis`, Format: "base64", Enabled: true, Note: "KeqDroid"},
+		{Pattern: `(?i)keqwrt`, Format: "base64", Enabled: true, Note: "keqwrt"},
+		{Pattern: `(?i)\bhapp\b`, Format: "happ", Enabled: true, Note: "Happ"},
 		{Pattern: `(?i)karing`, Format: "karing", Enabled: true, Note: "Karing"},
 		{Pattern: `(?i)clash|mihomo|stash|flclash|koala`, Format: "mihomo", Enabled: true, Note: "Clash / Mihomo"},
 		{Pattern: `(?i)sing-?box|\bSF[AIMT]\b`, Format: "singbox", Enabled: true, Note: "sing-box"},
-		{Pattern: `(?i)happ|v2raytun|v2rayn|v2rayng|streisand|hiddify|incy|shadowrocket|nekobox|nekoray|v2box|foxray`, Format: "base64", Enabled: true, Note: "Xray-приложения"},
+		{Pattern: xrayAppsPattern, Format: "base64", Enabled: true, Note: "Xray-приложения"},
 	}
 }
 
@@ -114,6 +122,78 @@ func migrateKeqDroidRule(ctx context.Context, q store.DBTX) error {
 		return store.SetSetting(ctx, q, SettingSubKeqDroidLinks, "1")
 	}
 	return nil
+}
+
+// migrateHappAndKeqwrtRules splits an untouched combined Xray-apps rule so Happ gets its own
+// client entry in Happ JSON format and adds keqwrt (links) once, leaving custom admin rules alone.
+func migrateHappAndKeqwrtRules(ctx context.Context, q store.DBTX) error {
+	migrated, _, err := store.GetSetting(ctx, q, SettingSubHappKeqwrtV1)
+	if err != nil || migrated == "1" {
+		return err
+	}
+	raw, ok, err := store.GetSetting(ctx, q, SettingSubRules)
+	if err != nil {
+		return err
+	}
+	if !ok || strings.TrimSpace(raw) == "" {
+		return store.SetSetting(ctx, q, SettingSubHappKeqwrtV1, "1")
+	}
+	var rs []SubRule
+	if json.Unmarshal([]byte(raw), &rs) != nil {
+		return store.SetSetting(ctx, q, SettingSubHappKeqwrtV1, "1")
+	}
+	hasKeqwrt, hasOwnHapp := false, false
+	keqIdx, legacyIdx := -1, -1
+	for i, r := range rs {
+		re, err := regexp.Compile(r.Pattern)
+		if err == nil && re.MatchString("keqwrt/0.2.2 (Xray)") {
+			hasKeqwrt = true
+		}
+		if r.Pattern == `(?i)keqdroid|keqdis` && keqIdx < 0 {
+			keqIdx = i
+		}
+		isLegacyCombined := r.Pattern == legacyXrayAppsPattern && r.Format == "base64" &&
+			strings.TrimSpace(r.Template) == "" && (r.Note == "Xray-приложения" || r.Note == "Приложения на ядре Xray")
+		if isLegacyCombined && legacyIdx < 0 {
+			legacyIdx = i
+			continue
+		}
+		if err == nil && re.MatchString("Happ/4.8.0") {
+			hasOwnHapp = true
+		}
+	}
+	changed := false
+	if legacyIdx >= 0 {
+		rs[legacyIdx].Pattern = xrayAppsPattern
+		changed = true
+		if !hasOwnHapp {
+			insertAt := legacyIdx
+			if keqIdx >= 0 && keqIdx < legacyIdx {
+				insertAt = keqIdx + 1
+			}
+			rs = slices.Insert(rs, insertAt, SubRule{Pattern: `(?i)\bhapp\b`, Format: "happ", Enabled: true, Note: "Happ"})
+			if legacyIdx >= insertAt {
+				legacyIdx++
+			}
+		}
+	}
+	// Only add keqwrt automatically when updating a standard rule set (with KeqDroid or Xray-приложения),
+	// so focused single-rule lists are not bloated with extra entries.
+	if !hasKeqwrt && (keqIdx >= 0 || legacyIdx >= 0) {
+		insertAt := 0
+		if keqIdx >= 0 {
+			insertAt = keqIdx + 1
+		}
+		rs = slices.Insert(rs, insertAt, SubRule{Pattern: `(?i)keqwrt`, Format: "base64", Enabled: true, Note: "keqwrt"})
+		changed = true
+	}
+	if changed {
+		b, _ := json.Marshal(rs)
+		if err := store.SetSetting(ctx, q, SettingSubRules, string(b)); err != nil {
+			return err
+		}
+	}
+	return store.SetSetting(ctx, q, SettingSubHappKeqwrtV1, "1")
 }
 
 // migrateKeqDroidMacOS adds macOS to an untouched saved KeqDroid entry in sub.page once
@@ -658,7 +738,7 @@ func CheckClientTemplate(format, text string) error {
 				return invalid("proxies должен быть списком")
 			}
 		}
-	case "singbox", "xray":
+	case "singbox", "xray", "happ":
 		var doc any
 		if err := json.Unmarshal([]byte(text), &doc); err != nil {
 			var se *json.SyntaxError
@@ -667,7 +747,7 @@ func CheckClientTemplate(format, text string) error {
 			}
 			return invalid("ошибка JSON: %v", err)
 		}
-		if l, ok := doc.([]any); ok && format == "xray" && len(l) == 1 {
+		if l, ok := doc.([]any); ok && (format == "xray" || format == "happ") && len(l) == 1 {
 			doc = l[0] // a subscription of one config: its config is the template
 		}
 		m, ok := doc.(map[string]any)
@@ -679,8 +759,36 @@ func CheckClientTemplate(format, text string) error {
 				return invalid("outbounds должен быть списком")
 			}
 		}
+		if format == "happ" {
+			if meta, ok := m["meta"]; ok && meta != nil {
+				if _, ok := meta.(map[string]any); !ok {
+					return invalid("meta должен быть объектом")
+				}
+			}
+			if rt, ok := m["routing"]; ok && rt != nil {
+				if _, ok := rt.(map[string]any); !ok {
+					return invalid("routing должен быть объектом")
+				}
+			}
+			if dns, ok := m["dns"]; ok && dns != nil {
+				if _, ok := dns.(map[string]any); !ok {
+					return invalid("dns должен быть объектом")
+				}
+			}
+			if inbs, ok := m["inbounds"]; ok && inbs != nil {
+				list, ok := inbs.([]any)
+				if !ok {
+					return invalid("inbounds должен быть списком")
+				}
+				for _, item := range list {
+					if im, ok := item.(map[string]any); ok && im["protocol"] == "mixed" {
+						return invalid("в Happ JSON локальный inbound mixed не работает на iOS — используйте отдельные socks и http")
+					}
+				}
+			}
+		}
 	default:
-		return invalid("свой шаблон бывает у Mihomo, sing-box и Xray JSON, у формата %q его нет", format)
+		return invalid("свой шаблон бывает у Mihomo, sing-box, Happ JSON и Xray JSON, у формата %q его нет", format)
 	}
 	return nil
 }

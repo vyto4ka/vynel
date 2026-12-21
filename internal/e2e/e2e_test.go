@@ -5,6 +5,7 @@ package e2e_test
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -421,10 +422,24 @@ func must(t *testing.T, err error) {
 	}
 }
 
-// fetchSubscriptionLink downloads the user's subscription as Happ would and returns the link of tag.
+// fetchSubscriptionLink downloads the user's subscription as Happ (/base64 and default JSON) and returns the link of tag.
 func fetchSubscriptionLink(t *testing.T, panel *panelRun, u *store.User, tag, hwid string) string {
 	t.Helper()
-	req, _ := http.NewRequest(http.MethodGet, "http://"+panel.subAddr+service.DefaultSubPrefix+u.SubToken, nil)
+	jsonReq, _ := http.NewRequest(http.MethodGet, "http://"+panel.subAddr+service.DefaultSubPrefix+u.SubToken, nil)
+	jsonReq.Header.Set("User-Agent", "Happ/3.0")
+	jsonReq.Header.Set("x-hwid", hwid)
+	jsonResp, err := http.DefaultClient.Do(jsonReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsonBody, _ := io.ReadAll(jsonResp.Body)
+	jsonResp.Body.Close()
+	var cfgs []map[string]any
+	if jsonResp.StatusCode != http.StatusOK || json.Unmarshal(jsonBody, &cfgs) != nil || len(cfgs) == 0 {
+		t.Fatalf("expected Happ JSON subscription, got status=%d body=%q", jsonResp.StatusCode, jsonBody)
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, "http://"+panel.subAddr+service.DefaultSubPrefix+u.SubToken+"/base64", nil)
 	req.Header.Set("User-Agent", "Happ/3.0")
 	req.Header.Set("x-hwid", hwid)
 	resp, err := http.DefaultClient.Do(req)

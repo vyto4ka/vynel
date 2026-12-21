@@ -125,6 +125,7 @@ export const resetLabels: Record<string, string> = {
 export const clientTypes: Record<string, string> = {
   get auto() { return t('format.client_auto') },
   get base64() { return t('format.client_base64') },
+  happ: 'Happ JSON',
   mihomo: 'Clash / Mihomo',
   singbox: 'sing-box',
   karing: 'Karing',

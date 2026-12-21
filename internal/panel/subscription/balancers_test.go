@@ -41,8 +41,10 @@ type strictXrayDoc struct {
 	Outbounds []struct {
 		Tag            string         `json:"tag"`
 		Protocol       string         `json:"protocol"`
+		SendThrough    string         `json:"sendThrough"`
 		Settings       map[string]any `json:"settings"`
 		StreamSettings map[string]any `json:"streamSettings"`
+		Mux            map[string]any `json:"mux"`
 	} `json:"outbounds"`
 	Routing *struct {
 		DomainStrategy string `json:"domainStrategy"`
@@ -70,6 +72,7 @@ type strictXrayDoc struct {
 			Process     []string `json:"process"`
 		} `json:"rules"`
 	} `json:"routing"`
+	Stats            map[string]any `json:"stats"`
 	Observatory      map[string]any `json:"observatory"`
 	BurstObservatory *struct {
 		SubjectSelector []string `json:"subjectSelector"`
@@ -110,6 +113,7 @@ func validateXrayConfigInProcess(t *testing.T, cfg map[string]any) {
 		t.Fatalf("clone xray config: %v", err)
 	}
 	delete(strictMap, "remarks")
+	delete(strictMap, "meta")
 	strictRaw, err := json.Marshal(strictMap)
 	if err != nil {
 		t.Fatalf("marshal strict xray config: %v", err)

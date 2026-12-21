@@ -27,7 +27,7 @@ const allTabs: [string, string, 'basic' | 'engineer'][] = [
 const platformNames: Record<string, string> = { android: 'Android', ios: 'iOS', windows: 'Windows', macos: 'macOS', linux: 'Linux' }
 
 const formatNames: Record<string, string> = {
-  base64: t('subscription.vless_links_base64'), mihomo: 'Clash / Mihomo YAML', singbox: 'sing-box JSON', karing: 'Karing (sing-box)', xray: 'Xray JSON', html: t('subscription.browser_page'),
+  base64: t('subscription.vless_links_base64'), happ: 'Happ JSON', mihomo: 'Clash / Mihomo YAML', singbox: 'sing-box JSON', karing: 'Karing (sing-box)', xray: 'Xray JSON', html: t('subscription.browser_page'),
 }
 
 function initServerItems(list: SubServerItem[] | undefined): SubServerItem[] {
@@ -840,7 +840,7 @@ function HeaderForm({ h, onClose, onSave }: { h: SubHeader; onClose: () => void;
 }
 
 function TestTab({ headers, basics, users, rules, servers, dirty, routing, page }: { routing: ClientRouting; page: SubPage; headers: SubHeader[]; basics: SubBasics; users: User[]; rules: SubRule[]; servers: SubServerItem[]; dirty: boolean }) {
-  const uas = ['keqdroid/0.39.3', 'Happ/4.8.0', 'INCY/3.6.5', 'v2RayTun/5.25.82', 'karing/1.2.26.2934', 'Hiddify/4.1.1 (android)', 'clash-verge/v2.2.3', 'FlClashX/0.5.8 core/1.19.34', 'SFA/1.14.0', 'Streisand/1.6.76', 'v2rayNG/2.2.6', 'v2rayN/7.19.3']
+  const uas = ['keqdroid/0.39.3', 'keqwrt/0.2.2 (Xray)', 'Happ/4.8.0', 'INCY/3.6.5', 'v2RayTun/5.25.82', 'karing/1.2.26.2934', 'Hiddify/4.1.1 (android)', 'clash-verge/v2.2.3', 'FlClashX/0.5.8 core/1.19.34', 'SFA/1.14.0', 'Streisand/1.6.76', 'v2rayNG/2.2.6', 'v2rayN/7.19.3']
   const [ua, setUa] = useState(uas[0])
   const [userId, setUserId] = useState(0)
   const [hwid, setHwid] = useState('')
@@ -920,7 +920,7 @@ function TestTab({ headers, basics, users, rules, servers, dirty, routing, page 
               <Badge>{renderedBody.length} chars</Badge>
             </div>
             <div className="card-pad" style={{ paddingTop: 0 }}>
-              {data?.format === 'mihomo' || data?.format === 'singbox' || data?.format === 'karing' || data?.format === 'xray' ? (
+              {data?.format === 'mihomo' || data?.format === 'singbox' || data?.format === 'karing' || data?.format === 'happ' || data?.format === 'xray' ? (
                 <CodeEditor lang={bodyLang} value={renderedBody} readOnly height={460} />
               ) : (
                 <pre className="code" style={{ maxHeight: 460 }}>{renderedBody}</pre>
@@ -959,13 +959,46 @@ function TestTab({ headers, basics, users, rules, servers, dirty, routing, page 
 // Что можно отдавать клиенту: ссылки — галочка «просто ссылками» для любого приложения.
 const clientFormats: [string, string, string][] = [
   ['base64', t('subscription.links'), t('subscription.vless_hysteria2_understood')],
+  ['happ', 'Happ JSON', t('subscription.happ_json_format')],
   ['xray', 'Xray JSON', t('subscription.a_full_config_with_routes')],
   ['mihomo', 'Mihomo', 'Clash Meta YAML (FlClashX, Clash Verge, Koala)'],
   ['singbox', 'sing-box', t('subscription.json_for_sing_box_and')],
   ['karing', 'Karing', t('subscription.karing_import_profile')],
   ['html', t('subscription.page'), t('subscription.a_page_with_qr_and')],
 ]
-const templateFormats = ['mihomo', 'singbox', 'xray']
+const templateFormats = ['mihomo', 'singbox', 'happ', 'xray']
+
+const happStarterTemplate = JSON.stringify({
+  meta: {
+    serverDescription: '',
+  },
+  log: {
+    loglevel: 'warning',
+  },
+  inbounds: [
+    {
+      tag: 'socks',
+      listen: '127.0.0.1',
+      port: 10808,
+      protocol: 'socks',
+      settings: { udp: true, auth: 'noauth' },
+      sniffing: { enabled: true, routeOnly: true, destOverride: ['http', 'tls', 'quic'] },
+    },
+    {
+      tag: 'http',
+      listen: '127.0.0.1',
+      port: 10809,
+      protocol: 'http',
+      sniffing: { enabled: true, routeOnly: true, destOverride: ['http', 'tls'] },
+    },
+  ],
+  outbounds: [
+    { tag: 'proxy' },
+    { tag: 'direct', protocol: 'freedom' },
+    { tag: 'block', protocol: 'blackhole', settings: { response: { type: 'http' } } },
+    { tag: 'dns-out', protocol: 'dns' },
+  ],
+}, null, 2)
 
 // ClientsTab — приложения по User-Agent: что каждому отдавать и, при желании, свой шаблон конфига.
 function ClientsTab({ rules, set, routing, setRouting, onReset }: {
@@ -1007,6 +1040,7 @@ function ClientsTab({ rules, set, routing, setRouting, onReset }: {
       direct: merge(routing.direct, t.direct), proxy: merge(routing.proxy, t.proxy), block: merge(routing.block, t.block),
     })
   }
+  const tplFormatLabel = r?.format === 'mihomo' ? 'Mihomo YAML' : r?.format === 'singbox' ? 'sing-box JSON' : r?.format === 'happ' ? 'Happ JSON' : 'Xray JSON'
   return (
     <>
       <div className="card card-pad">
@@ -1056,8 +1090,12 @@ function ClientsTab({ rules, set, routing, setRouting, onReset }: {
             </div>
             {templateFormats.includes(r.format) && (
               <div style={{ marginTop: 16 }}>
-                <Field label={t('subscription.own_template_2')} help={t('subscription.empty_the_panel_builds_the')} info={<><Trans k="subscription.paste_a_ready_config_for" v={{ v: r.format === 'mihomo' ? 'Mihomo YAML' : r.format === 'singbox' ? 'sing-box JSON' : 'Xray JSON' }} />{' '}{r.format === 'mihomo' ? t('subscription.into_proxies_and_into_all') :
-                  r.format === 'singbox' ? t('subscription.into_outbounds_where_selector') : t('subscription.in_place_of_the_outbound')}.</>}>
+                <Field
+                  label={r.format === 'happ' ? t('subscription.happ_json_template_label') : t('subscription.own_template_2')}
+                  help={r.format === 'happ' ? t('subscription.happ_template_help') : t('subscription.empty_the_panel_builds_the')}
+                  info={r.format === 'happ' ? t('subscription.happ_template_info') : <><Trans k="subscription.paste_a_ready_config_for" v={{ v: tplFormatLabel }} />{' '}{r.format === 'mihomo' ? t('subscription.into_proxies_and_into_all') :
+                    r.format === 'singbox' ? t('subscription.into_outbounds_where_selector') : t('subscription.in_place_of_the_outbound')}.</>}
+                >
                   <CodeEditor
                     lang={r.format === 'mihomo' ? 'yaml' : 'json'}
                     value={r.template || ''}
@@ -1065,12 +1103,19 @@ function ClientsTab({ rules, set, routing, setRouting, onReset }: {
                     height={320}
                   />
                 </Field>
-                {r.template?.trim() && (
-                  <div className="row" style={{ gap: 8 }}>
-                    <button className="btn sm" onClick={read}>{t('subscription.parse_the_template')}</button>
-                    <button className="btn sm ghost" onClick={() => { update({ ...r, template: '' }); setInfo(null) }}>{t('subscription.remove_the_template')}</button>
-                  </div>
-                )}
+                <div className="row" style={{ gap: 8 }}>
+                  {r.format === 'happ' && !r.template?.trim() && (
+                    <button type="button" className="btn sm" onClick={() => { update({ ...r, template: happStarterTemplate }); setInfo(null) }}>
+                      {t('subscription.fill_happ_template')}
+                    </button>
+                  )}
+                  {r.template?.trim() && (
+                    <>
+                      <button type="button" className="btn sm" onClick={read}>{t('subscription.parse_the_template')}</button>
+                      <button type="button" className="btn sm ghost" onClick={() => { update({ ...r, template: '' }); setInfo(null) }}>{t('subscription.remove_the_template')}</button>
+                    </>
+                  )}
+                </div>
                 {info && (
                   <div className="template-info">
                     <ul>{info.summary.map((x, k) => <li key={k}>{x}</li>)}</ul>
