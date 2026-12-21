@@ -1,6 +1,7 @@
 package usertransfer
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 
@@ -96,8 +97,16 @@ func (f *ExportFile) Marshal() ([]byte, error) {
 }
 
 // Unmarshal reads a file from JSON and checks its format. It also accepts a raw JSON dump
-// of Remnawave's /api/users endpoint and converts it on the fly.
+// of Remnawave's /api/users endpoint, UTF-8 BOM-prefixed files, and JSON-encoded strings.
 func Unmarshal(b []byte) (*ExportFile, error) {
+	b = stripUTF8BOM(b)
+	for i := 0; i < 2 && len(b) > 0 && b[0] == '"'; i++ {
+		var text string
+		if err := json.Unmarshal(b, &text); err != nil {
+			break
+		}
+		b = stripUTF8BOM([]byte(text))
+	}
 	f := &ExportFile{}
 	if err := json.Unmarshal(b, f); err != nil {
 		if users, ok := tryUnmarshalRemnawave(b); ok {
@@ -124,4 +133,12 @@ func Unmarshal(b []byte) (*ExportFile, error) {
 		return nil, errFormat("the export has no users")
 	}
 	return f, nil
+}
+
+func stripUTF8BOM(b []byte) []byte {
+	b = bytes.TrimSpace(b)
+	if bytes.HasPrefix(b, []byte{0xEF, 0xBB, 0xBF}) {
+		b = bytes.TrimSpace(b[3:])
+	}
+	return b
 }

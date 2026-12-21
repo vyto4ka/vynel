@@ -33,6 +33,7 @@ const (
 	SettingBotSummaryLast       = "bot.summary_last"       // date of the last summary
 	SettingBotQuickKeys         = "bot.quick_keys"         // JSON {admin id: version} of the quick buttons each admin has
 	SettingBotMiniAppFullscreen = "bot.miniapp_fullscreen" // "true" = request Telegram Mini App fullscreen mode
+	SettingBotPaused            = "bot.paused"             // "true" = bot long-polling paused (e.g. migration standby/handoff)
 	// SettingBackupPassword encrypts backups (Telegram, download, local copies) when set (secret).
 	SettingBackupPassword = "backup.password"
 )
@@ -79,6 +80,23 @@ type BotAdmin struct {
 func (s *Service) BotToken(ctx context.Context) string {
 	t, _ := s.settingFresh(ctx, SettingBotToken, "")
 	return strings.TrimSpace(t)
+}
+
+// BotPaused reports whether the Telegram bot is paused (standby or handed off to a new server).
+func (s *Service) BotPaused(ctx context.Context) bool {
+	v, _ := s.settingFresh(ctx, SettingBotPaused, "")
+	return strings.TrimSpace(v) == "true"
+}
+
+// SetBotPaused pauses or resumes the Telegram bot without deleting its token or bound admins.
+func (s *Service) SetBotPaused(ctx context.Context, actor Actor, paused bool) error {
+	val, action := "", "bot.resumed"
+	if paused {
+		val, action = "true", "bot.paused"
+	}
+	return s.mutate(ctx, change{actor: actor, action: action, entity: "setting", diff: map[string]any{"key": SettingBotPaused, "paused": paused}}, func(tx store.DBTX) error {
+		return store.SetSetting(ctx, tx, SettingBotPaused, val)
+	})
 }
 
 // SetBotToken stores the token after a format check (the bot checks it with Telegram).

@@ -90,9 +90,9 @@ func menuChildren(cmd *cobra.Command) []*cobra.Command {
 	var order []string
 	switch {
 	case cmd == cmd.Root():
-		order = []string{"admin", "node", "update", "firewall", "net", "panel", "restore", "install", "version"}
+		order = []string{"admin", "node", "update", "firewall", "net", "panel", "restore", "migrate", "install", "version"}
 	case commandKey(cmd) == "admin":
-		order = []string{"stats", "user", "group", "template", "node", "profile", "inbound", "web", "login-link", "bot", "api-token", "backup", "setting", "audit", "setup"}
+		order = []string{"stats", "user", "group", "template", "node", "profile", "inbound", "web", "login-link", "bot", "api-token", "backup", "migrate", "setting", "audit", "setup"}
 	}
 	if len(order) > 0 {
 		slices.SortStableFunc(children, func(a, b *cobra.Command) int {

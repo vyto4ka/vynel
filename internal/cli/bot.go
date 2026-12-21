@@ -29,6 +29,9 @@ func adminBotCmd() *cobra.Command {
 				fmt.Fprintln(w, "token    not set: vynel admin bot token 123456:AA… (from @BotFather)")
 			} else {
 				fmt.Fprintln(w, "token    set")
+				if s.BotPaused(ctx) {
+					fmt.Fprintln(w, "paused   yes (resume with: vynel admin bot resume)")
+				}
 			}
 			as, err := s.BotAdmins(ctx)
 			if err != nil {
@@ -77,7 +80,27 @@ func adminBotCmd() *cobra.Command {
 			return s.RemoveBotAdmin(ctx, service.ActorCLI, id)
 		}),
 	}
-	c.AddCommand(token, code, unbind)
+	pause := &cobra.Command{
+		Use: "pause", Short: "Pause the Telegram bot without removing its token (e.g. during panel migration)",
+		RunE: withService(func(ctx context.Context, s *service.Service, cmd *cobra.Command, _ []string) error {
+			if err := s.SetBotPaused(ctx, service.ActorCLI, true); err != nil {
+				return err
+			}
+			fmt.Fprintln(cmd.OutOrStdout(), "bot paused")
+			return nil
+		}),
+	}
+	resume := &cobra.Command{
+		Use: "resume", Short: "Resume a paused Telegram bot",
+		RunE: withService(func(ctx context.Context, s *service.Service, cmd *cobra.Command, _ []string) error {
+			if err := s.SetBotPaused(ctx, service.ActorCLI, false); err != nil {
+				return err
+			}
+			fmt.Fprintln(cmd.OutOrStdout(), "bot resumed")
+			return nil
+		}),
+	}
+	c.AddCommand(token, code, unbind, pause, resume)
 	return c
 }
 
@@ -97,7 +120,7 @@ func adminLoginLinkCmd() *cobra.Command {
 
 func adminBackupCmd() *cobra.Command {
 	var out string
-	var migration bool
+	var migration, keepNodes, includeCerts bool
 	c := &cobra.Command{
 		Use: "backup", Short: "Write a backup (database + internal CA) to a .tar.gz",
 		RunE: withService(func(ctx context.Context, s *service.Service, cmd *cobra.Command, _ []string) error {
@@ -106,7 +129,11 @@ func adminBackupCmd() *cobra.Command {
 				return err
 			}
 			defer func() { _ = os.Remove(tmp.Name()) }() // no-op after the rename
-			meta, err := backup.CreateWithOptions(ctx, s.Store(), adminDataDir, buildinfo.Version, tmp, backup.CreateOptions{Migration: migration})
+			meta, err := backup.CreateWithOptions(ctx, s.Store(), adminDataDir, buildinfo.Version, tmp, backup.CreateOptions{
+				Migration:       migration,
+				KeepRemoteNodes: keepNodes,
+				IncludeCerts:    includeCerts,
+			})
 			if err != nil {
 				tmp.Close()
 				return err
@@ -143,7 +170,9 @@ func adminBackupCmd() *cobra.Command {
 		}),
 	}
 	c.Flags().StringVarP(&out, "out", "o", "", "file name (default vynel-backup-<domain>-<date>.tar.gz in the current directory)")
-	c.Flags().BoolVar(&migration, "migration", false, "exclude external nodes and server IP bindings for moving to a new server")
+	c.Flags().BoolVar(&migration, "migration", false, "strip old server IP bindings for moving to a new server (also removes external nodes unless --keep-nodes is set)")
+	c.Flags().BoolVar(&keepNodes, "keep-nodes", false, "with --migration, keep external nodes, their access rules and the internal CA")
+	c.Flags().BoolVar(&includeCerts, "certs", false, "pack real (non-placeholder) TLS certificates and ACME account keys for zero-downtime HTTPS")
 	return c
 }
 
@@ -258,6 +287,8 @@ func restoreCmd() *cobra.Command {
 					"BACKUP_GATEWAY_LISTEN":     info.GatewayListen,
 					"BACKUP_GATEWAY_IP_MISSING": bool01(info.GatewayIPMissing),
 					"BACKUP_HAS_BOT":            bool01(info.HasBot),
+					"BACKUP_HAS_CERTS":          bool01(info.Meta.HasCerts),
+					"BACKUP_KEEP_REMOTE_NODES":  bool01(info.Meta.KeepRemoteNodes),
 					"BACKUP_LOGIN_MODE":         info.LoginMode,
 					"BACKUP_MIGRATION":          bool01(info.Meta.Migration),
 					"BACKUP_MODE":               info.Mode,

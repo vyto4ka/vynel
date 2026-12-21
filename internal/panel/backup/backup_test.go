@@ -560,3 +560,173 @@ func TestInspectSetupDetectsUnavailableGatewayIP(t *testing.T) {
 		})
 	}
 }
+
+func TestBackupMigrationKeepRemoteNodesCertsAndPauseBot(t *testing.T) {
+	ctx := context.Background()
+	src := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(src, "panel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	svc := service.New(st)
+	if err := svc.EnsureDefaults(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.SetupAllInOne(ctx, service.ActorCLI, service.SetupInput{
+		NodeName: "NL", Country: "NL", Domain: "vpn.example.com", SubDomain: "sub.example.com",
+		VPNIP: "198.51.100.10", SubIP: "198.51.100.11",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	remote, _, err := svc.CreateNode(ctx, service.ActorCLI, service.NodeInput{
+		Name: "DE", Country: "DE", Domain: "de.example.com",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range map[string]string{
+		service.SettingGatewayListen: "198.51.100.10:10443",
+		service.SettingGatewayAddr:   "198.51.100.10:10443",
+		service.SettingGatewaySNI:    "gw-keepme.internal",
+		service.SettingWebAddress:    "198.51.100.11",
+		service.SettingSubAddress:    "198.51.100.11",
+		"migrate.token":              `{"hash":"secret"}`,
+	} {
+		if err := svc.SetSetting(ctx, service.ActorCLI, k, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldCA, err := ca.LoadOrCreate(filepath.Join(src, "ca"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Create real certs + account key + a placeholder domain (which must be skipped).
+	writeCert := func(rel, content string) {
+		p := filepath.Join(src, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeCert("web/tls/_account/acme-v02.key", "ACCKEY")
+	writeCert("web/tls/sub.example.com/fullchain.pem", "REAL-CHAIN")
+	writeCert("web/tls/sub.example.com/privkey.pem", "REAL-KEY")
+	writeCert("web/tls/placeholder.example.com/fullchain.pem", "FAKE-CHAIN")
+	writeCert("web/tls/placeholder.example.com/privkey.pem", "FAKE-KEY")
+	writeCert("web/tls/placeholder.example.com/placeholder", "")
+	writeCert("node/web/tls/vpn.example.com/fullchain.pem", "AIO-CHAIN")
+	writeCert("node/web/tls/vpn.example.com/privkey.pem", "AIO-KEY")
+
+	var buf bytes.Buffer
+	meta, err := CreateWithOptions(ctx, st, src, "v1.2.3", &buf, CreateOptions{
+		Migration:       true,
+		KeepRemoteNodes: true,
+		IncludeCerts:    true,
+		PauseBot:        true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !meta.Migration || !meta.KeepRemoteNodes || !meta.HasCerts || meta.Nodes != 2 {
+		t.Fatalf("unexpected meta: %+v", meta)
+	}
+	// Source panel must not have bot.paused set.
+	if v, _ := svc.Setting(ctx, "bot.paused", ""); v != "" {
+		t.Fatalf("source panel mutated: bot.paused=%q", v)
+	}
+
+	archive := filepath.Join(t.TempDir(), "panel-move.tar.gz")
+	if err := os.WriteFile(archive, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := InspectSetup(ctx, archive, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.RemoteNodes != 1 || info.GatewayListen != ":10443" || info.GatewayIPMissing || !info.Meta.HasCerts || !info.Meta.KeepRemoteNodes {
+		t.Fatalf("InspectSetup mismatch: %+v", info)
+	}
+
+	dst := t.TempDir()
+	// Pre-populate existing cert store in dst to verify backup into aside.
+	if err := os.MkdirAll(filepath.Join(dst, "web", "tls", "old.example.com"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dst, "web", "tls", "old.example.com", "fullchain.pem"), []byte("OLD"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, aside, err := Restore(archive, dst, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if aside == "" {
+		t.Fatal("expected previous TLS directory moved to aside")
+	}
+	if b, err := os.ReadFile(filepath.Join(aside, "web", "tls", "old.example.com", "fullchain.pem")); err != nil || string(b) != "OLD" {
+		t.Fatalf("old TLS cert not preserved in aside: %q %v", b, err)
+	}
+
+	newCA, err := ca.LoadOrCreate(filepath.Join(dst, "ca"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if newCA.Fingerprint() != oldCA.Fingerprint() {
+		t.Fatal("expected internal CA preserved when KeepRemoteNodes is true")
+	}
+
+	// Real certs restored, placeholder skipped.
+	if b, err := os.ReadFile(filepath.Join(dst, "web", "tls", "sub.example.com", "fullchain.pem")); err != nil || string(b) != "REAL-CHAIN" {
+		t.Fatalf("web cert not restored: %q %v", b, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dst, "web", "tls", "_account", "acme-v02.key")); err != nil || string(b) != "ACCKEY" {
+		t.Fatalf("acme account key not restored: %q %v", b, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dst, "node", "web", "tls", "vpn.example.com", "fullchain.pem")); err != nil || string(b) != "AIO-CHAIN" {
+		t.Fatalf("node cert not restored: %q %v", b, err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "web", "tls", "placeholder.example.com")); !os.IsNotExist(err) {
+		t.Fatalf("placeholder cert should not be archived: %v", err)
+	}
+
+	st2, err := store.Open(ctx, filepath.Join(dst, "panel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	svc2 := service.New(st2)
+
+	nodes, err := svc2.Nodes(ctx)
+	if err != nil || len(nodes) != 2 {
+		t.Fatalf("expected local + remote node preserved: %v %+v", err, nodes)
+	}
+	foundRemote := false
+	for _, n := range nodes {
+		if n.ID == remote.ID && !n.Local {
+			foundRemote = true
+		}
+		if n.Local {
+			addrs, _ := svc2.Addresses(ctx, n.ID)
+			if len(addrs) != 0 {
+				t.Fatalf("expected local node addresses cleared, got %+v", addrs)
+			}
+		}
+	}
+	if !foundRemote {
+		t.Fatal("remote node missing after KeepRemoteNodes migration")
+	}
+	if v, _ := svc2.Setting(ctx, service.SettingGatewaySNI, ""); v != "gw-keepme.internal" {
+		t.Fatalf("expected gateway.sni preserved, got %q", v)
+	}
+	if v, _ := svc2.Setting(ctx, "bot.paused", ""); v != "true" {
+		t.Fatalf("expected bot.paused=true in snapshot, got %q", v)
+	}
+	for _, clearedKey := range []string{"bot.alert_state", "web.address", "sub.address", "gateway.addr", "migrate.token"} {
+		if v, _ := svc2.Setting(ctx, clearedKey, ""); v != "" {
+			t.Fatalf("expected %s cleared, got %q", clearedKey, v)
+		}
+	}
+}

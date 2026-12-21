@@ -254,13 +254,25 @@ export function useLoad<T>(
       const hasWarm = !!entry || (keepPreviousData && data !== null)
       runLoad(hasWarm, false)
     }
-    if (!refreshMs) return () => { requestId.current++; inFlight.current = false; controller.current?.abort() }
-    const timer = setInterval(() => {
-      if (!document.hidden) runLoad(true, true)
-    }, refreshMs)
-    return () => { requestId.current++; inFlight.current = false; controller.current?.abort(); clearInterval(timer) }
+    return () => { requestId.current++; inFlight.current = false; controller.current?.abort() }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [enabled, ...deps])
+
+  useEffect(() => {
+    if (!enabled || !refreshMs) return
+    const tick = () => {
+      if (typeof document === 'undefined' || !document.hidden) runLoad(true, true)
+    }
+    const timer = setInterval(tick, refreshMs)
+    const onVis = () => {
+      if (typeof document !== 'undefined' && !document.hidden) runLoad(true, true)
+    }
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVis)
+    return () => {
+      clearInterval(timer)
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVis)
+    }
+  }, [enabled, refreshMs, runLoad])
 
   const effectiveData = cacheKey && warmEntry && data === null ? warmEntry.data : data
   return { data: effectiveData, error, loading, reload, setData }

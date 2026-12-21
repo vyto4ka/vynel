@@ -25,20 +25,33 @@ import (
 
 // Meta describes a backup (meta.json inside the archive).
 type Meta struct {
-	Format    int    `json:"format"`
-	CreatedAt int64  `json:"createdAt"`
-	Version   string `json:"version"`
-	Domain    string `json:"domain,omitempty"`
-	Users     int    `json:"users"`
-	Nodes     int    `json:"nodes"`
-	Migration bool   `json:"migration,omitempty"`
+	Format          int    `json:"format"`
+	CreatedAt       int64  `json:"createdAt"`
+	Version         string `json:"version"`
+	Domain          string `json:"domain,omitempty"`
+	Users           int    `json:"users"`
+	Nodes           int    `json:"nodes"`
+	Migration       bool   `json:"migration,omitempty"`
+	KeepRemoteNodes bool   `json:"keepRemoteNodes,omitempty"`
+	HasCerts        bool   `json:"hasCerts,omitempty"`
 }
 
 // CreateOptions configures what goes into a backup archive.
 type CreateOptions struct {
-	// Migration strips external nodes, their telemetry and access rules, server-specific IP
-	// bindings and the internal CA so the panel and its local node can move cleanly to a new IP.
+	// Migration strips server-specific IP bindings and host runtime state so the panel can move
+	// cleanly to a new IP. Unless KeepRemoteNodes is true, it also strips external nodes and the
+	// internal CA.
 	Migration bool
+	// KeepRemoteNodes keeps external (non-local) nodes, their access rules, telemetry,
+	// gateway.sni and the internal CA during Migration so existing nodes stay paired without
+	// re-joining.
+	KeepRemoteNodes bool
+	// IncludeCerts packs real (non-placeholder) TLS certificates and ACME account keys from
+	// web/tls and node/web/tls for zero-downtime HTTPS after the move.
+	IncludeCerts bool
+	// PauseBot sets bot.paused=true inside the snapshot so the restored panel starts in standby
+	// without competing with the source panel's Telegram bot until handoff commits.
+	PauseBot bool
 }
 
 // SetupInfo holds the server and panel configuration read from a backup archive so the installer
@@ -84,12 +97,18 @@ func CreateWithOptions(ctx context.Context, st *store.Store, dataDir, version st
 	if _, err := st.DB.ExecContext(ctx, `VACUUM INTO ?`, snap); err != nil {
 		return nil, fmt.Errorf("snapshot: %w", err)
 	}
-	if opts.Migration {
-		if err := stripForMigration(ctx, snap); err != nil {
-			return nil, fmt.Errorf("prepare migration snapshot: %w", err)
+	if err := prepareSnapshot(ctx, snap, opts); err != nil {
+		return nil, fmt.Errorf("prepare snapshot: %w", err)
+	}
+	var certFiles []archivedFile
+	hasCerts := false
+	if opts.IncludeCerts && dataDir != "" {
+		certFiles, hasCerts, err = collectCertFiles(dataDir)
+		if err != nil {
+			return nil, fmt.Errorf("certs: %w", err)
 		}
 	}
-	meta, err := readSnapshotMeta(ctx, snap, version, opts.Migration)
+	meta, err := readSnapshotMeta(ctx, snap, version, opts, hasCerts)
 	if err != nil {
 		return nil, err
 	}
@@ -100,26 +119,106 @@ func CreateWithOptions(ctx context.Context, st *store.Store, dataDir, version st
 	if err := writeBytes(tw, "meta.json", mj); err != nil {
 		return nil, err
 	}
-	if err := writeFile(tw, "panel.db", snap); err != nil {
+	if err := writeFile(tw, "panel.db", snap, 0o600); err != nil {
 		return nil, err
 	}
-	if !opts.Migration && dataDir != "" {
+	if (!opts.Migration || opts.KeepRemoteNodes) && dataDir != "" {
 		caDir := filepath.Join(dataDir, "ca")
 		err = filepath.WalkDir(caDir, func(path string, d fs.DirEntry, err error) error {
 			if err != nil || d.IsDir() {
 				return err
 			}
 			rel, _ := filepath.Rel(dataDir, path)
-			return writeFile(tw, filepath.ToSlash(rel), path)
+			return writeFile(tw, filepath.ToSlash(rel), path, 0o600)
 		})
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return nil, fmt.Errorf("ca: %w", err)
+		}
+	}
+	for _, f := range certFiles {
+		if err := writeFile(tw, f.tarName, f.path, f.mode); err != nil {
+			return nil, fmt.Errorf("certs: %w", err)
 		}
 	}
 	if err := tw.Close(); err != nil {
 		return nil, err
 	}
 	return meta, gz.Close()
+}
+
+type archivedFile struct {
+	tarName string
+	path    string
+	mode    int64
+}
+
+// collectCertFiles gathers ACME account keys and real (non-placeholder) domain certificates from
+// the panel's TLS stores (web/tls for panel-only, node/web/tls for AIO).
+func collectCertFiles(dataDir string) ([]archivedFile, bool, error) {
+	var files []archivedFile
+	hasCert := false
+	for _, relRoot := range []string{filepath.Join("web", "tls"), filepath.Join("node", "web", "tls")} {
+		root := filepath.Join(dataDir, relRoot)
+		entries, err := os.ReadDir(root)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			if name == "_ca" || strings.HasPrefix(name, ".") {
+				continue
+			}
+			subDir := filepath.Join(root, name)
+			if name == "_account" {
+				accEntries, err := os.ReadDir(subDir)
+				if err != nil {
+					return nil, false, err
+				}
+				for _, ae := range accEntries {
+					if ae.IsDir() || !ae.Type().IsRegular() {
+						continue
+					}
+					p := filepath.Join(subDir, ae.Name())
+					files = append(files, archivedFile{
+						tarName: filepath.ToSlash(filepath.Join(relRoot, name, ae.Name())),
+						path:    p,
+						mode:    0o600,
+					})
+				}
+				continue
+			}
+			if _, err := os.Stat(filepath.Join(subDir, "placeholder")); err == nil {
+				continue
+			}
+			certPath := filepath.Join(subDir, "fullchain.pem")
+			keyPath := filepath.Join(subDir, "privkey.pem")
+			cInfo, cErr := os.Lstat(certPath)
+			kInfo, kErr := os.Lstat(keyPath)
+			if cErr != nil || kErr != nil || !cInfo.Mode().IsRegular() || !kInfo.Mode().IsRegular() {
+				continue
+			}
+			files = append(files,
+				archivedFile{
+					tarName: filepath.ToSlash(filepath.Join(relRoot, name, "fullchain.pem")),
+					path:    certPath,
+					mode:    0o644,
+				},
+				archivedFile{
+					tarName: filepath.ToSlash(filepath.Join(relRoot, name, "privkey.pem")),
+					path:    keyPath,
+					mode:    0o600,
+				},
+			)
+			hasCert = true
+		}
+	}
+	return files, hasCert, nil
 }
 
 func openSnapshotDB(ctx context.Context, snap string) (*sql.DB, error) {
@@ -136,7 +235,7 @@ func openSnapshotDB(ctx context.Context, snap string) (*sql.DB, error) {
 	return db, nil
 }
 
-func stripForMigration(ctx context.Context, snap string) error {
+func prepareSnapshot(ctx context.Context, snap string, opts CreateOptions) error {
 	db, err := openSnapshotDB(ctx, snap)
 	if err != nil {
 		return err
@@ -147,29 +246,51 @@ func stripForMigration(ctx context.Context, snap string) error {
 	if err != nil {
 		return err
 	}
+	// Never leak an active one-time migration token into any backup archive.
 	stmts := []string{
-		`DELETE FROM group_access
-		 WHERE (kind = 'node_inbound' AND ref_id IN (
-		     SELECT id FROM node_inbounds WHERE node_id IN (SELECT id FROM nodes WHERE local = 0)
-		 )) OR (kind = 'node' AND ref_id IN (
-		     SELECT id FROM nodes WHERE local = 0
-		 ))`,
-		`DELETE FROM node_metrics WHERE node_id IN (SELECT id FROM nodes WHERE local = 0)`,
-		`DELETE FROM node_traffic_hourly WHERE node_id IN (SELECT id FROM nodes WHERE local = 0)`,
-		`DELETE FROM node_iface_hourly WHERE node_id IN (SELECT id FROM nodes WHERE local = 0)`,
-		`DELETE FROM user_ips WHERE node_id IN (SELECT id FROM nodes WHERE local = 0)`,
-		`DELETE FROM update_runs`,
-		`DELETE FROM settings
-		 WHERE key LIKE 'node.inventory.%'
-		    OR key IN ('bot.alert_state', 'gateway.addr', 'gateway.sni', 'web.address', 'sub.address')`,
-		`UPDATE node_inbounds
-		 SET listen_address_id = NULL, egress_address_id = NULL
-		 WHERE node_id IN (SELECT id FROM nodes WHERE local = 1)`,
-		`DELETE FROM node_addresses WHERE node_id IN (SELECT id FROM nodes WHERE local = 1)`,
-		`UPDATE nodes
-		 SET agent_version = '', xray_version = '', applied_hash = '', last_error = '', last_seen_at = NULL
-		 WHERE local = 1`,
-		`DELETE FROM nodes WHERE local = 0`,
+		`DELETE FROM settings WHERE key = 'migrate.token'`,
+	}
+	if opts.Migration {
+		if !opts.KeepRemoteNodes {
+			stmts = append(stmts,
+				`DELETE FROM group_access
+				 WHERE (kind = 'node_inbound' AND ref_id IN (
+				     SELECT id FROM node_inbounds WHERE node_id IN (SELECT id FROM nodes WHERE local = 0)
+				 )) OR (kind = 'node' AND ref_id IN (
+				     SELECT id FROM nodes WHERE local = 0
+				 ))`,
+				`DELETE FROM node_metrics WHERE node_id IN (SELECT id FROM nodes WHERE local = 0)`,
+				`DELETE FROM node_traffic_hourly WHERE node_id IN (SELECT id FROM nodes WHERE local = 0)`,
+				`DELETE FROM node_iface_hourly WHERE node_id IN (SELECT id FROM nodes WHERE local = 0)`,
+				`DELETE FROM user_ips WHERE node_id IN (SELECT id FROM nodes WHERE local = 0)`,
+				`DELETE FROM settings
+				 WHERE key LIKE 'node.inventory.%'
+				    OR key IN ('bot.alert_state', 'gateway.addr', 'gateway.sni', 'web.address', 'sub.address')`,
+				`DELETE FROM nodes WHERE local = 0`,
+			)
+		} else {
+			stmts = append(stmts,
+				`DELETE FROM settings
+				 WHERE key IN ('bot.alert_state', 'gateway.addr', 'web.address', 'sub.address')
+				    OR key IN (SELECT 'node.inventory.' || id FROM nodes WHERE local = 1)`,
+			)
+		}
+		stmts = append(stmts,
+			`DELETE FROM update_runs`,
+			`UPDATE node_inbounds
+			 SET listen_address_id = NULL, egress_address_id = NULL
+			 WHERE node_id IN (SELECT id FROM nodes WHERE local = 1)`,
+			`DELETE FROM node_addresses WHERE node_id IN (SELECT id FROM nodes WHERE local = 1)`,
+			`UPDATE nodes
+			 SET agent_version = '', xray_version = '', applied_hash = '', last_error = '', last_seen_at = NULL
+			 WHERE local = 1`,
+		)
+	}
+	if opts.PauseBot {
+		stmts = append(stmts,
+			`INSERT INTO settings(key, value) VALUES ('bot.paused', 'true')
+			 ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		)
 	}
 	for _, q := range stmts {
 		if _, err := tx.ExecContext(ctx, q); err != nil {
@@ -177,23 +298,47 @@ func stripForMigration(ctx context.Context, snap string) error {
 			return err
 		}
 	}
+	// When migrating with remote nodes kept, detach gateway.listen from an old server's specific
+	// non-loopback IP while preserving the port so the target server can bind it immediately.
+	if opts.Migration && opts.KeepRemoteNodes {
+		var gwListen string
+		if err := tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = 'gateway.listen'`).Scan(&gwListen); err == nil {
+			if host, port, splitErr := net.SplitHostPort(strings.TrimSpace(gwListen)); splitErr == nil && port != "" {
+				if ip := net.ParseIP(host); ip != nil && !ip.IsLoopback() && !ip.IsUnspecified() {
+					if _, err := tx.ExecContext(ctx, `UPDATE settings SET value = ? WHERE key = 'gateway.listen'`, ":"+port); err != nil {
+						_ = tx.Rollback()
+						return err
+					}
+				}
+			}
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	if _, err := db.ExecContext(ctx, `VACUUM`); err != nil {
-		return err
+	if opts.Migration {
+		if _, err := db.ExecContext(ctx, `VACUUM`); err != nil {
+			return err
+		}
 	}
 	return db.Close()
 }
 
-func readSnapshotMeta(ctx context.Context, snap, version string, migration bool) (*Meta, error) {
+func readSnapshotMeta(ctx context.Context, snap, version string, opts CreateOptions, hasCerts bool) (*Meta, error) {
 	db, err := openSnapshotDB(ctx, snap)
 	if err != nil {
 		return nil, err
 	}
 	defer db.Close()
 
-	meta := &Meta{Format: format, CreatedAt: time.Now().Unix(), Version: version, Migration: migration}
+	meta := &Meta{
+		Format:          format,
+		CreatedAt:       time.Now().Unix(),
+		Version:         version,
+		Migration:       opts.Migration,
+		KeepRemoteNodes: opts.Migration && opts.KeepRemoteNodes,
+		HasCerts:        hasCerts,
+	}
 	_ = db.QueryRowContext(ctx, `SELECT count(*) FROM users`).Scan(&meta.Users)
 	_ = db.QueryRowContext(ctx, `SELECT count(*) FROM nodes`).Scan(&meta.Nodes)
 	_ = db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key='sub.domain'`).Scan(&meta.Domain)
@@ -258,7 +403,7 @@ func writeBytes(tw *tar.Writer, name string, b []byte) error {
 	return err
 }
 
-func writeFile(tw *tar.Writer, name, path string) error {
+func writeFile(tw *tar.Writer, name, path string, mode int64) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -268,11 +413,35 @@ func writeFile(tw *tar.Writer, name, path string) error {
 	if err != nil {
 		return err
 	}
-	if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o600, Size: st.Size(), ModTime: st.ModTime()}); err != nil {
+	if err := tw.WriteHeader(&tar.Header{Name: name, Mode: mode, Size: st.Size(), ModTime: st.ModTime()}); err != nil {
 		return err
 	}
 	_, err = io.Copy(tw, f)
 	return err
+}
+
+func allowedRestorePath(clean string) bool {
+	if clean == "panel.db" {
+		return true
+	}
+	sep := string(filepath.Separator)
+	for _, prefix := range []string{
+		"ca" + sep,
+		filepath.Join("web", "tls") + sep,
+		filepath.Join("node", "web", "tls") + sep,
+	} {
+		if strings.HasPrefix(clean, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func restoreFileMode(clean string) os.FileMode {
+	if filepath.Base(clean) == "fullchain.pem" {
+		return 0o644
+	}
+	return 0o600
 }
 
 // Inspect reads meta.json of an archive.
@@ -320,9 +489,9 @@ func walk(r io.Reader, fn func(name string, h *tar.Header, body io.Reader) error
 	}
 }
 
-// Restore unpacks an archive into dataDir. The panel must be stopped. Existing panel.db and ca/
-// are moved to dataDir/.before-restore-<time> instead of being deleted. It returns where they went.
-// An encrypted backup needs its password (ErrPasswordNeeded without one).
+// Restore unpacks an archive into dataDir. The panel must be stopped. Existing panel.db, ca/ and
+// replaced TLS cert stores are moved to dataDir/.before-restore-<time> instead of being deleted.
+// It returns where they went. An encrypted backup needs its password (ErrPasswordNeeded without one).
 func Restore(archive, dataDir, password string) (*Meta, string, error) {
 	enc, err := IsEncrypted(archive)
 	if err != nil {
@@ -374,7 +543,7 @@ func Restore(archive, dataDir, password string) (*Meta, string, error) {
 		if clean == "meta.json" {
 			return nil
 		}
-		if clean != "panel.db" && !strings.HasPrefix(clean, "ca"+string(filepath.Separator)) {
+		if !allowedRestorePath(clean) {
 			return nil // unknown entries are ignored, nothing outside the stage is written
 		}
 		if strings.Contains(clean, "..") || filepath.IsAbs(clean) {
@@ -384,7 +553,7 @@ func Restore(archive, dataDir, password string) (*Meta, string, error) {
 		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 			return err
 		}
-		out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, restoreFileMode(clean))
 		if err != nil {
 			return err
 		}
@@ -446,14 +615,19 @@ func prepareRestoreDB(path string) error {
 	return st.Close()
 }
 
-// installSnapshot moves the stopped panel's database and CA together. If a
+// installSnapshot moves the stopped panel's database, CA and optional TLS stores together. If a
 // rename fails, undo the completed renames before the caller removes the stage.
 func installSnapshot(stage, dataDir string) (string, error) {
 	aside, err := os.MkdirTemp(dataDir, ".before-restore-"+time.Now().Format("20060102-150405")+"-")
 	if err != nil {
 		return "", err
 	}
-	defer func() { _ = os.Remove(aside) }() // only removes an empty directory
+	keepAside := false
+	defer func() {
+		if !keepAside {
+			_ = os.RemoveAll(aside)
+		}
+	}()
 
 	type move struct{ from, to string }
 	var moves []move
@@ -474,6 +648,29 @@ func installSnapshot(stage, dataDir string) (string, error) {
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return "", err
 	}
+	for _, relTLS := range []string{filepath.Join("web", "tls"), filepath.Join("node", "web", "tls")} {
+		stagedTLS := filepath.Join(stage, relTLS)
+		if _, err := os.Stat(stagedTLS); errors.Is(err, fs.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return "", err
+		}
+		dstTLS := filepath.Join(dataDir, relTLS)
+		if err := os.MkdirAll(filepath.Dir(dstTLS), 0o700); err != nil {
+			return "", err
+		}
+		if _, err := os.Lstat(dstTLS); err == nil {
+			asideTLS := filepath.Join(aside, relTLS)
+			if err := os.MkdirAll(filepath.Dir(asideTLS), 0o700); err != nil {
+				return "", err
+			}
+			moves = append(moves, move{dstTLS, asideTLS})
+			hasPrevious = true
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return "", err
+		}
+		moves = append(moves, move{stagedTLS, dstTLS})
+	}
 	for i, m := range moves {
 		if err := os.Rename(m.from, m.to); err != nil {
 			var rollbackErr error
@@ -482,12 +679,14 @@ func installSnapshot(stage, dataDir string) (string, error) {
 				rollbackErr = errors.Join(rollbackErr, os.Rename(prev.to, prev.from))
 			}
 			if rollbackErr != nil {
+				keepAside = true
 				return aside, errors.Join(err, fmt.Errorf("restore previous files from %s: %w", aside, rollbackErr))
 			}
 			return "", err
 		}
 	}
 	if hasPrevious {
+		keepAside = true
 		return aside, nil
 	}
 	return "", nil

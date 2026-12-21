@@ -93,7 +93,7 @@ func withServiceOrCreate(fn func(ctx context.Context, s *service.Service, cmd *c
 func adminCmd() *cobra.Command {
 	c := &cobra.Command{Use: "admin", Short: "Manage the panel, users, profiles and integrations"}
 	c.PersistentFlags().StringVar(&adminDataDir, "data-dir", DefaultPanelDataDir, "panel data directory")
-	c.AddCommand(adminNodeCmd(), adminProfileCmd(), adminInboundCmd(), adminGroupCmd(), adminTemplateCmd(), adminUserCmd(), adminAuditCmd(), adminSettingCmd(), adminStatsCmd(), adminSetupCmd(), adminWebCmd(), adminBotCmd(), adminLoginLinkCmd(), adminBackupCmd(), adminAPITokenCmd())
+	c.AddCommand(adminNodeCmd(), adminProfileCmd(), adminInboundCmd(), adminGroupCmd(), adminTemplateCmd(), adminUserCmd(), adminAuditCmd(), adminSettingCmd(), adminStatsCmd(), adminSetupCmd(), adminWebCmd(), adminBotCmd(), adminLoginLinkCmd(), adminBackupCmd(), adminMigrateCmd(), adminAPITokenCmd())
 	return c
 }
 

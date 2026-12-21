@@ -46,15 +46,23 @@ NODE_DATA=/var/lib/vynel-node
 PANEL_UNIT=/etc/systemd/system/vynel.service
 NODE_UNIT=/etc/systemd/system/vynel-node.service
 
-MODE="" DOMAIN="" SUB_DOMAIN="" EMAIL="" NAME="" COUNTRY="" PUBLIC_IP="" GATEWAY_LISTEN=":9443"
+MODE="" DOMAIN="" SUB_DOMAIN="" WEB_DOMAIN="" EMAIL="" NAME="" COUNTRY="" PUBLIC_IP="" GATEWAY_LISTEN=":9443"
 ADMIN_LOGIN="admin" TOKEN="" BOT_TOKEN="" RESTORE="" BACKUP_PASSWORD="" USERS_FILE="" ASSUME_YES=0 PURGE=0 WIZARD=0
-DOMAIN_SET=0 SUB_DOMAIN_SET=0 ADMIN_LOGIN_SET=0 GATEWAY_SET=0
+MIGRATE_FROM="" MIGRATE_SOURCE_IP="" MIGRATE_URL="" MIGRATE_TMP="" MIGRATE_HANDOFF=""
+DOMAIN_SET=0 SUB_DOMAIN_SET=0 WEB_DOMAIN_SET=0 ADMIN_LOGIN_SET=0 GATEWAY_SET=0
 BACKUP_MODE="" BACKUP_DOMAIN="" BACKUP_SUB_DOMAIN="" BACKUP_WEB_DOMAIN="" BACKUP_EMAIL="" BACKUP_NAME=""
-BACKUP_COUNTRY="" BACKUP_ADMIN_LOGIN="" BACKUP_LOGIN_MODE="" BACKUP_SESSION_PATHS="" BACKUP_REMOTE_NODES="" BACKUP_INSPECTED=0
+BACKUP_COUNTRY="" BACKUP_ADMIN_LOGIN="" BACKUP_LOGIN_MODE="" BACKUP_SESSION_PATHS="" BACKUP_REMOTE_NODES=""
+BACKUP_HAS_BOT="" BACKUP_HAS_CERTS="" BACKUP_KEEP_REMOTE_NODES="" BACKUP_INSPECTED=0
+PENDING_DNS_DOMAINS=()
 GH_PROXY="${VYNEL_GH_PROXY:-}" FROM_SOURCE=0 ALLOW_UNSIGNED="${VYNEL_ALLOW_UNSIGNED_UPDATES:-0}"
 VPN_IP="" SUB_IP="" FIREWALL="" SSH_PORT="" SSH_KEYS_ONLY="" SUB_PATH="" PANEL_PATH=""
 LOGIN_MODE="" SESSION_PATHS="" MANUAL=0
 NO_TUI="${VYNEL_NO_TUI:-0}" TUI=0 SETUP_BIN=""
+
+cleanup_migrate_tmp() {
+  if [[ -n "${MIGRATE_TMP:-}" ]]; then rm -f "$MIGRATE_TMP"; fi
+}
+trap cleanup_migrate_tmp EXIT
 
 red() { printf '\033[31m%s\033[0m\n' "$*"; }
 green() { printf '\033[32m%s\033[0m\n' "$*"; }
@@ -80,6 +88,7 @@ Modes:
 Options:
   --domain DOMAIN        aio: node domain; panel: panel domain (A record -> this server)
   --sub-domain DOMAIN    aio/panel: separate subscription domain (optional)
+  --web-domain DOMAIN    aio/panel: separate panel UI domain (optional; overrides web.domain)
   --email EMAIL          email for Let's Encrypt (default admin@DOMAIN)
   --name NAME            aio: server name shown in VPN clients
   --country CC           aio: 2-letter country code for the flag (default: detected)
@@ -101,6 +110,11 @@ Options:
                          nginx, certificates, sysctl and the firewall stay with the admin
   --bot-token TOKEN      aio/panel: Telegram bot token from @BotFather (optional)
   --restore FILE         aio/panel: restore users, nodes and keys from a backup (.tar.gz, or .age if encrypted)
+  --migrate-from TOKEN   aio/panel: pull a one-time migration snapshot from an existing panel (vynm1.…)
+                         and hand off the Telegram bot cleanly; combine with --domain/--sub-domain/--web-domain
+                         to change domains during the move
+  --migrate-source-ip IP optional direct IP of the source panel if DNS already moved
+  --migrate-url URL      optional override for the source panel URL encoded in the migration token
   --users FILE           aio/panel: import users from a vynel export file (users only; see
                          "vynel admin user transfer export" on the old server). Remnawave and
                          3x-ui users are imported after the install: vynel admin user transfer
@@ -124,6 +138,7 @@ while [[ $# -gt 0 ]]; do
     --mode) MODE="${2:-}"; shift 2 ;;
     --domain) DOMAIN="${2:-}"; DOMAIN_SET=1; shift 2 ;;
     --sub-domain) SUB_DOMAIN="${2:-}"; SUB_DOMAIN_SET=1; shift 2 ;;
+    --web-domain) WEB_DOMAIN="${2:-}"; WEB_DOMAIN_SET=1; shift 2 ;;
     --email) EMAIL="${2:-}"; shift 2 ;;
     --name) NAME="${2:-}"; shift 2 ;;
     --country) COUNTRY="${2:-}"; shift 2 ;;
@@ -141,6 +156,9 @@ while [[ $# -gt 0 ]]; do
     --panel-path) PANEL_PATH="${2:-}"; shift 2 ;;
     --bot-token) BOT_TOKEN="${2:-}"; shift 2 ;;
     --restore) RESTORE="${2:-}"; shift 2 ;;
+    --migrate-from) MIGRATE_FROM="${2:-}"; shift 2 ;;
+    --migrate-source-ip) MIGRATE_SOURCE_IP="${2:-}"; shift 2 ;;
+    --migrate-url) MIGRATE_URL="${2:-}"; shift 2 ;;
     --users) USERS_FILE="${2:-}"; shift 2 ;;
     --backup-password) export VYNEL_BACKUP_PASSWORD="${2:-}"; shift 2 ;;
     --token) TOKEN="${2:-}"; shift 2 ;;
@@ -298,8 +316,9 @@ installed_text() {
 # Back-compatible guesses for flag-only runs.
 if [[ -z "$MODE" ]]; then
   if [[ -n "$TOKEN" ]]; then MODE=node
-  elif [[ -n "$DOMAIN" ]]; then MODE=aio
+  elif [[ -n "${MIGRATE_FROM:-}" && ${WIZARD:-0} -eq 0 ]]; then MODE=restore
   elif [[ -n "${RESTORE:-}" && ${WIZARD:-0} -eq 0 ]]; then MODE=restore
+  elif [[ -n "$DOMAIN" ]]; then MODE=aio
   fi
 fi
 if [[ "$MANUAL" == 1 && "$MODE" == node ]]; then
@@ -611,8 +630,13 @@ check_dns() {
     resolved="$(resolve "$d")"
     if [[ "$resolved" != "$want" && $WIZARD -eq 0 ]]; then
       if [[ -n "$RESTORE" ]]; then
+        PENDING_DNS_DOMAINS+=("$d -> $want (сейчас ${resolved:-нет A-записи})")
         pink "  DNS: $d сейчас указывает на ${resolved:-ничего}, а не на этот сервер ($want)."
-        echo "       Панель и VPN запустятся сразу; сертификат Let's Encrypt выпустится сам после перевода A-записи."
+        if [[ "${BACKUP_HAS_CERTS:-0}" == 1 ]]; then
+          echo "       Действующие TLS-сертификаты переносятся со старой панели — HTTPS заработает сразу после перевода A-записи."
+        else
+          echo "       Панель и VPN запустятся сразу; сертификат Let's Encrypt выпустится сам после перевода A-записи."
+        fi
         if [[ $ASSUME_YES -eq 0 && $TUI -eq 0 ]] && have_tty; then
           ask_yes "Продолжить перенос сейчас?" y || die "отменено"
         fi
@@ -1910,8 +1934,14 @@ cert_summary_text() {
 # While waiting it shows how long it has been and the node's last step from the journal
 # ("certificate: asking Let's Encrypt", "waiting for Let's Encrypt to check http://…", errors).
 wait_cert() {
-  local target_ip="${2:-$PUBLIC_IP}" resolved_now=""
+  local target_ip="${2:-$PUBLIC_IP}" resolved_now="" pre_code=""
   if [[ -n "$RESTORE" ]]; then
+    pre_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 --resolve "$1:443:$target_ip" "https://$1/" || true)"
+    if [[ "$pre_code" == "200" ]]; then
+      green "  certificate ready for $1 (transferred)"
+      CERT_OK=1
+      return 0
+    fi
     resolved_now="$(resolve "$1")"
     if [[ "$resolved_now" != "$target_ip" ]]; then
       CERT_OK=0
@@ -2067,6 +2097,85 @@ restore_gateway() {
   fi
 }
 
+# pull_migration: fetches a one-time migration archive from the source panel when --migrate-from is set.
+pull_migration() {
+  [[ -n "${MIGRATE_FROM:-}" && -z "${RESTORE:-}" ]] || return 0
+  if [[ -z "$SETUP_BIN" || ! -x "$SETUP_BIN" ]]; then
+    if ! setup_binary; then
+      ensure_packages "${BASE_PKGS[@]}"
+      install_vynel
+      SETUP_BIN=/usr/local/bin/vynel
+    fi
+  fi
+  MIGRATE_TMP="$(mktemp /tmp/vynel-migrate-XXXXXX.tar.gz)"
+  chmod 600 "$MIGRATE_TMP"
+  info "downloading migration snapshot from source panel"
+  local pull_args=("$MIGRATE_FROM" -o "$MIGRATE_TMP")
+  [[ -n "${MIGRATE_SOURCE_IP:-}" ]] && pull_args+=(--source-ip "$MIGRATE_SOURCE_IP")
+  [[ -n "${MIGRATE_URL:-}" ]] && pull_args+=(--url "$MIGRATE_URL")
+  local out
+  out="$("$SETUP_BIN" migrate pull "${pull_args[@]}")" || die "не удалось скачать снимок со старой панели"
+  green "  $out"
+  RESTORE="$MIGRATE_TMP"
+}
+
+# ask_restore_domains: on interactive --migrate-from runs without explicit domain flags, lets the
+# admin either keep the archived domains 1-in-1 or override them (e.g. moving an AIO server to a
+# new domain while the old domain stays in use).
+ask_restore_domains() {
+  [[ -n "${MIGRATE_FROM:-}" ]] || return 0
+  [[ ${DOMAIN_SET:-0} -eq 0 && ${SUB_DOMAIN_SET:-0} -eq 0 && ${WEB_DOMAIN_SET:-0} -eq 0 ]] || return 0
+  [[ ${ASSUME_YES:-0} -eq 0 && ${TUI:-0} -eq 0 ]] && have_tty || return 0
+  echo
+  pink "  Домены из снимка (${MODE})"
+  if [[ "$MODE" == aio ]]; then
+    line "  нода (VPN)" "${DOMAIN:-—}"
+    line "  подписки" "${SUB_DOMAIN:-$DOMAIN}"
+    line "  веб-панель" "${WEB_DOMAIN:-${DOMAIN:-—}}"
+  else
+    line "  веб-панель" "${WEB_DOMAIN:-${DOMAIN:-—}}"
+    line "  подписки" "${SUB_DOMAIN:-$DOMAIN}"
+  fi
+  if ask_yes "Оставить прежние домены (перенесёте A-записи на этот сервер)?" y; then
+    return 0
+  fi
+  local prev_dom="$DOMAIN" prev_sub="${SUB_DOMAIN:-$DOMAIN}" prev_web="${WEB_DOMAIN:-}"
+  if [[ "$MODE" == aio ]]; then
+    ask_domain DOMAIN "Новый домен ноды (VPN)" "$prev_dom"
+    DOMAIN_SET=1
+    if [[ "$prev_sub" == "$prev_dom" ]]; then
+      if ask_yes "Использовать тот же домен ($DOMAIN) и для подписок?" y; then
+        SUB_DOMAIN="$DOMAIN"
+      else
+        ask_domain SUB_DOMAIN "Домен подписок" "$prev_sub"
+      fi
+    else
+      ask_domain SUB_DOMAIN "Домен подписок (Enter — оставить $prev_sub)" "$prev_sub"
+    fi
+    SUB_DOMAIN_SET=1
+    if [[ -n "$prev_web" && "$prev_web" != "$prev_dom" && "$prev_web" != "$prev_sub" ]]; then
+      ask_domain WEB_DOMAIN "Отдельный домен панели (Enter — оставить $prev_web)" "$prev_web"
+      WEB_DOMAIN_SET=1
+    elif [[ "$SUB_DOMAIN" != "$DOMAIN" ]]; then
+      WEB_DOMAIN=""
+    fi
+  else
+    ask_domain DOMAIN "Новый домен панели" "${prev_web:-$prev_dom}"
+    DOMAIN_SET=1
+    if [[ "$prev_sub" == "$prev_dom" || "$prev_sub" == "$prev_web" ]]; then
+      if ask_yes "Использовать тот же домен ($DOMAIN) и для подписок?" y; then
+        SUB_DOMAIN="$DOMAIN"
+      else
+        ask_domain SUB_DOMAIN "Домен подписок" "$prev_sub"
+      fi
+    else
+      ask_domain SUB_DOMAIN "Домен подписок (Enter — оставить $prev_sub)" "$prev_sub"
+    fi
+    SUB_DOMAIN_SET=1
+    WEB_DOMAIN=""
+  fi
+}
+
 # inspect_backup: reads 1-in-1 settings (mode, domains, email, node name/country, login mode)
 # from the archive before configuring the server, keeping any explicit CLI flags on top.
 inspect_backup() {
@@ -2104,6 +2213,14 @@ inspect_backup() {
       SUB_DOMAIN="$BACKUP_SUB_DOMAIN"
     fi
   fi
+  if [[ ${WEB_DOMAIN_SET:-0} -eq 0 && -z "${WEB_DOMAIN:-}" && -n "${BACKUP_WEB_DOMAIN:-}" ]]; then
+    if [[ $DOMAIN_SET -eq 0 && $SUB_DOMAIN_SET -eq 0 ]]; then
+      WEB_DOMAIN="$BACKUP_WEB_DOMAIN"
+    elif [[ "$BACKUP_WEB_DOMAIN" != "$BACKUP_DOMAIN" && "$BACKUP_WEB_DOMAIN" != "$BACKUP_SUB_DOMAIN" ]]; then
+      # Separate dedicated panel domain (3-domain layout) survives overriding only node/sub domain.
+      WEB_DOMAIN="$BACKUP_WEB_DOMAIN"
+    fi
+  fi
   [[ -z "$EMAIL" ]] && EMAIL="$BACKUP_EMAIL"
   restore_gateway
   [[ -z "$NAME" ]] && NAME="$BACKUP_NAME"
@@ -2122,17 +2239,44 @@ restore_backup() {
   [[ -f "$RESTORE" ]] || die "backup file $RESTORE not found"
   info "restoring from $RESTORE"
   systemctl stop vynel 2>/dev/null || true
-  local out web_addr
+  local out stale_key stale_addr
   # An encrypted backup (.age): the password comes from --backup-password, or vynel asks for it
   # on the terminal. Whole output: `| head` would SIGPIPE under pipefail.
   out="$(vynel restore --data-dir "$DATA" --yes "$RESTORE")"
   RESTORED="${out%%$'\n'*}"
   green "  $RESTORED"
-  # Drop a stale web.address if a non-migration backup came from a server with another IP.
-  web_addr="$(admin setting web.address 2>/dev/null || true)"
-  if [[ -n "$web_addr" ]] && ! list_ips | awk '{print $1}' | grep -qx "$web_addr"; then
-    admin setting web.address "" >/dev/null || true
+  # Drop stale IP bindings if a non-migration backup came from a server with different IPs.
+  for stale_key in web.address sub.address; do
+    stale_addr="$(admin setting "$stale_key" 2>/dev/null || true)"
+    if [[ -n "$stale_addr" ]] && ! list_ips | awk '{print $1}' | grep -qx "$stale_addr"; then
+      admin setting "$stale_key" "" >/dev/null || true
+    fi
+  done
+}
+
+# commit_migration_handoff: tells the source panel that this server is live, pausing its Telegram
+# bot and consuming the one-time migration token, then resumes the bot here.
+commit_migration_handoff() {
+  [[ -n "${MIGRATE_FROM:-}" ]] || return 0
+  if ! systemctl is-active --quiet vynel; then
+    MIGRATE_HANDOFF="skipped"
+    red "  служба vynel не активна — передача Telegram-бота отложена (старая панель не тронута)"
+    return 0
   fi
+  info "handing off Telegram bot from source panel"
+  local commit_args=("$MIGRATE_FROM")
+  [[ -n "${PUBLIC_IP:-}" ]] && commit_args+=(--new-ip "$PUBLIC_IP")
+  [[ -n "${MIGRATE_SOURCE_IP:-}" ]] && commit_args+=(--source-ip "$MIGRATE_SOURCE_IP")
+  [[ -n "${MIGRATE_URL:-}" ]] && commit_args+=(--url "$MIGRATE_URL")
+  local out
+  if out="$(vynel migrate commit "${commit_args[@]}" 2>&1)"; then
+    MIGRATE_HANDOFF="ok"
+    green "  $out"
+  else
+    MIGRATE_HANDOFF="warn"
+    red "  не удалось уведомить старую панель ($out) — остановите её вручную: systemctl stop vynel"
+  fi
+  admin bot resume >/dev/null 2>&1 || true
 }
 
 # import_users: after restore_backup (a full backup already has the users). The file keeps
@@ -2187,8 +2331,29 @@ print_bot_block() {
   if [[ -n "$RESTORED" ]]; then
     pink "  Восстановлено из бэкапа"
     echo "  $RESTORED"
+    case "${MIGRATE_HANDOFF:-}" in
+      ok)
+        green "  Telegram-бот передан этому серверу (на старой панели он автоматически приостановлен)."
+        ;;
+      warn)
+        red "  Остановите старую панель вручную (systemctl stop vynel), чтобы два инстанса не делили Telegram-бота."
+        ;;
+      skipped)
+        red "  Служба vynel не запустилась — передача бота не выполнена; после исправления выполните: vynel admin bot resume"
+        ;;
+    esac
+    if [[ "${#PENDING_DNS_DOMAINS[@]}" -gt 0 ]]; then
+      echo "  Осталось перевести A-записи DNS:"
+      local d
+      for d in "${PENDING_DNS_DOMAINS[@]}"; do
+        echo "    • $d"
+      done
+    fi
+    if [[ -n "${BACKUP_SUB_DOMAIN:-}" && -n "${SUB_DOMAIN:-}" && "$SUB_DOMAIN" != "$BACKUP_SUB_DOMAIN" ]]; then
+      echo "  Домен подписок изменился: $BACKUP_SUB_DOMAIN → $SUB_DOMAIN (пользователям понадобятся обновлённые ссылки)."
+    fi
     if [[ "${BACKUP_REMOTE_NODES:-0}" =~ ^[1-9][0-9]*$ ]]; then
-      echo "  Если у панели новый IP, на каждой внешней ноде: vynel node set-panel ${PUBLIC_IP}:$(gateway_port "$GATEWAY_LISTEN")"
+      echo "  Если у панели новый IP, на каждой внешней ноде: vynel node set-panel ${PUBLIC_IP}:$(gateway_port "$GATEWAY_LISTEN") && systemctl restart vynel-node"
     fi
     echo
   fi
@@ -2303,7 +2468,10 @@ do_aio() {
   NAME="${NAME:-$(country_name "$COUNTRY")}"
   info "server $PUBLIC_IP, country ${COUNTRY:-?}, domain $DOMAIN, subscriptions on $SUB_DOMAIN"
   preflight_ports
-  if [[ "$SUB_DOMAIN" != "$DOMAIN" ]]; then check_dns "$DOMAIN@${VPN_IP:-$PUBLIC_IP}" "$SUB_DOMAIN@${SUB_IP:-$PUBLIC_IP}"; else check_dns "$DOMAIN"; fi
+  local dns_checks=("$DOMAIN@${VPN_IP:-$PUBLIC_IP}")
+  [[ "$SUB_DOMAIN" != "$DOMAIN" ]] && dns_checks+=("$SUB_DOMAIN@${SUB_IP:-$PUBLIC_IP}")
+  [[ -n "$WEB_DOMAIN" && "$WEB_DOMAIN" != "$DOMAIN" && "$WEB_DOMAIN" != "$SUB_DOMAIN" ]] && dns_checks+=("$WEB_DOMAIN@${SUB_IP:-$PUBLIC_IP}")
+  check_dns "${dns_checks[@]}"
   ensure_ntp
   ensure_packages "${BASE_PKGS[@]}"
   check_ports
@@ -2328,8 +2496,12 @@ do_aio() {
   setup_args+=(--vpn-ip "$VPN_IP" --sub-ip "$SUB_IP")
   admin setup "${setup_args[@]}"
   import_users
-  if [[ -n "$RESTORE" && $DOMAIN_SET -eq 0 && $SUB_DOMAIN_SET -eq 0 && -n "$BACKUP_WEB_DOMAIN" ]]; then
-    admin setting web.domain "$BACKUP_WEB_DOMAIN" >/dev/null
+  if [[ -n "$WEB_DOMAIN" ]]; then
+    if [[ "$WEB_DOMAIN" != "$SUB_DOMAIN" ]]; then
+      admin setting web.domain "$WEB_DOMAIN" >/dev/null
+    else
+      admin setting web.domain "" >/dev/null
+    fi
   fi
   admin setting install.command "$(script_command)" >/dev/null
   set_paths
@@ -2372,10 +2544,14 @@ do_aio() {
       wait_cert "$DOMAIN" "${VPN_IP:-$PUBLIC_IP}" || all_certs_ok=0
     fi
     wait_cert "$SUB_DOMAIN" "${SUB_IP:-$PUBLIC_IP}" || all_certs_ok=0
+    if [[ -n "$WEB_DOMAIN" && "$WEB_DOMAIN" != "$DOMAIN" && "$WEB_DOMAIN" != "$SUB_DOMAIN" ]]; then
+      wait_cert "$WEB_DOMAIN" "${SUB_IP:-$PUBLIC_IP}" || all_certs_ok=0
+    fi
   fi
   CERT_OK=$all_certs_ok
   apply_firewall
   apply_ssh
+  commit_migration_handoff
 
   local sub_prefix
   sub_prefix="$(admin setting sub.prefix 2>/dev/null || true)"
@@ -2450,7 +2626,10 @@ do_panel() {
   SUB_DOMAIN="${SUB_DOMAIN:-$DOMAIN}"
   FIREWALL="${FIREWALL:-on}"
   preflight_ports
-  if [[ "$SUB_DOMAIN" != "$DOMAIN" ]]; then check_dns "$DOMAIN" "$SUB_DOMAIN"; else check_dns "$DOMAIN"; fi
+  local panel_web="${WEB_DOMAIN:-$DOMAIN}"
+  local dns_checks=("$panel_web")
+  [[ "$SUB_DOMAIN" != "$panel_web" ]] && dns_checks+=("$SUB_DOMAIN")
+  check_dns "${dns_checks[@]}"
   ensure_ntp
   ensure_packages "${BASE_PKGS[@]}"
   check_ports
@@ -2463,14 +2642,12 @@ do_panel() {
   restore_backup
   info "configuring the panel"
   admin setting sub.domain "$SUB_DOMAIN" >/dev/null
-  if [[ -n "$RESTORE" && $DOMAIN_SET -eq 0 && $SUB_DOMAIN_SET -eq 0 && -n "$BACKUP_WEB_DOMAIN" ]]; then
-    admin setting web.domain "$BACKUP_WEB_DOMAIN" >/dev/null
-  elif [[ "$SUB_DOMAIN" != "$DOMAIN" ]]; then
-    admin setting web.domain "$DOMAIN" >/dev/null
+  if [[ "$panel_web" != "$SUB_DOMAIN" ]]; then
+    admin setting web.domain "$panel_web" >/dev/null
   else
     admin setting web.domain "" >/dev/null
   fi
-  default_email "$DOMAIN"
+  default_email "$panel_web"
   [[ -n "$EMAIL" ]] && admin setting caddy.email "$EMAIL" >/dev/null
   admin setting install.command "$(script_command)" >/dev/null
   set_paths
@@ -2488,13 +2665,14 @@ do_panel() {
   sleep 2
   local all_certs_ok=1
   CERT_FAIL_REASON=""
-  wait_cert "$DOMAIN" || all_certs_ok=0
-  if [[ "$SUB_DOMAIN" != "$DOMAIN" ]]; then
+  wait_cert "$panel_web" || all_certs_ok=0
+  if [[ "$SUB_DOMAIN" != "$panel_web" ]]; then
     wait_cert "$SUB_DOMAIN" || all_certs_ok=0
   fi
   CERT_OK=$all_certs_ok
   apply_firewall
   apply_ssh
+  commit_migration_handoff
 
   echo
   pink "══════════════════════════  vynel установлен: панель  ══════════════════════════"
@@ -3047,19 +3225,33 @@ if [[ "$MODE" == tui ]]; then
 fi
 
 if [[ "$MODE" == restore ]]; then
-  if [[ $WIZARD -eq 1 && -z "$RESTORE" ]]; then
-    preflight_system
-    echo
-    green "Восстановление и переезд из бэкапа (1 в 1)"
-    ask RESTORE "Путь к файлу бэкапа (.tar.gz или .age)" ""
-    [[ -n "$RESTORE" ]] || die "путь к файлу бэкапа не указан"
-    ask_security
-    WIZARD=0
+  if [[ -n "$MIGRATE_FROM" ]]; then
+    detect_ip
+    pull_migration
+    inspect_backup
+    ask_restore_domains
+    check_mode
+    green "  Снимок прочитан: режим $MODE, домен ${DOMAIN:-—}, подписки ${SUB_DOMAIN:-$DOMAIN}"
+  else
+    if [[ $WIZARD -eq 1 && -z "$RESTORE" ]]; then
+      preflight_system
+      echo
+      green "Восстановление и переезд из бэкапа (1 в 1)"
+      ask RESTORE "Путь к файлу бэкапа (.tar.gz или .age)" ""
+      [[ -n "$RESTORE" ]] || die "путь к файлу бэкапа не указан"
+      ask_security
+      WIZARD=0
+    fi
+    detect_ip
+    inspect_backup
+    check_mode
+    green "  Бэкап прочитан: режим $MODE, домен ${DOMAIN:-—}, подписки ${SUB_DOMAIN:-$DOMAIN}"
   fi
+elif [[ -n "$MIGRATE_FROM" ]]; then
   detect_ip
+  pull_migration
   inspect_backup
-  check_mode
-  green "  Бэкап прочитан: режим $MODE, домен ${DOMAIN:-—}, подписки ${SUB_DOMAIN:-$DOMAIN}"
+  ask_restore_domains
 elif [[ -n "$RESTORE" ]]; then
   inspect_backup
 fi

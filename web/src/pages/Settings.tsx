@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
-import { BackupInfo, get, Network, NetRole, post, put, Setting, UpdateInfo } from '../api'
+import { BackupInfo, del, get, MigrationStatus, MigrationTokenResponse, Network, NetRole, post, put, Setting, UpdateInfo } from '../api'
 import { getCacheEntry, invalidateCache, setCacheEntry } from '../cache'
-import { fmtVersion } from '../format'
+import { dateTime, fmtVersion } from '../format'
 import { PortCheckStatus, PortSettingKey, usePortCheck } from '../portcheck'
 import { LogTarget, UpdateChip, UpdateLog, useCheckUpdates, useRunUpdate, useUpdates } from '../updates'
 import { Badge, CopyField, Field, Icon, Info, Loading, Modal, Select, Switch, useAction, useConfirm, useLoad, useToast } from '../ui'
@@ -37,7 +37,7 @@ export function Settings() {
         {leftSections.map(renderSection)}
       </div>
       <div className="settings-col">
-        <BackupCard info={backupInfo.data} settings={data} />
+        <BackupCard info={backupInfo.data} settings={data} onReload={backupInfo.reload} />
         <NetworkCard data={network.data} error={network.error} reload={network.reload} />
         {rightSections.map(renderSection)}
       </div>
@@ -115,15 +115,113 @@ function safeBackupHost(s: string): string {
   return s.replace(/[^A-Za-z0-9._-]/g, '').slice(0, 128).replace(/^[._-]+|[._-]+$/g, '')
 }
 
-function BackupCard({ info, settings }: { info: BackupInfo | null; settings: Setting[] }) {
+function shellQuote(s: string): string {
+  return "'" + s.replace(/'/g, "'\\''") + "'"
+}
+
+function fmtShortTime(unixSec?: number): string {
+  if (!unixSec) return ''
+  return new Date(unixSec * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+}
+
+function BackupCard({ info, settings, onReload }: { info: BackupInfo | null; settings: Setting[]; onReload: () => void }) {
+  const act = useAction()
+  const [tab, setTab] = useState<'pull' | 'file'>('pull')
   const [migration, setMigration] = useState(true)
+  const [keepNodes, setKeepNodes] = useState(true)
+  const [includeCerts, setIncludeCerts] = useState(true)
+  const [changeDomains, setChangeDomains] = useState(false)
+  const [newDomain, setNewDomain] = useState('')
+  const [newSubDomain, setNewSubDomain] = useState('')
+  const [newWebDomain, setNewWebDomain] = useState('')
+  const [sourceUrl, setSourceUrl] = useState('')
+  const [issuedToken, setIssuedToken] = useState<string>('')
+  const [migState, setMigState] = useState<MigrationStatus | null>(null)
+
+  const liveStatus = migState ?? info?.migration ?? null
+  const isAIO = info?.mode === 'aio'
+  const remoteNodes = info?.remoteNodes || 0
+  const hasCerts = info?.hasCerts !== false
   const rawDomain = info?.domain || value(settings, 'sub.domain') || value(settings, 'web.domain')
   const dom = safeBackupHost(rawDomain)
   const prefix = migration ? 'vynel-migration' : 'vynel-backup'
   const ext = info?.backupEncrypted ? '.tar.gz.age' : '.tar.gz'
   const pattern = `${prefix}${dom ? '-' + dom : ''}-*${ext}`
   const installCmd = (info?.installCommand || DEFAULT_INSTALL_CMD).trim()
-  const restoreCmd = `${installCmd} --restore /root/${pattern}`
+
+  const domainFlags: string[] = []
+  if (changeDomains) {
+    if (newDomain.trim()) domainFlags.push(`--domain ${shellQuote(newDomain.trim())}`)
+    if (newSubDomain.trim()) domainFlags.push(`--sub-domain ${shellQuote(newSubDomain.trim())}`)
+    if (newWebDomain.trim()) domainFlags.push(`--web-domain ${shellQuote(newWebDomain.trim())}`)
+  }
+  const extraFlags = domainFlags.length > 0 ? ' ' + domainFlags.join(' ') : ''
+  const restoreCmd = `${installCmd} --restore /root/${pattern}${extraFlags}`
+  const pullCmd = issuedToken ? `${installCmd} --migrate-from ${shellQuote(issuedToken)}${extraFlags}` : ''
+
+  const downloadParams = new URLSearchParams()
+  if (migration) downloadParams.set('migration', '1')
+  if (migration && keepNodes) downloadParams.set('keepNodes', '1')
+  if (includeCerts && hasCerts) downloadParams.set('certs', '1')
+  const downloadHref = 'api/backup' + (downloadParams.toString() ? `?${downloadParams.toString()}` : '')
+
+  const issueToken = async () => {
+    const r = await act(() => post<MigrationTokenResponse>('migrate/token', {
+      keepRemoteNodes: keepNodes,
+      includeCerts: includeCerts && hasCerts,
+      url: sourceUrl.trim(),
+    }), t('settings.backup_pull_issued'))
+    if (r) {
+      setIssuedToken(r.token)
+      setMigState(r.status)
+      onReload()
+    }
+  }
+
+  const revokeToken = async () => {
+    const r = await act(() => del('migrate/token'), t('settings.backup_pull_revoked'))
+    if (r) {
+      setIssuedToken('')
+      setMigState({ active: false })
+      onReload()
+    }
+  }
+
+  const renderDomainOverrides = () => (
+    <div className="field" style={{ marginTop: 12 }}>
+      <div className="row between" style={{ flexWrap: 'nowrap', gap: 12 }}>
+        <div style={{ minWidth: 0 }}>
+          <div>{t('settings.backup_change_domains')}</div>
+          <div className="help muted small" style={{ marginTop: 4 }}>{t('settings.backup_change_domains_hint')}</div>
+        </div>
+        <Switch checked={changeDomains} onChange={setChangeDomains} />
+      </div>
+      {changeDomains && (
+        <div style={{ display: 'grid', gap: 8, marginTop: 10 }}>
+          <Field label={isAIO ? t('settings.backup_new_node_domain') : t('settings.backup_new_panel_domain')}>
+            <input className="input mono" value={newDomain} onChange={(e) => setNewDomain(e.target.value)}
+              placeholder={info?.localDomain || info?.webDomain || info?.domain || 'new.example.com'} />
+          </Field>
+          <Field label={t('settings.backup_new_sub_domain')}>
+            <input className="input mono" value={newSubDomain} onChange={(e) => setNewSubDomain(e.target.value)}
+              placeholder={info?.subDomain || info?.domain || 'sub.example.com'} />
+          </Field>
+          {isAIO && (
+            <Field label={t('settings.backup_new_web_domain')}>
+              <input className="input mono" value={newWebDomain} onChange={(e) => setNewWebDomain(e.target.value)}
+                placeholder={info?.webDomain || ''} />
+            </Field>
+          )}
+          {tab === 'pull' && (
+            <Field label={t('settings.backup_source_url')}>
+              <input className="input mono" value={sourceUrl} onChange={(e) => setSourceUrl(e.target.value)}
+                placeholder={info?.webUrl || 'https://panel.example.com/secret/'} />
+            </Field>
+          )}
+        </div>
+      )}
+    </div>
+  )
 
   return (
     <div className="card">
@@ -132,38 +230,117 @@ function BackupCard({ info, settings }: { info: BackupInfo | null; settings: Set
           <h3>{t('settings.backup_title')}</h3>
           <div className="card-sub">{t('settings.backup_sub')}</div>
         </div>
-        {info?.backupEncrypted && <Badge color="green">{t('settings.backup_encrypted_badge')}</Badge>}
+        {tab === 'file' && info?.backupEncrypted && <Badge color="green">{t('settings.backup_encrypted_badge')}</Badge>}
+        {tab === 'pull' && liveStatus?.active && <Badge color="green" dot>{fmtShortTime(liveStatus.expiresAt)}</Badge>}
       </div>
       <div className="card-pad">
-        <div className="field">
+        <div className="seg" role="tablist" style={{ marginBottom: 14 }}>
+          <button type="button" className={tab === 'pull' ? 'on' : ''} onClick={() => setTab('pull')}>{t('settings.backup_tab_pull')}</button>
+          <button type="button" className={tab === 'file' ? 'on' : ''} onClick={() => setTab('file')}>{t('settings.backup_tab_file')}</button>
+        </div>
+
+        {tab === 'file' && (
+          <div className="field">
+            <div className="row between" style={{ flexWrap: 'nowrap', gap: 12 }}>
+              <div style={{ minWidth: 0 }}>
+                <div>{t('settings.backup_migration_mode')}</div>
+                <div className="help muted small" style={{ marginTop: 4 }}>
+                  {migration ? t('settings.backup_migration_hint') : t('settings.backup_full_hint')}
+                </div>
+              </div>
+              <Switch checked={migration} onChange={setMigration} />
+            </div>
+          </div>
+        )}
+
+        {(tab === 'pull' || migration) && (
+          <div className="field" style={{ marginTop: tab === 'file' ? 12 : 0 }}>
+            <div className="row between" style={{ flexWrap: 'nowrap', gap: 12 }}>
+              <div style={{ minWidth: 0 }}>
+                <div>{t('settings.backup_keep_nodes')}</div>
+                <div className="help muted small" style={{ marginTop: 4 }}>
+                  {keepNodes ? t('settings.backup_keep_nodes_hint') : t('settings.backup_drop_nodes_hint')}
+                </div>
+              </div>
+              <Switch checked={keepNodes} onChange={setKeepNodes} />
+            </div>
+          </div>
+        )}
+
+        <div className="field" style={{ marginTop: 12 }}>
           <div className="row between" style={{ flexWrap: 'nowrap', gap: 12 }}>
             <div style={{ minWidth: 0 }}>
-              <div>{t('settings.backup_exclude_nodes')}</div>
+              <div>{t('settings.backup_include_certs')}</div>
               <div className="help muted small" style={{ marginTop: 4 }}>
-                {migration ? t('settings.backup_migration_hint') : t('settings.backup_full_hint')}
+                {hasCerts ? t('settings.backup_include_certs_hint') : t('settings.backup_no_certs_hint')}
               </div>
             </div>
-            <Switch checked={migration} onChange={setMigration} />
+            <Switch checked={includeCerts && hasCerts} onChange={setIncludeCerts} disabled={!hasCerts} />
           </div>
         </div>
-        <div className="row" style={{ marginTop: 12, gap: 12 }}>
-          <a className="btn primary" href={migration ? 'api/backup?migration=1' : 'api/backup'} download>
-            <Icon name="download" />{' '}{migration ? t('settings.download_migration_backup') : t('settings.download_full_backup')}
-          </a>
-          {migration && (info?.remoteNodes || 0) > 0 && (
-            <span className="muted small" style={{ fontVariantNumeric: 'tabular-nums' }}>
-              {t('settings.backup_remote_nodes_skipped', { n: info!.remoteNodes })}
-            </span>
-          )}
-        </div>
-        <div style={{ marginTop: 16 }}>
-          <Field
-            label={t('settings.backup_restore_cmd_label')}
-            help={migration ? t('settings.backup_restore_cmd_migration_help') : t('settings.backup_restore_cmd_full_help')}
-          >
-            <CopyField value={restoreCmd} wrap />
-          </Field>
-        </div>
+
+        {renderDomainOverrides()}
+
+        {tab === 'pull' ? (
+          <>
+            <div className="row" style={{ marginTop: 14, gap: 10 }}>
+              <button type="button" className="btn primary" onClick={issueToken}>
+                <Icon name="refresh" />{' '}{issuedToken || liveStatus?.active ? t('settings.backup_pull_regenerate') : t('settings.backup_pull_generate')}
+              </button>
+              {liveStatus?.active && (
+                <button type="button" className="btn ghost" onClick={revokeToken}>{t('settings.backup_pull_revoke')}</button>
+              )}
+              {remoteNodes > 0 && (
+                <span className="muted small" style={{ fontVariantNumeric: 'tabular-nums' }}>
+                  {keepNodes ? t('settings.backup_remote_nodes_kept', { n: remoteNodes }) : t('settings.backup_remote_nodes_skipped', { n: remoteNodes })}
+                </span>
+              )}
+            </div>
+
+            {liveStatus?.committedAt ? (
+              <div className="alert green small" style={{ marginTop: 12 }}>
+                {liveStatus.newIp
+                  ? t('settings.backup_pull_status_committed', { time: dateTime(liveStatus.committedAt), ip: liveStatus.newIp })
+                  : t('settings.backup_pull_status_committed_noip', { time: dateTime(liveStatus.committedAt) })}
+              </div>
+            ) : liveStatus?.active ? (
+              <div className="muted small" style={{ marginTop: 10, fontVariantNumeric: 'tabular-nums' }}>
+                {liveStatus.pulledAt
+                  ? t('settings.backup_pull_status_pulled', { time: fmtShortTime(liveStatus.pulledAt) })
+                  : t('settings.backup_pull_status_active', { time: fmtShortTime(liveStatus.expiresAt) })}
+              </div>
+            ) : null}
+
+            {pullCmd && (
+              <div style={{ marginTop: 14 }}>
+                <Field label={t('settings.backup_pull_cmd_label')} help={t('settings.backup_pull_cmd_help')}>
+                  <CopyField value={pullCmd} wrap />
+                </Field>
+              </div>
+            )}
+          </>
+        ) : (
+          <>
+            <div className="row" style={{ marginTop: 14, gap: 12 }}>
+              <a className="btn primary" href={downloadHref} download>
+                <Icon name="download" />{' '}{migration ? t('settings.download_migration_backup') : t('settings.download_full_backup')}
+              </a>
+              {migration && remoteNodes > 0 && (
+                <span className="muted small" style={{ fontVariantNumeric: 'tabular-nums' }}>
+                  {keepNodes ? t('settings.backup_remote_nodes_kept', { n: remoteNodes }) : t('settings.backup_remote_nodes_skipped', { n: remoteNodes })}
+                </span>
+              )}
+            </div>
+            <div style={{ marginTop: 14 }}>
+              <Field
+                label={t('settings.backup_restore_cmd_label')}
+                help={migration ? t('settings.backup_restore_cmd_migration_help') : t('settings.backup_restore_cmd_full_help')}
+              >
+                <CopyField value={restoreCmd} wrap />
+              </Field>
+            </div>
+          </>
+        )}
       </div>
     </div>
   )

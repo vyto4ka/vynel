@@ -29,6 +29,7 @@ type Config struct {
 // Status is what the web panel shows about the bot.
 type Status struct {
 	Running  bool   `json:"running"`
+	Paused   bool   `json:"paused,omitempty"`
 	Username string `json:"username,omitempty"`
 	Error    string `json:"error,omitempty"`
 }
@@ -47,6 +48,7 @@ type Bot struct {
 	loginMsg map[int64]int64        // chat -> the latest sign-in link message (the older one is deleted)
 	quickMu  sync.Mutex             // one quick-buttons check-and-send at a time
 	backupMu sync.Mutex             // serializes VACUUM INTO and local backup file writes
+	wake     chan struct{}          // immediate re-check of bot.token / bot.paused
 
 	alerts  alertState
 	backup  backupState
@@ -75,7 +77,18 @@ func New(cfg Config) *Bot {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	return &Bot{cfg: cfg, svc: cfg.Service, log: cfg.Log, pending: map[int64]pendingInput{}}
+	return &Bot{cfg: cfg, svc: cfg.Service, log: cfg.Log, pending: map[int64]pendingInput{}, wake: make(chan struct{}, 1)}
+}
+
+// SyncNow triggers an immediate check of bot.token and bot.paused (for migration handoff).
+func (b *Bot) SyncNow() {
+	if b == nil || b.wake == nil {
+		return
+	}
+	select {
+	case b.wake <- struct{}{}:
+	default:
+	}
 }
 
 // Status reports whether the bot is connected to Telegram.
@@ -97,8 +110,8 @@ func (b *Bot) client() *client {
 	return b.api
 }
 
-// Run runs the bot until ctx ends. It follows the token setting: no token = idle, a new token =
-// restart with it.
+// Run runs the bot until ctx ends. It follows bot.token and bot.paused: no token or paused =
+// idle, a new token or resume = restart with it.
 func (b *Bot) Run(ctx context.Context) error {
 	start := func(tok string) func() {
 		rctx, cancel := context.WithCancel(ctx)
@@ -109,22 +122,29 @@ func (b *Bot) Run(ctx context.Context) error {
 		}()
 		return func() { cancel(); <-done }
 	}
-	cur, stop := "", func() {}
+	cur, curPaused, stop := "", false, func() {}
 	defer func() { stop() }()
 	t := time.NewTicker(5 * time.Second)
 	defer t.Stop()
 	for {
-		if tok := b.svc.BotToken(ctx); tok != cur {
+		rawTok := b.svc.BotToken(ctx)
+		paused := b.svc.BotPaused(ctx)
+		want := rawTok
+		if paused {
+			want = ""
+		}
+		if want != cur || paused != curPaused {
 			stop()
-			stop, cur = func() {}, tok
-			b.setStatus(Status{})
-			if tok != "" {
-				stop = start(tok)
+			stop, cur, curPaused = func() {}, want, paused
+			b.setStatus(Status{Paused: paused && rawTok != ""})
+			if want != "" {
+				stop = start(want)
 			}
 		}
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-b.wake:
 		case <-t.C:
 		}
 	}
