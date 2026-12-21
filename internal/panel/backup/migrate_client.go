@@ -45,10 +45,10 @@ type PullOptions struct {
 
 // PullResult summarizes a downloaded migration archive.
 type PullResult struct {
-	Path      string
-	Bytes     int64
-	UsedIP    string // non-empty when the pull connected via direct IP fallback
-	Meta      *Meta
+	Path   string
+	Bytes  int64
+	UsedIP string // non-empty when the pull connected via direct IP fallback
+	Meta   *Meta
 }
 
 // CommitOptions configures CommitMigration.

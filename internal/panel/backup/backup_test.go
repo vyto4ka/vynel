@@ -730,4 +730,3 @@ func TestBackupMigrationKeepRemoteNodesCertsAndPauseBot(t *testing.T) {
 		}
 	}
 }
-
