@@ -352,7 +352,7 @@ function TransferUsers({ onClose, onImported }: { onClose: () => void; onImporte
   const doImport = async (dryRun: boolean) => {
     if (tab === 'file') {
       if (!file) return
-      const text = await file.text()
+      const text = (await file.text()).replace(/^\uFEFF/, '')
       let filePayload: unknown = text
       try {
         filePayload = JSON.parse(text)

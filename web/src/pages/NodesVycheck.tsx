@@ -204,7 +204,7 @@ export function NodesVycheck() {
   const act = useAction()
   const toast = useToast()
 
-  const [pollMs, setPollMs] = useState(0)
+  const [pollMs, setPollMs] = useState(15000)
   const batch = useLoad<VycheckBatchView>(
     () => get<VycheckBatchView>('nodes/vycheck'),
     [],
@@ -216,7 +216,7 @@ export function NodesVycheck() {
   const running = !!data?.running
 
   useEffect(() => {
-    setPollMs(running ? 2000 : 0)
+    setPollMs(running ? 2000 : 15000)
   }, [running])
 
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000))
@@ -285,7 +285,7 @@ export function NodesVycheck() {
     setBusy(false)
     if (res) {
       batch.setData(res)
-      setPollMs(res.running ? 2000 : 0)
+      setPollMs(res.running ? 2000 : 15000)
     }
   }
 
@@ -295,7 +295,7 @@ export function NodesVycheck() {
     setBusy(false)
     if (res) {
       batch.setData(res)
-      setPollMs(0)
+      setPollMs(15000)
     }
   }
 
@@ -397,6 +397,9 @@ export function NodesVycheck() {
             <div className="muted small" style={{ marginTop: 2 }}>{t('nodes.vycheck_subtitle')}</div>
           </div>
           <div className="row" style={{ gap: 8 }}>
+            <button type="button" className="btn sm ghost" onClick={batch.reload} title={t('nodes.inv_refresh')} aria-label={t('nodes.inv_refresh')}>
+              <Icon name="refresh" size={14} />
+            </button>
             {data?.runId && (
               <button type="button" className="btn sm" onClick={exportJSON}>
                 <Icon name="download" size={14} /> {t('nodes.vycheck_export_json')}

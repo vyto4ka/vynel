@@ -2,6 +2,7 @@ package usertransfer
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -348,6 +349,19 @@ func TestMarshalUnmarshal(t *testing.T) {
 	}
 	if back.Users[0].SubToken != "token-finn" || back.Users[0].TrafficUsedBytes != 5 {
 		t.Fatalf("round trip: %+v", back.Users[0])
+	}
+
+	// UTF-8 BOM and string-encoded JSON (from older UI builds or Windows editors) must also decode.
+	withBOM := append([]byte{0xEF, 0xBB, 0xBF}, b...)
+	if got, err := Unmarshal(withBOM); err != nil || len(got.Users) != 1 || got.Users[0].Username != "finn" {
+		t.Fatalf("BOM unmarshal: err=%v got=%+v", err, got)
+	}
+	asString, err := json.Marshal(string(withBOM))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := Unmarshal(asString); err != nil || len(got.Users) != 1 || got.Users[0].Username != "finn" {
+		t.Fatalf("string-encoded unmarshal: err=%v got=%+v", err, got)
 	}
 
 	dir := t.TempDir()
