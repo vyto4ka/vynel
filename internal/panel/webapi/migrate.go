@@ -197,7 +197,8 @@ func (s *Server) migrateCommit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		NewIP string `json:"newIp"`
+		NewIP       string `json:"newIp"`
+		GatewayAddr string `json:"gatewayAddr"`
 	}
 	if r.ContentLength != 0 {
 		if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&in); err != nil {
@@ -207,7 +208,7 @@ func (s *Server) migrateCommit(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	secret := bearerSecret(r)
-	botPaused, err := s.svc.CommitMigration(r.Context(), secret, in.NewIP)
+	outcome, err := s.svc.CommitMigration(r.Context(), secret, in.NewIP)
 	if err != nil {
 		done(false)
 		if errors.Is(err, service.ErrMigrationTokenInvalid) {
@@ -220,10 +221,44 @@ func (s *Server) migrateCommit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	done(true)
-	if botPaused && s.cfg.Bot != nil {
+	if outcome.BotPaused && s.cfg.Bot != nil {
 		s.cfg.Bot.SyncNow()
 	}
-	s.log.Info("panel migration committed", "ip", clientIP(r), "new_ip", in.NewIP, "bot_paused", botPaused)
+	var nodesSwitched int
+	var nodesFailed []string
+	gwAddr := validRemoteGatewayAddr(in.GatewayAddr)
+	if outcome.KeepRemoteNodes && gwAddr != "" && s.cfg.SwitchNodes != nil {
+		nodesSwitched, nodesFailed = s.cfg.SwitchNodes(r.Context(), gwAddr)
+	}
+	s.log.Info("panel migration committed", "ip", clientIP(r), "new_ip", in.NewIP, "gateway_addr", gwAddr,
+		"bot_paused", outcome.BotPaused, "nodes_switched", nodesSwitched, "nodes_failed", len(nodesFailed))
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "botPaused": botPaused})
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":            true,
+		"botPaused":     outcome.BotPaused,
+		"nodesSwitched": nodesSwitched,
+		"nodesFailed":   nodesFailed,
+	})
+}
+
+func validRemoteGatewayAddr(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	host, portStr, err := net.SplitHostPort(raw)
+	if err != nil || strings.TrimSpace(host) == "" {
+		return ""
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return ""
+	}
+	if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsUnspecified()) {
+		return ""
+	}
+	if strings.EqualFold(host, "localhost") {
+		return ""
+	}
+	return net.JoinHostPort(host, portStr)
 }

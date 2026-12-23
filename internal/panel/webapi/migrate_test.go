@@ -69,7 +69,16 @@ func TestMigratePullAndCommitEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	srv := New(Config{Service: svc, DataDir: srcDir, Version: "v1.0.0-test"})
+	var switchedAddr string
+	srv := New(Config{
+		Service: svc,
+		DataDir: srcDir,
+		Version: "v1.0.0-test",
+		SwitchNodes: func(_ context.Context, addr string) (int, []string) {
+			switchedAddr = addr
+			return 2, []string{"DE2"}
+		},
+	})
 	ts := httptest.NewTLSServer(srv)
 	defer ts.Close()
 
@@ -163,13 +172,19 @@ func TestMigratePullAndCommitEndToEnd(t *testing.T) {
 		t.Fatal("expected restored snapshot to boot with bot paused")
 	}
 
-	// Commit handoff: pauses source bot and consumes the token.
-	commitRes, err := backup.CommitMigration(ctx, tok, backup.CommitOptions{NewIP: "203.0.113.99"})
+	// Commit handoff: pauses source bot, switches external nodes, and consumes the token.
+	commitRes, err := backup.CommitMigration(ctx, tok, backup.CommitOptions{
+		NewIP:       "203.0.113.99",
+		GatewayAddr: "203.0.113.99:9443",
+	})
 	if err != nil {
 		t.Fatalf("CommitMigration: %v", err)
 	}
-	if !commitRes.OK || !commitRes.BotPaused {
+	if !commitRes.OK || !commitRes.BotPaused || commitRes.NodesSwitched != 2 || len(commitRes.NodesFailed) != 1 || commitRes.NodesFailed[0] != "DE2" {
 		t.Fatalf("unexpected commit result: %+v", commitRes)
+	}
+	if switchedAddr != "203.0.113.99:9443" {
+		t.Fatalf("SwitchNodes got %q, want 203.0.113.99:9443", switchedAddr)
 	}
 	if !svc.BotPaused(ctx) {
 		t.Fatal("source panel bot was not paused on commit")
@@ -181,5 +196,27 @@ func TestMigratePullAndCommitEndToEnd(t *testing.T) {
 	}
 	if _, err := backup.CommitMigration(ctx, tok, backup.CommitOptions{NewIP: "203.0.113.99"}); err == nil {
 		t.Fatal("expected replay commit to fail")
+	}
+}
+
+func TestValidRemoteGatewayAddr(t *testing.T) {
+	cases := []struct {
+		in, want string
+	}{
+		{"203.0.113.99:9443", "203.0.113.99:9443"},
+		{"[2001:db8::9]:9443", "[2001:db8::9]:9443"},
+		{"panel.example.com:9443", "panel.example.com:9443"},
+		{"127.0.0.1:9443", ""},
+		{"[::1]:9443", ""},
+		{"0.0.0.0:9443", ""},
+		{"localhost:9443", ""},
+		{"203.0.113.99", ""},
+		{"203.0.113.99:99999", ""},
+		{"", ""},
+	}
+	for _, tc := range cases {
+		if got := validRemoteGatewayAddr(tc.in); got != tc.want {
+			t.Errorf("validRemoteGatewayAddr(%q) = %q, want %q", tc.in, got, tc.want)
+		}
 	}
 }

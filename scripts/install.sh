@@ -48,7 +48,7 @@ NODE_UNIT=/etc/systemd/system/vynel-node.service
 
 MODE="" DOMAIN="" SUB_DOMAIN="" WEB_DOMAIN="" EMAIL="" NAME="" COUNTRY="" PUBLIC_IP="" GATEWAY_LISTEN=":9443"
 ADMIN_LOGIN="admin" TOKEN="" BOT_TOKEN="" RESTORE="" BACKUP_PASSWORD="" USERS_FILE="" ASSUME_YES=0 PURGE=0 WIZARD=0
-MIGRATE_FROM="" MIGRATE_SOURCE_IP="" MIGRATE_URL="" MIGRATE_TMP="" MIGRATE_HANDOFF=""
+MIGRATE_FROM="" MIGRATE_SOURCE_IP="" MIGRATE_URL="" MIGRATE_TMP="" MIGRATE_HANDOFF="" MIGRATE_NODES_AUTO=0 MIGRATE_NODES_FAILED=""
 DOMAIN_SET=0 SUB_DOMAIN_SET=0 WEB_DOMAIN_SET=0 ADMIN_LOGIN_SET=0 GATEWAY_SET=0
 BACKUP_MODE="" BACKUP_DOMAIN="" BACKUP_SUB_DOMAIN="" BACKUP_WEB_DOMAIN="" BACKUP_EMAIL="" BACKUP_NAME=""
 BACKUP_COUNTRY="" BACKUP_ADMIN_LOGIN="" BACKUP_LOGIN_MODE="" BACKUP_SESSION_PATHS="" BACKUP_REMOTE_NODES=""
@@ -2255,7 +2255,7 @@ restore_backup() {
 }
 
 # commit_migration_handoff: tells the source panel that this server is live, pausing its Telegram
-# bot and consuming the one-time migration token, then resumes the bot here.
+# bot, switching connected external nodes to this gateway, and consuming the one-time token.
 commit_migration_handoff() {
   [[ -n "${MIGRATE_FROM:-}" ]] || return 0
   if ! systemctl is-active --quiet vynel; then
@@ -2263,14 +2263,22 @@ commit_migration_handoff() {
     red "  служба vynel не активна — передача Telegram-бота отложена (старая панель не тронута)"
     return 0
   fi
-  info "handing off Telegram bot from source panel"
+  info "handing off Telegram bot and external nodes from source panel"
   local commit_args=("$MIGRATE_FROM")
   [[ -n "${PUBLIC_IP:-}" ]] && commit_args+=(--new-ip "$PUBLIC_IP")
+  if [[ "${BACKUP_REMOTE_NODES:-0}" =~ ^[1-9][0-9]*$ && -n "${PUBLIC_IP:-}" && "$(gateway_port_spec "$GATEWAY_LISTEN")" == *:any ]]; then
+    commit_args+=(--gateway-addr "${PUBLIC_IP}:$(gateway_port "$GATEWAY_LISTEN")")
+  fi
   [[ -n "${MIGRATE_SOURCE_IP:-}" ]] && commit_args+=(--source-ip "$MIGRATE_SOURCE_IP")
   [[ -n "${MIGRATE_URL:-}" ]] && commit_args+=(--url "$MIGRATE_URL")
   local out
   if out="$(vynel migrate commit "${commit_args[@]}" 2>&1)"; then
     MIGRATE_HANDOFF="ok"
+    if [[ "$out" == *"manual set-panel needed: "* ]]; then
+      MIGRATE_NODES_FAILED="${out##*manual set-panel needed: }"
+    elif [[ "$out" == *"nodes switched:"* ]]; then
+      MIGRATE_NODES_AUTO=1
+    fi
     green "  $out"
   else
     MIGRATE_HANDOFF="warn"
@@ -2353,7 +2361,16 @@ print_bot_block() {
       echo "  Домен подписок изменился: $BACKUP_SUB_DOMAIN → $SUB_DOMAIN (пользователям понадобятся обновлённые ссылки)."
     fi
     if [[ "${BACKUP_REMOTE_NODES:-0}" =~ ^[1-9][0-9]*$ ]]; then
-      echo "  Если у панели новый IP, на каждой внешней ноде: vynel node set-panel ${PUBLIC_IP}:$(gateway_port "$GATEWAY_LISTEN") && systemctl restart vynel-node"
+      if [[ "${MIGRATE_NODES_AUTO:-0}" == 1 ]]; then
+        green "  Внешние ноды автоматически переключены на этот сервер (${PUBLIC_IP}:$(gateway_port "$GATEWAY_LISTEN"))."
+      else
+        if [[ -n "${MIGRATE_NODES_FAILED:-}" ]]; then
+          red "  Не удалось переключить автоматически: ${MIGRATE_NODES_FAILED}"
+        fi
+        echo "  На внешних нодах выполните:"
+        echo "    vynel node set-panel ${PUBLIC_IP}:$(gateway_port "$GATEWAY_LISTEN") && systemctl restart vynel-node"
+        echo "  Если нода не подключается по таймауту (сменился IP ноды): на этой панели vynel firewall gateway open"
+      fi
     fi
     echo
   fi

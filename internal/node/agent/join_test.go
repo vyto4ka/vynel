@@ -3,7 +3,10 @@ package agent
 import (
 	"context"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +14,8 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	nodev1 "github.com/vyto4ka/vynel/internal/proto/vynel/node/v1"
 )
 
 func TestFormatJoinError(t *testing.T) {
@@ -86,5 +91,70 @@ func TestPanelIP(t *testing.T) {
 		if got := panelIP(dir); got != tc.want {
 			t.Errorf("panelIP(%q) = %q, want %q", tc.addr, got, tc.want)
 		}
+	}
+}
+
+func TestCommandSetPanel(t *testing.T) {
+	dir := t.TempDir()
+	orig := panelInfo{Addr: "31.76.8.53:9443", SNI: "gw-dffae9.internal", NodeID: 5, NodeCode: "DE2"}
+	raw, _ := json.Marshal(orig)
+	if err := os.WriteFile(filepath.Join(dir, filePanel), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	restarted := false
+	a := &Agent{
+		cfg: Config{
+			DataDir: dir,
+			Restart: func() { restarted = true },
+		},
+		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	payload, _ := json.Marshal(map[string]string{"addr": "203.0.113.99:9443"})
+	res, after := a.command(context.Background(), &nodev1.Command{
+		Id:      "c1",
+		Action:  nodev1.Command_ACTION_SET_PANEL,
+		Payload: payload,
+	})
+	if res.Error != "" {
+		t.Fatalf("unexpected error: %s", res.Error)
+	}
+	if after == nil {
+		t.Fatal("expected restart callback after ACTION_SET_PANEL")
+	}
+	after()
+	if !restarted {
+		t.Fatal("restart callback did not execute")
+	}
+	got, err := loadPanelInfo(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Addr != "203.0.113.99:9443" || got.SNI != orig.SNI || got.NodeID != orig.NodeID || got.NodeCode != orig.NodeCode {
+		t.Fatalf("unexpected updated panel.json: %+v", got)
+	}
+
+	// Invalid address must fail without scheduling a restart.
+	badPayload, _ := json.Marshal(map[string]string{"addr": "not-a-host-port"})
+	res, after = a.command(context.Background(), &nodev1.Command{
+		Id:      "c2",
+		Action:  nodev1.Command_ACTION_SET_PANEL,
+		Payload: badPayload,
+	})
+	if res.Error == "" || after != nil {
+		t.Fatalf("expected invalid addr rejection without restart, got res=%+v after=%v", res, after != nil)
+	}
+
+	// Local in-process node without panel.json must reject cleanly.
+	localAgent := &Agent{
+		cfg: Config{DataDir: t.TempDir(), Restart: func() {}},
+		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	res, after = localAgent.command(context.Background(), &nodev1.Command{
+		Id:      "c3",
+		Action:  nodev1.Command_ACTION_SET_PANEL,
+		Payload: payload,
+	})
+	if res.Error == "" || after != nil {
+		t.Fatalf("expected missing panel.json rejection, got res=%+v after=%v", res, after != nil)
 	}
 }

@@ -431,6 +431,7 @@
  "перезапустить службу vynel": "restart the vynel service",
  "порт: от 1 до 65535, кроме 80 (он нужен для сертификатов)": "port: from 1 to 65535, except 80 (it is needed for certificates)",
  "последний раз на связи %s назад; на ноде journalctl -u vynel-node -n 50": "last in contact %s ago; on the node run journalctl -u vynel-node -n 50",
+ "; если панель переехала: vynel node set-panel %s && systemctl restart vynel-node": "; if the panel moved: vynel node set-panel %s && systemctl restart vynel-node",
  "правила WARP: %v": "WARP rules: %v",
  "провайдер #%d не найден": "provider #%d not found",
  "проверка WARP недоступна в текущем режиме запуска": "WARP live check is unavailable in the current run mode",

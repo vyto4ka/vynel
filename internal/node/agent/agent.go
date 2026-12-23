@@ -918,6 +918,19 @@ func (a *Agent) command(ctx context.Context, c *nodev1.Command) (res *nodev1.Com
 			a.vycheck.Cancel(req.RunID)
 			res.Detail = "vycheck canceled"
 		}
+	case nodev1.Command_ACTION_SET_PANEL:
+		var req struct {
+			Addr string `json:"addr"`
+		}
+		if a.cfg.DataDir == "" {
+			err = errors.New("local node does not use panel.json")
+		} else if err = json.Unmarshal(c.Payload, &req); err == nil {
+			addr := strings.TrimSpace(req.Addr)
+			if err = SetPanelAddr(a.cfg.DataDir, addr); err == nil {
+				res.Detail = "panel address updated to " + addr
+				after = a.cfg.Restart
+			}
+		}
 	case nodev1.Command_ACTION_REBOOT:
 		res.Detail = "the server reboots now"
 		after = func() {

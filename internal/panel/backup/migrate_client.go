@@ -53,17 +53,20 @@ type PullResult struct {
 
 // CommitOptions configures CommitMigration.
 type CommitOptions struct {
-	NewIP      string       // public IP of the target server (recorded in source audit log)
-	URL        string       // optional override of token.URL
-	SourceIP   string       // optional explicit IP of the source panel
-	HTTPClient *http.Client // optional custom HTTP client (tests)
+	NewIP       string       // public IP of the target server (recorded in source audit log)
+	GatewayAddr string       // public host:port of the target panel gateway (auto-switches external nodes)
+	URL         string       // optional override of token.URL
+	SourceIP    string       // optional explicit IP of the source panel
+	HTTPClient  *http.Client // optional custom HTTP client (tests)
 }
 
 // CommitResult is returned by the source panel when handoff completes.
 type CommitResult struct {
-	OK        bool   `json:"ok"`
-	BotPaused bool   `json:"botPaused"`
-	UsedIP    string `json:"-"`
+	OK            bool     `json:"ok"`
+	BotPaused     bool     `json:"botPaused"`
+	NodesSwitched int      `json:"nodesSwitched,omitempty"`
+	NodesFailed   []string `json:"nodesFailed,omitempty"`
+	UsedIP        string   `json:"-"`
 }
 
 // PullMigration downloads a one-time migration archive from the source panel into opts.OutPath.
@@ -99,7 +102,8 @@ func PullMigration(ctx context.Context, tok migratetoken.Token, opts PullOptions
 }
 
 // CommitMigration notifies the source panel that the new panel is up, consuming the one-time
-// token and pausing the source panel's Telegram bot.
+// token, pausing the source panel's Telegram bot, and optionally switching connected external
+// nodes to the target panel's gateway address.
 func CommitMigration(ctx context.Context, tok migratetoken.Token, opts CommitOptions) (*CommitResult, error) {
 	baseURL := strings.TrimSpace(opts.URL)
 	if baseURL == "" {
@@ -111,7 +115,11 @@ func CommitMigration(ctx context.Context, tok migratetoken.Token, opts CommitOpt
 		return nil, fmt.Errorf("invalid migration URL %q", baseURL)
 	}
 
-	body, _ := json.Marshal(map[string]string{"newIp": strings.TrimSpace(opts.NewIP)})
+	reqBody := map[string]string{"newIp": strings.TrimSpace(opts.NewIP)}
+	if gw := strings.TrimSpace(opts.GatewayAddr); gw != "" {
+		reqBody["gatewayAddr"] = gw
+	}
+	body, _ := json.Marshal(reqBody)
 	attempts := migrationDialTargets(opts.SourceIP, tok.IP)
 	var lastErr error
 	for i, dialIP := range attempts {

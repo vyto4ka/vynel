@@ -39,6 +39,7 @@ const (
 	Command_ACTION_INVENTORY      Command_Action = 9  // collect fresh OS, hardware, disk and network interface inventory
 	Command_ACTION_VYCHECK_START  Command_Action = 10 // download and run vycheck from GitHub Releases in tmpfs
 	Command_ACTION_VYCHECK_CANCEL Command_Action = 11 // cancel an active vycheck run on this node
+	Command_ACTION_SET_PANEL      Command_Action = 12 // update panel.json gateway address and restart agent (panel move)
 )
 
 // Enum value maps for Command_Action.
@@ -56,6 +57,7 @@ var (
 		9:  "ACTION_INVENTORY",
 		10: "ACTION_VYCHECK_START",
 		11: "ACTION_VYCHECK_CANCEL",
+		12: "ACTION_SET_PANEL",
 	}
 	Command_Action_value = map[string]int32{
 		"ACTION_UNSPECIFIED":    0,
@@ -70,6 +72,7 @@ var (
 		"ACTION_INVENTORY":      9,
 		"ACTION_VYCHECK_START":  10,
 		"ACTION_VYCHECK_CANCEL": 11,
+		"ACTION_SET_PANEL":      12,
 	}
 )
 
@@ -1534,7 +1537,7 @@ type Command struct {
 	Ref     string `protobuf:"bytes,4,opt,name=ref,proto3" json:"ref,omitempty"`
 	// ACTION_RENEW_CERTS: domain to force-renew; empty = all certificate domains of the node.
 	Domain string `protobuf:"bytes,5,opt,name=domain,proto3" json:"domain,omitempty"`
-	// JSON payload for structured commands (ACTION_WARP_PROVISION, ACTION_WARP_CHECK, ACTION_VYCHECK_*).
+	// JSON payload for structured commands (ACTION_WARP_PROVISION, ACTION_WARP_CHECK, ACTION_VYCHECK_*, ACTION_SET_PANEL).
 	Payload       []byte `protobuf:"bytes,6,opt,name=payload,proto3" json:"payload,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -2531,14 +2534,14 @@ const file_vynel_node_v1_node_proto_rawDesc = "" +
 	"\x06blocks\x18\x01 \x03(\v2\x16.vynel.node.v1.IPBlockR\x06blocks\"4\n" +
 	"\aIPBlock\x12\x17\n" +
 	"\auser_id\x18\x01 \x01(\x03R\x06userId\x12\x10\n" +
-	"\x03ips\x18\x02 \x03(\tR\x03ips\"\xd9\x03\n" +
+	"\x03ips\x18\x02 \x03(\tR\x03ips\"\xef\x03\n" +
 	"\aCommand\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x125\n" +
 	"\x06action\x18\x02 \x01(\x0e2\x1d.vynel.node.v1.Command.ActionR\x06action\x12\x18\n" +
 	"\arelease\x18\x03 \x01(\tR\arelease\x12\x10\n" +
 	"\x03ref\x18\x04 \x01(\tR\x03ref\x12\x16\n" +
 	"\x06domain\x18\x05 \x01(\tR\x06domain\x12\x18\n" +
-	"\apayload\x18\x06 \x01(\fR\apayload\"\xa8\x02\n" +
+	"\apayload\x18\x06 \x01(\fR\apayload\"\xbe\x02\n" +
 	"\x06Action\x12\x16\n" +
 	"\x12ACTION_UNSPECIFIED\x10\x00\x12\x17\n" +
 	"\x13ACTION_RESTART_XRAY\x10\x01\x12\x18\n" +
@@ -2552,7 +2555,8 @@ const file_vynel_node_v1_node_proto_rawDesc = "" +
 	"\x10ACTION_INVENTORY\x10\t\x12\x18\n" +
 	"\x14ACTION_VYCHECK_START\x10\n" +
 	"\x12\x19\n" +
-	"\x15ACTION_VYCHECK_CANCEL\x10\v\"M\n" +
+	"\x15ACTION_VYCHECK_CANCEL\x10\v\x12\x14\n" +
+	"\x10ACTION_SET_PANEL\x10\f\"M\n" +
 	"\rCommandResult\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\tR\x05error\x12\x16\n" +

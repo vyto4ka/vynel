@@ -154,6 +154,11 @@ func (s *Service) NodeChecklist(ctx context.Context, id int64, connected func(in
 		if n.LastSeenAt != nil {
 			detail = fmt.Sprintf("последний раз на связи %s назад; на ноде journalctl -u vynel-node -n 50", time.Since(time.Unix(*n.LastSeenAt, 0)).Round(time.Second))
 		}
+		if !n.Local {
+			if gwAddr, _ := s.Setting(ctx, SettingGatewayAddr, ""); gwAddr != "" {
+				detail += fmt.Sprintf("; если панель переехала: vynel node set-panel %s && systemctl restart vynel-node", gwAddr)
+			}
+		}
 		add("online", rest[0][1], StepWait, detail)
 		return waitRest(rest[1:]...), nil
 	}
