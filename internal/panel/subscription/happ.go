@@ -645,32 +645,31 @@ func xrayRawOutbound(raw, tag string) (map[string]any, string, bool) {
 			"tag":      tag,
 			"protocol": "shadowsocks",
 			"settings": map[string]any{
-				"servers": []any{map[string]any{
-					"address":  u.Hostname(),
-					"port":     port,
-					"method":   method,
-					"password": secret,
-				}},
+				"address":  u.Hostname(),
+				"port":     port,
+				"method":   method,
+				"password": secret,
 			},
 		}, remark, true
 
 	case "socks", "socks5", "socks5h":
-		srv := map[string]any{"address": u.Hostname(), "port": port}
+		settings := map[string]any{"address": u.Hostname(), "port": port}
 		if u.User != nil && (userStr != "" || func() bool { _, ok := u.User.Password(); return ok }()) {
-			pass, _ := u.User.Password()
-			if !func() bool { _, ok := u.User.Password(); return ok }() {
+			pass, hasPass := u.User.Password()
+			if !hasPass {
 				if b, ok := decodeLinkBase64(userStr); ok {
 					if usr, pw, has := strings.Cut(string(b), ":"); has {
 						userStr, pass = usr, pw
 					}
 				}
 			}
-			srv["users"] = []any{map[string]any{"user": userStr, "pass": pass}}
+			settings["user"] = userStr
+			settings["pass"] = pass
 		}
 		return map[string]any{
 			"tag":      tag,
 			"protocol": "socks",
-			"settings": map[string]any{"servers": []any{srv}},
+			"settings": settings,
 		}, remark, true
 	}
 	return nil, "", false
@@ -739,15 +738,7 @@ func xrayVMessOutbound(encoded, tag string) (map[string]any, string, bool) {
 	}
 	ob := service.HostOutbound(h, id, tag)
 	if settings, ok := ob["settings"].(map[string]any); ok {
-		if vnext, ok := settings["vnext"].([]any); ok && len(vnext) > 0 {
-			if srv, ok := vnext[0].(map[string]any); ok {
-				if users, ok := srv["users"].([]any); ok && len(users) > 0 {
-					if usr, ok := users[0].(map[string]any); ok {
-						usr["security"] = scy
-					}
-				}
-			}
-		}
+		settings["security"] = scy
 	}
 	if sec == "tls" && (str("allowInsecure") == "1" || strings.EqualFold(str("allowInsecure"), "true")) {
 		return nil, "", false // Xray v26 removed allowInsecure
