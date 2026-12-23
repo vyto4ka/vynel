@@ -1595,7 +1595,7 @@ func ensureDefaultGroupCoversNodeTx(ctx context.Context, q store.DBTX, nodeID in
 		if r.Kind == store.AccessAll || r.Kind == store.AccessEverything {
 			return nil
 		}
-		if r.Kind == store.AccessNode && r.RefID == nodeID {
+		if (r.Kind == store.AccessNode || r.Kind == store.AccessNodeExclude) && r.RefID == nodeID {
 			return nil
 		}
 		if tplID != "" && r.Kind == store.AccessXrayTemplate && r.RefKey == tplID {

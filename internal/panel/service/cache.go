@@ -192,7 +192,7 @@ func (s *Service) buildSnapshot(ctx context.Context) (*configSnapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	grants = withAllGrants(grants, rules, cascades, balancers, externals)
+	grants = withAllGrants(grants, rules, byID, cascades, balancers, externals)
 	snap.userGrants, snap.groupGrants = map[int64][]*store.Grant{}, map[int64][]*store.Grant{}
 	for _, g := range grants {
 		if g.UserID != nil {

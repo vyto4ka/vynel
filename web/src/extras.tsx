@@ -185,11 +185,35 @@ export function BalancerList() {
     grants.reload()
   }
 
-  const allGroupSet = new Set(
-    (groups.data || [])
-      .filter((grp) => grp.rules.some((r) => r.kind === 'all' || r.kind === 'all_everything'))
-      .map((grp) => grp.id),
-  )
+  const inboundNodeId = new Map<number, number>()
+  for (const n of nodes.data || []) {
+    for (const i of n.inbounds) inboundNodeId.set(i.id, n.id)
+  }
+  const cascadeById = new Map<number, Cascade>((cascades.data || []).map((c) => [c.id, c]))
+  const balancerNodeIds = (members: BalancerMember[]): number[] => {
+    const ids: number[] = []
+    for (const m of members) {
+      if (m.kind === 'node_inbound') {
+        const nid = inboundNodeId.get(m.refId)
+        if (nid != null) ids.push(nid)
+      } else if (m.kind === 'cascade') {
+        const c = cascadeById.get(m.refId)
+        if (c) {
+          const entryNid = inboundNodeId.get(c.entryInboundId)
+          const exitNid = inboundNodeId.get(c.exitInboundId)
+          if (entryNid != null) ids.push(entryNid)
+          if (exitNid != null) ids.push(exitNid)
+        }
+      }
+    }
+    return ids
+  }
+  const groupInheritsBalancer = (grp: Group, members: BalancerMember[]): boolean => {
+    if (!grp.rules.some((r) => r.kind === 'all' || r.kind === 'all_everything')) return false
+    const excluded = new Set(grp.rules.filter((r) => r.kind === 'node_exclude').map((r) => r.refId))
+    if (excluded.size === 0) return true
+    return !balancerNodeIds(members).some((nid) => excluded.has(nid))
+  }
 
   const xrayUsesBase64 = !!sub.data?.rules?.some(
     (r) => r.enabled && r.format === 'base64' && /keqdroid|happ|v2raytun|incy|v2rayn/i.test(r.pattern),
@@ -233,7 +257,7 @@ export function BalancerList() {
                       .filter((g) => g.kind === 'balancer' && g.refId === b.id && g.groupId != null)
                       .map((g) => g.groupId!),
                   )
-                  const assignedGroups = (groups.data || []).filter((grp) => allGroupSet.has(grp.id) || explicitGroupIds.has(grp.id))
+                  const assignedGroups = (groups.data || []).filter((grp) => groupInheritsBalancer(grp, b.members) || explicitGroupIds.has(grp.id))
                   return (
                     <tr key={b.id}>
                       <td style={{ width: 50 }}>
@@ -255,7 +279,7 @@ export function BalancerList() {
                           {assignedGroups.length > 0 ? assignedGroups.map((grp) => (
                             <span key={grp.id} className="chip">
                               <span className="muted">{t('groups.group').toLowerCase()}</span> {grp.name}
-                              {allGroupSet.has(grp.id) && <span className="muted"> · {t('groups.all')}</span>}
+                              {groupInheritsBalancer(grp, b.members) && <span className="muted"> · {t('groups.all')}</span>}
                             </span>
                           )) : <span className="small muted">{t('extras.balancer_no_groups_assigned')}</span>}
                         </div>
@@ -324,13 +348,23 @@ type GroupGrantSources = {
   grants: ReturnType<typeof useLoad<GrantRow[]>>
 }
 
-function useGroupGrantEditor(kind: 'balancer' | 'external', refId: number | undefined, { groups, grants }: GroupGrantSources) {
+function useGroupGrantEditor(
+  kind: 'balancer' | 'external',
+  refId: number | undefined,
+  { groups, grants }: GroupGrantSources,
+  memberNodeIds?: number[],
+) {
   const [changes, setChanges] = useState(new Map<number, boolean>())
   const granted = new Set(
     (grants.data || []).filter((g) => g.kind === kind && g.refId === refId).map((g) => g.groupId),
   )
-  const inherited = (group: Group) =>
-    group.rules.some((r) => r.kind === 'all_everything' || (kind === 'balancer' && r.kind === 'all'))
+  const inherited = (group: Group) => {
+    const hasBroad = group.rules.some((r) => r.kind === 'all_everything' || (kind === 'balancer' && r.kind === 'all'))
+    if (!hasBroad) return false
+    if (kind !== 'balancer' || !memberNodeIds?.length) return true
+    const excluded = new Set(group.rules.filter((r) => r.kind === 'node_exclude').map((r) => r.refId))
+    return !memberNodeIds.some((nid) => excluded.has(nid))
+  }
   const ready = !!groups.data && !!grants.data && !groups.error && !grants.error
 
   const save = async (id: number) => {
@@ -418,7 +452,27 @@ function BalancerForm({
   const [probeInterval, setProbeInterval] = useState(b?.probeInterval || '')
   const [probeSampling, setProbeSampling] = useState(b?.probeSampling ? String(b.probeSampling) : '')
   const [members, setMembers] = useState<BalancerMember[]>(() => b?.members?.map((m) => ({ ...m })) || [])
-  const groupEditor = useGroupGrantEditor('balancer', b?.id, { groups, grants })
+  const inboundNodeId = new Map<number, number>()
+  for (const n of nodes) {
+    for (const i of n.inbounds) inboundNodeId.set(i.id, n.id)
+  }
+  const cascadeById = new Map(cascades.map((c) => [c.id, c]))
+  const memberNodeIds: number[] = []
+  for (const m of members) {
+    if (m.kind === 'node_inbound') {
+      const nid = inboundNodeId.get(m.refId)
+      if (nid != null) memberNodeIds.push(nid)
+    } else if (m.kind === 'cascade') {
+      const c = cascadeById.get(m.refId)
+      if (c) {
+        const entryNid = inboundNodeId.get(c.entryInboundId)
+        const exitNid = inboundNodeId.get(c.exitInboundId)
+        if (entryNid != null) memberNodeIds.push(entryNid)
+        if (exitNid != null) memberNodeIds.push(exitNid)
+      }
+    }
+  }
+  const groupEditor = useGroupGrantEditor('balancer', b?.id, { groups, grants }, memberNodeIds)
   const [saving, setSaving] = useState(false)
   const submitting = useRef(false)
   const act = useAction()

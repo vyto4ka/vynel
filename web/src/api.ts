@@ -1052,6 +1052,7 @@ export interface NodeAccessGroup {
   usersCount: number
   direct: boolean
   viaAll: boolean
+  excluded?: boolean
   inherited?: NodeAccessRuleRef[]
   hasAccess: boolean
 }

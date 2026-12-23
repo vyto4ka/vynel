@@ -81,6 +81,7 @@ func (s *Server) routes() {
 	s.handle("POST /api/nodes/{id}/certs/renew", s.renewNodeCerts)
 	s.handle("GET /api/nodes/{id}/inventory", s.nodeInventory)
 	s.handle("GET /api/nodes/{id}/access", s.nodeAccess)
+	s.handle("PUT /api/nodes/{id}/access/groups/{groupId}", s.setNodeGroupAccess)
 	s.handle("GET /api/nodes/vycheck", s.nodesVycheck)
 	s.handle("POST /api/nodes/vycheck", s.startNodesVycheck)
 	s.handle("POST /api/nodes/vycheck/cancel", s.cancelNodesVycheck)
@@ -761,7 +762,9 @@ func (s *Server) refLabels(r *http.Request) (map[string]string, error) {
 	nodeCode := map[int64]string{}
 	for _, n := range ns {
 		nodeCode[n.ID] = n.Code
-		out[store.AccessNode+":"+strconv.FormatInt(n.ID, 10)] = xrayconf.CountryFlag(n.Country) + " " + n.Name + " (" + n.Code + ")"
+		lbl := xrayconf.CountryFlag(n.Country) + " " + n.Name + " (" + n.Code + ")"
+		out[store.AccessNode+":"+strconv.FormatInt(n.ID, 10)] = lbl
+		out[store.AccessNodeExclude+":"+strconv.FormatInt(n.ID, 10)] = lbl
 	}
 	is, err := s.svc.NodeInbounds(ctx, 0)
 	if err != nil {
@@ -1017,6 +1020,24 @@ func (s *Server) nodeAccess(r *http.Request) (any, error) {
 		}
 	}
 	return view, nil
+}
+
+func (s *Server) setNodeGroupAccess(r *http.Request) (any, error) {
+	nodeID, err := pathID(r, "id")
+	if err != nil {
+		return nil, err
+	}
+	groupID, err := pathID(r, "groupId")
+	if err != nil {
+		return nil, err
+	}
+	var in struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	return nil, s.svc.SetNodeGroupAccess(r.Context(), actor(r), nodeID, groupID, in.Enabled)
 }
 
 func pickPrimaryIP(addrs []*store.Address, peers []string) string {
