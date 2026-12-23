@@ -311,6 +311,7 @@ paths:
                   url: { type: string, nullable: true, description: "null while the subscription domain is not set up" }
                   links:
                     type: array
+                    description: "Direct share links; hidden endpoints and client balancers are omitted (they are served in full configs via `url`)"
                     items:
                       type: object
                       properties:
@@ -576,7 +577,7 @@ components:
       schema: { type: string, maxLength: 128 }
   responses:
     BadRequest:
-      description: "The request cannot be read (`bad_json`, `unknown_field`, `bad_parameter`, `bad_id`)"
+      description: "The request cannot be read (`bad_json`, `unknown_field`, `bad_parameter`, `bad_id`, `bad_idempotency_key`)"
       content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
     Unauthorized:
       description: "No or wrong token (`unauthenticated`, `invalid_token`, `token_expired`, `token_revoked`)"
@@ -585,10 +586,10 @@ components:
       description: "The token may not do this (`insufficient_scope`, `ip_not_allowed`)"
       content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
     NotFound:
-      description: "Not found (`user_not_found`, `group_not_found`, `node_not_found`, `device_not_found`)"
+      description: "Not found (`not_found`, `user_not_found`, `group_not_found`, `node_not_found`, `device_not_found`, `path_not_found`, `no_such_endpoint`)"
       content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
     Conflict:
-      description: "Already taken (`username_taken`, `telegram_id_taken`, `external_id_taken`, `subscription_token_taken`)"
+      description: "Already taken or in progress (`conflict`, `username_taken`, `telegram_id_taken`, `external_id_taken`, `subscription_token_taken`, `idempotency_key_in_progress`)"
       content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
     Invalid:
       description: "The values are not acceptable (`validation_failed`, `idempotency_key_reused`); `field` says which"
@@ -714,7 +715,7 @@ components:
       type: object
       additionalProperties: false
       properties:
-        note: { type: string }
+        note: { type: string, nullable: true }
         enabled: { type: boolean }
         expire_at: { type: string, format: date-time, nullable: true }
         traffic_limit_bytes: { type: integer, format: int64, nullable: true }
@@ -723,7 +724,7 @@ components:
         hwid_off: { type: boolean }
         ip_limit: { type: integer, format: int64, nullable: true }
         client_type: { type: string }
-        group_ids: { type: array, items: { type: integer, format: int64 } }
+        group_ids: { type: array, items: { type: integer, format: int64 }, nullable: true }
         telegram_id: { type: integer, format: int64, nullable: true }
         external_id: { type: string, nullable: true }
         subscription_token: { type: string }
@@ -756,7 +757,7 @@ components:
         expire_months: { type: integer }
         expire_days: { type: integer }
         traffic_limit_bytes: { type: integer, format: int64, nullable: true }
-        reset_strategy: { type: string }
+        reset_strategy: { type: string, enum: [no, day, week, month] }
         hwid_limit: { type: integer, format: int64, nullable: true }
         client_type: { type: string }
         group_ids: { type: array, items: { type: integer, format: int64 } }

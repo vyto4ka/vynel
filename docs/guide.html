@@ -633,7 +633,7 @@
   <div class="code"><div class="code-bar"><span class="code-name">на сервере</span><button class="copy" type="button">Копировать</button></div>
 <pre><code>bash &lt;(curl -fsSL https://github.com/vyto4ka/vynel/releases/latest/download/install.sh)</code></pre></div>
   <p>Откроется интерактивная форма в терминале. Для начала выберите <strong>«Всё на этом сервере»</strong>. В большинстве полей уже подставлено рабочее значение, его подтверждает <kbd>Enter</kbd>.</p>
-  <p>Также в меню доступны варианты: «Только панель», «Восстановить из бэкапа» (переезд 1 в 1), «Только VPN-нода», «Нода (ручная)» и «Удалить». Если vynel уже установлен, меню предлагает «Обновить», «Защитить сервер», «Перенастроить» и «Удалить».</p>
+  <p>Также в меню доступны варианты: «Только панель», «Восстановить из бэкапа» (переезд 1 в 1), «Только VPN-нода», «Нода (ручная)» и «Удалить». Для переезда существующей панели одной командой достаточно запустить установщик с флагом <code>--migrate-from</code> (см. <a href="#u-backup">«Бэкапы и переезд»</a>). Если vynel уже установлен, меню предлагает «Обновить», «Защитить сервер», «Перенастроить» и «Удалить».</p>
   <div class="table-scroll"><table>
     <thead><tr><th>Клавиши</th><th class="wrap">Действие</th></tr></thead>
     <tbody>
@@ -685,7 +685,7 @@
     <div class="code"><div class="code-bar"><span class="code-name">на сервере</span><button class="copy" type="button">Копировать</button></div>
 <pre><code>bash &lt;(curl -fsSL https://github.com/vyto4ka/vynel/releases/latest/download/install.sh) \
   --mode aio --domain nl.example.com --admin-login admin --yes</code></pre></div>
-    <p>Дополнительные флаги: <code>--email</code>, <code>--sub-domain</code>, <code>--vpn-ip</code>, <code>--sub-ip</code>, <code>--name</code>, <code>--country</code>, <code>--bot-token</code>, <code>--login-mode link</code>, <code>--firewall off</code>, <code>--no-ddos</code>, <code>--ssh-keys-only</code>, <code>--ssh-port random</code>, <code>--restore файл</code> (работает и без <code>--mode</code>/<code>--domain</code>), <code>--backup-password</code>, <code>--users файл</code>, <code>--mode node-manual</code>, <code>--channel dev --ref main</code>, <code>--no-tui</code>.</p>
+    <p>Дополнительные флаги: <code>--email</code>, <code>--sub-domain</code>, <code>--web-domain</code>, <code>--vpn-ip</code>, <code>--sub-ip</code>, <code>--name</code>, <code>--country</code>, <code>--bot-token</code>, <code>--login-mode link</code>, <code>--firewall off</code>, <code>--no-ddos</code>, <code>--ssh-keys-only</code>, <code>--ssh-port random</code>, <code>--restore файл</code> (работает и без <code>--mode</code>/<code>--domain</code>), <code>--migrate-from токен</code>, <code>--migrate-source-ip</code>, <code>--migrate-url</code>, <code>--backup-password</code>, <code>--users файл</code>, <code>--mode node-manual</code>, <code>--channel dev --ref main</code>, <code>--no-tui</code>.</p>
   </div></details>
 </section>
 
@@ -727,9 +727,9 @@
 
 <section id="f-inbound">
   <h2><span class="sn">01</span> Шаблон Xray на сервере</h2>
-  <p>Установщик уже применил на сервер пресет <strong>VLESS TCP + Reality (self-steal)</strong>, поэтому можно сразу переходить к шагу 02. Если нужен другой протокол (например, VLESS XHTTP + Reality, Hysteria2 или VLESS XHTTP + TLS) либо готовый <code>config.json</code>:</p>
+  <p>Установщик уже применил на сервер пресет <strong>VLESS TCP + Reality (self-steal)</strong>, поэтому можно сразу переходить к шагу 02. Если нужен другой протокол (например, VLESS XHTTP + Reality, Hysteria2 или VLESS XHTTP + TLS), несколько протоколов сразу либо готовый <code>config.json</code>:</p>
   <div class="step"><span class="num">1</span><div class="step-body"><p>Откройте «Ноды» и в меню сервера нажмите <strong>«Применить шаблон»</strong> (или <strong>«Вставить config.json»</strong>, если переносите свой конфиг Xray).</p></div></div>
-  <div class="step"><span class="num">2</span><div class="step-body"><p>Выберите один из 4 встроенных пресетов, при желании включите в редакторе шаблона переключатель <strong>«Блокировать RU-трафик»</strong>, проверьте превью конфига и ссылок справа и нажмите <strong>«Применить на ноду»</strong>. Ключи Reality, сертификат и порты настроятся автоматически.</p></div></div>
+  <div class="step"><span class="num">2</span><div class="step-body"><p>Выберите один или несколько из 4 встроенных пресетов (либо отметьте <strong>«Добавить к текущей конфигурации»</strong>, чтобы дописать новый вход поверх уже работающего), при желании включите в редакторе шаблона переключатель <strong>«Блокировать RU-трафик»</strong>, проверьте превью конфига и ссылок справа и нажмите <strong>«Применить на ноду»</strong>. Ключи Reality, сертификат и порты настроятся автоматически.</p></div></div>
   <div class="note tip"><strong>Доступ к серверу:</strong> группа «Основная» (в неё попадают новые пользователи по умолчанию) имеет доступ ко всем серверам, поэтому входы ноды сразу появятся в подписках.</div>
 </section>
 
@@ -741,8 +741,8 @@
 
 <section id="f-sub">
   <h2><span class="sn">03</span> Подключение на устройстве</h2>
-  <p>Отправьте ссылку подписки пользователю. Она работает со всеми популярными клиентами на ядрах Xray, Mihomo, sing-box и Karing под Android, iOS, Windows, macOS и Linux.</p>
-  <p>При открытии ссылки в браузере загружается адаптивная страница подписки: она определяет ОС устройства, показывает подходящие приложения с инструкцией, QR-код, 14-дневный график трафика и список привязанных устройств. Рекомендуемый клиент на Android, Windows, macOS и Linux: <a href="https://github.com/Lemonochka/keqdroid/releases/latest">KeqDroid</a> (добавляет подписку одной кнопкой, поддерживает маршруты, HWID и объявления). На iOS первым предлагается Happ, также работают v2RayTun, Hiddify, Streisand, Karing, Clash / Mihomo, FlClashX, v2rayNG, v2rayN и sing-box.</p>
+  <p>Отправьте ссылку подписки пользователю. Она работает со всеми популярными клиентами на ядрах Xray, Mihomo, sing-box и Karing под Android, iOS, Windows, macOS, Linux и OpenWrt.</p>
+  <p>При открытии ссылки в браузере загружается адаптивная страница подписки: она определяет ОС устройства, показывает подходящие приложения с инструкцией, QR-код, 14-дневный график трафика и список привязанных устройств. Рекомендуемый клиент на Android, Windows, macOS и Linux: <a href="https://github.com/Lemonochka/keqdroid/releases/latest">KeqDroid</a> (добавляет подписку одной кнопкой, поддерживает маршруты, HWID и объявления). На iOS первым предлагается Happ (по умолчанию получает формат Happ JSON с маршрутами, split DNS и балансировщиками), также работают v2RayTun, Hiddify, Streisand, Karing, Clash / Mihomo, FlClashX, v2rayNG, v2rayN, sing-box и <code>keqwrt</code> на роутерах OpenWrt.</p>
   <p>Что стоит заполнить один раз в «Подписка → Основное»:</p>
   <ul>
     <li><strong>Название подписки:</strong> отображается в списке профилей внутри клиента.</li>
@@ -762,13 +762,13 @@
   <li><a href="#u-users">Пользователи</a></li>
   <li><a href="#u-groups">Группы</a></li>
   <li><a href="#u-sub">Подписка</a></li>
-  <li><a href="#u-extras">Каскады</a></li>
+  <li><a href="#u-extras">Каскады и балансировщики</a></li>
   <li><a href="#u-monitoring">Мониторинг</a></li>
   <li><a href="#u-xray">Xray и WARP</a></li>
   <li><a href="#u-nodes">Ноды</a></li>
   <li><a href="#u-update">Обновление</a></li>
   <li><a href="#u-bot">Telegram</a></li>
-  <li><a href="#u-backup">Бэкапы</a></li>
+  <li><a href="#u-backup">Бэкапы и переезд</a></li>
   <li><a href="#u-fw">Файрвол</a></li>
   <li><a href="#u-cli">Команды</a></li>
   <li><a href="#u-diag">Диагностика</a></li>
@@ -805,12 +805,12 @@
       <tr><td>Нода</td><td class="wrap">Сервер с Xray, nginx и агентом <code>vynel node</code>. В all-in-one работает на сервере панели</td></tr>
       <tr><td>Шаблон Xray</td><td class="wrap">Обычный <code>config.json</code> Xray с токенами ноды и отдельный список правил портов рядом</td></tr>
       <tr><td>Конфиг ноды</td><td class="wrap">Рабочая копия <code>config.json</code> и портов на конкретной ноде со своими ключами Reality и доменом</td></tr>
-      <tr><td>Группа</td><td class="wrap">Набор правил доступа: ко всему, к шаблону Xray, к ноде, к отдельному входу, к каскадам и внешним подпискам</td></tr>
+      <tr><td>Группа</td><td class="wrap">Набор правил доступа: «Всё» (<code>all</code> — серверы, каскады и балансировщики), «Всё, что существует» (<code>all_everything</code> — плюс все текущие и будущие внешние подписки), конкретный шаблон Xray, нода, отдельный вход, каскады, балансировщики и внешние подписки</td></tr>
       <tr><td>Тариф</td><td class="wrap">Шаблон нового пользователя: срок, лимит трафика, группы и лимиты устройств</td></tr>
       <tr><td>Точка подключения</td><td class="wrap">Адрес и подпись сервера, которую клиент получает в подписке</td></tr>
     </tbody>
   </table></div>
-  <div class="note tip"><strong>Переход с Remnawave или 3x-ui:</strong> готовый <code>config.json</code> можно вставить на ноду кнопкой «Вставить config.json», а пользователей перенести через «Пользователи → Перенос» (для Remnawave сохраняются существующие токены подписок <code>shortUuid</code>, доступен прямой импорт по API).</div>
+  <div class="note tip"><strong>Переход с Remnawave или 3x-ui:</strong> готовый <code>config.json</code> можно вставить на ноду кнопкой «Вставить config.json», а пользователей перенести через «Пользователи → Перенос» (для Remnawave сохраняются токены <code>shortUuid</code> и доступен прямой импорт по API). Для 3x-ui есть утилита <code>utils/export-3xui.py</code> (выгружает из <code>x-ui.db</code> или по API v2/v3 с сохранением <code>subId</code>) и команда <code>import-3xui</code> — если выставить прежние <code>sub.port</code> и <code>sub.prefix</code>, старые ссылки 3x-ui продолжат работать без замены.</div>
   <p>Все действия панели продублированы в CLI командой <code>vynel admin …</code> на сервере панели. Справка по любой подкоманде: <code>vynel admin user --help</code>.</p>
 </section>
 
@@ -828,15 +828,15 @@
     </div>
     <div class="mini">
       <h4>Ноды</h4>
-      <p>Серверы, «Режим демонстрации», карточка ноды (конфиг Xray и порты, железо и графики за 7 дней, доступы, интерфейсы, WARP, настройки, сертификаты) и «Оплата хостинга».</p>
+      <p>Серверы, «Режим демонстрации», карточка ноды (конфиг Xray и порты, железо и графики за 7 дней, доступы, интерфейсы, WARP, настройки, сертификаты), «Общая проверка» (vycheck) и «Оплата хостинга».</p>
     </div>
     <div class="mini">
       <h4>Протоколы и Xray</h4>
-      <p>Доступен в обоих режимах: «Шаблоны Xray» (чистый <code>config.json</code> + порты + обновление парка нод), «Каскады» и «Маршрутизация по умолчанию».</p>
+      <p>Доступен в обоих режимах: «Шаблоны Xray» (чистый <code>config.json</code> + порты + обновление парка нод), «Каскады», «Балансировщики» и «Маршрутизация по умолчанию».</p>
     </div>
     <div class="mini">
       <h4>Подписка</h4>
-      <p>«Основное», «Страница» с живым превью, «Приложения», «Маршруты», «Внешние». В инженерном режиме добавляются «Клиенты», «Заголовки» и «Проверка».</p>
+      <p>«Основное», «Серверы», «Страница» с живым превью, «Приложения», «Маршруты», «Внешние». В инженерном режиме добавляются «Клиенты», «Заголовки» и «Проверка».</p>
     </div>
     <div class="mini">
       <h4>Система</h4>
@@ -876,7 +876,7 @@ vynel admin user rm vasya</code></pre></div>
 
 <section id="u-groups">
   <h2><span class="sn">03</span> Группы и тарифы</h2>
-  <p><strong>Группа</strong> («Пользователи → Группы») определяет, какие серверы попадают в подписку. После установки существует группа «Основная» с доступом ко всему (<code>all</code>): новые ноды, шаблоны и каскады сразу становятся доступны её участникам. В карточке группы также выводятся все внешние подписки панели с тумблерами выдачи в один клик.</p>
+  <p><strong>Группа</strong> («Пользователи → Группы») определяет, какие серверы попадают в подписку. После установки существует группа «Основная» с доступом «Всё» (<code>all</code>): новые ноды, шаблоны, каскады и клиентские балансировщики сразу становятся доступны её участникам. Правило «Всё, что существует» (<code>all_everything</code>) дополнительно выдаёт все текущие и будущие внешние подписки. В карточке группы также выводятся все внешние подписки панели с тумблерами выдачи в один клик, а балансировщики можно назначать группам прямо из формы или списка балансировщиков.</p>
   <p>Отдельному пользователю можно выдать доступ к конкретной ноде со своим сроком прямо на вкладке «Доступы» внутри карточки ноды.</p>
   <div class="code"><div class="code-bar"><span class="code-name">на сервере</span><button class="copy" type="button">Копировать</button></div>
 <pre><code>vynel admin group add Тест
@@ -897,7 +897,9 @@ vynel admin template add Год --months 12 --group Основная --default</
     <thead><tr><th>Клиент</th><th class="wrap">Что отдаёт панель по умолчанию</th></tr></thead>
     <tbody>
       <tr><td>KeqDroid / KeqDis</td><td class="wrap">Ссылки <code>vless://</code> и <code>hysteria2://</code> (base64) и автоматический заголовок <code>Routing</code> с маршрутами</td></tr>
-      <tr><td>Happ, INCY, v2RayTun</td><td class="wrap">Ссылки (base64), автоматический заголовок <code>Routing</code> и параметры фрагментации ClientHello</td></tr>
+      <tr><td>keqwrt (OpenWrt)</td><td class="wrap">Ссылки <code>vless://</code>, <code>hysteria2://</code> и AmneziaWG INI (base64) с отсевом неподдерживаемых протоколов</td></tr>
+      <tr><td>Happ</td><td class="wrap">Happ JSON (<code>happ</code>): маршруты панели, split DNS, фрагментация <code>finalmask</code>, клиентские балансировщики, заголовок <code>Routing</code> и поддержка своего шаблона без <code>mixed</code> inbound</td></tr>
+      <tr><td>INCY, v2RayTun</td><td class="wrap">Ссылки (base64), автоматический заголовок <code>Routing</code> и параметры фрагментации ClientHello</td></tr>
       <tr><td>Остальные Xray-клиенты</td><td class="wrap">Ссылки <code>vless://</code> и <code>hysteria2://</code> в base64 (v2rayNG, v2rayN, Hiddify, Streisand, Shadowrocket)</td></tr>
       <tr><td>Clash / Mihomo, FlClashX</td><td class="wrap">Профиль YAML с группами, правилами маршрутизации и поддержкой XHTTP</td></tr>
       <tr><td>Karing</td><td class="wrap">Профиль импорта sing-box с удалёнными наборами правил (в Karing 1.2.26+ работает и XHTTP)</td></tr>
@@ -905,14 +907,15 @@ vynel admin template add Год --months 12 --group Основная --default</
       <tr><td>Браузер (ПК или телефон)</td><td class="wrap">Адаптивная страница на языке браузера (<code>Accept-Language</code>): срок, трафик и график за 14 дней, QR-код, автоопределение ОС, кнопки приложений и управление устройствами HWID</td></tr>
     </tbody>
   </table></div>
-  <p>Явный выбор формата суффиксом: <code>/base64</code>, <code>/clash</code>, <code>/karing</code>, <code>/singbox</code>, <code>/json</code> (полный Xray JSON). Неверный токен отдаёт страницу 404 сайта-заглушки, а IP при переборе коротких токенов блокируется на час.</p>
-  <p>В разделе «Подписка» настраиваются название, объявление, оформление страницы (тема, акцентный цвет, тексты с переменными вроде <code>{username}</code> и <code>{days_left}</code>), список приложений, маршруты и внешние подписки. В инженерном режиме открываются вкладки «Клиенты» (форматы и свои шаблоны конфигов), «Заголовки» и «Проверка» с диагностикой и полным телом ответа.</p>
+  <p>Явный выбор формата суффиксом: <code>/base64</code>, <code>/happ</code>, <code>/clash</code>, <code>/karing</code>, <code>/singbox</code>, <code>/json</code> (полный Xray JSON). Неверный токен отдаёт страницу 404 сайта-заглушки, а IP при переборе коротких токенов блокируется на час.</p>
+  <p>В разделе «Подписка» настраиваются «Основное» (название, объявление, карточка «Порт и адрес подписки» для <code>sub.port</code> с проверкой занятости в системе), «Серверы» (порядок серверов, переименование и скрытие отдельных точек с сохранением их работы внутри балансировщиков), оформление страницы (тема, акцентный цвет, тексты с переменными вроде <code>{username}</code> и <code>{days_left}</code>), список приложений, маршруты и внешние подписки. В инженерном режиме открываются вкладки «Клиенты» (форматы и свои шаблоны конфигов), «Заголовки» и «Проверка» с диагностикой, расшифровкой заголовка <code>Routing</code> (Happ, INCY, KeqDroid, v2RayTun), проверкой черновика вкладки «Серверы» до сохранения и полным телом ответа.</p>
   <div class="note tip"><strong>Лимиты устройств и IP:</strong> по умолчанию лимит HWID выключен (0), поэтому клиенты без HWID пускаются и сохраняют свой нативный формат. Одновременных IP разрешено 3 (<code>vynel admin setting ip.default_limit 5</code>). Лимит устройств включается командой <code>vynel admin setting hwid.default_limit 3</code>, а лишние устройства пользователь может удалить сам на странице подписки.</div>
 </section>
 
 <section id="u-extras">
-  <h2><span class="sn">05</span> Каскады и внешние подписки</h2>
-  <p><strong>Каскад</strong> («Протоколы и Xray → Каскады») направляет подключение через входную ноду на выходную без открытия лишних портов. В списке серверов у клиента каскад отображается отдельной точкой. Группа «Основная» получает его автоматически, остальным доступ выдаётся в группах или персонально в карточке пользователя.</p>
+  <h2><span class="sn">05</span> Каскады, балансировщики и внешние подписки</h2>
+  <p><strong>Каскад</strong> («Протоколы и Xray → Каскады») направляет подключение через входную ноду на выходную без открытия лишних портов. В списке серверов у клиента каскад отображается отдельной точкой, а названия в форме предзаполняются готовым текстом. Группа «Основная» получает его автоматически, остальным доступ выдаётся в группах или персонально в карточке пользователя.</p>
+  <p><strong>Клиентский балансировщик</strong> («Протоколы и Xray → Балансировщики») объединяет от двух участников (инбаунды нод и/или каскады, первый выступает запасным) в одну точку подключения. Поддерживаются стратегии <code>leastPing</code>, <code>leastLoad</code> (с весами и параметром <code>expected</code>), <code>roundRobin</code> и <code>random</code>, а также настройки <code>burstObservatory</code>. Балансировщики работают в Happ JSON, Xray JSON (при одном живом участнике автоматически деградируют до обычного outbound), Mihomo (<code>url-test</code>/<code>load-balance</code>, включая скрытых участников) и sing-box (<code>urltest</code>), а в форматах <code>base64</code> и <code>karing</code> пропускаются. В формах балансировщика названия предзаполняются реальным текстом, а доступ выдаётся группам, пользователям и тарифам.</p>
   <p><strong>Внешняя подписка</strong> («Подписка → Внешние») добавляет в вашу подписку серверы со сторонней ссылки или из набора ссылок <code>vless://</code> / <code>hysteria2://</code>. Для каждой внешней подписки можно задать свой User-Agent, HWID, ОС и модель устройства, а выдачу группам включать тумблером прямо в карточках групп.</p>
 </section>
 
@@ -931,7 +934,7 @@ vynel admin template add Год --months 12 --group Основная --default</
 
 <section id="u-xray">
   <h2><span class="sn">07</span> Шаблоны Xray, WARP и Geo-ресурсы</h2>
-  <p>Шаблон Xray в «Протоколы и Xray → Шаблоны Xray» состоит из обычного <code>config.json</code> Xray (с токенами <code>$NODE_DOMAIN</code>, <code>$NODE_IP</code>, <code>$NODE_CODE</code>, <code>$REALITY_PRIVATE_KEY</code>, <code>$REALITY_SHORT_ID</code>, <code>vynel:key:$NODE_DOMAIN</code>) и отдельного списка правил портов рядом. После правки шаблона кнопка <strong>«Обновить ноды»</strong> обновляет привязанные серверы с сохранением ключей Reality и статистики, а для нод с ручными правками показывает сравнение JSON.</p>
+  <p>Шаблон Xray в «Протоколы и Xray → Шаблоны Xray» состоит из обычного <code>config.json</code> Xray (с токенами <code>$NODE_DOMAIN</code>, <code>$NODE_IP</code>, <code>$NODE_CODE</code>, <code>$REALITY_PRIVATE_KEY</code>, <code>$REALITY_SHORT_ID</code>, <code>vynel:key:$NODE_DOMAIN</code>) и отдельного списка правил портов рядом. На одну ноду можно применить сразу несколько шаблонов или включить галочку <strong>«Добавить к текущей конфигурации»</strong> — панель склеит <code>config.json</code> и правила портов с уникальными <code>ruleTag</code>, а в разделе «Протоколы и Xray → Шаблоны Xray» такие серверы отображаются на карточках всех включённых шаблонов с пометкой «В составе объединённого конфига ноды». После правки шаблона кнопка <strong>«Обновить ноды»</strong> обновляет привязанные серверы с сохранением ключей Reality и статистики, а для нод с ручными правками показывает сравнение JSON.</p>
   <div class="grid2">
     <div class="mini">
       <h4>Reality и XHTTP поверх Reality</h4>
@@ -961,7 +964,7 @@ vynel admin inbound host NL/vless-reality --set remark="Нидерланды"</c
 <section id="u-nodes">
   <h2><span class="sn">08</span> Ноды, инвентаризация и заглушки</h2>
   <div class="step"><span class="num">1</span><div class="step-body"><p>Добавьте A-запись домена новой ноды на IP нового сервера (в Cloudflare серое облако).</p></div></div>
-  <div class="step"><span class="num">2</span><div class="step-body"><p>В панели откройте «Ноды → Добавить сервер», выберите шаблон Xray (при необходимости отметьте «Ручная нода») и введите домен. Страну и имя установщик определит по IP.</p></div></div>
+  <div class="step"><span class="num">2</span><div class="step-body"><p>В панели откройте «Ноды → Добавить сервер», выберите один или несколько шаблонов Xray (при необходимости отметьте «Ручная нода») и введите домен. Страну и имя установщик определит по IP.</p></div></div>
   <div class="step"><span class="num">3</span><div class="step-body">
     <p>Выполните на новом сервере команду с одноразовым токеном (действует 24 часа):</p>
     <div class="code"><div class="code-bar"><span class="code-name">на новом сервере</span></div>
@@ -970,6 +973,8 @@ vynel admin inbound host NL/vless-reality --set remark="Нидерланды"</c
   </div></div>
   <p>Клик по ноде открывает её карточку со вкладками: «Конфиг Xray и порты», «Система и железо» (ОС, ядро, CPU/AES-NI, диски, NTP, sysctl, графики за 7 дней), «Доступы», «Интерфейсы», «WARP», «Настройки» и «Сертификаты» (принудительный перевыпуск по доменам).</p>
   <p>Во вкладке «Настройки» карточки ноды можно указать путь к собственной HTML-заглушке (каталог с <code>index.html</code> или отдельный <code>.html</code>-файл, системные каталоги запрещены). Встроенные 5 сайтов-заглушек автоматически уникализируются на каждой установке (бренд, палитра, favicon, комментарии и даты изменения) для защиты от фингерпринтинга.</p>
+  <h3>Общая проверка нод (vycheck)</h3>
+  <p>Вкладка <strong>«Ноды → Общая проверка»</strong> запускает одноразовую бесследную диагностику официальным релизом <code>vyto4ka/vycheck</code> (Linux amd64/arm64) прямо в <code>tmpfs</code> с проверкой SHA-256 и удалением файла после старта (<code>--self-unlink</code>). Доступны три режима — <code>min</code> (15 мин), <code>med</code> (40 мин) и <code>full</code> (60 мин), выбор стека IP и нод. Результаты собираются в сводную таблицу (GeoIP и Google DB + Drift, доступность в РФ и Cheburcheck, репутация и DNSBL, сервисы и AI, скорость, MTR, DNS, железо) с детальным отчётом и экспортом JSON. Последний прогон сохраняется в SQLite и поддерживает «Режим демонстрации».</p>
   <div class="note warn"><strong>Порт 9443 и отзыв ноды:</strong> шлюз панели открыт только известным IP нод. Если нода сменила IP, выполните на панели <code>vynel firewall gateway open</code>, а после подключения <code>vynel firewall gateway nodes</code>. Если сервер скомпрометирован или утерян, отзовите его сертификат командой <code>vynel admin node revoke КОД</code>.</div>
 </section>
 
@@ -1022,17 +1027,22 @@ vynel admin bot code           <span class="c"># код привязки на 15
 </section>
 
 <section id="u-backup">
-  <h2><span class="sn">11</span> Бэкапы и переезд 1 в 1</h2>
+  <h2><span class="sn">11</span> Бэкапы и переезд</h2>
   <p>Бэкап представляет собой архив <code>.tar.gz</code> (или зашифрованный паролем <code>age</code> файл <code>.tar.gz.age</code>) с базой SQLite и внутренним центром сертификации. Храните его как секретный ключ: внутри лежат приватные ключи CA и Reality.</p>
-  <div class="code"><div class="code-bar"><span class="code-name">на сервере</span><button class="copy" type="button">Копировать</button></div>
-<pre><code>vynel admin backup -o /root/vynel-backup.tar.gz          <span class="c"># обычный бэкап</span>
-vynel admin backup --migration -o /root/migration.tar.gz <span class="c"># архив для переезда 1 в 1</span>
-ls /var/lib/vynel/backups/                               <span class="c"># 7 последних ночных и pre-update</span></code></pre></div>
-  <p>Для переезда панели на новый сервер скачайте архив в «Система → Настройки → Бэкап и переезд» (или снимите флагом <code>--migration</code>), направьте домен на новый IP, скопируйте файл на новый сервер и запустите установщик:</p>
+  <p><strong>Переезд одной командой (рекомендуется):</strong> откройте «Система → Настройки → Бэкап и переезд → Переезд одной командой» (или выполните <code>vynel admin migrate start</code> на старой панели). Панель выпустит одноразовый токен <code>vynm1.…</code> на 15 минут с опциями сохранения внешних нод и CA (<code>--keep-nodes</code>), переноса действующих TLS-сертификатов (<code>--certs</code>) и смены доменов. Запустите выданную команду на новом сервере:</p>
   <div class="code"><div class="code-bar"><span class="code-name">на новом сервере</span><button class="copy" type="button">Копировать</button></div>
 <pre><code>bash &lt;(curl -fsSL https://github.com/vyto4ka/vynel/releases/latest/download/install.sh) \
-  --restore /root/migration.tar.gz</code></pre></div>
-  <p>Установщик сам прочитает параметры из архива, развернёт панель, перевыпустит сертификат и сохранит пользователей, ссылки, логин и пароль. Если сменился IP панели, обновите его на отдельных нодах командой <code>vynel node set-panel НОВЫЙ_IP:9443</code>.</p>
+  --migrate-from 'vynm1.…'</code></pre></div>
+  <p>Новый сервер сам скачает снимок, запустится, автоматически переключит Telegram-бота со старой панели на себя и попросит старую панель отправить подключённым внешним нодам новый адрес (<code>ACTION_SET_PANEL</code>). Ручная команда <code>vynel node set-panel НОВЫЙ_IP:9443 &amp;&amp; systemctl restart vynel-node</code> понадобится только для внешних нод, которые были офлайн в момент переезда (а если изменился IP самой ноды, откройте шлюз командой <code>vynel firewall gateway open</code>).</p>
+  <p><strong>Через файл архива:</strong> скачайте снимок во вкладке «Скачать архив» или снимите в терминале и разверните на новом сервере через <code>--restore</code>:</p>
+  <div class="code"><div class="code-bar"><span class="code-name">на сервере</span><button class="copy" type="button">Копировать</button></div>
+<pre><code>vynel admin backup -o /root/vynel-backup.tar.gz                    <span class="c"># обычный бэкап</span>
+vynel admin backup --migration --keep-nodes --certs -o /root/m.tar.gz <span class="c"># архив с нодами и TLS</span>
+ls /var/lib/vynel/backups/                                         <span class="c"># 7 последних ночных и pre-update</span></code></pre></div>
+  <div class="code"><div class="code-bar"><span class="code-name">на новом сервере</span><button class="copy" type="button">Копировать</button></div>
+<pre><code>bash &lt;(curl -fsSL https://github.com/vyto4ka/vynel/releases/latest/download/install.sh) \
+  --restore /root/m.tar.gz</code></pre></div>
+  <p>При файловом переезде остановите старую панель (или поставьте бота на паузу через <code>vynel admin bot pause</code>), переведите A-записи DNS и для внешних нод выполните <code>vynel node set-panel НОВЫЙ_IP:9443 &amp;&amp; systemctl restart vynel-node</code>.</p>
 </section>
 
 <section id="u-fw">
@@ -1040,7 +1050,7 @@ ls /var/lib/vynel/backups/                               <span class="c"># 7 п�
   <p>Управляемый файрвол nftables открывает только SSH, 80/443, порты инбаундов из конфига и 9443 для известных IP нод. На уровне raw/prerouting отбрасываются стелс-сканы (NULL, XMAS, FIN, SYN+FIN, аномальный MSS 1–535) и пакеты UDP-амплификации. Адрес, который за минуту стучится в 20 и более закрытых портов, блокируется на 30 минут.</p>
   <p>На открытых портах действуют мягкие per-IP лимиты новых соединений без бана IP (чтобы не затрагивать пользователей за CGNAT), а в nginx включены таймауты против Slowloris и L7-лимиты. Свои адреса (SSH-сессии, сессии панели, подключённые VPN-пользователи, ноды и постоянный белый список) никогда не ограничиваются и не блокируются.</p>
   <div class="code"><div class="code-bar"><span class="code-name">на сервере</span><button class="copy" type="button">Копировать</button></div>
-<pre><code>vynel firewall status                      <span class="c"># порты, DDoS-лимиты, белый список, баны</span>
+<pre><code>vynel firewall status                      <span class="c"># порты, шлюз нод (nodes only 9443/tcp (from ...)) и предупреждение при открытом шлюзе, DDoS-лимиты, белый список, баны</span>
 vynel firewall allow 8080 5000/udp         <span class="c"># открыть свои порты; deny закрывает</span>
 vynel firewall trust 198.51.100.10/32      <span class="c"># постоянный белый список; untrust убирает</span>
 vynel firewall unblock all                 <span class="c"># снять текущие блокировки сканеров</span>
@@ -1059,8 +1069,9 @@ audit [-n N]              журнал изменений
 setting KEY [VALUE]       чтение и запись настроек
 web [password | mode]     адрес панели, новый пароль, режим входа
 login-link                одноразовая ссылка входа (60 секунд)
-bot [token | code | unbind]   управление Telegram-ботом
-backup [-o файл] [--migration]   бэкап или архив для переезда
+bot [token | code | unbind | pause | resume]   управление Telegram-ботом и пауза
+backup [-o файл] [--migration] [--keep-nodes] [--certs]   бэкап или архив для переезда
+migrate start | status | revoke                токен переезда панели одной командой
 api-token create | list | revoke   токены публичного API
 user      add | list | show | extend | disable | enable | reset | groups | reissue | links | devices | link | rm
           transfer export | import | import-remnawave | import-3xui
@@ -1073,6 +1084,7 @@ inbound   list | show | set | host | attach | detach</pre></div>
 vynel firewall status | on [--no-ddos] | off | allow | deny | trust | untrust | unblock | gateway open|nodes
 vynel net list | add-ip IP | rm-ip IP | apply
 vynel node diag | join TOKEN | set-panel HOST:PORT
+vynel migrate pull TOKEN -o FILE | commit TOKEN [--new-ip IP] [--gateway-addr HOST:PORT]
 vynel restore файл.tar.gz[.age] [--password PASS] [--yes]
 vynel version</pre></div>
   <details class="more"><summary>Часто используемые настройки (vynel admin setting)</summary><div>
@@ -1080,6 +1092,7 @@ vynel version</pre></div>
       <thead><tr><th>Ключ</th><th class="wrap">Назначение</th></tr></thead>
       <tbody>
         <tr><td><code>web.path</code></td><td class="wrap">Секретный путь веб-панели</td></tr>
+        <tr><td><code>sub.port</code></td><td class="wrap">Публичный порт подписок (горячая перепривязка без рестарта, автоперенос внутренних портов при 2096/2097/8443)</td></tr>
         <tr><td><code>sub.decoy</code></td><td class="wrap">Встроенный сайт-заглушка: cloud, studio, docs, coffee, journal</td></tr>
         <tr><td><code>ip.default_limit</code></td><td class="wrap">Лимит одновременных IP на пользователя (по умолчанию 3)</td></tr>
         <tr><td><code>hwid.default_limit</code></td><td class="wrap">Лимит устройств HWID по умолчанию (0 = без лимита)</td></tr>
@@ -1094,8 +1107,8 @@ vynel version</pre></div>
 
 <section id="u-diag">
   <h2><span class="sn">14</span> Диагностика</h2>
-  <div class="step"><span class="num">1</span><div class="step-body"><p>Проверьте <code>vynel admin node list</code>: состояние должно быть <code>in sync</code> без ошибок. Пока конфиг не применился, нода продолжает работать на предыдущем рабочем.</p></div></div>
-  <div class="step"><span class="num">2</span><div class="step-body"><p>Сверьте версии панели и ноды командой <code>vynel version</code> и при необходимости снимите полный отчёт через <code>vynel node diag</code>.</p></div></div>
+  <div class="step"><span class="num">1</span><div class="step-body"><p>Проверьте <code>vynel admin node list</code>: состояние должно быть <code>in sync</code> без ошибок. Пока конфиг не применился, нода продолжает работать на предыдущем рабочем. Для офлайн внешней ноды чеклист в панели подскажет команду перепривязки <code>vynel node set-panel НОВЫЙ_IP:9443 &amp;&amp; systemctl restart vynel-node</code>.</p></div></div>
+  <div class="step"><span class="num">2</span><div class="step-body"><p>Сверьте версии панели и ноды командой <code>vynel version</code> и при необходимости снимите полный отчёт через <code>vynel node diag</code>. Для проверки доступности IP из РФ, репутации DNSBL, скорости, MTR и сервисов AI откройте вкладку <strong>«Ноды → Общая проверка»</strong> (vycheck).</p></div></div>
   <div class="step"><span class="num">3</span><div class="step-body">
     <p>Для разбора конкретной ошибки подключения временно включите подробный лог Xray:</p>
     <div class="code"><div class="code-bar"><span class="code-name">на сервере</span><button class="copy" type="button">Копировать</button></div>

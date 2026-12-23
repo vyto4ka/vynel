@@ -162,6 +162,7 @@
 Для всех изменяющих запросов (`POST`, `PATCH`, `DELETE`) передавайте заголовок `Idempotency-Key` длиной до 128 символов:
 
 - Повтор с тем же ключом, методом, путём и телом возвращает сохранённый первый ответ с заголовком `Idempotent-Replayed: true`, не выполняя операцию заново.
+- Сама операция и запись кэша `api_idempotency` выполняются в одной SQLite-транзакции: при ошибке с кодом `>= 400` или сбое сохранения ответа изменения откатываются.
 - Тот же ключ с другим методом, путём или телом даёт 422 с кодом `idempotency_key_reused`.
 - Пространство ключей изолировано по каждому токену.
 - Ответ хранится 24 часа, при этом ответы 5xx и 429 не кэшируются, чтобы клиент мог безопасно их повторять.
@@ -196,7 +197,7 @@
 
 | Метод | Право | Описание |
 |-------|-------|----------|
-| `GET /users` | `users:read` | Список с фильтрами `status`, `search`, `username`, `telegram_id`, `external_id`, сортировкой `sort` и `order`, пагинацией `limit` (1..500, по умолчанию 50) и `offset`, флагом `include=subscription` |
+| `GET /users` | `users:read` | Список с фильтрами `status`, `search`, `username` (точный поиск одного пользователя, при передаче остальные фильтры и пагинация игнорируются), `telegram_id`, `external_id`, сортировкой `sort` и `order`, пагинацией `limit` (1..500, по умолчанию 50) и `offset`, флагом `include=subscription` |
 | `POST /users` | `users:write` | Создание пользователя (ответ 201) |
 | `GET /users/export` | `users:read` | Экспорт всех пользователей одним ответом в формате переноса `UsersExport` (camelCase, Unix-секунды, включает `uuid` и `subToken`). Поддерживает фильтры `status` и `search` |
 | `GET /users/{id}` | `users:read` | Один пользователь с полем `subscription_url` |
@@ -206,7 +207,7 @@
 | `POST /users/{id}/reset-traffic` | `users:write` | Сброс счётчика трафика за текущий период |
 | `POST /users/{id}/enable`, `POST /users/{id}/disable` | `users:write` | Включение или выключение пользователя |
 | `POST /users/{id}/reissue` | `users:write` | Перевыпуск ссылки подписки и/или UUID: `{"subscription_token": true, "uuid": false}` (без тела перевыпускается ссылка) |
-| `GET /users/{id}/subscription` | `users:read` | Ссылка подписки и список прямых ссылок серверов |
+| `GET /users/{id}/subscription` | `users:read` | Ссылка подписки и список прямых ссылок серверов (скрытые точки и клиентские балансировщики в `links` не входят, они отдаются в полных конфигах по `url`) |
 | `GET /users/{id}/traffic` | `users:read` | Трафик по нодам и по дням. Параметр `days` от 1 до 365 (по умолчанию 30) |
 | `GET /users/{id}/devices` | `users:read` | Список HWID-устройств пользователя |
 | `DELETE /users/{id}/devices/{device_id}` | `users:write` | Отвязка одного устройства (ответ 204) |
@@ -287,7 +288,7 @@
 
 Допустимые поля: `note`, `enabled`, `expire_at`, `traffic_limit_bytes`, `reset_strategy`, `hwid_limit`, `hwid_off`, `ip_limit`, `client_type`, `group_ids`, `telegram_id`, `external_id`, `subscription_token`. Любое другое имя вернёт 400 с кодом `unknown_field`.
 
-Все поля проверяются по типам до первого изменения, но сохранение идёт последовательными вызовами сервиса. Если требуется строгая атомарность, отправляйте отдельные запросы с собственными `Idempotency-Key`. Если новый `subscription_token` (8–64 символа `[A-Za-z0-9_-]`) уже занят, вернётся 409 с кодом `subscription_token_taken`.
+Все поля проверяются по типам до первого изменения. При передаче `Idempotency-Key` весь запрос выполняется в одной SQLite-транзакции с точкой сохранения, и при ошибке `>= 400` все промежуточные изменения откатываются. Без `Idempotency-Key` поля сохраняются последовательными вызовами сервиса. Если новый `subscription_token` (8–64 символа `[A-Za-z0-9_-]`) уже занят, вернётся 409 с кодом `subscription_token_taken`.
 
 #### Продление (`POST /users/{id}/extend`)
 
