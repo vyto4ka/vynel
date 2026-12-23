@@ -70,6 +70,19 @@ func (s *Service) GrantAccessFull(ctx context.Context, actor Actor, groupID int6
 			case store.AccessNode:
 				refKey = ""
 				_, err = store.GetNode(ctx, q, refID)
+				if err == nil {
+					if rmErr := store.RemoveAccessRule(ctx, q, groupID, store.AccessNodeExclude, refID); rmErr != nil && !errors.Is(rmErr, store.ErrNotFound) {
+						return rmErr
+					}
+				}
+			case store.AccessNodeExclude:
+				refKey = ""
+				_, err = store.GetNode(ctx, q, refID)
+				if err == nil {
+					if rmErr := store.RemoveAccessRule(ctx, q, groupID, store.AccessNode, refID); rmErr != nil && !errors.Is(rmErr, store.ErrNotFound) {
+						return rmErr
+					}
+				}
 			case store.AccessAll, store.AccessEverything:
 				refID, refKey = 0, ""
 			case store.AccessXrayTemplate:
@@ -127,9 +140,26 @@ func (s *Service) AccessRules(ctx context.Context, groupID int64) ([]*store.Acce
 	return store.ListAccessRules(ctx, s.st.DB, groupID)
 }
 
+func excludedNodesByGroup(rules []*store.AccessRule) map[int64]map[int64]bool {
+	out := map[int64]map[int64]bool{}
+	for _, r := range rules {
+		if r.Kind != store.AccessNodeExclude {
+			continue
+		}
+		set := out[r.GroupID]
+		if set == nil {
+			set = map[int64]bool{}
+			out[r.GroupID] = set
+		}
+		set[r.RefID] = true
+	}
+	return out
+}
+
 // ResolveAccess expands every group's rules into the set of node inbound ids it grants.
-// Rules pointing at deleted objects are ignored.
+// Rules pointing at deleted objects are ignored; node_exclude rules override broader rules of the same group.
 func ResolveAccess(rules []*store.AccessRule, inbounds []*store.NodeInbound) map[int64]map[int64]bool {
+	excluded := excludedNodesByGroup(rules)
 	out := map[int64]map[int64]bool{}
 	for _, r := range rules {
 		set := out[r.GroupID]
@@ -137,7 +167,14 @@ func ResolveAccess(rules []*store.AccessRule, inbounds []*store.NodeInbound) map
 			set = map[int64]bool{}
 			out[r.GroupID] = set
 		}
+		if r.Kind == store.AccessNodeExclude {
+			continue
+		}
+		ex := excluded[r.GroupID]
 		for _, ni := range inbounds {
+			if ex[ni.NodeID] {
+				continue
+			}
 			tTag := ni.TemplateTag
 			if tTag == "" {
 				tTag = ni.Tag
@@ -158,18 +195,62 @@ func ResolveAccess(rules []*store.AccessRule, inbounds []*store.NodeInbound) map
 
 // withAllGrants adds what groups with broad access get on top of their grants: every cascade and
 // balancer for AccessAll, plus every external subscription for AccessEverything, without an end
-// date. The subscriptions and the nodes both read grants through it, so they always agree.
-func withAllGrants(grants []*store.Grant, rules []*store.AccessRule, cascades []*store.Cascade, balancers []*store.Balancer, externals []*store.ExternalSub) []*store.Grant {
+// date. Cascades and balancers touching a node excluded from the group via node_exclude are
+// skipped so exclusions do not leak access through broad rules. The subscriptions and the nodes
+// both read grants through it, so they always agree.
+func withAllGrants(grants []*store.Grant, rules []*store.AccessRule, inboundsByID map[int64]*store.NodeInbound, cascades []*store.Cascade, balancers []*store.Balancer, externals []*store.ExternalSub) []*store.Grant {
+	excluded := excludedNodesByGroup(rules)
+	cascadeByID := make(map[int64]*store.Cascade, len(cascades))
+	for _, c := range cascades {
+		cascadeByID[c.ID] = c
+	}
+	cascadeUsesExcluded := func(ex map[int64]bool, c *store.Cascade) bool {
+		if len(ex) == 0 || c == nil {
+			return false
+		}
+		if entry := inboundsByID[c.EntryInboundID]; entry != nil && ex[entry.NodeID] {
+			return true
+		}
+		if exit := inboundsByID[c.ExitInboundID]; exit != nil && ex[exit.NodeID] {
+			return true
+		}
+		return false
+	}
+	balancerUsesExcluded := func(ex map[int64]bool, b *store.Balancer) bool {
+		if len(ex) == 0 || b == nil {
+			return false
+		}
+		for _, m := range b.Members {
+			if m.NodeInboundID != nil {
+				if ni := inboundsByID[*m.NodeInboundID]; ni != nil && ex[ni.NodeID] {
+					return true
+				}
+			} else if m.CascadeID != nil {
+				if cascadeUsesExcluded(ex, cascadeByID[*m.CascadeID]) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
 	out := grants
 	for _, r := range rules {
 		if r.Kind != store.AccessAll && r.Kind != store.AccessEverything {
 			continue
 		}
+		ex := excluded[r.GroupID]
 		for _, c := range cascades {
+			if cascadeUsesExcluded(ex, c) {
+				continue
+			}
 			g := r.GroupID
 			out = append(out, &store.Grant{GroupID: &g, Kind: store.GrantCascade, RefID: c.ID})
 		}
 		for _, b := range balancers {
+			if balancerUsesExcluded(ex, b) {
+				continue
+			}
 			g := r.GroupID
 			out = append(out, &store.Grant{GroupID: &g, Kind: store.GrantBalancer, RefID: b.ID})
 		}

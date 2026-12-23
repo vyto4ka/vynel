@@ -726,6 +726,12 @@ func resolveRef(ctx context.Context, s *service.Service, kind, ref string) (stri
 			return "", 0, "", fmt.Errorf("node %q: %w", ref, err)
 		}
 		return store.AccessNode, n.ID, "", nil
+	case "node_exclude", "exclude-node":
+		n, err := s.NodeByCode(ctx, ref)
+		if err != nil {
+			return "", 0, "", fmt.Errorf("node %q: %w", ref, err)
+		}
+		return store.AccessNodeExclude, n.ID, "", nil
 	case "inbound":
 		ni, err := s.NodeInboundByTag(ctx, ref)
 		if err != nil {
@@ -733,7 +739,7 @@ func resolveRef(ctx context.Context, s *service.Service, kind, ref string) (stri
 		}
 		return store.AccessNodeInbound, ni.ID, "", nil
 	}
-	return "", 0, "", fmt.Errorf("kind must be template, profile, node, inbound or all")
+	return "", 0, "", fmt.Errorf("kind must be template, profile, node, node_exclude, inbound or all")
 }
 
 func groupIDs(ctx context.Context, s *service.Service, names []string) ([]int64, error) {

@@ -254,10 +254,10 @@ test('changing node group access during a search clears the unfiltered and group
   }
   cache.setCacheEntry('node-access:1', data)
   cache.setCacheEntry('groups', data.groups)
-  let deleted
+  let updated
   let reloads = 0
   const { load, render, state } = harness({
-    api: { del: async (path) => { deleted = path; return null } },
+    api: { put: async (path, body) => { updated = { path, body }; return null } },
     useLoad: (_, deps, _interval, opts) => {
       assert.equal(deps[1], 'alice')
       assert.equal(opts.cacheKey, undefined)
@@ -271,10 +271,40 @@ test('changing node group access during a search clears the unfiltered and group
   assert.ok(badges.includes('extras.cascade_3 DE → NL'))
   assert.ok(badges.includes('extras.balancer_option NL fallback'))
   await find(tree, (n) => n.type === 'Switch')[0].props.onChange(false)
-  assert.equal(deleted, 'groups/2/access?kind=node&refId=1')
+  assert.deepEqual(updated, { path: 'nodes/1/access/groups/2', body: { enabled: false } })
   assert.equal(reloads, 1)
   assert.equal(cache.getCacheEntry('node-access:1'), undefined)
   assert.equal(cache.getCacheEntry('groups'), undefined)
+})
+
+test('node access switch reflects viaAll and excluded states and toggles cleanly', async () => {
+  const writes = []
+  const data = {
+    groups: [
+      { id: 1, name: 'Основная', usersCount: 5, direct: false, viaAll: true, excluded: false, hasAccess: true },
+      { id: 2, name: 'AllExcluded', usersCount: 3, direct: false, viaAll: true, excluded: true, hasAccess: false },
+    ],
+    users: [], directUsers: [], totalUsers: 5, filteredUsers: 5, activeUsers: 5,
+  }
+  const { load, render } = harness({
+    api: { put: async (path, body) => { writes.push({ path, body }); return { ok: true } } },
+    useLoad: () => ({ data, reload: noop }),
+  })
+  const { NodeAccessTab } = load('components/NodeAccessTab.tsx')
+  const tree = render(NodeAccessTab, { nodeId: 7 })
+  const switches = find(tree, (n) => n.type === 'Switch')
+  assert.equal(switches.length, 2)
+  assert.equal(switches[0].props.checked, true)
+  assert.equal(switches[1].props.checked, false)
+  const badges = find(tree, (n) => n.type === 'Badge').map((n) => n.props.children)
+  assert.ok(badges.includes('nodes.access_via_all'))
+  assert.ok(badges.includes('nodes.access_excluded'))
+  await switches[0].props.onChange(false)
+  await switches[1].props.onChange(true)
+  assert.deepEqual(writes, [
+    { path: 'nodes/7/access/groups/1', body: { enabled: false } },
+    { path: 'nodes/7/access/groups/2', body: { enabled: true } },
+  ])
 })
 
 test('creating a provider selects it in the existing billing draft until the form is saved', async () => {

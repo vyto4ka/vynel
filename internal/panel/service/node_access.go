@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sort"
 	"strings"
@@ -20,8 +21,9 @@ type NodeAccessGroup struct {
 	ID         int64               `json:"id"`
 	Name       string              `json:"name"`
 	UsersCount int                 `json:"usersCount"`
-	Direct     bool                `json:"direct"` // explicit AccessNode rule for this node
-	ViaAll     bool                `json:"viaAll"` // AccessAll rule
+	Direct     bool                `json:"direct"`             // explicit AccessNode rule for this node
+	ViaAll     bool                `json:"viaAll"`             // AccessAll or AccessEverything rule
+	Excluded   bool                `json:"excluded,omitempty"` // explicit AccessNodeExclude rule for this node
 	Inherited  []NodeAccessRuleRef `json:"inherited,omitempty"`
 	HasAccess  bool                `json:"hasAccess"`
 }
@@ -185,6 +187,7 @@ func (s *Service) NodeAccess(ctx context.Context, nodeID int64, search string, l
 			seenInh[k] = true
 			gv.Inherited = append(gv.Inherited, NodeAccessRuleRef{Kind: kind, Label: label})
 		}
+		hasRuleInh := false
 		for _, r := range rulesByGroup[g.ID] {
 			switch r.Kind {
 			case store.AccessAll, store.AccessEverything:
@@ -193,12 +196,18 @@ func (s *Service) NodeAccess(ctx context.Context, nodeID int64, search string, l
 				if r.RefID == nodeID {
 					gv.Direct = true
 				}
+			case store.AccessNodeExclude:
+				if r.RefID == nodeID {
+					gv.Excluded = true
+				}
 			case store.AccessNodeInbound:
 				if ni := niByID[r.RefID]; ni != nil {
+					hasRuleInh = true
 					addInh(store.AccessNodeInbound, ni.Tag)
 				}
 			case store.AccessProfile:
 				if nodeProfiles[r.RefID] {
+					hasRuleInh = true
 					lbl := profileName[r.RefID]
 					if lbl == "" {
 						lbl = "profile"
@@ -207,6 +216,7 @@ func (s *Service) NodeAccess(ctx context.Context, nodeID int64, search string, l
 				}
 			case store.AccessXrayTemplate:
 				if nodeTemplates[r.RefKey] {
+					hasRuleInh = true
 					lbl := r.RefKey
 					if title := tplTitleByID[r.RefKey]; title != "" {
 						lbl = title
@@ -215,6 +225,7 @@ func (s *Service) NodeAccess(ctx context.Context, nodeID int64, search string, l
 				}
 			case store.AccessTemplateInbound:
 				if tag, ok := nodeTplInbounds[r.RefKey]; ok {
+					hasRuleInh = true
 					addInh(store.AccessTemplateInbound, tag)
 				}
 			}
@@ -222,7 +233,8 @@ func (s *Service) NodeAccess(ctx context.Context, nodeID int64, search string, l
 		for _, ref := range extraGroups[g.ID] {
 			addInh(ref.Kind, ref.Label)
 		}
-		gv.HasAccess = gv.Direct || gv.ViaAll || len(gv.Inherited) > 0
+		ruleAccess := gv.Direct || gv.ViaAll || hasRuleInh
+		gv.HasAccess = (!gv.Excluded && ruleAccess) || len(extraGroups[g.ID]) > 0
 		if gv.HasAccess {
 			accessGroupSet[g.ID] = true
 			accessGroupIDs = append(accessGroupIDs, g.ID)
@@ -432,4 +444,142 @@ func (s *Service) nodeExtraAccess(ctx context.Context, nodeID int64) (map[grantK
 		}
 	}
 	return out, nil
+}
+
+// SetNodeGroupAccess enables or disables groupID's rule-based access to nodeID.
+// When disabling a group that covers nodeID through a broad rule (all, all_everything,
+// xray_template, template_inbound, profile), it adds a node_exclude rule instead of
+// stripping the broad rule. When re-enabling, it removes node_exclude and only adds a
+// direct node rule if no other rule already covers the node.
+func (s *Service) SetNodeGroupAccess(ctx context.Context, actor Actor, nodeID, groupID int64, allow bool) error {
+	return s.mutate(ctx, change{
+		actor:    actor,
+		action:   "group.node_access",
+		entity:   "group",
+		entityID: func() int64 { return groupID },
+		event:    EvGroupChanged,
+		diff:     map[string]any{"nodeId": nodeID, "allow": allow},
+	}, func(q store.DBTX) error {
+		if _, err := store.GetNode(ctx, q, nodeID); err != nil {
+			return err
+		}
+		if _, err := store.GetGroup(ctx, q, groupID); err != nil {
+			return err
+		}
+		rules, err := store.ListAccessRules(ctx, q, groupID)
+		if err != nil {
+			return err
+		}
+		nis, err := store.ListNodeInbounds(ctx, q, nodeID, 0)
+		if err != nil {
+			return err
+		}
+		niIDs := make(map[int64]bool, len(nis))
+		nodeProfiles := map[int64]bool{}
+		nodeTemplates := map[string]bool{}
+		nodeTplInbounds := map[string]bool{}
+		for _, ni := range nis {
+			niIDs[ni.ID] = true
+			if ni.ProfileID > 0 {
+				nodeProfiles[ni.ProfileID] = true
+			}
+			if ni.TemplateID != "" {
+				nodeTemplates[ni.TemplateID] = true
+				tTag := ni.TemplateTag
+				if tTag == "" {
+					tTag = ni.Tag
+				}
+				nodeTplInbounds[ni.TemplateID+":"+tTag] = true
+				nodeTplInbounds[ni.TemplateID+":"+ni.Tag] = true
+			}
+		}
+		if nc, err := store.GetNodeConfig(ctx, q, nodeID); err == nil {
+			storedTpls, err := store.ListXrayTemplates(ctx, q)
+			if err != nil {
+				return err
+			}
+			effective := allEffectiveXrayTemplates(storedTpls)
+			tplMeta := xrayTemplateMetaMap(effective)
+			resolvedTpls := resolveInboundTemplateIDs(effective, []*store.NodeXrayConfig{nc}, nis)
+			tplIDs, _ := resolveNodeTemplateList(nc, nis, resolvedTpls, tplMeta)
+			if nc.TemplateID != "" {
+				nodeTemplates[nc.TemplateID] = true
+			}
+			for _, id := range tplIDs {
+				nodeTemplates[id] = true
+			}
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+
+		hasBroad := false
+		hasDirectNode := false
+		hasExclude := false
+		var directInboundIDs []int64
+		for _, r := range rules {
+			switch r.Kind {
+			case store.AccessAll, store.AccessEverything:
+				hasBroad = true
+			case store.AccessNode:
+				if r.RefID == nodeID {
+					hasDirectNode = true
+				}
+			case store.AccessNodeExclude:
+				if r.RefID == nodeID {
+					hasExclude = true
+				}
+			case store.AccessNodeInbound:
+				if niIDs[r.RefID] {
+					directInboundIDs = append(directInboundIDs, r.RefID)
+				}
+			case store.AccessProfile:
+				if nodeProfiles[r.RefID] {
+					hasBroad = true
+				}
+			case store.AccessXrayTemplate:
+				if nodeTemplates[r.RefKey] {
+					hasBroad = true
+				}
+			case store.AccessTemplateInbound:
+				if nodeTplInbounds[r.RefKey] {
+					hasBroad = true
+				}
+			}
+		}
+
+		if allow {
+			if hasExclude {
+				if err := store.RemoveAccessRule(ctx, q, groupID, store.AccessNodeExclude, nodeID); err != nil && !errors.Is(err, store.ErrNotFound) {
+					return err
+				}
+			}
+			if !hasBroad && !hasDirectNode && len(directInboundIDs) == 0 {
+				return store.AddAccessRule(ctx, q, &store.AccessRule{
+					GroupID: groupID,
+					Kind:    store.AccessNode,
+					RefID:   nodeID,
+				})
+			}
+			return nil
+		}
+
+		if hasDirectNode {
+			if err := store.RemoveAccessRule(ctx, q, groupID, store.AccessNode, nodeID); err != nil && !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+		}
+		for _, niID := range directInboundIDs {
+			if err := store.RemoveAccessRule(ctx, q, groupID, store.AccessNodeInbound, niID); err != nil && !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+		}
+		if hasBroad {
+			return store.AddAccessRule(ctx, q, &store.AccessRule{
+				GroupID: groupID,
+				Kind:    store.AccessNodeExclude,
+				RefID:   nodeID,
+			})
+		}
+		return nil
+	})
 }

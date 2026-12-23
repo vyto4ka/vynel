@@ -580,6 +580,10 @@ input[type="checkbox"]:disabled { opacity: .38; cursor: default; }
 }
 .chip button:hover { color: var(--error); background-color: var(--red-soft); }
 .chip.static { padding-right: 10px; }
+.chip.exclude {
+  border-color: color-mix(in srgb, var(--pink) 35%, var(--outline-variant));
+  background: color-mix(in srgb, var(--pink) 8%, var(--container-high));
+}
 a.chip, button.chip {
   padding: 0 10px; cursor: pointer; text-decoration: none;
   transition: background-color .15s var(--ease), border-color .15s var(--ease), color .15s var(--ease);

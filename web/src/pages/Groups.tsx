@@ -9,6 +9,7 @@ const kindLabel: Record<string, string> = {
   template_inbound: t('groups.template_inbound_kind'),
   profile: t('groups.profile'),
   node: t('common.node_2'),
+  node_exclude: t('groups.node_exclude'),
   node_inbound: t('groups.inbound'),
   all: t('groups.all'),
   all_everything: t('groups.all_everything'),
@@ -23,6 +24,32 @@ export function Groups() {
   const [edit, setEdit] = useState<Group | 'new' | null>(null)
   const act = useAction()
   const confirm = useConfirm()
+
+  const inboundNodeId = new Map<number, number>()
+  for (const n of nodes.data || []) {
+    for (const i of n.inbounds) inboundNodeId.set(i.id, n.id)
+  }
+  const cascadeById = new Map(extras.cascades.map((c) => [c.id, c]))
+  const cascadeTouchesExcluded = (c: { entryInboundId: number; exitInboundId: number }, excluded: Set<number>) => {
+    if (excluded.size === 0) return false
+    const entryNid = inboundNodeId.get(c.entryInboundId)
+    const exitNid = inboundNodeId.get(c.exitInboundId)
+    return (entryNid != null && excluded.has(entryNid)) || (exitNid != null && excluded.has(exitNid))
+  }
+  const balancerTouchesExcluded = (members: { kind: string; refId: number }[], excluded: Set<number>) => {
+    if (excluded.size === 0) return false
+    return members.some((m) => {
+      if (m.kind === 'node_inbound') {
+        const nid = inboundNodeId.get(m.refId)
+        return nid != null && excluded.has(nid)
+      }
+      if (m.kind === 'cascade') {
+        const c = cascadeById.get(m.refId)
+        return c ? cascadeTouchesExcluded(c, excluded) : false
+      }
+      return false
+    })
+  }
 
   const options: { kind: string; refId: number; refKey?: string; label: string }[] = [
     { kind: 'all_everything', refId: 0, label: t('groups.everything_that_exists') },
@@ -74,17 +101,23 @@ export function Groups() {
             const cascadeGrants = groupGrants.filter((gr) => gr.kind === 'cascade')
             const balancerGrants = groupGrants.filter((gr) => gr.kind === 'balancer')
             const externalGrants = groupGrants.filter((gr) => gr.kind === 'external')
+            const positiveRules = g.rules.filter((r) => r.kind !== 'node_exclude')
+            const excludedNodeIds = new Set(g.rules.filter((r) => r.kind === 'node_exclude').map((r) => r.refId))
             const hasEverything = g.rules.some((r) => r.kind === 'all_everything')
             const hasAll = hasEverything || g.rules.some((r) => r.kind === 'all')
+            const hasBroad = hasAll || g.rules.some((r) => r.kind === 'xray_template' || r.kind === 'template_inbound' || r.kind === 'profile')
             const availableRules = options.filter(
               (o) => !g.rules.some((r) => r.kind === o.kind && r.refId === o.refId && (r.refKey || '') === (o.refKey || '')),
             )
-            const availableCascades = hasAll
-              ? []
-              : extras.cascades.filter((c) => !cascadeGrants.some((gr) => gr.refId === c.id))
-            const availableBalancers = hasAll
-              ? []
-              : extras.balancers.filter((b) => !balancerGrants.some((gr) => gr.refId === b.id))
+            const availableExcludeNodes = hasBroad
+              ? (nodes.data || []).filter((n) => !excludedNodeIds.has(n.id))
+              : []
+            const availableCascades = extras.cascades.filter(
+              (c) => (!hasAll || cascadeTouchesExcluded(c, excludedNodeIds)) && !cascadeGrants.some((gr) => gr.refId === c.id),
+            )
+            const availableBalancers = extras.balancers.filter(
+              (b) => (!hasAll || balancerTouchesExcluded(b.members, excludedNodeIds)) && !balancerGrants.some((gr) => gr.refId === b.id),
+            )
             const availableExternals = hasEverything
               ? []
               : extras.externals.filter((ext) => !externalGrants.some((gr) => gr.refId === ext.id))
@@ -106,15 +139,15 @@ export function Groups() {
                 <div className="card-pad">
                   <div className="label" style={{ marginBottom: 8 }}>{t('groups.access')}</div>
                   <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
-                    {g.rules.length === 0 && groupGrants.length === 0 && (
+                    {positiveRules.length === 0 && groupGrants.length === 0 && (
                       <span className="pink-text small">{t('groups.nothing_members_get_no_servers')}</span>
                     )}
-                    {g.rules.length === 0 && cascadeGrants.length === 0 && balancerGrants.length === 0 && externalGrants.length > 0 && (
+                    {positiveRules.length === 0 && cascadeGrants.length === 0 && balancerGrants.length === 0 && externalGrants.length > 0 && (
                       <span className="muted small">{t('groups.only_external_subs')}</span>
                     )}
-                    {hasAll && g.rules.length > 1 && <span className="muted small">{t('groups.all_already_includes_the_rest')}</span>}
+                    {hasAll && positiveRules.length > 1 && <span className="muted small">{t('groups.all_already_includes_the_rest')}</span>}
                     {g.rules.map((r) => (
-                      <span key={`${r.kind}:${r.refId}:${r.refKey || ''}`} className="chip">
+                      <span key={`${r.kind}:${r.refId}:${r.refKey || ''}`} className={'chip' + (r.kind === 'node_exclude' ? ' exclude' : '')}>
                         <span className="muted">{kindLabel[r.kind] || r.kind}</span> {r.label}
                         <button
                           title={t('common.remove')}
@@ -155,7 +188,7 @@ export function Groups() {
                       </span>
                     ))}
                   </div>
-                  {(availableRules.length > 0 || availableCascades.length > 0 || availableBalancers.length > 0 || availableExternals.length > 0) && (
+                  {(availableRules.length > 0 || availableExcludeNodes.length > 0 || availableCascades.length > 0 || availableBalancers.length > 0 || availableExternals.length > 0) && (
                     <Select
                       className="input"
                       style={{ marginTop: 12 }}
@@ -171,6 +204,12 @@ export function Groups() {
                               t('groups.access_added'),
                             ).then(() => groups.reload())
                           }
+                        } else if (val.startsWith('exclude:')) {
+                          const nid = Number(val.slice(8))
+                          act(
+                            () => post(`groups/${g.id}/access`, { kind: 'node_exclude', refId: nid, refKey: '' }),
+                            t('groups.access_removed'),
+                          ).then(() => groups.reload())
                         } else if (val.startsWith('cascade:')) {
                           const cid = Number(val.slice(8))
                           act(() => post('grants', { groupId: g.id, kind: 'cascade', refId: cid }), t('groups.access_added')).then(() => grants.reload())
@@ -189,6 +228,15 @@ export function Groups() {
                           {o.label}
                         </option>
                       ))}
+                      {availableExcludeNodes.length > 0 && (
+                        <optgroup label={t('groups.exclude_nodes')}>
+                          {availableExcludeNodes.map((n) => (
+                            <option key={`x-${n.id}`} value={`exclude:${n.id}`}>
+                              {t('groups.exclude_node_option', { flag: n.flag, name: n.name, code: n.code })}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
                       {availableCascades.length > 0 && (
                         <optgroup label={t('profiles.cascades')}>
                           {availableCascades.map((c) => (

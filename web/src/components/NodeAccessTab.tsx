@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { del, get, NodeAccessGroup, NodeAccessRuleRef, NodeAccessView, post, User } from '../api'
+import { del, get, NodeAccessGroup, NodeAccessRuleRef, NodeAccessView, post, put, User } from '../api'
 import { invalidateCache, setCacheEntry } from '../cache'
 import { date, fromDateInput, isOnline, statusInfo } from '../format'
 import { t, Trans } from '../i18n'
@@ -69,6 +69,7 @@ export function NodeAccessTab({
   )
   const reloadAccess = (relatedCache: 'groups' | 'grants') => {
     setCacheEntry(relatedCache, null)
+    setCacheEntry('subscription', null)
     if (activeCacheKey.current === accessCacheKey) invalidateCache(accessCacheKey)
     else setCacheEntry(accessCacheKey, null)
     return access.reload()
@@ -88,10 +89,7 @@ export function NodeAccessTab({
     setBusyGroupId(g.id)
     try {
       const r = await act(
-        () =>
-          on
-            ? post(`groups/${g.id}/access`, { kind: 'node', refId: nodeId })
-            : del(`groups/${g.id}/access?kind=node&refId=${nodeId}`),
+        () => put(`nodes/${nodeId}/access/groups/${g.id}`, { enabled: on }),
         on ? t('groups.access_added') : t('groups.access_removed'),
       )
       if (r !== undefined) await reloadAccess('groups')
@@ -151,28 +149,43 @@ export function NodeAccessTab({
               <div className="muted small">{t('nodes.access_groups_empty')}</div>
             ) : (
               <div className="node-access-list">
-                {d.groups.map((g) => (
-                  <div key={g.id} className={'node-access-row' + (g.hasAccess ? ' on' : '')}>
-                    <div className="node-access-main">
-                      <Switch
-                        checked={g.direct}
-                        disabled={busyGroupId === g.id}
-                        onChange={(on) => toggleGroup(g, on)}
-                      />
-                      <div className="row" style={{ gap: '4px 8px', flex: 1, minWidth: 0 }}>
-                        <b className="ellipsis">{g.name}</b>
-                        <span className="muted small num nowrap">{t('nodes.access_users_count', { n: g.usersCount })}</span>
-                        {g.viaAll && <Badge>{t('nodes.access_via_all')}</Badge>}
-                        {(g.inherited || []).map((r, i) => (
-                          <Badge key={`${r.kind}:${r.label}:${i}`}>{ruleRefLabel(r)}</Badge>
-                        ))}
+                {d.groups.map((g) => {
+                  const inherited = g.inherited || []
+                  const ruleInherited = inherited.filter((r) => r.kind !== 'cascade' && r.kind !== 'balancer')
+                  const extraInherited = inherited.filter((r) => r.kind === 'cascade' || r.kind === 'balancer')
+                  const nodeEnabled = !g.excluded && (g.direct || g.viaAll || ruleInherited.length > 0)
+                  return (
+                    <div key={g.id} className={'node-access-row' + (g.hasAccess ? ' on' : '')}>
+                      <div className="node-access-main">
+                        <Switch
+                          checked={nodeEnabled}
+                          disabled={busyGroupId === g.id}
+                          onChange={(on) => toggleGroup(g, on)}
+                        />
+                        <div className="row" style={{ gap: '4px 8px', flex: 1, minWidth: 0 }}>
+                          <b className="ellipsis">{g.name}</b>
+                          <span className="muted small num nowrap">{t('nodes.access_users_count', { n: g.usersCount })}</span>
+                          {g.excluded ? (
+                            <Badge color="pink">{t('nodes.access_excluded')}</Badge>
+                          ) : (
+                            <>
+                              {g.viaAll && <Badge>{t('nodes.access_via_all')}</Badge>}
+                              {ruleInherited.map((r, i) => (
+                                <Badge key={`${r.kind}:${r.label}:${i}`}>{ruleRefLabel(r)}</Badge>
+                              ))}
+                            </>
+                          )}
+                          {extraInherited.map((r, i) => (
+                            <Badge key={`${r.kind}:${r.label}:${i}`}>{ruleRefLabel(r)}</Badge>
+                          ))}
+                        </div>
                       </div>
+                      <Badge color={g.hasAccess ? 'green' : undefined}>
+                        {g.hasAccess ? t('nodes.access_has_access') : t('nodes.access_no_access')}
+                      </Badge>
                     </div>
-                    <Badge color={g.hasAccess ? 'green' : undefined}>
-                      {g.hasAccess ? t('nodes.access_has_access') : t('nodes.access_no_access')}
-                    </Badge>
-                  </div>
-                ))}
+                  )
+                })}
               </div>
             )}
           </div>

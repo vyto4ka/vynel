@@ -256,7 +256,7 @@ func prepareSnapshot(ctx context.Context, snap string, opts CreateOptions) error
 				`DELETE FROM group_access
 				 WHERE (kind = 'node_inbound' AND ref_id IN (
 				     SELECT id FROM node_inbounds WHERE node_id IN (SELECT id FROM nodes WHERE local = 0)
-				 )) OR (kind = 'node' AND ref_id IN (
+				 )) OR (kind IN ('node', 'node_exclude') AND ref_id IN (
 				     SELECT id FROM nodes WHERE local = 0
 				 ))`,
 				`DELETE FROM node_metrics WHERE node_id IN (SELECT id FROM nodes WHERE local = 0)`,
