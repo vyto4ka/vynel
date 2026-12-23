@@ -25,10 +25,6 @@ func HostOutbound(h Host, uuid, tag string) map[string]any {
 				"hysteriaSettings": map[string]any{"version": 2, "auth": uuid}},
 		}
 	}
-	user := map[string]any{"id": uuid, "encryption": "none"}
-	if h.Flow != "" {
-		user["flow"] = h.Flow
-	}
 	ss := map[string]any{"network": h.Network, "security": h.Security}
 	if h.Network == "tcp" {
 		ss["network"] = "raw"
@@ -70,16 +66,19 @@ func HostOutbound(h Host, uuid, tag string) map[string]any {
 	if protocol == "" {
 		protocol = "vless"
 	}
-	server := map[string]any{"address": h.Address, "port": h.Port}
-	settings := map[string]any{"vnext": []any{server}}
+	settings := map[string]any{"address": h.Address, "port": h.Port}
 	switch protocol {
 	case "vmess":
-		server["users"] = []any{map[string]any{"id": uuid, "security": "auto"}}
+		settings["id"] = uuid
+		settings["security"] = "auto"
 	case "trojan":
-		server["password"] = uuid
-		settings = map[string]any{"servers": []any{server}}
+		settings["password"] = uuid
 	default:
-		server["users"] = []any{user}
+		settings["id"] = uuid
+		settings["encryption"] = "none"
+		if h.Flow != "" {
+			settings["flow"] = h.Flow
+		}
 	}
 	return map[string]any{
 		"tag": tag, "protocol": protocol,

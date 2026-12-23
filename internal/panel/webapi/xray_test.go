@@ -60,7 +60,7 @@ func TestXrayBaseConfigAPI(t *testing.T) {
 	custom := `{
   "outbounds": [
     {"tag": "DIRECT", "protocol": "freedom"},
-    {"tag": "WARP", "protocol": "socks", "settings": {"servers": [{"address": "127.0.0.1", "port": 40000}]}}
+    {"tag": "WARP", "protocol": "socks", "settings": {"address": "127.0.0.1", "port": 40000}}
   ],
   "routing": {"rules": [{"domain": ["geosite:netflix"], "outboundTag": "WARP"}, {"network": "tcp,udp", "outboundTag": "DIRECT"}]}
 }`
@@ -153,7 +153,7 @@ func TestXrayBaseConfigRealXray(t *testing.T) {
 	if w := c.do("PUT", "/api/xray/base", body(bad), true); w.Code != 400 {
 		t.Fatalf("saved a config Xray rejects: %d %s", w.Code, w.Body.String())
 	}
-	good := `{"tag": "WARP", "protocol": "socks", "settings": {"servers": [{"address": "127.0.0.1", "port": 40000}]}}`
+	good := `{"tag": "WARP", "protocol": "socks", "settings": {"address": "127.0.0.1", "port": 40000}}`
 	if w := c.do("POST", "/api/xray/base/check", body(good), true); !strings.Contains(w.Body.String(), `"ok":true`) || !strings.Contains(w.Body.String(), `"tested":true`) {
 		t.Fatalf("check: %s", w.Body.String())
 	}

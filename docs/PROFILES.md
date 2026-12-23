@@ -21,17 +21,19 @@
   └─ ports: список правил PortRule рядом с конфигом (без служебных полей внутри JSON)
 
 Конфиг ноды (node_configs, создаётся при применении шаблона или вставке config.json)
-  = собственная копия config.json + ports конкретной ноды + версия шаблона и applied_hash
+  = собственная копия config.json + ports конкретной ноды, версия шаблона, applied_hash
+    и inbound_clients_json (карта клиентских опций инбаундов, миграция 00039)
 
 Входы ноды (node_inbounds, синхронизируются по тегу инбаунда)
-  = ключи Reality и shortId этой ноды, привязка к IP, переопределения host_json и счётчики трафика
+  = ключи Reality и shortId этой ноды, template_id источника, привязка к IP,
+    переопределения host_json и счётчики трафика
 ```
 
 Детали привязки к нескольким IP, разводки портов и доступа групп описаны в [INBOUNDS.md](INBOUNDS.md).
 
-Применение шаблона работает по принципу копирования (copy-on-apply). Когда вы нажимаете «Применить шаблон» в карточке ноды, панель показывает превью итогового `config.json`, собранного `nginx.conf`, ссылок подписки и карточки «Ноде нужно», проверяет конфиг через `xray run -test` и `nginx -t`, затем сохраняет отдельную копию в `node_configs`.
+Применение шаблона работает по принципу копирования (copy-on-apply). В окне «Применить шаблон» можно выбрать как один, так и сразу несколько шаблонов (`TemplateIDs`) или добавить новый шаблон поверх уже установленного конфига (`Append: true`, с сохранением карты `InboundTemplates`). При объединении `MergeConfigs` дедуплицирует служебную секцию `api`, автоматически переименовывает пустые или повторяющиеся теги инбаундов с обновлением ссылок в `routing.rules` и `PortRule`, переносит `domainStrategy`, `domainMatcher`, `dns` и `routing.balancers`, подставляет `DefaultBaseJSON` для шаблонов без собственного `routing` и делает уникальными все `ruleTag`. До сохранения панель показывает превью итогового `config.json`, собранного `nginx.conf`, ссылок подписки, карточки «Ноде нужно» и предупреждений об удаляемых входах (включая затронутые каскады и клиентские балансировщики `RemovedInboundWarning.balancers`), проверяет конфиг через `xray run -test` и `nginx -t`, затем сохраняет отдельную копию в `node_configs`.
 
-Если позже изменить шаблон в разделе «Протоколы и Xray → Шаблоны Xray», панель предложит кнопку «Обновить ноды (N)». Ноды, чей конфиг не правили вручную, обновляются автоматически с сохранением `id` входов, ключей Reality и статистики. Для нод с ручными правками панель показывает сравнение JSON и запрашивает явное подтверждение перезаписи.
+Если позже изменить шаблон в разделе «Протоколы и Xray → Шаблоны Xray», панель предложит кнопку «Обновить ноды (N)». Ноды, чей конфиг не правили вручную, обновляются автоматически с сохранением `id` входов, ключей Reality и статистики. Для нод с ручными правками панель показывает сравнение JSON и запрашивает явное подтверждение перезаписи. Комбинированные ноды (собранные из нескольких шаблонов или через добавление) получают в `node_configs.template_id` значение `combined`, сохраняют исходный `template_id` на каждом входе в `node_inbounds.template_id` и исключаются из одиночного массового обновления парка.
 
 Если у вас уже есть готовый `config.json` с другого сервера, из 3x-ui или Remnawave, кнопка «Вставить config.json» принимает JSON и JSONC с комментариями, убирает служебные секции `api`, `stats` и `policy`, заменяет пути Let's Encrypt и acme.sh на метки `vynel:cert:<домен>`, определяет правила портов и при необходимости импортирует найденных клиентов с их прежними UUID.
 
@@ -68,6 +70,8 @@
 | `open_port` | Агент открывает дополнительный порт в nftables без привязки к инбаунду Xray | `port`, `proto` (`tcp` или `udp`), опционально `label` |
 
 Для `open_port` поле `proto` принимает только `tcp` или `udp`. Значение `both` отклоняется в `ValidatePortRules`, поэтому для обоих протоколов добавляют два отдельных правила. Порт 80 по TCP под проверку ACME HTTP-01 открывается автоматически, если в правилах есть хотя бы один домен с сертификатом.
+
+Инбаунды, слушающие Unix-сокет (абсолютный путь в `listen` или префикс `@`), считаются внутренними: для них не допускаются правила `direct` и `nginx_tls`, они не попадают в клиентские подписки и пропускаются файрволом. В `BuildConfig` и проверках раскладки также поддерживаются диапазоны и списки портов в `port` (например `"10000-10010"` или `"8080,8443"`) и инбаунды с одновременной работой по TCP и UDP (`dokodemo-door`, `shadowsocks`, `wireguard`).
 
 В пользовательских директивах `serverSnippet` и `locationSnippet` действует фильтр `internal/nginxconf/nginxconf.go` (защита от чтения произвольных файлов ноды, загрузки модулей и класса уязвимостей NGINX2Root). Запрещены:
 
@@ -120,12 +124,11 @@
 
 При сборке итогового конфига ноды `BuildConfig` автоматически добавляет секции, которых нет в редакторе:
 
-- секцию `api` со встроенным слушателем `{"tag": "api", "listen": "127.0.0.1:10085", "services": ["HandlerService", "StatsService", "LoggerService", "RoutingService"]}` (отдельный инбаунд `dokodemo-door` для API не создаётся)
+- секцию `api` со встроенным слушателем `{"tag": "api", "listen": "127.0.0.1:<порт>", "services": ["HandlerService", "StatsService", "LoggerService", "RoutingService"]}` с учётом глобальной или нодовой настройки порта Xray API (по умолчанию `10085`, отдельный инбаунд `dokodemo-door` для API не создаётся)
 - секции `stats` и `policy` (`statsUserUplink`, `statsUserDownlink`, `statsUserOnline` на уровне 0, плюс системные счётчики инбаундов и аутбаундов)
 - массив `clients` в каждом инбаунде, чей протокол поддерживает пользователей (`vless`, `vmess`, `trojan`, `hysteria`)
 - blackhole-выход `VYNEL_BLOCK` для блокировки IP, превысивших лимит одновременных адресов пользователя
-- выход `VYNEL_WARP` и правила маршрутизации WARP, если WARP включён на ноде (§12)
-- выходы `DIRECT@<ip>` с `sendThrough` и выходы каскадов
+- выход `VYNEL_WARP` и правила маршрутизации WARP, если WARP включён на ноде (§12), а также выходы `DIRECT@<ip>` с `sendThrough` и выходы каскадов: правила WARP и `DIRECT@<ip>` вставляются функцией `insertBeforeDirectRules` перед первым `DIRECT`-правилом каждого инбаунда, а все `ruleTag` в `routing.rules` делаются уникальными
 
 Временный 15-минутный режим живой отладки с потоком логов в UI пока не реализован. Для диагностики повышают уровень логов через настройку `node.xray_log` (глобально) или `node.xray_log.<CODE>` (для одной ноды) со значением `debug` и читают журнал командой `journalctl -u vynel-node`.
 
@@ -363,7 +366,7 @@ server {
     ssl_certificate_key <data>/web/tls/origin.example.com/privkey.pem;
     location ^~ /upload {
         proxy_pass http://127.0.0.1:8085;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto https;
@@ -394,7 +397,7 @@ server {
 }
 ```
 
-В Xray JSON, Mihomo и base64-ссылках `vless://` (`extra=` в URL-encoded JSON для KeqDroid и других клиентов на ядре Xray) параметры передаются полностью. Для клиентов на чистом sing-box без поддержки XHTTP точка скрывается автоматически.
+В Xray JSON, Happ JSON (`happ`, поддерживает VLESS/Reality/XHTTP/Hysteria2, маршруты панели, split DNS, `finalmask`, клиентские балансировщики со `stats: {}` и кастомный шаблон без `mixed` inbound), Mihomo и base64-ссылках `vless://` (`extra=` в URL-encoded JSON для KeqDroid и других клиентов на ядре Xray) параметры передаются полностью. Для клиентов на чистом sing-box без поддержки XHTTP точка скрывается автоматически.
 
 ### 4.6 Внешние шаги в CDN
 
@@ -421,13 +424,14 @@ server {
 
 ## 5. Совмещение Reality и CDN на одной ноде
 
-На одном IP и порту 443 Reality и HTTPS-сайты (включая CDN-источник, веб-панель или подписки) уживаются благодаря SNI-роутеру nginx (`stream {}` с `ssl_preread`), который маршрутизирует соединения по SNI без расшифровки трафика:
+На одном IP и порту 443 Reality, неразгружаемые `security: "tls"` инбаунды на отдельном домене и HTTPS-сайты (включая CDN-источник, веб-панель или подписки) уживаются благодаря SNI-роутеру nginx (`stream {}` с `ssl_preread`), который маршрутизирует соединения по SNI без расшифровки трафика:
 
 ```text
 TCP 443 → nginx stream (ssl_preread)
           ├─ SNI домена Reality → Xray Reality 127.0.0.1:10443 (acceptProxyProtocol)
           │                         ├─ клиент Reality → vless-reality
           │                         └─ всё остальное  → nginx 127.0.0.1:8443 (PROXY v2)
+          ├─ SNI отдельного TLS-инбаунда → Xray TLS 127.0.0.1:10444 (acceptProxyProtocol)
           └─ остальные имена и без SNI → nginx 127.0.0.1:8443 (PROXY v2)
                                           ├─ домен Reality → сайт-заглушка
                                           └─ домен CDN     → прокси → Xray 127.0.0.1:8085
@@ -440,9 +444,9 @@ TCP 80  → nginx (ACME HTTP-01 для обоих доменов, редирек
 |----------------------|---------------------|-------------------------|
 | Только Reality | Xray | `127.0.0.1:8443` (цель fallback) |
 | Только CDN (`nginx_tls`) | nginx | `0.0.0.0:443` (или конкретный IP) |
-| Reality + CDN (или два Reality с разными доменами) | nginx `stream` (SNI-роутер), Xray переезжает на `127.0.0.1:10443` и `127.0.0.1:10444` | `127.0.0.1:8443` с `proxy_protocol` |
+| Reality + CDN, два Reality или неразгружаемый `security: "tls"` на отдельном домене | nginx `stream` (SNI-роутер), Xray переезжает на `127.0.0.1:10443` и `127.0.0.1:10444` | `127.0.0.1:8443` с `proxy_protocol` |
 
-В клиентской подписке при этом всегда остаётся публичный порт 443. Благодаря `proxy_protocol` и `xver: 2` nginx видит настоящие IP клиентов, а не `127.0.0.1`.
+Если порт `8443` занят настройкой `sub.port` или `web.port`, локальный fallback-порт nginx автоматически переносится с `8443` на `18443+`. В клиентской подписке во всех сценариях остаётся публичный порт 443. Благодаря `proxy_protocol` и `xver: 2` nginx видит настоящие IP клиентов, а не `127.0.0.1`.
 
 ## 6. Системная подготовка ноды
 
@@ -468,21 +472,36 @@ Docker на ноде не используется: бинарь Xray и пак�
 1. При старте панели после обновления со старых версий один раз запускается
    MigrateLegacyToNodeConfigs: YAML-профили переносятся в node_configs и xray_templates
    с сохранением id входов, ключей Reality, тегов и собранных конфигов.
-2. RenderNodeDocument (internal/xrayconf/nodeconf.go):
+2. При применении нескольких шаблонов (TemplateIDs) или добавлении (Append: true)
+   MergeConfigs объединяет документы, дедуплицирует api, переименовывает совпадающие
+   или пустые теги (с обновлением routing.rules и PortRule), переносит domainStrategy,
+   domainMatcher, dns и routing.balancers, подставляет DefaultBaseJSON для шаблонов
+   без routing и уникализирует ruleTag. В node_configs сохраняются inbound_clients_json
+   и template_id = "combined", а в node_inbounds.template_id фиксируется шаблон входа.
+3. RenderNodeDocument (internal/xrayconf/nodeconf.go):
    подстановка токенов $NODE_* и ключей Reality из node_inbounds,
    применение привязок listen/egress IP и port_override,
    слияние с DefaultBaseJSON, если в конфиге ноды нет своих outbounds/routing.
-3. nginxSpecWithRules (internal/panel/service/nginx.go):
+4. Выбор планировщика веб-сервера через NodeUsesNginx (nginx для новых и обновлённых
+   нод, Caddy для старых агентов без nginx) и сборка nginxSpecWithRules
+   (internal/panel/service/nginx.go):
    раскладка портов по парам (IP, порт) (INBOUNDS.md §2.3),
-   включение SNI-роутера при совмещении Reality с сайтами или другим Reality,
+   включение SNI-роутера при совмещении Reality, неразгружаемых security: "tls"
+   инбаундов на отдельном домене и сайтов,
    перенос Reality на 127.0.0.1:10443+ с acceptProxyProtocol и xver: 2,
+   автоперенос локального fallback-порта 8443 на 18443+ при коллизии с sub.port/web.port = 8443,
    сборка nginx.conf с метками @@...@@ вместо локальных путей ноды.
-4. BuildConfig (internal/xrayconf/build.go):
+5. BuildConfig (internal/xrayconf/build.go):
    добавление clients, выхода VYNEL_WARP и его правил, выходов каскадов и FrontRules,
-   выходов DIRECT@<ip> с sendThrough, blackhole VYNEL_BLOCK и секций api/stats/policy.
-5. Валидация: ValidatePortRules и xray run -test на панели; на ноде перед применением nginx -t.
-6. DeriveHostFromInbound: сборка точек подключения для подписок с учётом ручных правок host_json.
-7. Инкремент ревизии и отправка Snapshot агенту ноды по gRPC.
+   выходов DIRECT@<ip> с sendThrough (вставка перед первым DIRECT-правилом каждого
+   инбаунда через insertBeforeDirectRules), blackhole VYNEL_BLOCK, уникализация ruleTag
+   и секций api (с учётом глобального/нодового порта API), stats и policy.
+   Если BuildConfig завершился ошибкой, панель выполняет запасной пересчёт nginx/Caddy
+   без Xray-инбаундов (с сохранением правил open_port без тега), чтобы веб-панель
+   и подписки вернулись на :443.
+6. Валидация: ValidatePortRules и xray run -test на панели, на ноде перед применением nginx -t.
+7. DeriveHostFromInbound: сборка точек подключения для подписок с учётом ручных правок host_json.
+8. Инкремент ревизии и отправка Snapshot агенту ноды по gRPC.
 ```
 
 ## 8. Шаблон C: VLESS XHTTP + Reality с cookie-обфускацией (архивный)
@@ -594,7 +613,7 @@ nginx слушает только TCP (HTTP/1.1 и HTTP/2 без HTTP/3), поэ
 
 ### 9.4 Подписка и ограничения
 
-В подписке Hysteria2 отдаётся во всех форматах: base64 (`hysteria2://UUID@домен:443/?sni=домен&alpn=h3&insecure=0#...`), Xray JSON (`protocol: "hysteria"`, `version: 2`, `auth: UUID`), Mihomo (`type: hysteria2`, `alpn: [h3]`) и sing-box (`type: hysteria2`, `alpn: ["h3"]`). Поскольку сертификат выдан Let's Encrypt, параметр `insecure` выключен.
+В подписке Hysteria2 отдаётся во всех форматах: base64 (`hysteria2://UUID@домен:443/?sni=домен&alpn=h3&insecure=0#...`), Xray JSON (`protocol: "hysteria"`, `version: 2`, `auth: UUID`), Happ JSON (`happ`, включая `finalmask`, маршруты панели, split DNS, клиентские балансировщики со `stats: {}` и кастомный шаблон без `mixed` inbound), Mihomo (`type: hysteria2`, `alpn: [h3]`), sing-box (`type: hysteria2`, `alpn: ["h3"]`), Karing и `keqwrt` (ссылки Hysteria2/`hy2`). Поскольку сертификат выдан Let's Encrypt, параметр `insecure` выключен.
 
 Обфускация Salamander (`obfs`) и port hopping по умолчанию не включены, при желании их добавляют правкой `finalmask` в `config.json`. Индивидуальные лимиты скорости на пользователя не задаются, так как в Xray 26.x они общие в `quicParams`.
 
@@ -613,7 +632,7 @@ nginx слушает только TCP (HTTP/1.1 и HTTP/2 без HTTP/3), поэ
 | `path` | `/` (можно заменить в `config.json`) |
 | Fingerprint | `firefox` |
 | `minClientVer` | `1.0.0` |
-| Клиенты | Xray JSON и `vless://`, Mihomo 1.19+ (`xhttp-opts`, `support-x25519mlkem768: true`). Чистый sing-box без XHTTP эту точку не получает |
+| Клиенты | Xray JSON, Happ JSON (`happ`) и `vless://`, Mihomo 1.19+ (`xhttp-opts`, `support-x25519mlkem768: true`). Чистый sing-box без XHTTP эту точку не получает |
 
 ### 10.2 Инбаунд и правила портов пресета
 
@@ -687,7 +706,7 @@ vless://UUID@example.com:443?encryption=none&type=xhttp&path=%2F&mode=auto&extra
 | `path` и `mode` | `path: "/api/stream"`, `mode: "auto"`, `extra: {"mode": "auto", "xPaddingBytes": "100-1342"}` |
 | `sockopt` | `tcpFastOpen: true`, `tcpcongestion: "bbr"` |
 | Правила `PortRule` | `direct` для `vless-xhttp-tls` и `cert` для `$NODE_DOMAIN` |
-| Клиенты | Xray JSON и `vless://`, Mihomo 1.19+ (`xhttp-opts`), Karing 1.2.26+ (sing-box-extended с транспортом XHTTP) |
+| Клиенты | Xray JSON, Happ JSON (`happ`) и `vless://`, Mihomo 1.19+ (`xhttp-opts`), Karing 1.2.26+ (sing-box-extended с транспортом XHTTP) |
 
 Когда `vless-xhttp-tls` (с непустым путём вроде `/api/stream` и сертификатом `vynel:cert:$NODE_DOMAIN`) делит TCP 443 с веб-панелью или Reality на том же или отдельном домене, панель автоматически переносит терминацию TLS в nginx (`KindStream`) и переводит XHTTP-инбаунд Xray на `127.0.0.1` без TLS. Клиентская подписка при этом по-прежнему указывает внешний порт `443` и `security=tls`. Отдельный порт или IP требуется только при корневом пути `/` или стороннем сертификате на том же домене.
 
@@ -709,7 +728,7 @@ vless://UUID@example.com:443?encryption=none&type=xhttp&path=%2F&mode=auto&extra
 
 Живая проверка WARP на ноде выполняется через временный локальный SOCKS5-инбаунд `VYNEL_WARP_PROBE`, который агент добавляет через `HandlerService` в уже запущенный Xray и удаляет сразу после проверки. За счёт этого тест идёт через действующую сессию `VYNEL_WARP` без конфликта ключей.
 
-Маршрутизация WARP работает в двух режимах: `rules` (выбранные домены, IP-адреса и категории `geosite:`/`geoip:`/`ext:`) или `all` (весь исходящий трафик ноды). Правила WARP вставляются после базовых правил `BLOCK` и правил каскадов, но перед `DIRECT@<ip>` и замыкающим `DIRECT`. Для совместимости с Xray 26.9+ в аутбаунд записываются и `targetStrategy`, и `streamSettings.sockopt.domainStrategy` (по умолчанию `ForceIPv4v6`).
+Маршрутизация WARP работает в двух режимах: `rules` (выбранные домены, IP-адреса и категории `geosite:`/`geoip:`/`ext:`) или `all` (весь исходящий трафик ноды). Правила WARP и правила `DIRECT@<ip>` вставляются функцией `insertBeforeDirectRules` после базовых правил `BLOCK` и правил каскадов, перед первым `DIRECT`-правилом каждого инбаунда, при этом все `ruleTag` в `routing.rules` делаются уникальными. Для совместимости с Xray 26.9+ в аутбаунд записываются и `targetStrategy`, и `streamSettings.sockopt.domainStrategy` (по умолчанию `ForceIPv4v6`).
 
 ### 12.2 Хранилище баз GeoIP и GeoSite
 

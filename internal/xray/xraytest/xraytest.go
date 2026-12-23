@@ -172,10 +172,10 @@ func StartRealityClient(t testing.TB, bin xray.Binary, c RealityClient) int {
 	socks := FreePort(t)
 	out := map[string]any{
 		"protocol": "vless",
-		"settings": map[string]any{"vnext": []any{map[string]any{
+		"settings": map[string]any{
 			"address": "127.0.0.1", "port": c.ServerPort,
-			"users": []any{map[string]any{"id": c.UUID, "encryption": "none", "flow": c.Flow}},
-		}}},
+			"id": c.UUID, "encryption": "none", "flow": c.Flow,
+		},
 		"streamSettings": map[string]any{
 			"network": "raw", "security": "reality",
 			"realitySettings": map[string]any{"serverName": c.ServerName, "fingerprint": "firefox", "publicKey": c.PublicKey, "shortId": c.ShortID},

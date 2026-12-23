@@ -36,7 +36,7 @@ cd web && pnpm i18n:check && pnpm test && pnpm build
 cmd/vynel/                  точка входа (единый бинарь)
 internal/
   buildinfo/                версия, коммит и дата сборки (передаются через -ldflags)
-  cli/                      подкоманды CLI (panel, node, admin, restore, firewall, net, update) и TUI-меню
+  cli/                      подкоманды CLI (panel, node, admin, migrate, restore, firewall, net, update, setup-tui, install) и TUI-меню
   clientip/                 извлечение реального IP клиента (доверие X-Forwarded-For от локального прокси)
   xrayconf/                 пресеты JSON (presets.go), PortRule, legacy YAML-шаблоны (templates/*.yaml),
                             рендер, наследование, lint и сборка конфига Xray
@@ -49,6 +49,8 @@ internal/
   decoy/                    встроенные сайты-заглушки (cloud, studio, docs, coffee, journal)
   i18n/                     каталог переводов ответов API (locales/en.json) и тесты покрытия
   jointoken/                кодирование и разбор токена подключения ноды (vyn1.…)
+  migratetoken/             кодирование и разбор токена переезда панели (vynm1.…)
+  vycheck/                  загрузка, проверка подписи и запуск утилиты проверки нод vycheck
   loadtest/                 нагрузочные тесты панели (-tags loadtest)
   proto/                    сгенерированный gRPC-код из proto/vynel/node/v1/node.proto
   setup/                    TUI-форма установщика на charmbracelet/huh (vynel setup-tui)
@@ -64,14 +66,16 @@ internal/
     service/                вся бизнес-логика: ноды, шаблоны Xray (xray_templates) и конфиги нод (node_configs),
                             legacy-профили, группы, пользователи, шаблоны пользователей, статистика, insights,
                             биллинг и расходы (billing), простои нод (outages), каскады и внешние подписки (extras),
-                            WARP (warp), GeoIP/GeoSite (geo), точки подключения, HWID и лимиты IP, токены и вебхуки
-                            публичного API (apitokens, webhooks), раскладка nginx/Caddy, желаемое состояние
-    store/                  SQLite, 34 миграции goose (store/migrations), запросы, audit_log, events_outbox
+                            клиентские балансировщики (balancers), вкладка «Серверы» (subservers), маршрутизация (routing),
+                            WARP (warp), GeoIP/GeoSite (geo), точки подключения, HWID и лимиты IP, переезд панели (migrate),
+                            проверка нод (vycheck), хост панели (selfhost), токены и вебхуки публичного API
+                            (apitokens, webhooks), раскладка nginx/Caddy, желаемое состояние
+    store/                  SQLite, 40 миграций goose (store/migrations/00001–00040), запросы, audit_log, events_outbox
     subscription/           HTTP подписок: правила клиентов, рендер форматов, HWID/IP, HTML-страница, заглушки
     usertransfer/           экспорт и импорт пользователей (vynel, Remnawave, 3x-ui)
     webapi/                 веб-панель (/api/…), loginGuard, разделы xray_templates, warp, geo, billing,
-                            insights, extras, apipage.go, публичное API (publicapi*.go, openapi.yaml),
-                            раздача web/dist под секретным путём
+                            insights, extras, subscription.go, migrate.go, vycheck.go, apipage.go,
+                            публичное API (publicapi*.go, openapi.yaml), раздача web/dist под секретным путём
   node/
     agent/                  агент ноды: сессия с панелью, применение Xray и nginx, сертификаты, статистика
     nginx/                  дочерний процесс nginx: nginx -t, SIGHUP, сертификаты, заглушки
@@ -86,6 +90,8 @@ proto/                      описание gRPC-протокола (.proto)
 scripts/                    install.sh, embed.go (вшивание install.sh в бинарь), install-aio.sh,
                             fetch-xray.sh, code-version.sh, release-assets.sh, release-key.sh,
                             test-install.sh, load-memory.sh
+utils/                      автономные утилиты (export-3xui.py и тесты test_export_3xui.py)
+deploy/                     конфигурации локального dev-окружения (deploy/dev/docker-compose.yml)
 docs/                       документация
 ```
 
@@ -108,14 +114,16 @@ docs/                       документация
 | `xray` | Настоящий Xray: Reality, горячее добавление и удаление пользователей, снятие статистики |
 | `panel/service` | Статусы, продление, доступ групп, токены нод, статистика, сбросы, WARP, GeoIP/GeoSite, биллинг, простои, раскладка nginx/Caddy и проверка `nginx -t` |
 | `panel/store` | Миграции SQLite, транзакции, аудит, преобразование в `api_events`, очистка статистики |
-| `panel/subscription` | Форматы, HWID, лимит IP, заглушки, бан перебора, внешний `page.js`, автоопределение ОС, валидация конфигов в Xray |
-| `panel/webapi` | Вход, `loginGuard`, CSRF-заголовок, секретный путь, внутренние маршруты, публичное API и `TestOpenAPIMatchesRoutes` |
+| `panel/subscription` | Форматы, клиентские балансировщики (`balancers_test.go`), Happ JSON (`happ_test.go`), матрица клиентов и совместимость (`clients_matrix_test.go`, `compat_clients_test.go`), маршрутизация провайдеров (`provider_routing_test.go`), HWID, лимит IP, заглушки, бан перебора, внешний `page.js`, автоопределение ОС, валидация конфигов в Xray |
+| `panel/webapi` | Вход, `loginGuard`, CSRF-заголовок, секретный путь, внутренние маршруты, переезд панели (`migrate_test.go`), проверка нод (`vycheck_test.go`), балансировщики и вкладка «Серверы» (`balancers_subservers_test.go`), клиенты подписок (`subscription_clients_test.go`), публичное API и `TestOpenAPIMatchesRoutes` |
 | `panel/backup`, `panel/usertransfer` | Снимки БД, шифрование age, восстановление, миграционный экспорт, импорт из vynel, Remnawave и 3x-ui |
 | `panel/bot`, `panel/gateway`, `panel/reconciler` | Команды и алерты бота, лимиты gRPC-шлюза и mTLS, рассылка снапшотов и дельт |
 | `nginxconf`, `caddyconf`, `certs` | Сборка конфигов, SNI-роутинг, L7-лимиты, временные сертификаты, локальный CA, ACME HTTP-01 через Pebble |
 | `node/agent`, `node/nginx`, `node/firewall`, `node/inventory`, `node/sysctl` | Применение конфигов, откат nginx/Caddy, правила nftables, сбор инвентаря, тюнинг sysctl |
-| `warp`, `geostore`, `i18n`, `update`, `cli`, `clientip`, `jointoken`, `decoy` | WARP-клиент, хранилище `.dat`, полнота переводов (`TestCatalogCoversSource`, `TestCatalogCoversTemplates`), проверка подписей Ed25519, команды CLI и TUI |
+| `warp`, `geostore`, `i18n`, `update`, `cli`, `clientip`, `jointoken`, `migratetoken`, `vycheck`, `decoy` | WARP-клиент, хранилище `.dat`, полнота переводов (`TestCatalogCoversSource`, `TestCatalogCoversTemplates`), проверка подписей Ed25519, команды CLI и TUI, токены подключения и переезда, запуск и разбор отчётов `vycheck` |
 | `e2e` | Сквозные сценарии: две ноды, горячие изменения, автономная работа ноды без панели, отзыв сертификата, лимиты, all-in-one и Hysteria2 рядом с Reality |
+
+Дополнительно вне `go test ./...` в репозитории есть Python-тесты автономного экспортера 3x-ui (`python3 -m unittest utils/test_export_3xui.py`) и тесты примеров публичного API (`docs/api-examples/python/test_billing_flow.py`, `docs/api-examples/go/main_test.go`).
 
 Переменные окружения для интеграционных тестов:
 
@@ -126,6 +134,8 @@ docs/                       документация
 | `PEBBLE_BIN` | Тестовый ACME-сервер Pebble (`make pebble`) | Тест выпуска по ACME пропускается |
 | `CADDY_BIN` | Caddy (`make caddy`) для старых агентов | Тесты с Caddy пропускаются |
 | `MIHOMO_BIN` | Клиент Mihomo | Проверки клиентом Mihomo пропускаются |
+| `SINGBOX_BIN` | Клиент sing-box | Проверки сгенерированных конфигов в sing-box пропускаются |
+| `KARING_SINGBOX_BIN` | Сборка sing-box, используемая в Karing | Проверки совместимости конфигов Karing пропускаются |
 
 ### Конвейер CI (`.github/workflows/ci.yml`)
 
@@ -289,7 +299,7 @@ bash install.sh --mode update --binary ./vynel-linux-amd64
 
 ## Веб-интерфейс
 
-Фронтенд написан на React 19, TypeScript 5.6 и Vite 7 без сторонних UI-фреймворков, сборка и зависимости управляются через pnpm 10. Редактор JSON/YAML построен на CodeMirror 6 (`web/src/code.tsx`, вынесен в отдельный чанк). Юнит-тесты кэша запускаются командой `pnpm test` (`web/scripts/cache.test.mjs`).
+Фронтенд написан на React 19, TypeScript 5.6 и Vite 7 без сторонних UI-фреймворков, сборка и зависимости управляются через pnpm 10. Редактор JSON/YAML построен на CodeMirror 6 (`web/src/code.tsx`, вынесен в отдельный чанк). Юнит-тесты фронтенда запускаются командой `pnpm test` и прогоняют все 6 тестовых файлов `web/scripts/*.test.mjs` (`audit-forms`, `availability`, `cache`, `node-config-apply`, `profiles`, `use-load`).
 
 | Подсистема | Где находится и как работает |
 |------------|------------------------------|

@@ -48,8 +48,7 @@ func TestRenamedUserKeepsWorking(t *testing.T) {
 		c, _ := json.Marshal(map[string]any{
 			"inbounds": []any{map[string]any{"listen": "127.0.0.1", "port": socks, "protocol": "socks", "settings": map[string]any{"udp": false}}},
 			"outbounds": []any{map[string]any{"protocol": "vless",
-				"settings": map[string]any{"vnext": []any{map[string]any{"address": "127.0.0.1", "port": port,
-					"users": []any{map[string]any{"id": uuid, "encryption": "none"}}}}}}},
+				"settings": map[string]any{"address": "127.0.0.1", "port": port, "id": uuid, "encryption": "none"}}},
 		})
 		xraytest.StartClient(t, bin, c, socks)
 		if err := get(keepAlive(socks), origin); err != nil {

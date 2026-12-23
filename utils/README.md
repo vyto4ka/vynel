@@ -14,7 +14,7 @@
 python3 utils/export-3xui.py /etc/x-ui/x-ui.db -o users-3xui.json
 ```
 
-Если файл лежит по стандартному пути `/etc/x-ui/x-ui.db`, путь можно не указывать:
+Если файл лежит по стандартному пути `/etc/x-ui/x-ui.db`, путь можно не указывать (без `-o` результат пишется в `users-3xui.json`, а `-o -` выводит JSON в `stdout`):
 
 ```bash
 python3 utils/export-3xui.py
@@ -24,7 +24,7 @@ python3 utils/export-3xui.py
 
 ### 2. По API 3x-ui
 
-Через API-токен (3x-ui v3, scope `admin`):
+Через API-токен (3x-ui v3, scope `admin`, передаётся через переменную `XUI_TOKEN` или флаг `--token`):
 
 ```bash
 XUI_TOKEN="ваш-токен" python3 utils/export-3xui.py \
@@ -32,7 +32,7 @@ XUI_TOKEN="ваш-токен" python3 utils/export-3xui.py \
   -o users-3xui.json
 ```
 
-Через логин и пароль (3x-ui v2 и v3, с авто-CSRF и опциональным 2FA):
+Через логин и пароль (3x-ui v2 и v3, с авто-CSRF и опциональным 2FA — пароль запрашивается интерактивно или берётся из `--password` / `XUI_PASSWORD`):
 
 ```bash
 python3 utils/export-3xui.py \
@@ -61,4 +61,12 @@ python3 utils/export-3xui.py \
 
 ```bash
 vynel admin user transfer import users-3xui.json --create-groups
+```
+
+### Проверка
+
+Юнит-тесты утилиты запускаются стандартным `unittest`:
+
+```bash
+python3 -m unittest utils/test_export_3xui.py
 ```
