@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useRef, useState } from 'react'
-import { del, get, Inbound, JoinInfo, Node, NodeWizard, patch, post, SelfHost, XrayTemplateInfo } from '../api'
+import { del, get, Group, Inbound, JoinInfo, Node, NodeWizard, patch, post, SelfHost, XrayTemplateInfo } from '../api'
 import { invalidateCache, prefetch } from '../cache'
 import { CodeEditor, parseObject, pretty } from '../code'
 import { NodeConfigApplyModal } from '../components/NodeConfigApplyModal'
@@ -7,24 +7,20 @@ import { NodeNeedsSummary } from '../components/PortRulesEditor'
 import { ago, bps, bytes, fmtVersion, nodeStateInfo, uptime } from '../format'
 import { t, Trans } from '../i18n'
 import { scrubDemoText, useAdvanced, useDemo } from '../mode'
+import { confirmPageLeave } from '../unsaved'
 import { Badge, Bar, CopyField, copyText, Empty, Field, Icon, Loading, Menu, MenuItem, Modal, Select, Switch, useAction, useConfirm, useLoad, useToast } from '../ui'
 import { LogTarget, UpdateChip, UpdateLog, useCheckUpdates, useRunUpdate, useUpdates } from '../updates'
 import { ProviderIcon } from './Billing'
 import { CertsList, NodeDetailTab, NodeInspector, summarizeCerts } from './NodeInspector'
 
-function openNodeIdFromHash(): number | null {
-  const m = location.hash.match(/^#\/nodes\/(\d+)/)
-  return m ? Number(m[1]) : null
-}
-
-export function Nodes() {
+export function Nodes({ route, onRouteChange }: { route?: string; onRouteChange?: (route?: string) => void }) {
   const { demo } = useDemo()
   const toast = useToast()
   const nodes = useLoad(() => get<Node[]>('nodes'), [], 10000, 'nodes')
   const selfHost = useLoad(() => get<SelfHost>('self-host'), [], 30000, 'self-host')
   const templates = useLoad(() => get<XrayTemplateInfo[]>('xray/templates'), [], 0, 'xray/templates')
-  const [adding, setAdding] = useState(() => location.hash.startsWith('#/nodes/new'))
-  const [inspectId, setInspectId] = useState<number | null>(openNodeIdFromHash)
+  const [adding, setAdding] = useState(route === 'new')
+  const inspectId = route && /^\d+$/.test(route) ? Number(route) : null
   const [inspectTab, setInspectTab] = useState<NodeDetailTab>('system')
   const [join, setJoin] = useState<JoinInfo | null>(null)
   const [checkOf, setCheckOf] = useState<Node | null>(null)
@@ -45,32 +41,25 @@ export function Nodes() {
   const upd = useRunUpdate(updates.data, () => { updates.reload(); reload() }, (targets) => setUpdLog(targets))
   const updOf = (n: Node) => n.local ? updates.data?.panel : updates.data?.nodes.find((x) => x.id === n.id)
 
-  const openNode = (id: number | null, tab: NodeDetailTab = 'system') => {
+  const replaceNode = (id: number | null, tab: NodeDetailTab = 'system') => {
     setInspectTab(tab)
-    setInspectId(id)
-    history.replaceState(null, '', id != null ? `#/nodes/${id}` : '#/nodes')
+    onRouteChange?.(id != null ? String(id) : undefined)
+    history.replaceState(history.state, '', id != null ? `#/nodes/${id}` : '#/nodes')
+  }
+  const openNode = (id: number | null, tab: NodeDetailTab = 'system') => {
+    if (confirmPageLeave()) replaceNode(id, tab)
   }
 
   useEffect(() => {
-    const onHash = () => {
-      if (location.hash.startsWith('#/nodes/new')) {
-        setAdding(true)
-        return
-      }
-      const id = openNodeIdFromHash()
-      if (id !== null) setInspectId(id)
-      else if (location.hash === '#/nodes') setInspectId(null)
-    }
-    window.addEventListener('hashchange', onHash)
-    return () => window.removeEventListener('hashchange', onHash)
-  }, [])
+    if (route === 'new') setAdding(true)
+  }, [route])
 
   useEffect(() => {
-    if (location.hash !== '#/nodes/edit-local' || !nodes.data) return
+    if (route !== 'edit-local' || !nodes.data) return
     const local = nodes.data.find((x) => x.local)
     if (local) openNode(local.id, 'settings')
-    else history.replaceState(null, '', '#/nodes')
-  }, [nodes.data])
+    else openNode(null)
+  }, [route, nodes.data])
 
   const nodeAction = async (n: Node, action: string, done: string, warn?: React.ReactNode, ok?: string) => {
     if (warn && !(await confirm(warn, ok || t('common.yes')))) return
@@ -120,8 +109,9 @@ export function Nodes() {
         } },
         { label: t('nodes.delete_the_node'), icon: 'trash', danger: true, onClick: async () => {
           if (await confirm(<><Trans k="nodes.delete_the_node_its_inbounds" v={{ name: n.name }} /></>, t('common.delete'))) {
-            await act(() => del(`nodes/${n.id}`), t('nodes.node_deleted'))
-            if (inspectId === n.id) openNode(null)
+            const result = await act(() => del(`nodes/${n.id}`), t('nodes.node_deleted'))
+            if (result === undefined) return
+            if (location.hash === `#/nodes/${n.id}`) replaceNode(null)
             reload()
           }
         } }] : []),
@@ -135,11 +125,11 @@ export function Nodes() {
           templates={templates.data || []}
           onClose={() => {
             setAdding(false)
-            if (location.hash.startsWith('#/nodes/new')) history.replaceState(null, '', '#/nodes')
+            if (route === 'new') openNode(null)
           }}
           onAdded={(j) => {
             setAdding(false)
-            if (location.hash.startsWith('#/nodes/new')) history.replaceState(null, '', '#/nodes')
+            if (route === 'new') openNode(null)
             setJoin(j)
             reload()
           }}
@@ -806,10 +796,26 @@ function NodeWizardModal({
   const nodes = useLoad(() => get<Node[]>('nodes'), [initial.id], 6000)
   const [selection, setSelection] = useState<string[] | null>(null)
   const [domainDraft, setDomainDraft] = useState(initial.domain || '')
+  const [grantDefaultGroup, setGrantDefaultGroup] = useState(false)
   const [busy, setBusy] = useState(false)
   const act = useAction()
 
   const cur = nodes.data?.find((n) => n.id === initial.id) || node
+  const firstConfig = !cur.hasConfig && !cur.inbounds?.length
+  const groups = useLoad(() => get<Group[]>('groups'), [], 0, {
+    cacheKey: 'groups',
+    staleTimeMs: 15000,
+    enabled: firstConfig,
+  })
+  const defaultGroup = groups.data?.find((g) => g.name === 'Основная')
+  const defaultGroupCovered = groups.data != null && (
+    !defaultGroup ||
+    defaultGroup.rules?.some((r) =>
+      r.kind === 'all' || r.kind === 'all_everything' ||
+      ((r.kind === 'node' || r.kind === 'node_exclude') && r.refId === cur.id),
+    )
+  )
+  const showGrantDefaultGroup = firstConfig && !defaultGroupCovered
   useEffect(() => {
     const found = nodes.data?.find((n) => n.id === initial.id)
     if (found) setNode(found)
@@ -825,7 +831,7 @@ function NodeWizardModal({
       () =>
         post(`nodes/${cur.id}/xray-config/apply`, {
           templateIds: selectedIds,
-          grantDefaultGroup: true,
+          grantDefaultGroup: showGrantDefaultGroup && grantDefaultGroup,
           ...(domainDraft.trim() && domainDraft.trim() !== cur.domain ? { domain: domainDraft.trim() } : {}),
         }),
       t('nodes.config_applied_ok'),
@@ -893,6 +899,12 @@ function NodeWizardModal({
             <Field label={t('nodes.node_domain')} help={t('nodes.an_a_record_to_the')}>
               <input className="input mono" value={domainDraft} onChange={(e) => setDomainDraft(e.target.value)} placeholder="nl.example.com" />
             </Field>
+          )}
+          {showGrantDefaultGroup && (
+            <label className="check">
+              <input type="checkbox" checked={grantDefaultGroup} onChange={(e) => setGrantDefaultGroup(e.target.checked)} />
+              {t('nodes.grant_default_group')}
+            </label>
           )}
           <div className="row" style={{ marginTop: 14, gap: 8 }}>
             <button

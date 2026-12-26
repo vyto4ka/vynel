@@ -54,13 +54,21 @@ func Execute() int {
 }
 
 func versionCmd() *cobra.Command {
-	return &cobra.Command{
+	var readinessProtocol bool
+	cmd := &cobra.Command{
 		Use:   "version",
 		Short: "Print the version",
 		Run: func(cmd *cobra.Command, _ []string) {
+			if readinessProtocol {
+				fmt.Fprintln(cmd.OutOrStdout(), "1")
+				return
+			}
 			fmt.Fprintln(cmd.OutOrStdout(), "vynel", buildinfo.String())
 		},
 	}
+	cmd.Flags().BoolVar(&readinessProtocol, "readiness-protocol", false, "Report the startup readiness socket protocol")
+	_ = cmd.Flags().MarkHidden("readiness-protocol")
+	return cmd
 }
 
 func installCmd() *cobra.Command {

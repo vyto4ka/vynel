@@ -13,19 +13,23 @@ import (
 // HostOutbound is an Xray outbound to a connection point: the client's proxy in subscriptions,
 // and the entry node's way to the exit node in a cascade.
 func HostOutbound(h Host, uuid, tag string) map[string]any {
+	ss := map[string]any{"network": h.Network, "security": h.Security}
+	if len(h.FinalMask) > 0 {
+		ss["finalmask"] = h.FinalMask
+	}
 	if h.Protocol == "hysteria" {
 		tls := map[string]any{"serverName": h.SNI}
 		if len(h.ALPN) > 0 {
 			tls["alpn"] = h.ALPN
 		}
+		ss["network"], ss["security"], ss["tlsSettings"] = "hysteria", "tls", tls
+		ss["hysteriaSettings"] = map[string]any{"version": 2, "auth": uuid}
 		return map[string]any{
 			"tag": tag, "protocol": "hysteria",
-			"settings": map[string]any{"version": 2, "address": h.Address, "port": h.Port},
-			"streamSettings": map[string]any{"network": "hysteria", "security": "tls", "tlsSettings": tls,
-				"hysteriaSettings": map[string]any{"version": 2, "auth": uuid}},
+			"settings":       map[string]any{"version": 2, "address": h.Address, "port": h.Port},
+			"streamSettings": ss,
 		}
 	}
-	ss := map[string]any{"network": h.Network, "security": h.Security}
 	if h.Network == "tcp" {
 		ss["network"] = "raw"
 	}
@@ -45,7 +49,7 @@ func HostOutbound(h Host, uuid, tag string) map[string]any {
 	}
 	switch h.Network {
 	case "xhttp":
-		xs := map[string]any{"path": h.Path, "mode": h.Mode}
+		xs := map[string]any{"path": h.Path, "mode": h.XHTTPMode()}
 		if h.HostHeader != "" {
 			xs["host"] = h.HostHeader
 		}
@@ -101,7 +105,7 @@ func HostLink(h Host, uuid string) string {
 			q.Set("alpn", strings.Join(h.ALPN, ","))
 		}
 		q.Set("insecure", "0")
-		return fmt.Sprintf("hysteria2://%s@%s/?%s#%s", uuid, net.JoinHostPort(h.Address, strconv.Itoa(h.Port)), encodeQuery(q), url.PathEscape(h.Remark))
+		return fmt.Sprintf("hysteria2://%s@%s/?%s#%s", url.User(uuid), net.JoinHostPort(h.Address, strconv.Itoa(h.Port)), encodeQuery(q), url.PathEscape(h.Remark))
 	}
 	if h.Protocol == "vmess" {
 		if !h.SupportsLink() {
@@ -158,8 +162,8 @@ func HostLink(h Host, uuid string) string {
 			q.Set("host", h.HostHeader)
 		}
 		q.Set("path", h.Path)
-		if h.Mode != "" {
-			q.Set("mode", h.Mode)
+		if mode := h.XHTTPMode(); mode != "" {
+			q.Set("mode", mode)
 		}
 		if len(h.Extra) > 0 {
 			b, _ := json.Marshal(h.Extra)

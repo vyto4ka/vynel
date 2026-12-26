@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/vyto4ka/vynel/internal/panel/store"
 )
 
 func reserveFreeTCPPort(t *testing.T) (port int, release func()) {
@@ -231,5 +233,54 @@ func TestCheckPublicPortLiveAndEdgeCases(t *testing.T) {
 	rShared := f.s.CheckPublicPort(f.ctx, SettingSubPort, "2087", "")
 	if !rShared.Available || !rShared.Shared {
 		t.Fatalf("port shared with web.port should be available+shared: %+v", rShared)
+	}
+}
+
+func TestUnknownSocketOwnersAreForeign(t *testing.T) {
+	for _, owners := range [][]PortOwner{nil, {{Host: "::1"}}, {{Host: "::1", PID: os.Getpid() + 1}}} {
+		if !hasForeignOwner(owners, false) || !hasForeignOwner(owners, true) {
+			t.Fatalf("unknown socket ownership accepted: %+v", owners)
+		}
+	}
+	if hasForeignOwner([]PortOwner{{Host: "::1", PID: os.Getpid()}}, true) {
+		t.Fatal("own IPv6 socket was marked foreign")
+	}
+}
+
+func TestMissingSocketInspectorDoesNotReportEmptyPort(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	if owners, inspected := matchingSSOwners(t.Context(), "", 443); inspected || len(owners) != 0 {
+		t.Fatalf("missing inspector reported a successful scan: %+v", owners)
+	}
+}
+
+func TestIPv6LoopbackUpstreamCanRelocate(t *testing.T) {
+	f := newFixture(t)
+	l, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skip(err)
+	}
+	defer l.Close()
+	host, port, err := net.SplitHostPort(l.Addr().String())
+	must0(t, err)
+	must0(t, store.SetSetting(f.ctx, f.s.Store().DB, SettingSubListen, l.Addr().String()))
+	f.s.Invalidate()
+	f.s.PortProbe = func(context.Context, string, int) PortProbeResult {
+		return PortProbeResult{Owners: []PortOwner{{Host: host, PID: os.Getpid()}}}
+	}
+	result := f.s.CheckPublicPort(f.ctx, SettingSubPort, port, host)
+	if !result.Available || !result.AutoRelocate {
+		t.Fatalf("IPv6 loopback is not recognized as the panel's own upstream: %+v", result)
+	}
+}
+
+func TestChangingAddressChecksReservedPortAtNewBind(t *testing.T) {
+	for _, keys := range [][2]string{{SettingSubAddress, SettingSubPort}, {SettingWebAddress, SettingWebPort}} {
+		f := newFixture(t)
+		must0(t, f.s.SetSetting(f.ctx, ActorCLI, keys[0], "192.0.2.1"))
+		must0(t, f.s.SetSetting(f.ctx, ActorCLI, keys[1], "2019"))
+		if err := f.s.SetSetting(f.ctx, ActorCLI, keys[0], "127.0.0.1"); err == nil {
+			t.Fatalf("%s allowed moving to a reserved loopback port", keys[0])
+		}
 	}
 }

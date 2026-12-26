@@ -1,14 +1,19 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"google.golang.org/protobuf/encoding/protowire"
 
@@ -37,6 +42,192 @@ func buildMinimalGeoSite(entries map[string][]string) []byte {
 		list = protowire.AppendBytes(list, gs)
 	}
 	return list
+}
+
+func TestGeoReplacementRollsBackWhenMetadataWriteFails(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	open := func() *Service {
+		st := must(store.Open(ctx, filepath.Join(root, "panel.db")))
+		t.Cleanup(func() { _ = st.Close() })
+		svc := New(st)
+		must0(t, svc.InitGeoStore(filepath.Join(root, "geo"), ""))
+		return svc
+	}
+	old := buildMinimalGeoSite(map[string][]string{"TEST": {"before.example.test"}})
+	next := buildMinimalGeoSite(map[string][]string{"TEST": {"after.example.test"}})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data := old
+		if r.URL.Path == "/next" {
+			data = next
+		}
+		_, _ = w.Write(data)
+	}))
+	defer srv.Close()
+	svc := open()
+	svc.Geo.Client = srv.Client()
+	input := GeoFileAddInput{URL: srv.URL + "/old", Name: geostore.SystemGeoSite, ReplaceSystem: true}
+	before := must(svc.AddGeoFile(ctx, ActorCLI, input))
+	assertAsset := func(s *Service, view *GeoFileView, want []byte) {
+		t.Helper()
+		rd, _, err := s.OpenGeoAsset(ctx, view.Name, view.SHA256)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rd.Close()
+		if data := must(io.ReadAll(rd)); !bytes.Equal(data, want) {
+			t.Fatal("asset does not match the recorded version")
+		}
+	}
+	assertAsset(svc, before, old)
+	ip := srv.URL + "/next"
+	must(svc.UpdateGeoFile(ctx, ActorCLI, before.ID, GeoFilePatchInput{SourceURL: &ip}))
+	must(svc.st.DB.ExecContext(ctx, `CREATE TRIGGER reject_geo_update BEFORE UPDATE ON geo_files
+		BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END`))
+	if _, err := svc.RefreshGeoFile(ctx, ActorCLI, before.ID); err == nil {
+		t.Fatal("expected refresh metadata failure")
+	}
+	input.URL = ip
+	if _, err := svc.AddGeoFile(ctx, ActorCLI, input); err == nil {
+		t.Fatal("expected replacement metadata failure")
+	}
+	assertAsset(svc, before, old)
+	must0(t, svc.st.Close())
+	svc = open()
+	assertAsset(svc, before, old)
+	must(svc.st.DB.ExecContext(ctx, "DROP TRIGGER reject_geo_update"))
+	svc.Geo.Client = srv.Client()
+	after := must(svc.RefreshGeoFile(ctx, ActorCLI, before.ID))
+	if after.SHA256 == before.SHA256 {
+		t.Fatal("successful retry did not publish the new version")
+	}
+	assertAsset(svc, after, next)
+}
+
+func TestGeoMetadataIsPreparedBeforePublication(t *testing.T) {
+	ctx := t.Context()
+	f := newFixture(t)
+	must0(t, f.s.InitGeoStore(t.TempDir(), ""))
+	const name = "custom.dat"
+	old := buildMinimalGeoSite(map[string][]string{"TEST": {"before.example.test"}})
+	next := buildMinimalGeoSite(map[string][]string{"TEST": {"after.example.test"}})
+	dst := f.s.Geo.CustomPath(name)
+	must0(t, os.WriteFile(dst, old, 0o600))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(next)
+	}))
+	defer srv.Close()
+	f.s.Geo.Client = srv.Client()
+	res := must(f.s.Geo.StageDownload(ctx, srv.URL, name, geostore.KindGeoSite))
+	defer res.Discard()
+	rejected := errors.New("metadata rejected")
+	err := f.s.mutateGeo(ctx, res.Publish, change{}, func(store.DBTX) error {
+		if got := must(os.ReadFile(dst)); !bytes.Equal(got, old) {
+			t.Error("active file was swapped before metadata validation")
+		}
+		return rejected
+	})
+	if !errors.Is(err, rejected) {
+		t.Fatalf("metadata failure: %v", err)
+	}
+}
+
+func TestGeoSlowRefreshLeavesConcurrentReplacementActive(t *testing.T) {
+	f := newFixture(t)
+	started, finish := make(chan struct{}), make(chan struct{})
+	var finishOnce sync.Once
+	release := func() { finishOnce.Do(func() { close(finish) }) }
+	next := buildMinimalGeoSite(map[string][]string{"TEST": {"new.example.test"}})
+	old := buildMinimalGeoSite(map[string][]string{"TEST": {"old.example.test"}})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/slow":
+			close(started)
+			<-finish
+			_, _ = w.Write(old)
+		case "/new":
+			_, _ = w.Write(next)
+		default:
+			_, _ = w.Write(old)
+		}
+	}))
+	defer srv.Close()
+	defer release()
+	svc := f.s
+	must0(t, svc.InitGeoStore(t.TempDir(), ""))
+	svc.Geo.Client = srv.Client()
+	input := GeoFileAddInput{URL: srv.URL + "/old", Name: geostore.SystemGeoSite, ReplaceSystem: true}
+	before := must(svc.AddGeoFile(f.ctx, ActorCLI, input))
+	delayed := srv.URL + "/slow"
+	must(svc.UpdateGeoFile(f.ctx, ActorCLI, before.ID, GeoFilePatchInput{SourceURL: &delayed}))
+	done := make(chan error, 1)
+	go func() {
+		_, err := svc.RefreshGeoFile(f.ctx, ActorCLI, before.ID)
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("delayed refresh did not start")
+	}
+	input.URL = srv.URL + "/new"
+	active := must(svc.AddGeoFile(f.ctx, ActorCLI, input))
+	release()
+	if err := <-done; err == nil {
+		t.Fatal("stale refresh should fail after concurrent replacement")
+	}
+	asset, _, err := svc.OpenGeoAsset(f.ctx, active.Name, active.SHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer asset.Close()
+	if !bytes.Equal(must(io.ReadAll(asset)), next) {
+		t.Fatal("stale refresh overwrote the newer replacement")
+	}
+}
+
+func TestWarpAutohealPersistsOnlyCurrentProbe(t *testing.T) {
+	for _, mode := range []string{"disable", "persist failure", "success"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newFixture(t)
+			n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Code: "cfg", Name: "Config audit"}))
+			db := f.s.st.DB
+			must0(t, store.SetNodeFacts(f.ctx, db, n.ID, store.NodeFacts{Capabilities: []string{CapWarp}}))
+			must0(t, store.UpsertNodeWarp(f.ctx, db, &store.NodeWarp{
+				NodeID: n.ID, Enabled: true, Transport: warp.TransportMasqueH3,
+				SecretKey: "synthetic PRIVATE KEY marker", CredMode: "auto", AddrV4: "192.0.2.2/32",
+			}))
+			if mode == "persist failure" {
+				must(db.ExecContext(f.ctx, `CREATE TRIGGER reject_warp_result BEFORE UPDATE OF last_check_ok ON node_warp
+					BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END`))
+			}
+			f.s.WarpCheck = func(ctx context.Context, nodeID int64, req warp.CheckRequest) (*warp.CheckResult, error) {
+				if req.Transport == warp.TransportMasqueH3 {
+					return &warp.CheckResult{Error: "synthetic failure"}, nil
+				}
+				if mode == "disable" {
+					must(f.s.SaveNodeWarp(ctx, ActorCLI, nodeID, NodeWarpInput{Transport: warp.TransportMasqueH3}))
+				}
+				return &warp.CheckResult{OK: true}, nil
+			}
+			res, err := f.s.CheckNodeWarp(f.ctx, n.ID)
+			got := must(store.GetNodeWarp(f.ctx, db, n.ID))
+			switch mode {
+			case "disable":
+				if err != nil || res.OK || got.Enabled || got.Transport != warp.TransportMasqueH3 || got.LastCheckOK {
+					t.Fatal("stale heal overwrote manual disable")
+				}
+			case "persist failure":
+				if err == nil || res != nil || !got.Enabled || got.Transport != warp.TransportMasqueH3 || got.LastCheckOK {
+					t.Fatal("failed write changed the tunnel or returned a successful heal")
+				}
+			default:
+				if err != nil || !res.OK || !got.Enabled || got.Transport != warp.TransportMasqueH2 || !got.LastCheckOK {
+					t.Fatal("successful check was not persisted")
+				}
+			}
+		})
+	}
 }
 
 func TestDeleteGeoOverrideChecksFallbackCategories(t *testing.T) {

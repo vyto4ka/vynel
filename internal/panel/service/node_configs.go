@@ -9,6 +9,7 @@ import (
 	"net"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -29,6 +30,7 @@ type SaveAsTemplateSpec struct {
 	ID      string `json:"id"`
 	Title   string `json:"title"`
 	Summary string `json:"summary"`
+	Replace bool   `json:"replace,omitempty"`
 }
 
 // InboundTemplateRef identifies which XrayTemplate an inbound in a manually edited config came from.
@@ -1382,13 +1384,21 @@ func (s *Service) ApplyNodeConfig(ctx context.Context, actor Actor, nodeID int64
 		if err != nil {
 			return err
 		}
-		if in.Append {
+		grantDefaultGroup := false
+		if in.Append || in.GrantDefaultGroup {
 			current, err := store.GetNodeConfig(ctx, q, nodeID)
 			if err != nil && !errors.Is(err, store.ErrNotFound) {
 				return err
 			}
-			if !reflect.DeepEqual(current, resolved.previousConfig) {
+			if in.Append && !reflect.DeepEqual(current, resolved.previousConfig) {
 				return ErrNodeConfigChanged
+			}
+			if in.GrantDefaultGroup && current == nil && node.BaseConfigID == nil {
+				inbounds, err := store.ListNodeInbounds(ctx, q, nodeID, 0)
+				if err != nil {
+					return err
+				}
+				grantDefaultGroup = len(inbounds) == 0
 			}
 		}
 		if in.Domain != nil {
@@ -1405,14 +1415,35 @@ func (s *Service) ApplyNodeConfig(ctx context.Context, actor Actor, nodeID int64
 		tplVer := resolved.templateVersion
 		sources := resolved.inboundSources
 		appliedHash := ""
-		if in.SaveAsTemplate != nil && strings.TrimSpace(in.SaveAsTemplate.Title) != "" {
+		if in.SaveAsTemplate != nil {
 			title := strings.TrimSpace(in.SaveAsTemplate.Title)
+			if title == "" {
+				return InField("title", invalid("template title is required"))
+			}
 			slug := strings.TrimSpace(in.SaveAsTemplate.ID)
+			if in.SaveAsTemplate.Replace && slug == "" {
+				return InField("id", invalid("choose a template to replace"))
+			}
 			if slug == "" {
 				slug = slugifyTemplateTitle(title)
 			}
 			if !templateSlugRe.MatchString(slug) {
 				return InField("id", invalid("template id must use lowercase latin letters, digits, '-' or '_'"))
+			}
+			tplClientJSON := resolved.clientJSON
+			if in.SaveAsTemplate.Replace {
+				if xrayconf.IsBuiltinPreset(slug) {
+					return InField("id", invalid("choose a custom template to replace"))
+				}
+				existing, err := store.GetXrayTemplate(ctx, q, slug)
+				if err != nil {
+					return err
+				}
+				if in.Client == nil && tplClientJSON == "" {
+					tplClientJSON = existing.ClientJSON
+				}
+			} else if err := requireNewTemplateID(ctx, q, slug); err != nil {
+				return err
 			}
 			tokenized, aErr := xrayconf.AnalyzeConfig(preview.ConfigJSON, true)
 			if aErr != nil {
@@ -1428,7 +1459,7 @@ func (s *Service) ApplyNodeConfig(ctx context.Context, actor Actor, nodeID int64
 				Summary:    strings.TrimSpace(in.SaveAsTemplate.Summary),
 				ConfigJSON: tokenized.ConfigJSON,
 				Ports:      tplPorts,
-				ClientJSON: resolved.clientJSON,
+				ClientJSON: tplClientJSON,
 			}
 			if err := store.SaveXrayTemplate(ctx, q, newTpl); err != nil {
 				return err
@@ -1483,8 +1514,12 @@ func (s *Service) ApplyNodeConfig(ctx context.Context, actor Actor, nodeID int64
 			return err
 		}
 
-		if in.GrantDefaultGroup {
-			if err := ensureDefaultGroupCoversNodeTx(ctx, q, node.ID, tplID); err != nil {
+		if grantDefaultGroup {
+			ids := resolved.templateIDs
+			if len(ids) == 0 || in.SaveAsTemplate != nil {
+				ids = []string{tplID}
+			}
+			if err := ensureDefaultGroupCoversNodeTx(ctx, q, node.ID, ids); err != nil {
 				return err
 			}
 		}
@@ -1582,10 +1617,13 @@ func syncNodeInboundsTx(ctx context.Context, q store.DBTX, nodeID int64, doc map
 	return nil
 }
 
-func ensureDefaultGroupCoversNodeTx(ctx context.Context, q store.DBTX, nodeID int64, tplID string) error {
+func ensureDefaultGroupCoversNodeTx(ctx context.Context, q store.DBTX, nodeID int64, tplIDs []string) error {
 	g, err := store.GetGroupByName(ctx, q, "Основная")
-	if err != nil {
+	if errors.Is(err, store.ErrNotFound) {
 		return nil
+	}
+	if err != nil {
+		return err
 	}
 	rules, err := store.ListAccessRules(ctx, q, g.ID)
 	if err != nil {
@@ -1598,16 +1636,16 @@ func ensureDefaultGroupCoversNodeTx(ctx context.Context, q store.DBTX, nodeID in
 		if (r.Kind == store.AccessNode || r.Kind == store.AccessNodeExclude) && r.RefID == nodeID {
 			return nil
 		}
-		if tplID != "" && r.Kind == store.AccessXrayTemplate && r.RefKey == tplID {
-			return nil
+	}
+	covered := len(tplIDs) > 0
+	for _, id := range tplIDs {
+		if id == "" || !slices.ContainsFunc(rules, func(r *store.AccessRule) bool { return r.Kind == store.AccessXrayTemplate && r.RefKey == id }) {
+			covered = false
+			break
 		}
 	}
-	if tplID != "" {
-		return store.AddAccessRule(ctx, q, &store.AccessRule{
-			GroupID: g.ID,
-			Kind:    store.AccessXrayTemplate,
-			RefKey:  tplID,
-		})
+	if covered {
+		return nil
 	}
 	return store.AddAccessRule(ctx, q, &store.AccessRule{
 		GroupID: g.ID,

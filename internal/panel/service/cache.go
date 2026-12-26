@@ -53,7 +53,7 @@ type configSnapshot struct {
 	cascades    map[int64]*cascadeSnap   // by id
 	balancers   map[int64]*balancerSnap  // by id
 	external    map[int64][]Host         // merged subscription id → its servers (enabled ones)
-	externalAt  map[int64]int64          // merged subscription id → when it was last fetched (subscription links only)
+	externalDue map[int64]time.Time      // next on-request fetch of each merged subscription URL
 	serverOrder []string                 // global order from sub.server_order
 }
 
@@ -157,11 +157,11 @@ func (s *Service) buildSnapshot(ctx context.Context) (*configSnapshot, error) {
 		on[n.ID] = n.Enabled
 	}
 	snap := &configSnapshot{
-		hosts:      map[int64]Host{},
-		cascades:   map[int64]*cascadeSnap{},
-		balancers:  map[int64]*balancerSnap{},
-		external:   map[int64][]Host{},
-		externalAt: map[int64]int64{},
+		hosts:       map[int64]Host{},
+		cascades:    map[int64]*cascadeSnap{},
+		balancers:   map[int64]*balancerSnap{},
+		external:    map[int64][]Host{},
+		externalDue: map[int64]time.Time{},
 	}
 	byID := map[int64]*store.NodeInbound{}
 	for _, ni := range inbounds {
@@ -280,11 +280,7 @@ func (s *Service) buildSnapshot(ctx context.Context) (*configSnapshot, error) {
 		if e.Enabled {
 			snap.external[e.ID] = ParseLinks(e.Links)
 			if isSubscriptionURL(e.URL) {
-				at := e.CreatedAt
-				if e.FetchedAt != nil {
-					at = *e.FetchedAt
-				}
-				snap.externalAt[e.ID] = at
+				snap.externalDue[e.ID] = externalFetchDue(e, externalOnRequest)
 			}
 		}
 	}

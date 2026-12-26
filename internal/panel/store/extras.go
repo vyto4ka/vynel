@@ -94,22 +94,26 @@ type ExternalSub struct {
 	URL     string
 	Enabled bool
 	FetchIdentity
-	Links     string // the last good copy: one link per line
-	FetchedAt *int64
-	Error     string // the last fetch error ("" = fine)
-	CreatedAt int64
+	Links         string // the last good copy: one link per line
+	FetchedAt     *int64
+	AttemptedAt   *int64
+	Error         string // the last fetch error ("" = fine)
+	CreatedAt     int64
+	SourceVersion int64
+	FetchRevision int64
 }
 
-const externalCols = `id, name, url, enabled, links, fetched_at, error, created_at, user_agent, hwid, device_os, os_version, device_model`
+const externalCols = `id, name, url, enabled, links, fetched_at, attempted_at, error, created_at, user_agent, hwid, device_os, os_version, device_model, source_version, fetch_revision`
 
 func scanExternal(sc interface{ Scan(...any) error }) (*ExternalSub, error) {
 	e := &ExternalSub{}
-	var at sql.NullInt64
-	if err := sc.Scan(&e.ID, &e.Name, &e.URL, &e.Enabled, &e.Links, &at, &e.Error, &e.CreatedAt,
-		&e.UserAgent, &e.HWID, &e.DeviceOS, &e.OSVersion, &e.DeviceModel); err != nil {
+	var at, attempt sql.NullInt64
+	if err := sc.Scan(&e.ID, &e.Name, &e.URL, &e.Enabled, &e.Links, &at, &attempt, &e.Error, &e.CreatedAt,
+		&e.UserAgent, &e.HWID, &e.DeviceOS, &e.OSVersion, &e.DeviceModel, &e.SourceVersion, &e.FetchRevision); err != nil {
 		return nil, mapErr(err)
 	}
 	e.FetchedAt = ptrInt(at)
+	e.AttemptedAt = ptrInt(attempt)
 	return e, nil
 }
 
@@ -128,19 +132,48 @@ func CreateExternalSub(ctx context.Context, q DBTX, e *ExternalSub) error {
 
 // UpdateExternalSub saves name, link, identity and switch.
 func UpdateExternalSub(ctx context.Context, q DBTX, e *ExternalSub) error {
-	return execOne(ctx, q, `UPDATE external_subs SET name=?, url=?, enabled=?, user_agent=?, hwid=?, device_os=?, os_version=?, device_model=? WHERE id=?`,
-		e.Name, e.URL, e.Enabled, e.UserAgent, e.HWID, e.DeviceOS, e.OSVersion, e.DeviceModel, e.ID)
+	const sourceChanged = `(url, user_agent, hwid, device_os, os_version, device_model) != (?3, ?4, ?5, ?6, ?7, ?8)`
+	return execOne(ctx, q, `UPDATE external_subs SET
+		name = ?1,
+		enabled = ?2,
+		url = ?3,
+		user_agent = ?4,
+		hwid = ?5,
+		device_os = ?6,
+		os_version = ?7,
+		device_model = ?8,
+		links = CASE WHEN `+sourceChanged+` THEN '' ELSE links END,
+		fetched_at = CASE WHEN `+sourceChanged+` THEN NULL ELSE fetched_at END,
+		attempted_at = CASE WHEN `+sourceChanged+` THEN NULL ELSE attempted_at END,
+		error = CASE WHEN `+sourceChanged+` THEN '' ELSE error END,
+		source_version = CASE WHEN `+sourceChanged+` THEN source_version + 1 ELSE source_version END
+	WHERE id = ?9`,
+		e.Name, e.Enabled, e.URL, e.UserAgent, e.HWID, e.DeviceOS, e.OSVersion, e.DeviceModel, e.ID)
+}
+
+// BeginExternalFetch identifies the latest attempt before performing network I/O.
+func BeginExternalFetch(ctx context.Context, q DBTX, id int64) (*ExternalSub, error) {
+	return scanExternal(q.QueryRowContext(ctx, `UPDATE external_subs SET attempted_at=?, fetch_revision=fetch_revision+1 WHERE id=? RETURNING `+externalCols,
+		unix(), id))
 }
 
 // SetExternalFetch records a fetch: new links (when err is "") or the error, keeping the last
 // good links.
-func SetExternalFetch(ctx context.Context, q DBTX, id int64, links, fetchErr string) error {
+func SetExternalFetch(ctx context.Context, q DBTX, source *ExternalSub, links, fetchErr string) (bool, error) {
+	var res sql.Result
+	var err error
 	if fetchErr != "" {
-		_, err := q.ExecContext(ctx, `UPDATE external_subs SET error=? WHERE id=?`, fetchErr, id)
-		return err
+		res, err = q.ExecContext(ctx, `UPDATE external_subs SET error=? WHERE id=? AND source_version=? AND fetch_revision=?`,
+			fetchErr, source.ID, source.SourceVersion, source.FetchRevision)
+	} else {
+		res, err = q.ExecContext(ctx, `UPDATE external_subs SET links=?, fetched_at=?, error='' WHERE id=? AND source_version=? AND fetch_revision=?`,
+			links, unix(), source.ID, source.SourceVersion, source.FetchRevision)
 	}
-	_, err := q.ExecContext(ctx, `UPDATE external_subs SET links=?, fetched_at=?, error='' WHERE id=?`, links, unix(), id)
-	return err
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 // GetExternalSub loads an external subscription.

@@ -104,6 +104,12 @@ func (s *Service) IngestStats(ctx context.Context, nodeID int64, b *nodev1.Stats
 			}); err != nil {
 				return err
 			}
+			// Overlap the hourly maintenance window so delayed batches cannot miss its moving boundary.
+			if bucket := ts - ts%300; bucket < now.Unix()-now.Unix()%300-1800 && bucket >= now.Unix()-7*86400 {
+				if err := store.RollupLateMetrics(ctx, q, nodeID, ts, now.Unix()); err != nil {
+					return err
+				}
+			}
 		}
 		// Traffic only adds up: the users it can change are the active ones now over their limit.
 		var over []int64

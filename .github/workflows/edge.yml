@@ -83,14 +83,18 @@ jobs:
         env:
           EDGE_SIGNING_KEY: ${{ secrets.EDGE_SIGNING_KEY }}
         # The installer of this release follows this release (the dev channel of the branch).
-        run: scripts/release-assets.sh bin "$CODE_VERSION" "$TAG" "$BRANCH"
+        run: |
+          scripts/release-assets.sh bin "$CODE_VERSION" "$TAG" "$BRANCH"
+          test -s bin/SHA256SUMS.signed
       - name: Artifact
         uses: actions/upload-artifact@v4
         with:
           name: vynel-${{ env.TAG }}-${{ env.CODE_VERSION }}
           path: |
             bin/vynel-linux-*
+            bin/install.sh
             bin/SHA256SUMS
+            bin/SHA256SUMS.signed
             bin/VERSION
           retention-days: 14
       - name: Publish
@@ -98,24 +102,25 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         # The release is never deleted: installers running during a publish would get 404 and
         # fall back to slow source builds. Files are replaced one by one, binaries first and
-        # SHA256SUMS last, so a downloader sees either the old or the new checksums; a mismatch
-        # in between is retried by the installer.
+        # checksums afterward. During that window the updater retries the signed manifest and
+        # installer together. VERSION moves last.
         run: |
           title="dev build: $BRANCH @ $CODE_VERSION"
           notes="Automatic build of \`$BRANCH\` at ${GITHUB_SHA} for trying a commit on your own server; it is not a release and nobody is offered it. Switch a server to it with \`vynel update --channel dev --ref $BRANCH\`; back with \`vynel update --channel stable\`. Releases for everyone: https://github.com/${GITHUB_REPOSITORY}/releases/latest"
           git push -f origin "$GITHUB_SHA:refs/tags/$TAG"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" bin/vynel-linux-* bin/install.sh --clobber
-            gh release upload "$TAG" bin/SHA256SUMS --clobber
-            if [ -f bin/SHA256SUMS.signed ]; then gh release upload "$TAG" bin/SHA256SUMS.signed --clobber; fi
-            # VERSION last: servers compare it with what they run, so it must not name a build
-            # whose files are not all there yet.
-            gh release upload "$TAG" bin/VERSION --clobber
-            gh release edit "$TAG" --title "$title" --notes "$notes" --prerelease --latest=false
+            gh release upload "$TAG" bin/vynel-linux-* --clobber
           else
-            gh release create "$TAG" bin/vynel-linux-* bin/install.sh bin/SHA256SUMS $(ls bin/SHA256SUMS.signed 2>/dev/null) bin/VERSION \
+            gh release create "$TAG" bin/vynel-linux-* \
               --prerelease --latest=false --verify-tag --title "$title" --notes "$notes"
           fi
+          gh release upload "$TAG" bin/install.sh --clobber
+          gh release upload "$TAG" bin/SHA256SUMS --clobber
+          gh release upload "$TAG" bin/SHA256SUMS.signed --clobber
+          # VERSION last: servers compare it with what they run, so it must not name a build
+          # whose files are not all there yet.
+          gh release upload "$TAG" bin/VERSION --clobber
+          gh release edit "$TAG" --title "$title" --notes "$notes" --prerelease --latest=false
       - name: Remove the builds of deleted branches
         env:
           GH_TOKEN: ${{ github.token }}

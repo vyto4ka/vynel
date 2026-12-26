@@ -28,7 +28,7 @@ export function Insights() {
     return () => window.removeEventListener('hashchange', h)
   }, [])
   const open = (tab: Tab, user = 0) => {
-    history.replaceState(null, '', `#/overview/analytics/${tab}${user ? '/' + user : ''}`)
+    history.replaceState(history.state, '', `#/overview/analytics/${tab}${user ? '/' + user : ''}`)
     setState({ tab, user })
   }
   return (

@@ -84,7 +84,7 @@ export function Users() {
     return () => window.removeEventListener('hashchange', h)
   }, [])
   const show = (id: number | null) => {
-    history.replaceState(null, '', id ? `#/users/${id}` : '#/users')
+    history.replaceState(history.state, '', id ? `#/users/${id}` : '#/users')
     setOpen(id)
   }
   // Первое нажатие — по возрастанию, второе — по убыванию, третье — сброс.

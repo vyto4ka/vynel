@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/vyto4ka/vynel/internal/certs"
@@ -32,6 +33,7 @@ import (
 	"github.com/vyto4ka/vynel/internal/panel/subscription"
 	"github.com/vyto4ka/vynel/internal/panel/webapi"
 	nodev1 "github.com/vyto4ka/vynel/internal/proto/vynel/node/v1"
+	"github.com/vyto4ka/vynel/internal/ready"
 	"github.com/vyto4ka/vynel/internal/update"
 	"github.com/vyto4ka/vynel/internal/vycheck"
 	"github.com/vyto4ka/vynel/internal/warp"
@@ -149,7 +151,7 @@ func Open(ctx context.Context, cfg Config) (*Panel, func(), error) {
 	p.Web = webapi.New(webapi.Config{Service: svc, DataDir: cfg.DataDir, CAFingerprint: authority.Fingerprint, Connected: rec.Connected,
 		Version: cfg.Version, Commit: cfg.Commit, Log: cfg.Log.With("component", "web"), Bot: p.Bot, NodeAction: nodeAction(rec),
 		UpdateStatus: rec.UpdateStatus, CertStatus: rec.CertStatus, RenewCerts: nodeRenewCerts(rec),
-		SwitchNodes: switchRemoteNodes(svc, rec), XrayTest: xrayTester(testerBin)})
+		SwitchNodes: switchRemoteNodes(svc, rec.Command), XrayTest: xrayTester(testerBin)})
 	if st := update.LocalStatus(); st != nil {
 		_ = svc.RecordUpdateStatus(ctx, 0, st)
 	}
@@ -291,25 +293,28 @@ func nodeRenewCerts(rec *reconciler.Reconciler) func(ctx context.Context, nodeID
 
 // switchRemoteNodes tells connected external nodes to update panel.json to gatewayAddr and restart
 // so they reconnect to the moved panel without manual SSH intervention.
-func switchRemoteNodes(svc *service.Service, rec *reconciler.Reconciler) func(ctx context.Context, gatewayAddr string) (int, []string) {
+func switchRemoteNodes(svc *service.Service, command func(context.Context, int64, *nodev1.Command) (*nodev1.CommandResult, error)) func(ctx context.Context, gatewayAddr string) (int, []string) {
 	return func(ctx context.Context, gatewayAddr string) (int, []string) {
 		nodes, err := svc.Nodes(ctx)
 		if err != nil {
-			return 0, nil
+			return 0, []string{"node list unavailable"}
+		}
+		completed, err := svc.SwitchedNodes(ctx)
+		if err != nil {
+			return 0, []string{"switch history unavailable"}
 		}
 		payload, _ := json.Marshal(map[string]string{"addr": gatewayAddr})
 		var (
 			mu       sync.Mutex
 			wg       sync.WaitGroup
-			switched int
+			switched = len(completed)
 			failed   []string
 		)
 		for _, n := range nodes {
 			if n.Local || !n.Enabled || n.CertSerial == "" {
 				continue
 			}
-			if !rec.Connected(n.ID) {
-				failed = append(failed, n.Code)
+			if completed[n.ID] {
 				continue
 			}
 			wg.Add(1)
@@ -317,13 +322,18 @@ func switchRemoteNodes(svc *service.Service, rec *reconciler.Reconciler) func(ct
 				defer wg.Done()
 				cctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 				defer cancel()
-				res, err := rec.Command(cctx, id, &nodev1.Command{
+				res, err := command(cctx, id, &nodev1.Command{
 					Action:  nodev1.Command_ACTION_SET_PANEL,
 					Payload: payload,
 				})
+				if err == nil && res != nil && res.Error == "" {
+					saveCtx, finish := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+					err = svc.MarkNodeSwitched(saveCtx, id)
+					finish()
+				}
 				mu.Lock()
 				defer mu.Unlock()
-				if err != nil || (res != nil && res.Error != "") {
+				if err != nil || res == nil || res.Error != "" {
 					failed = append(failed, code)
 					return
 				}
@@ -385,6 +395,9 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 	defer closeFn()
+	gatewayReady, siteReady := make(chan struct{}), make(chan struct{})
+	p.Gateway.Ready = func() { close(gatewayReady) }
+	siteStarted := sync.OnceFunc(func() { close(siteReady) })
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -401,15 +414,33 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	subHTTP := newRebindableHTTP("subscriptions", p.Subscriptions, p.Service.EffectiveSubListen, cfg.Log.With("component", "subscriptions"))
 	webHTTP := newRebindableHTTP("web panel", p.Web, p.Service.EffectiveWebListen, cfg.Log.With("component", "web"))
+	p.Service.ReserveListener = func(key, addr string) (func(), error) {
+		if key == service.SettingSubListen {
+			return subHTTP.Reserve(addr)
+		}
+		return webHTTP.Reserve(addr)
+	}
+	p.Service.SyncListeners = func(settings context.Context) error {
+		return syncHTTPPair(settings, subHTTP, webHTTP)
+	}
+	p.Service.BoundListenerAddr = func(key string) string {
+		if key == service.SettingSubListen {
+			return subHTTP.Addr()
+		}
+		return webHTTP.Addr()
+	}
+	p.Service.ProxyOnLocalNode = cfg.WithNode
 	panelWebKick := make(chan struct{}, 1)
+	rebindAfterProxyApply := func() {
+		if p.Service.ProxyRebindPending() {
+			select {
+			case panelWebKick <- struct{}{}:
+			default:
+			}
+		}
+	}
 	prevOnChange := p.Service.OnChange
 	p.Service.OnChange = func() {
-		if err := subHTTP.Sync(ctx); err != nil {
-			cfg.Log.Error("rebind subscriptions listener", "err", err)
-		}
-		if err := webHTTP.Sync(ctx); err != nil {
-			cfg.Log.Error("rebind web listener", "err", err)
-		}
 		if prevOnChange != nil {
 			prevOnChange()
 		}
@@ -432,6 +463,21 @@ func Run(ctx context.Context, cfg Config) error {
 			return ips
 		}}
 	}
+	var updateProxyPorts func([]firewall.Port)
+	if fw != nil && !cfg.WithNode {
+		ports := &panelFirewallPorts{changed: make(chan struct{}, 1)}
+		updateProxyPorts = ports.update
+		gw := gatewayPorts(ctx, p.Service, cfg.GatewayListen)
+		run("firewall", func() error {
+			ports.run(ctx, gw, func(ports []firewall.Port) {
+				if err := fw.Sync(ctx, ports); err != nil {
+					cfg.Log.Warn("firewall sync", "err", err)
+				}
+			})
+			return nil
+		})
+	}
+	var siteRunning func() bool
 	decoySeed, _ := p.Service.Setting(ctx, service.SettingDecoySeed, "")
 	if cfg.WithNode {
 		node, err := p.Service.EnsureLocalNode(ctx, cfg.LocalNode)
@@ -441,7 +487,7 @@ func Run(ctx context.Context, cfg Config) error {
 		a, err := agent.New(agent.Config{
 			DataDir: filepath.Join(cfg.DataDir, "node"), Xray: cfg.Xray, Version: cfg.Version,
 			Log: cfg.Log.With("component", "local-node"), Dial: LocalDialer(ctx, p.Reconciler, node.ID),
-			FetchGeo: localGeoFetcher(p.Service),
+			FetchGeo: localGeoFetcher(p.Service), Ready: siteStarted,
 			CaddyBin: cfg.CaddyBin, NginxBin: cfg.NginxBin, WWWDir: cfg.WWWDir, DecoySeed: decoySeed, TuneSysctl: cfg.TuneSysctl,
 			Firewall: fw, ExtraPorts: gatewayPorts(ctx, p.Service, cfg.GatewayListen),
 		})
@@ -463,50 +509,37 @@ func Run(ctx context.Context, cfg Config) error {
 			return err
 		}
 		defer m.Close()
+		var nginxNeeded atomic.Bool
+		siteRunning = func() bool { return !nginxNeeded.Load() || m.Running() }
 		// The «Ноды» page shows this server's certificates: read them from the same manager.
 		p.Service.SelfCertStatus = func(domain string) (certs.Status, bool) {
 			st, err := m.Certs.Status(domain)
 			return st, err == nil
 		}
 		p.Service.SelfCertRenew = m.ForceRenewCerts
-		gw := gatewayPorts(ctx, p.Service, cfg.GatewayListen)
-		var onApplied func(string)
-		if fw != nil {
-			onApplied = func(conf string) {
-				if err := fw.Sync(ctx, append(firewall.NginxPorts(conf), gw()...)); err != nil {
-					cfg.Log.Warn("firewall sync", "err", err)
+		run("nginx", func() error {
+			return panelNginxLoop(ctx, p.Service, m, panelWebKick, func(conf string) {
+				nginxNeeded.Store(conf != "")
+				if updateProxyPorts != nil {
+					updateProxyPorts(firewall.NginxPorts(conf))
 				}
-			}
-			run("firewall", func() error {
-				fw.Loop(ctx, 15*time.Second, func() []firewall.Port {
-					c, _ := p.Service.PanelNginxConfig(ctx)
-					return append(firewall.NginxPorts(c), gw()...)
-				})
-				return nil
-			})
-		}
-		run("nginx", func() error { return panelNginxLoop(ctx, p.Service, m, panelWebKick, onApplied, cfg.Log) })
+				siteStarted()
+				rebindAfterProxyApply()
+			}, cfg.Log)
+		})
 	} else {
 		// Without nginx (not installed yet): Caddy, as before.
 		m := &caddy.Manager{Bin: cfg.CaddyBin, DataDir: web, DecoySeed: decoySeed, Log: cfg.Log.With("component", "caddy")}
 		defer m.Close()
-		gw := gatewayPorts(ctx, p.Service, cfg.GatewayListen)
-		var onApplied func([]byte)
-		if fw != nil {
-			onApplied = func(cfgBytes []byte) {
-				if err := fw.Sync(ctx, append(firewall.CaddyPorts(cfgBytes), gw()...)); err != nil {
-					cfg.Log.Warn("firewall sync", "err", err)
+		run("caddy", func() error {
+			return panelCaddyLoop(ctx, p.Service, m, panelWebKick, func(conf []byte) {
+				if updateProxyPorts != nil {
+					updateProxyPorts(firewall.CaddyPorts(conf))
 				}
-			}
-			run("firewall", func() error {
-				fw.Loop(ctx, 15*time.Second, func() []firewall.Port {
-					c, _ := p.Service.PanelCaddyConfig(ctx)
-					return append(firewall.CaddyPorts(c), gw()...)
-				})
-				return nil
-			})
-		}
-		run("caddy", func() error { return panelCaddyLoop(ctx, p.Service, m, panelWebKick, onApplied, cfg.Log) })
+				siteStarted()
+				rebindAfterProxyApply()
+			}, cfg.Log)
+		})
 	}
 	// Requests can read the certificate callbacks as soon as the listeners start.
 	// Initialize the local node or web server above before exposing the service.
@@ -515,6 +548,31 @@ func Run(ctx context.Context, cfg Config) error {
 	run("webhooks", func() error { return p.Service.RunWebhooks(ctx) })
 	run("gateway", func() error { return p.Gateway.Serve(ctx, cfg.GatewayListen) })
 	run("subscriptions", func() error { return subHTTP.Run(ctx) })
+	run("readiness", func() error {
+		if err := subHTTP.Sync(ctx); err != nil {
+			return err
+		}
+		if err := webHTTP.Sync(ctx); err != nil {
+			return err
+		}
+		for _, started := range []<-chan struct{}{gatewayReady, siteReady} {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-started:
+			}
+		}
+		probe := func(c context.Context) bool {
+			if p.Service.Store().DB.PingContext(c) != nil {
+				return false
+			}
+			if p.LocalNode != nil {
+				return p.LocalNode.Healthy(c)
+			}
+			return siteRunning == nil || siteRunning()
+		}
+		return ready.Serve(ctx, cfg.DataDir, "vynel", probe)
+	})
 	run("web", func() error { return webHTTP.Run(ctx) })
 	run("bot", func() error { return p.Bot.Run(ctx) })
 	run("web sessions", func() error { p.Service.WebSessionsLoop(ctx, 5*time.Second); return nil })
@@ -559,11 +617,44 @@ func LocalDialer(ctx context.Context, rec *reconciler.Reconciler, nodeID int64) 
 
 // panelNginxLoop keeps the panel's own nginx in line with the subscription and panel settings
 // and renews its certificates.
+// panelFirewallPorts tracks installed proxy configurations while a new one cannot be bound.
+type panelFirewallPorts struct {
+	applied atomic.Pointer[[]firewall.Port]
+	changed chan struct{}
+}
+
+func (p *panelFirewallPorts) update(ports []firewall.Port) {
+	if len(ports) == 0 && p.applied.Load() == nil {
+		return
+	}
+	p.applied.Store(&ports)
+	select {
+	case p.changed <- struct{}{}:
+	default:
+	}
+}
+
+func (p *panelFirewallPorts) run(ctx context.Context, gateway func() []firewall.Port, syncPorts func([]firewall.Port)) {
+	tick := time.NewTicker(15 * time.Second)
+	defer tick.Stop()
+	for {
+		if applied := p.applied.Load(); applied != nil {
+			syncPorts(append(slices.Clone(*applied), gateway()...))
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-p.changed:
+		case <-tick.C:
+		}
+	}
+}
+
 func panelNginxLoop(ctx context.Context, svc *service.Service, m *nginx.Manager, kick <-chan struct{}, onApplied func(string), log *slog.Logger) error {
 	t := time.NewTicker(5 * time.Second)
 	defer t.Stop()
 	certKick := make(chan struct{}, 1)
-	var lastConf, lastErr string
+	lastConf, lastErr := "\x00", ""
 	go func() {
 		for {
 			select {
@@ -582,7 +673,7 @@ func panelNginxLoop(ctx context.Context, svc *service.Service, m *nginx.Manager,
 		if err == nil {
 			err = m.Apply(ctx, conf)
 		}
-		if err == nil && conf != "" && conf != lastConf {
+		if err == nil && conf != lastConf {
 			lastConf = conf
 			if onApplied != nil {
 				onApplied(conf)
@@ -612,7 +703,7 @@ func panelNginxLoop(ctx context.Context, svc *service.Service, m *nginx.Manager,
 func panelCaddyLoop(ctx context.Context, svc *service.Service, m *caddy.Manager, kick <-chan struct{}, onApplied func([]byte), log *slog.Logger) error {
 	t := time.NewTicker(5 * time.Second)
 	defer t.Stop()
-	var lastConf, lastErr string
+	lastConf, lastErr := "\x00", ""
 	for {
 		cfg, err := svc.PanelCaddyConfig(ctx)
 		if err == nil && len(cfg) > 0 && !m.Available() {
@@ -621,7 +712,7 @@ func panelCaddyLoop(ctx context.Context, svc *service.Service, m *caddy.Manager,
 		if err == nil {
 			err = m.Apply(ctx, cfg)
 		}
-		if err == nil && len(cfg) > 0 && string(cfg) != lastConf {
+		if err == nil && string(cfg) != lastConf {
 			lastConf = string(cfg)
 			if onApplied != nil {
 				onApplied(cfg)

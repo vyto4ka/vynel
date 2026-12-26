@@ -100,7 +100,7 @@ func Join(ctx context.Context, dir, tokenStr, country string) (code string, err 
 		return "", err
 	}
 	info, _ := json.MarshalIndent(panelInfo{Addr: tok.Addr, SNI: tok.SNI, NodeID: resp.NodeId, NodeCode: resp.NodeCode}, "", "  ")
-	if err := os.WriteFile(filepath.Join(dir, filePanel), info, 0o600); err != nil {
+	if err := writeAtomic(filepath.Join(dir, filePanel), info); err != nil {
 		return "", err
 	}
 	// The certificate goes last: its presence marks a completed join.
@@ -166,7 +166,7 @@ func SetPanelAddr(dir, addr string) error {
 	}
 	info.Addr = addr
 	b, _ := json.MarshalIndent(info, "", "  ")
-	return os.WriteFile(filepath.Join(dir, filePanel), b, 0o600)
+	return writeAtomic(filepath.Join(dir, filePanel), b)
 }
 
 func loadPanelInfo(dir string) (*panelInfo, error) {

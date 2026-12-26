@@ -2,6 +2,7 @@ package usertransfer
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -54,10 +55,9 @@ type Importer struct {
 	// records them too.
 	OnUnknownGroup func(name string)
 
-	unknowns map[string]bool
-	report   *Report
-
-	opt ImportOptions
+	report  *Report
+	preview store.DBTX
+	opt     ImportOptions
 }
 
 // NewImporter binds an importer to a store.
@@ -88,14 +88,28 @@ func (im *Importer) Import(ctx context.Context, f *ExportFile) (*Report, error) 
 	}
 	rep := newReport()
 	im.report = rep
-	im.unknowns = map[string]bool{}
-	for _, t := range f.Users {
-		if err := im.one(ctx, t, rep); err != nil {
-			rep.Failed++
-			rep.Problems = append(rep.Problems, fmt.Sprintf("%s: %v", t.Username, err))
+	if im.opt.DryRun {
+		preview, cleanup, err := im.previewStore(ctx)
+		if err != nil {
+			return nil, err
 		}
+		defer cleanup()
+		err = preview.Tx(ctx, func(q store.DBTX) error {
+			im.preview = q
+			defer func() { im.preview = nil }()
+			im.importRows(ctx, q, f, rep)
+			return ctx.Err()
+		})
+		if err != nil {
+			return nil, err
+		}
+		return rep, nil
 	}
-	if !im.opt.DryRun && (rep.Created > 0 || rep.Updated > 0) {
+	im.importRows(ctx, im.st.DB, f, rep)
+	if err := ctx.Err(); err != nil {
+		return rep, err
+	}
+	if rep.Created > 0 || rep.Updated > 0 {
 		diff, _ := json.Marshal(map[string]int{"created": rep.Created, "updated": rep.Updated, "skipped": rep.Skipped, "failed": rep.Failed})
 		if err := im.st.Tx(ctx, func(q store.DBTX) error {
 			if err := store.AddAudit(ctx, q, store.AuditEntry{
@@ -108,10 +122,188 @@ func (im *Importer) Import(ctx context.Context, f *ExportFile) (*Report, error) 
 			rep.Problems = append(rep.Problems, fmt.Sprintf("audit/outbox: %v", err))
 		}
 	}
-	return rep, nil
+	return rep, ctx.Err()
 }
 
-func (im *Importer) one(ctx context.Context, t TransferUser, rep *Report) error {
+func (im *Importer) previewStore(ctx context.Context) (*store.Store, func(), error) {
+	var filename string
+	if err := im.st.DB.QueryRowContext(ctx, `SELECT file FROM pragma_database_list WHERE name='main'`).Scan(&filename); err != nil {
+		return nil, nil, err
+	}
+	preview, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		return nil, nil, err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = preview.Close()
+		}
+	}()
+
+	srcDB := im.st.DB.DB
+	if filename != "" {
+		reader, err := sql.Open("sqlite", store.SQLiteURI(filename)+"?mode=ro&_pragma=busy_timeout(10000)")
+		if err != nil {
+			return nil, nil, err
+		}
+		reader.SetMaxOpenConns(1)
+		defer reader.Close()
+		srcDB = reader
+	}
+
+	srcTx, err := srcDB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = srcTx.Rollback() }()
+
+	dstTx, err := preview.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = dstTx.Rollback() }()
+
+	for _, table := range []string{"groups", "user_templates", "users", "user_groups"} {
+		if err := copyTable(ctx, srcTx, dstTx, table); err != nil {
+			return nil, nil, err
+		}
+	}
+	var lastID int64
+	if err := srcTx.QueryRowContext(ctx, `SELECT last_id FROM user_sequence`).Scan(&lastID); err != nil {
+		return nil, nil, err
+	}
+	if _, err := dstTx.ExecContext(ctx, `UPDATE user_sequence SET last_id = ?`, lastID); err != nil {
+		return nil, nil, err
+	}
+	if err := copyUserTriggers(ctx, srcTx, dstTx); err != nil {
+		return nil, nil, err
+	}
+	if err := dstTx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	ok = true
+	return preview, func() { _ = preview.Close() }, nil
+}
+
+func copyTable(ctx context.Context, src, dst *sql.Tx, table string) error {
+	rows, err := src.QueryContext(ctx, `SELECT * FROM `+table)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	cols, err := rows.Columns()
+	if err != nil {
+		return err
+	}
+	if len(cols) == 0 {
+		return nil
+	}
+
+	quoted := make([]string, len(cols))
+	placeholders := make([]string, len(cols))
+	for i, c := range cols {
+		quoted[i] = `"` + strings.ReplaceAll(c, `"`, `""`) + `"`
+		placeholders[i] = "?"
+	}
+	stmt, err := dst.PrepareContext(ctx, `INSERT INTO `+table+` (`+strings.Join(quoted, ", ")+`) VALUES (`+strings.Join(placeholders, ", ")+`)`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stmt.Close() }()
+
+	vals := make([]any, len(cols))
+	ptrs := make([]any, len(cols))
+	for i := range vals {
+		ptrs[i] = &vals[i]
+	}
+	for rows.Next() {
+		if err := rows.Scan(ptrs...); err != nil {
+			return err
+		}
+		if _, err := stmt.ExecContext(ctx, vals...); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+func copyUserTriggers(ctx context.Context, src, dst *sql.Tx) error {
+	existing := map[string]bool{}
+	dstRows, err := dst.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='trigger'`)
+	if err != nil {
+		return err
+	}
+	for dstRows.Next() {
+		var name string
+		if err := dstRows.Scan(&name); err != nil {
+			dstRows.Close()
+			return err
+		}
+		existing[name] = true
+	}
+	if err := dstRows.Err(); err != nil {
+		dstRows.Close()
+		return err
+	}
+	dstRows.Close()
+
+	rows, err := src.QueryContext(ctx, `SELECT name, sql FROM sqlite_master
+		WHERE type='trigger' AND sql IS NOT NULL
+		AND tbl_name IN ('groups', 'user_templates', 'users', 'user_groups', 'group_access', 'user_sequence')`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name, ddl string
+		if err := rows.Scan(&name, &ddl); err != nil {
+			return err
+		}
+		if existing[name] {
+			continue
+		}
+		if _, err := dst.ExecContext(ctx, ddl); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+func (im *Importer) importRows(ctx context.Context, q store.DBTX, f *ExportFile, rep *Report) {
+	for _, t := range f.Users {
+		if ctx.Err() != nil {
+			break
+		}
+		if err := im.one(ctx, q, t, rep); err != nil {
+			rep.Failed++
+			rep.Problems = append(rep.Problems, fmt.Sprintf("%s: %v", t.Username, err))
+		}
+	}
+}
+
+func (im *Importer) rowTx(ctx context.Context, fn func(store.DBTX) error) error {
+	if im.preview == nil {
+		return im.st.Tx(ctx, fn)
+	}
+	q := im.preview
+	if _, err := q.ExecContext(ctx, "SAVEPOINT import_row"); err != nil {
+		return err
+	}
+	err := fn(q)
+	cleanup := context.WithoutCancel(ctx)
+	if err != nil {
+		_, rollbackErr := q.ExecContext(cleanup, "ROLLBACK TO import_row")
+		if rollbackErr != nil {
+			return errors.Join(err, rollbackErr)
+		}
+	}
+	_, releaseErr := q.ExecContext(cleanup, "RELEASE import_row")
+	return errors.Join(err, releaseErr)
+}
+
+func (im *Importer) one(ctx context.Context, q store.DBTX, t TransferUser, rep *Report) error {
 	if t.Username = strings.TrimSpace(t.Username); t.Username == "" {
 		return errFormat("empty username")
 	}
@@ -119,14 +311,14 @@ func (im *Importer) one(ctx context.Context, t TransferUser, rep *Report) error 
 	if !validImportUUID(t.UUID) {
 		return errFormat("bad uuid")
 	}
-	existing, exErr := store.GetUserByUsername(ctx, im.st.DB, t.Username)
+	existing, exErr := store.GetUserByUsername(ctx, q, t.Username)
 	if exErr != nil && !isNotFound(exErr) {
 		return exErr
 	}
 	// A username may exist with another uuid: the same person on another server. For skip we
 	// still skip (the name is taken); for upsert the export wins.
 	if existing == nil || im.opt.Mode == ModeRename {
-		if byUUID, err := store.GetUserByUUID(ctx, im.st.DB, t.UUID); err != nil && !isNotFound(err) {
+		if byUUID, err := store.GetUserByUUID(ctx, q, t.UUID); err != nil && !isNotFound(err) {
 			return err
 		} else if byUUID != nil {
 			// Same uuid, different name: same person renamed on this panel. Upsert updates them.
@@ -147,7 +339,7 @@ func (im *Importer) one(ctx context.Context, t TransferUser, rep *Report) error 
 	case ModeUpsert:
 		return im.upsert(ctx, existing.ID, t, rep)
 	default: // rename
-		if err := im.create(ctx, im.renamed(ctx, t), rep); err != nil {
+		if err := im.create(ctx, im.renamed(ctx, q, t), rep); err != nil {
 			return err
 		}
 		rep.Renamed++
@@ -157,11 +349,11 @@ func (im *Importer) one(ctx context.Context, t TransferUser, rep *Report) error 
 
 func isNotFound(err error) bool { return errors.Is(err, store.ErrNotFound) }
 
-func (im *Importer) renamed(ctx context.Context, t TransferUser) TransferUser {
+func (im *Importer) renamed(ctx context.Context, q store.DBTX, t TransferUser) TransferUser {
 	base := t.Username
 	for i := 2; i < 1000; i++ {
 		cand := fmt.Sprintf("%s-%d", base, i)
-		if _, err := store.GetUserByUsername(ctx, im.st.DB, cand); isNotFound(err) {
+		if _, err := store.GetUserByUsername(ctx, q, cand); isNotFound(err) {
 			t.Username = cand
 			return t
 		}
@@ -175,17 +367,6 @@ func (im *Importer) create(ctx context.Context, t TransferUser, rep *Report) err
 	u.Status = normalizeImportStatus(u.Status, store.StatusActive)
 	u.Disabled = u.Status == store.StatusDisabled
 	u.ResetStrategy = normalizeImportReset(u.ResetStrategy)
-	if u.SubToken == "" || im.opt.ReissueTokens || !safeImportSubTokenRe.MatchString(u.SubToken) {
-		tok, err := im.newToken()
-		if err != nil {
-			return err
-		}
-		u.SubToken = tok
-	} else if other, err := store.GetUserBySubToken(ctx, im.st.DB, u.SubToken); err == nil && other != nil {
-		if tok, err := im.newToken(); err == nil {
-			u.SubToken = tok
-		}
-	}
 	if !im.opt.WithTraffic {
 		u.TrafficUsedBytes = 0
 		u.LifetimeUsedBytes = 0
@@ -193,12 +374,22 @@ func (im *Importer) create(ctx context.Context, t TransferUser, rep *Report) err
 		u.LifetimeUsedBytes = u.TrafficUsedBytes
 	}
 	u.CreatedBy = im.opt.Actor
-	if im.opt.DryRun {
-		im.inspectGroupsDryRun(ctx, t.Groups)
-		rep.Created++
-		return nil
-	}
-	err := im.st.Tx(ctx, func(q store.DBTX) error {
+	err := im.rowTx(ctx, func(q store.DBTX) error {
+		mint := im.opt.ReissueTokens || !safeImportSubTokenRe.MatchString(u.SubToken)
+		if !mint {
+			_, err := store.GetUserBySubToken(ctx, q, u.SubToken)
+			if err != nil && !isNotFound(err) {
+				return err
+			}
+			mint = err == nil
+		}
+		if mint {
+			tok, err := im.newToken()
+			if err != nil {
+				return err
+			}
+			u.SubToken = tok
+		}
 		if err := im.resolveUniqueCollisions(ctx, q, u); err != nil {
 			return err
 		}
@@ -211,7 +402,7 @@ func (im *Importer) create(ctx context.Context, t TransferUser, rep *Report) err
 		return err
 	}
 	rep.Created++
-	if im.opt.ReissueTokens {
+	if im.opt.ReissueTokens && !im.opt.DryRun {
 		if link, err := im.link(u); err == nil {
 			rep.Links = append(rep.Links, ReportLink{Username: u.Username, Link: link})
 		}
@@ -230,15 +421,15 @@ func (im *Importer) upsert(ctx context.Context, id int64, t TransferUser, rep *R
 		}
 		u.SubToken = tok
 	}
-	if im.opt.DryRun {
-		im.inspectGroupsDryRun(ctx, t.Groups)
-		rep.Updated++
-		return nil
-	}
-	err := im.st.Tx(ctx, func(q store.DBTX) error {
+	err := im.rowTx(ctx, func(q store.DBTX) error {
 		current, err := store.GetUser(ctx, q, id)
 		if err != nil {
 			return err
+		}
+		if !im.opt.ReissueTokens {
+			if err := preserveOwnedToken(ctx, q, u, current.SubToken); err != nil {
+				return err
+			}
 		}
 		u.LastResetAt = current.LastResetAt
 		if !im.opt.WithTraffic {
@@ -251,9 +442,6 @@ func (im *Importer) upsert(ctx context.Context, id int64, t TransferUser, rep *R
 		}
 		u.Status = normalizeImportStatus(u.Status, current.Status)
 		u.Disabled = u.Status == store.StatusDisabled
-		if !im.opt.ReissueTokens && !safeImportSubTokenRe.MatchString(u.SubToken) {
-			u.SubToken = current.SubToken
-		}
 		if err := im.resolveUniqueCollisions(ctx, q, u); err != nil {
 			return err
 		}
@@ -266,11 +454,25 @@ func (im *Importer) upsert(ctx context.Context, id int64, t TransferUser, rep *R
 		return err
 	}
 	rep.Updated++
-	if im.opt.ReissueTokens {
+	if im.opt.ReissueTokens && !im.opt.DryRun {
 		if link, err := im.link(u); err == nil {
 			rep.Links = append(rep.Links, ReportLink{Username: u.Username, Link: link})
 		}
 	}
+	return nil
+}
+
+func preserveOwnedToken(ctx context.Context, q store.DBTX, u *store.User, current string) error {
+	if safeImportSubTokenRe.MatchString(u.SubToken) {
+		owner, err := store.GetUserBySubToken(ctx, q, u.SubToken)
+		if isNotFound(err) || (err == nil && owner.ID == u.ID) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+	u.SubToken = current
 	return nil
 }
 
@@ -311,30 +513,6 @@ func appendTag(note, tag string) string {
 	return note + " (" + tag + ")"
 }
 
-func (im *Importer) inspectGroupsDryRun(ctx context.Context, names []string) {
-	for _, n := range names {
-		n = strings.TrimSpace(n)
-		if n == "" {
-			continue
-		}
-		_, err := store.GetGroupByName(ctx, im.st.DB, n)
-		if isNotFound(err) {
-			if im.opt.CreateGroups {
-				if im.report != nil {
-					im.report.createdGroups[n] = true
-				}
-			} else {
-				if im.report != nil {
-					im.report.unknowns[n] = true
-				}
-				if im.OnUnknownGroup != nil {
-					im.OnUnknownGroup(n)
-				}
-			}
-		}
-	}
-}
-
 // applyGroups maps group names to this panel's groups; names it does not have are either
 // auto-created with AccessAll (when CreateGroups is set) or recorded in the report.
 func (im *Importer) applyGroups(ctx context.Context, q store.DBTX, userID int64, names []string) error {
@@ -342,6 +520,7 @@ func (im *Importer) applyGroups(ctx context.Context, q store.DBTX, userID int64,
 		return nil
 	}
 	var ids []int64
+	var created, missing []string
 	for _, n := range names {
 		n = strings.TrimSpace(n)
 		if n == "" {
@@ -357,18 +536,11 @@ func (im *Importer) applyGroups(ctx context.Context, q store.DBTX, userID int64,
 				if err := store.AddAccessRule(ctx, q, &store.AccessRule{GroupID: g.ID, Kind: store.AccessAll, RefID: 0}); err != nil {
 					return err
 				}
-				if im.report != nil {
-					im.report.createdGroups[n] = true
-				}
+				created = append(created, n)
 				ids = append(ids, g.ID)
 				continue
 			}
-			if im.report != nil {
-				im.report.unknowns[n] = true
-			}
-			if im.OnUnknownGroup != nil {
-				im.OnUnknownGroup(n)
-			}
+			missing = append(missing, n)
 			continue
 		}
 		if err != nil {
@@ -376,7 +548,19 @@ func (im *Importer) applyGroups(ctx context.Context, q store.DBTX, userID int64,
 		}
 		ids = append(ids, g.ID)
 	}
-	return store.SetUserGroups(ctx, q, userID, ids)
+	if err := store.SetUserGroups(ctx, q, userID, ids); err != nil {
+		return err
+	}
+	for _, name := range created {
+		im.report.createdGroups[name] = true
+	}
+	for _, name := range missing {
+		im.report.unknowns[name] = true
+		if im.OnUnknownGroup != nil {
+			im.OnUnknownGroup(name)
+		}
+	}
+	return nil
 }
 
 // newToken and link are set by the caller that knows how (service or standalone).

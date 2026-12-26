@@ -56,9 +56,17 @@ func singBoxLinkWith(raw string, allowXHTTP bool) (map[string]any, bool) {
 	if u.User == nil && !noAuth || u.Hostname() == "" {
 		return nil, false
 	}
-	q := u.Query()
-	if q.Get("pinSHA256") != "" || q.Get("ech") != "" || q.Get("pqv") != "" {
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil || q.Get("pinSHA256") != "" || q.Get("pcs") != "" || q.Get("vcn") != "" || q.Get("ech") != "" || q.Get("pqv") != "" || q.Get("fm") != "" {
 		return nil, false // do not discard certificate constraints, ECH, or ML-DSA-65 verification
+	}
+	if hasUnsupportedTLSAlias(q) || u.Scheme != "tuic" && q.Get("allow_insecure") != "" {
+		return nil, false
+	}
+	for _, values := range q {
+		if len(values) != 1 {
+			return nil, false
+		}
 	}
 	port, err := strconv.Atoi(u.Port())
 	if u.Port() == "" && (u.Scheme == "hy2" || u.Scheme == "hysteria2" || u.Scheme == "trojan" || u.Scheme == "anytls") {
@@ -73,8 +81,10 @@ func singBoxLinkWith(raw string, allowXHTTP bool) (map[string]any, bool) {
 	}
 	o := map[string]any{"tag": name, "server": u.Hostname(), "server_port": port}
 	password := ""
+	hasPass := false
 	if u.User != nil {
 		password = u.User.Username()
+		_, hasPass = u.User.Password()
 	}
 	first := func(keys ...string) string {
 		for _, k := range keys {
@@ -84,9 +94,17 @@ func singBoxLinkWith(raw string, allowXHTTP bool) (map[string]any, bool) {
 		}
 		return ""
 	}
+	insecureOptions := []string{q.Get("allowInsecure"), q.Get("insecure")}
+	if u.Scheme == "tuic" {
+		insecureOptions = append(insecureOptions, q.Get("allow_insecure"))
+	}
+	insecure, valid := singBoxInsecure(insecureOptions...)
+	if !valid {
+		return nil, false
+	}
 	switch u.Scheme {
 	case "vless":
-		if e := q.Get("encryption"); e != "" && e != "none" {
+		if e := q.Get("encryption"); hasPass || e != "" && e != "none" {
 			return nil, false
 		}
 		o["type"], o["uuid"] = "vless", password
@@ -94,6 +112,9 @@ func singBoxLinkWith(raw string, allowXHTTP bool) (map[string]any, bool) {
 			o["flow"] = flow
 		}
 	case "trojan", "anytls":
+		if hasPass {
+			return nil, false
+		}
 		o["type"], o["password"] = u.Scheme, password
 	case "hy2", "hysteria2":
 		if _, hasPassword := u.User.Password(); hasPassword || q.Get("pinSHA256") != "" {
@@ -110,7 +131,7 @@ func singBoxLinkWith(raw string, allowXHTTP bool) (map[string]any, bool) {
 			o["obfs"] = map[string]any{"type": obfs, "password": q.Get("obfs-password")}
 		}
 	case "ss":
-		if q.Get("plugin") != "" {
+		if q.Get("plugin") != "" || insecure {
 			return nil, false
 		}
 		method, secret := password, ""
@@ -129,6 +150,9 @@ func singBoxLinkWith(raw string, allowXHTTP bool) (map[string]any, bool) {
 		o["type"], o["method"], o["password"] = "shadowsocks", method, secret
 		return o, true
 	case "socks", "socks5", "socks5h":
+		if insecure {
+			return nil, false
+		}
 		o["type"], o["version"] = "socks", "5"
 		if u.User != nil {
 			o["username"] = password
@@ -138,6 +162,9 @@ func singBoxLinkWith(raw string, allowXHTTP bool) (map[string]any, bool) {
 		}
 		return o, true
 	case "tuic":
+		if v := strings.ToLower(q.Get("disable_sni")); v != "" && v != "0" && v != "false" {
+			return nil, false
+		}
 		o["type"], o["uuid"] = "tuic", password
 		p, ok := u.User.Password()
 		if !ok {
@@ -152,7 +179,7 @@ func singBoxLinkWith(raw string, allowXHTTP bool) (map[string]any, bool) {
 	default:
 		return nil, false
 	}
-	security := q.Get("security")
+	security := strings.ToLower(q.Get("security"))
 	if security == "" && o["type"] != "vless" {
 		security = "tls"
 	}
@@ -168,7 +195,7 @@ func singBoxLinkWith(raw string, allowXHTTP bool) (map[string]any, bool) {
 		if alpn := q.Get("alpn"); alpn != "" {
 			tls["alpn"] = strings.Split(alpn, ",")
 		}
-		if v := first("allowInsecure", "insecure"); v == "1" || v == "true" {
+		if insecure {
 			tls["insecure"] = true
 		}
 		if security == "reality" {
@@ -182,6 +209,9 @@ func singBoxLinkWith(raw string, allowXHTTP bool) (map[string]any, bool) {
 		}
 		o["tls"] = tls
 	case "", "none":
+		if insecure {
+			return nil, false
+		}
 	default:
 		return nil, false
 	}
@@ -189,7 +219,7 @@ func singBoxLinkWith(raw string, allowXHTTP bool) (map[string]any, bool) {
 		if allowXHTTP && o["type"] == "vless" && q.Get("type") == "xhttp" {
 			h := service.Host{Network: "xhttp", Path: q.Get("path"), HostHeader: q.Get("host"), Mode: q.Get("mode")}
 			if x := q.Get("extra"); x != "" {
-				if json.Unmarshal([]byte(x), &h.Extra) != nil {
+				if json.Unmarshal([]byte(x), &h.Extra) != nil || h.Extra == nil || !service.ExternalXHTTPDownloadSupported(h.Extra) {
 					return nil, false
 				}
 			}
@@ -199,6 +229,36 @@ func singBoxLinkWith(raw string, allowXHTTP bool) (map[string]any, bool) {
 		}
 	}
 	return o, true
+}
+
+func singBoxInsecure(values ...string) (value, ok bool) {
+	seen := false
+	for _, raw := range values {
+		var parsed bool
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "":
+			continue
+		case "1", "true":
+			parsed = true
+		case "0", "false":
+		default:
+			return false, false
+		}
+		if seen && parsed != value {
+			return false, false
+		}
+		value, seen = parsed, true
+	}
+	return value, true
+}
+
+func hasUnsupportedTLSAlias(q url.Values) bool {
+	for _, key := range []string{"allowinsecure", "skip-cert-verify", "pinnedPeerCertSha256", "echConfigList", "finalmask", "mldsa65Verify"} {
+		if q.Get(key) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func singBoxTransport(o map[string]any, network, host, path, serviceName, header string) bool {
@@ -260,6 +320,15 @@ func singBoxVMess(payload string) (map[string]any, bool) {
 		}
 		return fmt.Sprint(v[k])
 	}
+	for _, key := range []string{"pinSHA256", "pcs", "vcn", "ech", "pqv", "fm"} {
+		if str(key) != "" {
+			return nil, false
+		}
+	}
+	insecure, valid := singBoxInsecure(str("allowInsecure"), str("insecure"))
+	if !valid {
+		return nil, false
+	}
 	port, err := strconv.Atoi(str("port"))
 	if err != nil || port < 1 || port > 65535 || str("add") == "" || str("id") == "" {
 		return nil, false
@@ -276,12 +345,16 @@ func singBoxVMess(payload string) (map[string]any, bool) {
 	if id, _ := strconv.Atoi(str("aid")); id != 0 {
 		o["alter_id"] = id
 	}
-	if str("tls") == "tls" {
+	switch strings.ToLower(strings.TrimSpace(str("tls"))) {
+	case "tls":
 		sni := str("sni")
 		if sni == "" {
 			sni = str("host")
 		}
 		tls := map[string]any{"enabled": true, "server_name": sni}
+		if insecure {
+			tls["insecure"] = true
+		}
 		if fp := str("fp"); fp != "" {
 			tls["utls"] = map[string]any{"enabled": true, "fingerprint": fp}
 		}
@@ -289,6 +362,12 @@ func singBoxVMess(payload string) (map[string]any, bool) {
 			tls["alpn"] = strings.Split(alpn, ",")
 		}
 		o["tls"] = tls
+	case "", "none":
+		if insecure {
+			return nil, false
+		}
+	default:
+		return nil, false
 	}
 	if !singBoxTransport(o, str("net"), str("host"), str("path"), str("serviceName"), str("type")) {
 		return nil, false

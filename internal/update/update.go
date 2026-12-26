@@ -260,6 +260,13 @@ var httpClient = &http.Client{
 	},
 }
 
+type downloadStatusError struct {
+	url, status string
+	code        int
+}
+
+func (e *downloadStatusError) Error() string { return e.url + ": " + e.status }
+
 func get(ctx context.Context, url string, limit int64) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -271,7 +278,7 @@ func get(ctx context.Context, url string, limit int64) ([]byte, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s: %s", url, resp.Status)
+		return nil, &downloadStatusError{url: url, status: resp.Status, code: resp.StatusCode}
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, limit))
 }

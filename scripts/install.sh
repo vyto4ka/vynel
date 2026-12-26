@@ -62,7 +62,6 @@ NO_TUI="${VYNEL_NO_TUI:-0}" TUI=0 SETUP_BIN=""
 cleanup_migrate_tmp() {
   if [[ -n "${MIGRATE_TMP:-}" ]]; then rm -f "$MIGRATE_TMP"; fi
 }
-trap cleanup_migrate_tmp EXIT
 
 red() { printf '\033[31m%s\033[0m\n' "$*"; }
 green() { printf '\033[32m%s\033[0m\n' "$*"; }
@@ -2258,12 +2257,6 @@ restore_backup() {
 # bot, switching connected external nodes to this gateway, and consuming the one-time token.
 commit_migration_handoff() {
   [[ -n "${MIGRATE_FROM:-}" ]] || return 0
-  if ! systemctl is-active --quiet vynel; then
-    MIGRATE_HANDOFF="skipped"
-    red "  служба vynel не активна — передача Telegram-бота отложена (старая панель не тронута)"
-    return 0
-  fi
-  info "handing off Telegram bot and external nodes from source panel"
   local commit_args=("$MIGRATE_FROM")
   [[ -n "${PUBLIC_IP:-}" ]] && commit_args+=(--new-ip "$PUBLIC_IP")
   if [[ "${BACKUP_REMOTE_NODES:-0}" =~ ^[1-9][0-9]*$ && -n "${PUBLIC_IP:-}" && "$(gateway_port_spec "$GATEWAY_LISTEN")" == *:any ]]; then
@@ -2271,20 +2264,35 @@ commit_migration_handoff() {
   fi
   [[ -n "${MIGRATE_SOURCE_IP:-}" ]] && commit_args+=(--source-ip "$MIGRATE_SOURCE_IP")
   [[ -n "${MIGRATE_URL:-}" ]] && commit_args+=(--url "$MIGRATE_URL")
-  local out
-  if out="$(vynel migrate commit "${commit_args[@]}" 2>&1)"; then
+  local out retry=""
+  if (( ${#commit_args[@]} > 1 )); then
+    printf -v retry ' %q' "${commit_args[@]:1}"
+  fi
+  if ! wait_active vynel 30 ready; then
+    MIGRATE_HANDOFF="skipped"
+    red "  Новая панель не готова. После исправления запуска повторите vynel migrate commit ТОКЕН$retry"
+    return 0
+  fi
+  info "handing off Telegram bot and external nodes from source panel"
+  if out="$(vynel migrate commit "${commit_args[@]}" 2>&1)" ||
+     out="$(vynel migrate commit "${commit_args[@]}" 2>&1)"; then
     MIGRATE_HANDOFF="ok"
-    if [[ "$out" == *"manual set-panel needed: "* ]]; then
-      MIGRATE_NODES_FAILED="${out##*manual set-panel needed: }"
+    if [[ "$out" == *"unconfirmed switches: "* ]]; then
+      MIGRATE_NODES_FAILED="${out##*unconfirmed switches: }"
     elif [[ "$out" == *"nodes switched:"* ]]; then
       MIGRATE_NODES_AUTO=1
     fi
     green "  $out"
   else
     MIGRATE_HANDOFF="warn"
-    red "  не удалось уведомить старую панель ($out) — остановите её вручную: systemctl stop vynel"
+    red "  передача не подтверждена ($out). На этом сервере повторите vynel migrate commit ТОКЕН$retry и только после успеха — vynel admin setting webhooks.paused false && vynel admin bot resume."
+    return 0
   fi
-  admin bot resume >/dev/null 2>&1 || true
+  admin setting webhooks.paused false >/dev/null 2>&1 || true
+  if ! admin bot resume >/dev/null 2>&1; then
+    MIGRATE_HANDOFF="resume_failed"
+    red "  передача подтверждена, бот на паузе. Повторите vynel admin bot resume"
+  fi
 }
 
 # import_users: after restore_backup (a full backup already has the users). The file keeps
@@ -2344,10 +2352,13 @@ print_bot_block() {
         green "  Telegram-бот передан этому серверу (на старой панели он автоматически приостановлен)."
         ;;
       warn)
-        red "  Остановите старую панель вручную (systemctl stop vynel), чтобы два инстанса не делили Telegram-бота."
+        red "  Передача не подтверждена. Повторите vynel migrate commit с теми же параметрами."
         ;;
       skipped)
-        red "  Служба vynel не запустилась — передача бота не выполнена; после исправления выполните: vynel admin bot resume"
+        red "  Устраните ошибку запуска и повторите vynel migrate commit с теми же параметрами."
+        ;;
+      resume_failed)
+        red "  Переезд подтверждён. Для запуска бота повторите vynel admin bot resume."
         ;;
     esac
     if [[ "${#PENDING_DNS_DOMAINS[@]}" -gt 0 ]]; then
@@ -2365,9 +2376,9 @@ print_bot_block() {
         green "  Внешние ноды автоматически переключены на этот сервер (${PUBLIC_IP}:$(gateway_port "$GATEWAY_LISTEN"))."
       else
         if [[ -n "${MIGRATE_NODES_FAILED:-}" ]]; then
-          red "  Не удалось переключить автоматически: ${MIGRATE_NODES_FAILED}"
+          red "  Ноды без подтверждения переключения: ${MIGRATE_NODES_FAILED}"
         fi
-        echo "  На внешних нодах выполните:"
+        echo "  Проверьте подключения в новой панели. Только на оставшихся старых нодах выполните:"
         echo "    vynel node set-panel ${PUBLIC_IP}:$(gateway_port "$GATEWAY_LISTEN") && systemctl restart vynel-node"
         echo "  Если нода не подключается по таймауту (сменился IP ноды): на этой панели vynel firewall gateway open"
       fi
@@ -2872,16 +2883,25 @@ do_node() (
 )
 
 # ================================================================== update
-# wait_active UNIT SECONDS: the unit is active and stays up (a crash loop would flip it back).
+# wait_active UNIT SECONDS [ready]: the unit is active and stays up (a crash loop would flip it back).
 wait_active() {
-  local i before after
-  for ((i = 0; i < $2; i++)); do
+  local start=$SECONDS deadline=$((SECONDS + $2)) before after socket pid
+  while (( SECONDS < deadline )); do
     sleep 1
-    if [[ "$(systemctl is-active "$1" 2>/dev/null)" == active ]] && (( i >= 4 )); then
+    if [[ "$(systemctl is-active "$1" 2>/dev/null)" == active ]] && (( SECONDS - start >= 4 )); then
       before="$(systemctl show -p MainPID --value "$1")" || continue
       sleep 2
       after="$(systemctl show -p MainPID --value "$1")" || continue
-      [[ "$before" =~ ^[1-9][0-9]*$ && "$before" == "$after" && "$(systemctl is-active "$1" 2>/dev/null)" == active ]] && return 0
+      [[ "$before" =~ ^[1-9][0-9]*$ && "$before" == "$after" && "$(systemctl is-active "$1" 2>/dev/null)" == active ]] || continue
+      # Rollback may start a version that predates the readiness socket.
+      [[ -n "${3:-}" ]] || return 0
+      case "$1:$3" in
+        vynel:ready) socket="$DATA/vynel.ready.sock" ;;
+        vynel-node:ready) socket="$NODE_DATA/vynel-node.ready.sock" ;;
+        *) return 1 ;;
+      esac
+      pid="$(curl --noproxy '*' -fsS --max-time 1 --unix-socket "$socket" http://localhost/ 2>/dev/null)" || continue
+      [[ "$pid" == "$after" ]] && return 0
     fi
   done
   return 1
@@ -3072,10 +3092,14 @@ do_update() (
   if [[ $units_changed -eq 1 ]]; then systemctl daemon-reload; fi
 
   restarting=1
+  local readiness=()
+  if [[ "$("$VYNEL_BIN" version --readiness-protocol 2>/dev/null || true)" == 1 ]]; then
+    readiness=(ready)
+  fi
   for u in "${units[@]}"; do
     info "starting $u"
     if [[ "$u" == vynel && $switched -eq 1 ]]; then db_maybe_changed=1; fi
-    if ! systemctl start "$u" || ! wait_active "$u" 30; then
+    if ! systemctl start "$u" || ! wait_active "$u" 30 "${readiness[@]}"; then
       journalctl -u "$u" -n 15 --no-pager 2>/dev/null | sed 's/^/    /' || true
       die "$u did not start: journalctl -u $u -n 50"
     fi
@@ -3146,6 +3170,7 @@ do_harden() {
 # ================================================================== the form
 SETUP_DIR=""
 cleanup_setup_dir() {
+  cleanup_migrate_tmp
   drop_temp_swap || red "  could not remove temporary swap /swapfile-vynel"
   if [[ -n "$SETUP_DIR" ]]; then
     rm -rf "$SETUP_DIR"

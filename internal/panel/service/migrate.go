@@ -51,14 +51,18 @@ type MigrationStatus struct {
 }
 
 type migrationTokenRecord struct {
-	Hash            string `json:"hash,omitempty"`
-	CreatedAt       int64  `json:"createdAt"`
-	ExpiresAt       int64  `json:"expiresAt"`
-	KeepRemoteNodes bool   `json:"keepRemoteNodes,omitempty"`
-	IncludeCerts    bool   `json:"includeCerts,omitempty"`
-	PulledAt        int64  `json:"pulledAt,omitempty"`
-	CommittedAt     int64  `json:"committedAt,omitempty"`
-	NewIP           string `json:"newIp,omitempty"`
+	Hash            string         `json:"hash,omitempty"`
+	CreatedAt       int64          `json:"createdAt"`
+	ExpiresAt       int64          `json:"expiresAt"`
+	KeepRemoteNodes bool           `json:"keepRemoteNodes,omitempty"`
+	IncludeCerts    bool           `json:"includeCerts,omitempty"`
+	PulledAt        int64          `json:"pulledAt,omitempty"`
+	CommittedAt     int64          `json:"committedAt,omitempty"`
+	NewIP           string         `json:"newIp,omitempty"`
+	Gateway         string         `json:"gateway,omitempty"`
+	Recipient       string         `json:"recipient,omitempty"`
+	Switched        map[int64]bool `json:"switched,omitempty"`
+	BotPaused       bool           `json:"botPaused,omitempty"`
 }
 
 func hashMigrationSecret(secret string) string {
@@ -159,6 +163,9 @@ func (s *Service) VerifyMigrationPull(ctx context.Context, secret string) (Migra
 	if len(secret) < 16 {
 		return MigrationStatus{}, ErrMigrationTokenInvalid
 	}
+	// Wait for in-flight webhook deliveries to settle before taking the snapshot.
+	s.deliveryMu.Lock()
+	defer s.deliveryMu.Unlock()
 	gotHash := hashMigrationSecret(secret)
 	var out MigrationStatus
 	err := s.mutate(ctx, change{actor: ActorSystem, action: "migrate.pull", entity: "setting"}, func(tx store.DBTX) error {
@@ -173,11 +180,7 @@ func (s *Service) VerifyMigrationPull(ctx context.Context, secret string) (Migra
 			return ErrMigrationTokenInvalid
 		}
 		rec.PulledAt = s.now().Unix()
-		encoded, err := json.Marshal(rec)
-		if err != nil {
-			return err
-		}
-		if err := store.SetSetting(ctx, tx, settingMigrateToken, string(encoded)); err != nil {
+		if err := saveMigration(ctx, tx, rec); err != nil {
 			return err
 		}
 		out = s.migrationStatusFrom(rec)
@@ -192,59 +195,111 @@ type CommitMigrationOutcome struct {
 	KeepRemoteNodes bool
 }
 
-// CommitMigration marks the migration token as consumed (one-time) and pauses the local Telegram
-// bot so the new server takes over cleanly without getUpdates 409 conflicts.
-func (s *Service) CommitMigration(ctx context.Context, secret, newIP string) (CommitMigrationOutcome, error) {
-	secret = strings.TrimSpace(secret)
-	if len(secret) < 16 {
-		return CommitMigrationOutcome{}, ErrMigrationTokenInvalid
-	}
-	newIP = strings.TrimSpace(newIP)
-	if newIP != "" && net.ParseIP(newIP) == nil {
-		newIP = ""
-	}
-	gotHash := hashMigrationSecret(secret)
+// MigrationTarget binds commit retries to one target server and gateway.
+type MigrationTarget struct {
+	NewIP       string `json:"newIp"`
+	GatewayAddr string `json:"gatewayAddr"`
+	Recipient   string `json:"recipient,omitempty"`
+}
+
+// CommitMigration consumes the token, pauses the local Telegram bot and webhook delivery, and
+// allows idempotent retries for the same target until the token expires.
+func (s *Service) CommitMigration(ctx context.Context, secret string, target MigrationTarget) (CommitMigrationOutcome, error) {
 	var out CommitMigrationOutcome
-	err := s.mutate(ctx, change{
-		actor:  ActorSystem,
-		action: "migrate.commit",
-		entity: "setting",
-		diff:   map[string]any{"newIp": newIP},
-	}, func(tx store.DBTX) error {
+	secret = strings.TrimSpace(secret)
+	target.NewIP = strings.TrimSpace(target.NewIP)
+	target.GatewayAddr = strings.TrimSpace(target.GatewayAddr)
+	target.Recipient = strings.TrimSpace(target.Recipient)
+	if len(secret) < 16 || (target.NewIP != "" && net.ParseIP(target.NewIP) == nil) {
+		return out, ErrMigrationTokenInvalid
+	}
+	// Wait for in-flight webhook deliveries before pausing them on the source panel.
+	s.deliveryMu.Lock()
+	defer s.deliveryMu.Unlock()
+	gotHash := hashMigrationSecret(secret)
+	committedNow := false
+	err := s.st.Tx(ctx, func(tx store.DBTX) error {
 		rec, err := s.loadMigrationRecord(ctx, tx)
 		if err != nil {
 			return err
 		}
-		if rec == nil || rec.Hash == "" || rec.CommittedAt != 0 || s.now().Unix() >= rec.ExpiresAt {
+		if rec == nil || rec.Hash == "" || subtle.ConstantTimeCompare([]byte(rec.Hash), []byte(gotHash)) != 1 {
 			return ErrMigrationTokenInvalid
 		}
-		if subtle.ConstantTimeCompare([]byte(rec.Hash), []byte(gotHash)) != 1 {
+		if s.now().Unix() >= rec.ExpiresAt {
 			return ErrMigrationTokenInvalid
 		}
 		out.KeepRemoteNodes = rec.KeepRemoteNodes
-		rec.Hash = ""
+		if rec.CommittedAt != 0 {
+			if rec.NewIP != target.NewIP || rec.Gateway != target.GatewayAddr || rec.Recipient != target.Recipient {
+				return ErrMigrationTokenInvalid
+			}
+			out.BotPaused = rec.BotPaused
+			return nil
+		}
 		rec.CommittedAt = s.now().Unix()
-		rec.NewIP = newIP
-		encoded, err := json.Marshal(rec)
+		rec.NewIP, rec.Gateway, rec.Recipient = target.NewIP, target.GatewayAddr, target.Recipient
+		tok, _, err := store.GetSetting(ctx, tx, SettingBotToken)
 		if err != nil {
 			return err
 		}
-		if err := store.SetSetting(ctx, tx, settingMigrateToken, string(encoded)); err != nil {
-			return err
-		}
-		tok, ok, err := store.GetSetting(ctx, tx, SettingBotToken)
-		if err != nil {
-			return err
-		}
-		if ok && strings.TrimSpace(tok) != "" {
+		if strings.TrimSpace(tok) != "" {
 			if err := store.SetSetting(ctx, tx, SettingBotPaused, "true"); err != nil {
 				return err
 			}
+			rec.BotPaused = true
 			out.BotPaused = true
 		}
-		return nil
+		if err := store.SetSetting(ctx, tx, SettingWebhooksPaused, "true"); err != nil {
+			return err
+		}
+		if err := saveMigration(ctx, tx, rec); err != nil {
+			return err
+		}
+		diff, _ := json.Marshal(map[string]string{"newIp": target.NewIP})
+		committedNow = true
+		return store.AddAudit(ctx, tx, store.AuditEntry{Actor: ActorSystem.Kind, Action: "migrate.commit", Entity: "setting", Diff: string(diff)})
 	})
+	if err == nil && committedNow {
+		s.changed()
+	}
 	return out, err
+}
+
+func saveMigration(ctx context.Context, tx store.DBTX, rec *migrationTokenRecord) error {
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	return store.SetSetting(ctx, tx, settingMigrateToken, string(data))
+}
+
+func (s *Service) SwitchedNodes(ctx context.Context) (map[int64]bool, error) {
+	rec, err := s.loadMigrationRecord(ctx, s.st.DB)
+	if err != nil {
+		return nil, err
+	}
+	if rec == nil || rec.CommittedAt == 0 {
+		return nil, ErrMigrationTokenInvalid
+	}
+	return rec.Switched, nil
+}
+
+func (s *Service) MarkNodeSwitched(ctx context.Context, id int64) error {
+	return s.st.Tx(ctx, func(tx store.DBTX) error {
+		rec, err := s.loadMigrationRecord(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if rec == nil || rec.CommittedAt == 0 {
+			return ErrMigrationTokenInvalid
+		}
+		if rec.Switched == nil {
+			rec.Switched = map[int64]bool{}
+		}
+		rec.Switched[id] = true
+		return saveMigration(ctx, tx, rec)
+	})
 }
 
 // MigrationPanelURL returns the HTTPS base URL (including fixed web.path) for pull migration,

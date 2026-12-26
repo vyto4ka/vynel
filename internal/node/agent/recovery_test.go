@@ -42,8 +42,10 @@ func TestFailedStartupRequestsSnapshot(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	ready := false
 	a, err := New(Config{
 		DataDir: dir, Manual: true, Xray: xray.Binary{Path: filepath.Join(dir, "missing-xray")},
+		Ready:      func() { ready = true },
 		CheckFacts: func() []string { return nil },
 		Inventory:  func(context.Context) inventory.Snapshot { return inventory.Snapshot{} },
 		Addresses:  func() []*nodev1.Address { return nil },
@@ -61,6 +63,46 @@ func TestFailedStartupRequestsSnapshot(t *testing.T) {
 	}
 	if hash := a.buildHello().AppliedHash; hash != "" {
 		t.Fatalf("advertised %q after Xray failed to start, preventing a fresh snapshot", hash)
+	}
+	if ready {
+		t.Fatal("announced readiness after Xray failed to start")
+	}
+}
+
+func TestSavedSnapshotSignalsReady(t *testing.T) {
+	dir := t.TempDir()
+	snap := userSnapshot(t)
+	st, err := state.Open(filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Save(&state.State{Hash: snap.Hash, Config: snap.XrayConfig}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ready := 0
+	a, err := New(Config{
+		DataDir: dir, Manual: true, Xray: xraytest.Binary(t),
+		Ready:      func() { ready++ },
+		CheckFacts: func() []string { return nil },
+		Dial: func(context.Context) (Conn, error) {
+			cancel()
+			return nil, io.EOF
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if err := a.Run(ctx); !errors.Is(err, context.Canceled) || ready != 1 {
+		t.Fatalf("saved snapshot startup: ready=%d err=%v", ready, err)
+	}
+	if err := a.ApplySnapshot(t.Context(), snap); err != nil || ready != 1 {
+		t.Fatalf("subsequent snapshot: ready=%d err=%v", ready, err)
 	}
 }
 
@@ -179,7 +221,13 @@ exec "$TEST_XRAY_BINARY" "$@"
 	defer cancel()
 	for wait.Err() == nil {
 		if latest, err := os.ReadFile(pidFile); err == nil && len(latest) > 0 && string(latest) != string(raw) {
-			users, err := a.api.InboundUsers(wait, "in")
+			a.mu.Lock()
+			api := a.api
+			a.mu.Unlock()
+			if api == nil {
+				t.Fatal("no API for restarted Xray")
+			}
+			users, err := api.InboundUsers(wait, "in")
 			if err == nil {
 				if !slices.Equal(users, []string{added.Email}) {
 					t.Fatalf("users after Xray restarted: %v, want [%s]", users, added.Email)

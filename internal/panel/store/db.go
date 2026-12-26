@@ -69,7 +69,7 @@ func (db *Database) QueryRowContext(ctx context.Context, query string, args ...a
 
 // SQLiteURI keeps filename characters such as #, % and ? out of URI syntax.
 func SQLiteURI(path string) string {
-	return "file:" + (&url.URL{Path: filepath.ToSlash(path)}).EscapedPath()
+	return "file:" + (&url.URL{Path: filepath.ToSlash(filepath.Clean(path))}).EscapedPath()
 }
 
 // Open opens (creating if needed) the SQLite database and applies migrations.

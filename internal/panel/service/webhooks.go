@@ -34,8 +34,28 @@ const (
 	HeaderDelivery  = "X-Vynel-Delivery"
 )
 
+// SettingWebhooksPaused pauses webhook delivery and node polling without touching queued deliveries.
+const SettingWebhooksPaused = "webhooks.paused"
+
 // OffReasonFailures is why the panel switched a webhook off: deliveries kept failing.
 const OffReasonFailures = "failures"
+
+// WebhooksPaused reports whether webhook delivery is paused (e.g. during migration).
+func (s *Service) WebhooksPaused(ctx context.Context) bool {
+	v, _ := s.settingFresh(ctx, SettingWebhooksPaused, "")
+	return strings.TrimSpace(v) == "true"
+}
+
+// SetWebhooksPaused pauses or resumes webhook delivery without touching queued deliveries.
+func (s *Service) SetWebhooksPaused(ctx context.Context, actor Actor, paused bool) error {
+	val, action := "", "webhooks.resumed"
+	if paused {
+		val, action = "true", "webhooks.paused"
+	}
+	return s.mutate(ctx, change{actor: actor, action: action, entity: "setting", diff: map[string]any{"key": SettingWebhooksPaused, "paused": paused}}, func(tx store.DBTX) error {
+		return store.SetSetting(ctx, tx, SettingWebhooksPaused, val)
+	})
+}
 
 const (
 	webhookTimeout   = 10 * time.Second
@@ -218,6 +238,8 @@ func (s *Service) WebhookDeliveries(ctx context.Context, id int64, limit int) ([
 
 // TestWebhook sends a ping now and says how it went.
 func (s *Service) TestWebhook(ctx context.Context, actor Actor, id int64) (*store.Delivery, error) {
+	s.deliveryMu.RLock()
+	defer s.deliveryMu.RUnlock()
 	w, err := store.GetWebhook(ctx, s.st.DB, id)
 	if err != nil {
 		return nil, err
@@ -227,7 +249,9 @@ func (s *Service) TestWebhook(ctx context.Context, actor Actor, id int64) (*stor
 	if err := store.AddDelivery(ctx, s.st.DB, d); err != nil {
 		return nil, err
 	}
-	s.deliver(ctx, w, d, false)
+	if err := s.deliverLocked(ctx, w, d, false); err != nil {
+		return nil, err
+	}
 	return store.GetDelivery(ctx, s.st.DB, d.ID)
 }
 
@@ -245,12 +269,23 @@ func (s *Service) RetryDelivery(ctx context.Context, webhookID, deliveryID int64
 		return nil, store.ErrNotFound
 	}
 	d.Attempts = 0
-	s.deliver(ctx, w, d, false)
+	if err := s.deliver(ctx, w, d, false); err != nil {
+		return nil, err
+	}
 	return store.GetDelivery(ctx, s.st.DB, d.ID)
 }
 
 // deliver makes one attempt and records it. final: a failure ends the delivery (no retry).
-func (s *Service) deliver(ctx context.Context, w *store.Webhook, d *store.Delivery, retry bool) {
+func (s *Service) deliver(ctx context.Context, w *store.Webhook, d *store.Delivery, retry bool) error {
+	s.deliveryMu.RLock()
+	defer s.deliveryMu.RUnlock()
+	return s.deliverLocked(ctx, w, d, retry)
+}
+
+func (s *Service) deliverLocked(ctx context.Context, w *store.Webhook, d *store.Delivery, retry bool) error {
+	if err := store.BeginDelivery(ctx, s.st.DB, d, int64(webhookTimeout/time.Second)+30, !retry); err != nil {
+		return err
+	}
 	start := time.Now()
 	status, errText := s.post(ctx, w, d)
 	d.Attempts++
@@ -269,11 +304,18 @@ func (s *Service) deliver(ctx context.Context, w *store.Webhook, d *store.Delive
 		d.NextAt = s.now().Unix()
 	}
 	gaveUp := d.State == "failed" && d.Type != "ping"
-	_ = store.SaveDelivery(ctx, s.st.DB, d)
-	_ = store.WebhookResult(ctx, s.st.DB, w.ID, status, ok, gaveUp)
+	if err := s.st.Tx(ctx, func(q store.DBTX) error {
+		if err := store.SaveDelivery(ctx, q, d); err != nil {
+			return err
+		}
+		return store.WebhookResult(ctx, q, w.ID, status, ok, gaveUp)
+	}); err != nil {
+		return err
+	}
 	if gaveUp && w.Enabled && w.Fails+1 >= webhookOffAfter {
 		s.switchOffWebhook(ctx, w.ID)
 	}
+	return nil
 }
 
 // switchOffWebhook stops a webhook that nobody answers; an admin turns it on again.
@@ -282,6 +324,9 @@ func (s *Service) switchOffWebhook(ctx context.Context, id int64) {
 		w, err := store.GetWebhook(ctx, q, id)
 		if err != nil {
 			return err
+		}
+		if !w.Enabled || w.Fails < webhookOffAfter {
+			return nil
 		}
 		w.Enabled, w.OffReason = false, OffReasonFailures
 		return store.UpdateWebhook(ctx, q, w)
@@ -333,7 +378,8 @@ func (s *Service) RunWebhooks(ctx context.Context) error {
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	busy := map[int64]bool{}
-	done := make(chan int64, 64)
+	const workers = 16
+	done := make(chan int64, workers)
 	var lastNodes time.Time
 	var inflight sync.WaitGroup
 	for {
@@ -345,50 +391,44 @@ func (s *Service) RunWebhooks(ctx context.Context) error {
 			delete(busy, id)
 		case <-tick.C:
 		}
+		if s.WebhooksPaused(ctx) {
+			continue
+		}
 		if time.Since(lastNodes) >= 10*time.Second {
 			lastNodes = time.Now()
 			s.pollNodes(ctx)
 		}
-		due, err := store.DueDeliveries(ctx, s.st.DB, 200)
-		if err != nil || len(due) == 0 {
+		if len(busy) >= workers {
 			continue
 		}
-		group := map[int64][]*store.Delivery{}
-		for _, d := range due {
-			if !busy[d.WebhookID] {
-				group[d.WebhookID] = append(group[d.WebhookID], d)
-			}
+		due, err := store.DueDeliveries(ctx, s.st.DB, workers)
+		if err != nil {
+			continue
 		}
-		for id, ds := range group {
+		for _, d := range due {
+			id := d.WebhookID
+			if busy[id] {
+				continue
+			}
 			w, err := store.GetWebhook(ctx, s.st.DB, id)
 			if err != nil {
 				continue
 			}
-			_ = w
 			busy[id] = true
 			inflight.Add(1)
 			go func() {
 				defer inflight.Done()
-				for _, d := range ds {
-					if ctx.Err() != nil {
-						break
-					}
-					w, err := store.GetWebhook(ctx, s.st.DB, id) // switched off or removed since
-					if err != nil {
-						break
-					}
-					if !w.Enabled {
-						d.State, d.Error = "failed", "webhook is off"
-						_ = store.SaveDelivery(ctx, s.st.DB, d)
-						continue
-					}
-					s.deliver(ctx, w, d, true)
+				if !w.Enabled {
+					d.State, d.Error = "failed", "webhook is off"
+					_ = store.SaveDelivery(ctx, s.st.DB, d)
+				} else {
+					_ = s.deliver(ctx, w, d, true)
 				}
-				select {
-				case done <- id:
-				case <-ctx.Done():
-				}
+				done <- id
 			}()
+			if len(busy) >= workers {
+				break
+			}
 		}
 	}
 }
@@ -429,7 +469,6 @@ func (s *Service) pollNodes(ctx context.Context) {
 		if a.nodesUp[n.ID]++; a.nodesUp[n.ID] < 2 {
 			continue
 		}
-		a.nodeSent[n.ID] = now
 		changes = append(changes, change{n, now})
 	}
 	a.mu.Unlock()
@@ -438,10 +477,15 @@ func (s *Service) pollNodes(ctx context.Context) {
 		if c.up {
 			typ = "node.online"
 		}
-		_ = s.st.Tx(ctx, func(q store.DBTX) error {
+		err := s.st.Tx(ctx, func(q store.DBTX) error {
 			return store.PublishAPIEvent(ctx, q, &store.APIEvent{Type: typ, Entity: "node", EntityID: c.node.ID, Actor: "system",
 				Data: `{"code":` + jsonString(c.node.Code) + `,"name":` + jsonString(c.node.Name) + `}`})
 		})
+		if err == nil {
+			a.mu.Lock()
+			a.nodeSent[c.node.ID] = c.up
+			a.mu.Unlock()
+		}
 	}
 }
 

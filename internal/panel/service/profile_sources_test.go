@@ -56,6 +56,8 @@ func TestProfileSources(t *testing.T) {
 
 	// Edit the client xmux and the server JSON as plain JSON.
 	extra := host["xhttp_client_extra"].(map[string]any)
+	extra["mode"] = "stream-up"
+	in["streamSettings"].(map[string]any)["xhttpSettings"].(map[string]any)["mode"] = "packet-up"
 	extra["xmux"] = map[string]any{"maxConcurrency": "1", "cMaxReuseTimes": "64-128", "hMaxRequestTimes": "600-900", "hMaxReusableSecs": "1800-3000"}
 	in["sniffing"] = map[string]any{"enabled": true, "routeOnly": false, "destOverride": []any{"http", "tls"}}
 	if p, err = s.UpdateProfile(ctx, ActorCLI, p.ID, ProfileInput{Inbound: in, Host: host}); err != nil {
@@ -70,6 +72,20 @@ func TestProfileSources(t *testing.T) {
 	}
 	if xm, _ := h.Extra["xmux"].(map[string]any); xm["maxConcurrency"] != "1" || xm["cMaxReuseTimes"] != "64-128" {
 		t.Fatalf("client xmux: %v", h.Extra["xmux"])
+	}
+	if h.Mode != "packet-up" {
+		t.Fatalf("profile extra overrode the explicit inbound mode: %s", h.Mode)
+	}
+	for _, step := range []struct {
+		mode any
+		want string
+	}{{"stream-one", "stream-one"}, {true, "packet-up"}} {
+		override := *ni
+		override.Host = map[string]any{"xhttp_client_extra": map[string]any{"mode": step.mode}}
+		h := must(s.HostFor(ctx, &override))
+		if h.Mode != step.want {
+			t.Errorf("node extra mode %v resolved to %q, want %q", step.mode, h.Mode, step.want)
+		}
 	}
 	r, err := s.RenderNodeInbound(ctx, ni.ID)
 	if err != nil {

@@ -212,7 +212,7 @@ func migrateCmd() *cobra.Command {
 				fmt.Fprintf(w, "; nodes switched: %d", res.NodesSwitched)
 			}
 			if len(res.NodesFailed) > 0 {
-				fmt.Fprintf(w, "; manual set-panel needed: %s", strings.Join(res.NodesFailed, ", "))
+				fmt.Fprintf(w, "; unconfirmed switches: %s", strings.Join(res.NodesFailed, ", "))
 			}
 			fmt.Fprintln(w)
 			return nil

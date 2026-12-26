@@ -210,11 +210,19 @@ func (b *certBridge) caddyCert(domain string) (crt, key []byte, ok bool) {
 func (b *certBridge) pending(domain string) bool { return b.selfSigned[domain] }
 
 func writeAtomic(path string, data []byte) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	defer func() { _ = os.Remove(f.Name()) }()
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	if err := errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
 // selfSignedOrg marks placeholder certificates, so a restarted agent recognizes them.

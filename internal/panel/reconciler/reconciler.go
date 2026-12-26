@@ -99,7 +99,9 @@ func (r *Reconciler) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	pending := false
 	if err := r.recompute(ctx); err != nil {
+		pending = true
 		r.log.Error("initial recompute failed", "err", err)
 	}
 	close(r.ready)
@@ -128,14 +130,15 @@ func (r *Reconciler) Run(ctx context.Context) error {
 			}
 		case <-poll.C:
 			id, err := store.LastEventID(ctx, r.svc.Store().DB)
-			if err != nil || id == lastEvent {
+			rebindPending := r.svc.ProxyOnLocalNode && r.svc.ProxyRebindPending()
+			if err != nil || (id == lastEvent && !pending && !rebindPending) {
 				continue
 			}
 			// Possibly a change made by another process (the CLI): drop the cached configuration.
 			r.svc.Invalidate()
 		case <-ipTick.C:
-			if blocks, changed := r.svc.IPs().Evaluate(); changed {
-				r.setBlocks(blocks)
+			if _, changed := r.svc.IPs().Evaluate(); changed {
+				r.setBlocks()
 			}
 			continue
 		case <-statuses.C:
@@ -151,7 +154,9 @@ func (r *Reconciler) Run(ctx context.Context) error {
 		if id, err := store.LastEventID(ctx, r.svc.Store().DB); err == nil {
 			lastEvent = id
 		}
-		if err := r.recompute(ctx); err != nil {
+		err := r.recompute(ctx)
+		pending = err != nil
+		if err != nil {
 			r.log.Error("recompute failed", "err", err)
 		}
 	}
@@ -166,14 +171,14 @@ func (r *Reconciler) recompute(ctx context.Context) (err error) {
 	}()
 	r.recomputeMu.Lock()
 	defer r.recomputeMu.Unlock()
-	states, err := r.svc.DesiredStates(ctx)
+	states, err := r.svc.LiveDesiredStates(ctx)
 	if err != nil {
 		return err
 	}
 	if err := r.svc.RefreshIPLimits(ctx); err != nil {
 		r.log.Warn("ip limits", "err", err)
-	} else if blocks, changed := r.svc.IPs().Evaluate(); changed {
-		r.setBlocks(blocks)
+	} else if _, changed := r.svc.IPs().Evaluate(); changed {
+		r.setBlocks()
 	}
 	nodes, err := r.svc.Nodes(ctx)
 	if err != nil {
@@ -224,7 +229,10 @@ func (r *Reconciler) recompute(ctx context.Context) (err error) {
 const CapIPLimit = "iplimit"
 
 // setBlocks publishes new blocks; every session sends them to its node.
-func (r *Reconciler) setBlocks(blocks map[int64][]string) {
+func (r *Reconciler) setBlocks() {
+	// OnBlock can delay an evaluation past the next one. Read current blocks under the publication lock.
+	r.mu.Lock()
+	blocks := r.svc.IPs().Blocks()
 	msg := &nodev1.IPBlocks{}
 	ids := make([]int64, 0, len(blocks))
 	for u := range blocks {
@@ -234,7 +242,6 @@ func (r *Reconciler) setBlocks(blocks map[int64][]string) {
 	for _, u := range ids {
 		msg.Blocks = append(msg.Blocks, &nodev1.IPBlock{UserId: u, Ips: blocks[u]})
 	}
-	r.mu.Lock()
 	r.blocks = msg
 	r.blocksVer++
 	sessions := make([]*session, 0, len(r.sessions))
@@ -322,8 +329,8 @@ func (r *Reconciler) Serve(nodeID int64, stream Stream) (err error) {
 		if current {
 			// Its users are no longer online there.
 			r.svc.IPs().Forget(nodeID)
-			if blocks, changed := r.svc.IPs().Evaluate(); changed {
-				r.setBlocks(blocks)
+			if _, changed := r.svc.IPs().Evaluate(); changed {
+				r.setBlocks()
 			}
 			if !r.stopping.Load() {
 				if derr := r.svc.RecordNodeDisconnect(context.WithoutCancel(ctx), nodeID); derr != nil {
@@ -464,8 +471,8 @@ func (s *session) handle(ctx context.Context, msg *nodev1.NodeMessage) error {
 		for _, u := range m.OnlineIps.Users {
 			online[u.Email] = u.IpList
 		}
-		if blocks, changed := svc.IPs().Report(s.nodeID, online); changed {
-			s.r.setBlocks(blocks)
+		if _, changed := svc.IPs().Report(s.nodeID, online); changed {
+			s.r.setBlocks()
 		}
 		if err := svc.RecordIPs(ctx, s.nodeID, online); err != nil {
 			s.r.log.Warn("record addresses", "node", s.nodeID, "err", err)

@@ -38,7 +38,7 @@ func TestUserTransferCLI(t *testing.T) {
 	_, err = xui.ExecContext(ctx, `
 		CREATE TABLE inbounds (settings TEXT);
 		CREATE TABLE client_traffics (email TEXT, up INTEGER, down INTEGER);
-		INSERT INTO inbounds VALUES ('{"clients":[{"email":"alice","id":"uuid-alice","enable":true}]}');
+		INSERT INTO inbounds VALUES ('{"clients":[{"email":"alice","id":"uuid-alice","subId":"synthetic-alice","enable":true}]}');
 		INSERT INTO client_traffics VALUES ('alice', 200, 300);`)
 	if err != nil {
 		t.Fatal(err)
@@ -54,7 +54,18 @@ func TestUserTransferCLI(t *testing.T) {
 	if alice.TrafficUsedBytes != 500 {
 		t.Errorf("imported traffic = %d, want 500", alice.TrafficUsedBytes)
 	}
-	run("import-3xui", "--mode=upsert", "--reissue-tokens=false", xuiPath)
+	if alice.SubToken != "synthetic-alice" {
+		t.Fatal("default import did not preserve subId")
+	}
+	run("import-3xui", "--mode=upsert", "--reissue-tokens", xuiPath)
+	reissued, err := store.GetUserByUsername(ctx, panel.DB, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reissued.SubToken == "" || reissued.SubToken == alice.SubToken {
+		t.Fatal("explicit upsert did not reissue the token")
+	}
+	run("import-3xui", "--mode=upsert", xuiPath)
 
 	exportPath := filepath.Join(dir, "users.json")
 	if err := os.WriteFile(exportPath, nil, 0o600); err != nil {
@@ -79,7 +90,7 @@ func TestUserTransferCLI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(f.Users) != 1 || alice.SubToken == "" || f.Users[0].SubToken != alice.SubToken {
-		t.Error("upsert with token reissue disabled changed the subscription link")
+	if len(f.Users) != 1 || f.Users[0].SubToken != alice.SubToken {
+		t.Error("default upsert did not restore the subId from 3x-ui")
 	}
 }

@@ -356,22 +356,72 @@ func ParseClientConfig(src string) (map[string]any, error) {
 	if !ok {
 		return nil, invalid("«Конфиг JSON»: нужен объект {…}")
 	}
-	if o, ok := m["outbounds"]; ok {
-		if _, ok := o.([]any); !ok {
-			return nil, invalid("«Конфиг JSON»: outbounds должен быть списком")
+	for _, field := range []string{"log", "dns", "routing"} {
+		if _, ok := m[field].(map[string]any); !ok && m[field] != nil {
+			return nil, invalid("«Конфиг JSON»: %s должен быть объектом", field)
 		}
 	}
-	if _, ok := m["routing"].(map[string]any); !ok && m["routing"] != nil {
-		return nil, invalid("«Конфиг JSON»: routing должен быть объектом")
+	if err := clientObjectList(m["inbounds"], "inbounds"); err != nil {
+		return nil, err
+	}
+	if outbounds, ok := m["outbounds"]; ok {
+		if outbounds == nil {
+			return nil, invalid("«Конфиг JSON»: outbounds должен быть списком")
+		}
+		if err := clientObjectList(outbounds, "outbounds"); err != nil {
+			return nil, err
+		}
+	}
+	if routing, ok := m["routing"].(map[string]any); ok {
+		for _, field := range []string{"rules", "balancers"} {
+			if err := clientObjectList(routing[field], "routing."+field); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return m, nil
+}
+
+func clientObjectList(v any, field string) error {
+	if v == nil {
+		return nil
+	}
+	list, ok := v.([]any)
+	if !ok {
+		return invalid("«Конфиг JSON»: %s должен быть списком", field)
+	}
+	for _, item := range list {
+		if _, ok := item.(map[string]any); !ok {
+			return invalid("«Конфиг JSON»: %s должен содержать объекты", field)
+		}
+	}
+	return nil
+}
+
+// ParseHappClientConfig checks Happ-specific fields before a template is stored or rendered.
+func ParseHappClientConfig(src string) (map[string]any, error) {
+	cfg, err := ParseClientConfig(src)
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := cfg["meta"].(map[string]any); !ok && cfg["meta"] != nil {
+		return nil, invalid("meta должен быть объектом")
+	}
+	inbounds, _ := cfg["inbounds"].([]any)
+	for _, item := range inbounds {
+		inbound := item.(map[string]any)
+		if proto, _ := inbound["protocol"].(string); strings.EqualFold(proto, "mixed") {
+			return nil, invalid("в Happ JSON локальный inbound mixed не работает на iOS — используйте отдельные socks и http")
+		}
+	}
+	return cfg, nil
 }
 
 // CheckFinalMask checks a connection point's own finalmask as Xray reads it: tcp and udp lists of
 // masks with a type, and quicParams.
 func CheckFinalMask(v any) error {
 	m, ok := v.(map[string]any)
-	if !ok {
+	if !ok || m == nil {
 		return invalid(`Final Mask: нужен JSON-объект, например {"tcp": [{"type": "fragment", "settings": {…}}]}`)
 	}
 	for k, x := range m {

@@ -76,7 +76,7 @@ func (s *Service) RefreshExternalSub(ctx context.Context, id int64) error {
 // refreshExternal fetches one external subscription, asking another panel for depth (merged
 // subscriptions only affect subscriptions, not nodes: no reconcile).
 func (s *Service) refreshExternal(ctx context.Context, id int64, depth int) error {
-	e, err := store.GetExternalSub(ctx, s.st.DB, id)
+	e, err := store.BeginExternalFetch(ctx, s.st.DB, id)
 	if err != nil {
 		return err
 	}
@@ -85,7 +85,8 @@ func (s *Service) refreshExternal(ctx context.Context, id int64, depth int) erro
 	if ferr != nil {
 		msg = ferr.Error()
 	}
-	if err := store.SetExternalFetch(ctx, s.st.DB, id, links, msg); err != nil {
+	applied, err := store.SetExternalFetch(ctx, s.st.DB, e, links, msg)
+	if err != nil || !applied {
 		return err
 	}
 	s.Invalidate()
@@ -99,8 +100,8 @@ func (s *Service) freshenExternals(ctx context.Context, snap *configSnapshot, u 
 	now := s.now()
 	var waits []chan struct{}
 	for _, g := range s.grantsOf(snap, u.ID, groups) {
-		at, ok := snap.externalAt[g.RefID]
-		if g.Kind != store.GrantExternal || !g.Active || !ok || now.Sub(time.Unix(at, 0)) < externalOnRequest {
+		due, ok := snap.externalDue[g.RefID]
+		if g.Kind != store.GrantExternal || !g.Active || !ok || now.Before(due) {
 			continue
 		}
 		s.freshenMu.Lock()
@@ -156,12 +157,7 @@ func (s *Service) refreshDueExternals(ctx context.Context) {
 		if !e.Enabled {
 			continue
 		}
-		every := ExternalRefreshEvery
-		if e.Error != "" {
-			every = externalRetry
-		}
-		if e.FetchedAt == nil && e.Error == "" || e.FetchedAt == nil && now.Sub(time.Unix(e.CreatedAt, 0)) > externalRetry ||
-			e.FetchedAt != nil && now.Sub(time.Unix(*e.FetchedAt, 0)) >= every {
+		if !now.Before(externalFetchDue(e, ExternalRefreshEvery)) {
 			due = append(due, e.ID)
 		}
 	}
@@ -180,6 +176,22 @@ func (s *Service) refreshDueExternals(ctx context.Context) {
 			cancel()
 		}
 	}()
+}
+
+func externalFetchDue(e *store.ExternalSub, interval time.Duration) time.Time {
+	if e.Error != "" || e.FetchedAt == nil && e.AttemptedAt != nil {
+		at := e.CreatedAt
+		if e.AttemptedAt != nil {
+			at = *e.AttemptedAt
+		} else if e.FetchedAt != nil {
+			at = *e.FetchedAt
+		}
+		return time.Unix(at, 0).Add(externalRetry)
+	}
+	if e.FetchedAt != nil {
+		return time.Unix(*e.FetchedAt, 0).Add(interval)
+	}
+	return time.Time{}
 }
 
 // fetchExternal returns the links of a subscription, one per line. Server links given instead of
@@ -338,32 +350,31 @@ func parseLink(l string) (Host, bool) {
 		return Host{}, false
 	}
 	port, err := strconv.Atoi(u.Port())
-	if err != nil || port <= 0 {
+	if err != nil || port <= 0 || port > 65535 {
 		return Host{}, false
 	}
-	remark, _ := url.PathUnescape(u.Fragment)
-	q := u.Query()
-	h := Host{Remark: remark, Address: u.Hostname(), Port: port, UUID: u.User.Username(), SNI: q.Get("sni")}
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil || hasDuplicateQueryKey(q) {
+		return Host{}, false
+	}
+	if _, ok := u.User.Password(); ok {
+		return Host{}, false
+	}
+	if hasUnsupportedLinkOption(q, u.Scheme) {
+		return Host{}, false
+	}
+	h := Host{Remark: u.Fragment, Address: u.Hostname(), Port: port, UUID: u.User.Username(), SNI: q.Get("sni")}
 	if a := q.Get("alpn"); a != "" {
 		h.ALPN = strings.Split(a, ",")
 	}
 	switch u.Scheme {
 	case "hysteria2", "hy2":
-		if q.Get("obfs") != "" || q.Get("insecure") == "1" || q.Get("pinSHA256") != "" {
-			return Host{}, false // options our formats do not carry
-		}
-		if _, ok := u.User.Password(); ok {
-			return Host{}, false // user:pass auth
-		}
 		h.Protocol, h.Network, h.Security = "hysteria", "hysteria", "tls"
 		if h.SNI == "" && net.ParseIP(h.Address) == nil {
 			h.SNI = h.Address
 		}
 		return h, true
 	case "vless":
-		if q.Get("allowInsecure") == "1" || q.Get("allowInsecure") == "true" || q.Get("insecure") == "1" || q.Get("insecure") == "true" || q.Get("pinSHA256") != "" || q.Get("ech") != "" {
-			return Host{}, false // preserve TLS verification options in the original link
-		}
 		h.Protocol, h.Security, h.Flow, h.Fingerprint = "vless", q.Get("security"), q.Get("flow"), q.Get("fp")
 		if h.Security == "" {
 			h.Security = "none"
@@ -380,10 +391,11 @@ func parseLink(l string) (Host, bool) {
 		case "xhttp":
 			h.Network, h.Path, h.HostHeader, h.Mode = "xhttp", q.Get("path"), q.Get("host"), q.Get("mode")
 			if x := q.Get("extra"); x != "" {
-				if json.Unmarshal([]byte(x), &h.Extra) != nil {
+				if json.Unmarshal([]byte(x), &h.Extra) != nil || h.Extra == nil || !ExternalXHTTPDownloadSupported(h.Extra) {
 					return Host{}, false
 				}
 			}
+			syncXHTTPMode(&h, false)
 			h.Mihomo = true
 		default:
 			return Host{}, false // ws, grpc…: passed on as links
@@ -395,13 +407,84 @@ func parseLink(l string) (Host, bool) {
 			if h.PublicKey == "" {
 				return Host{}, false
 			}
-		case "tls", "none":
+		case "tls":
+		case "none":
 		default:
 			return Host{}, false
 		}
 		return h, true
 	}
 	return Host{}, false
+}
+
+func hasDuplicateQueryKey(q url.Values) bool {
+	for _, values := range q {
+		if len(values) != 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func hasUnsupportedLinkOption(q url.Values, scheme string) bool {
+	for key, values := range q {
+		val := values[0]
+		switch strings.ToLower(key) {
+		case "insecure", "allowinsecure", "allow_insecure", "skip-cert-verify":
+			if val != "" && val != "0" && !strings.EqualFold(val, "false") {
+				return true // keep a verification override only in the original link
+			}
+		case "fm", "finalmask", "pcs", "pinsha256", "pinnedpeercertsha256",
+			"vcn", "verifypeercertbyname", "ech", "echconfiglist", "mldsa65verify",
+			"disable_sni", "mport", "ports":
+			if val != "" {
+				return true
+			}
+		case "obfs", "obfs-password":
+			if (scheme == "hysteria2" || scheme == "hy2") && val != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ExternalXHTTPDownloadSupported reports whether structured clients can preserve the
+// download connection's verification options.
+func ExternalXHTTPDownloadSupported(extra map[string]any) bool {
+	raw, exists := extra["downloadSettings"]
+	if !exists {
+		return true
+	}
+	download, ok := raw.(map[string]any)
+	if !ok {
+		return false
+	}
+	for _, field := range []string{"finalmask", "mldsa65Verify", "pinnedPeerCertSha256", "verifyPeerCertByName", "echConfigList"} {
+		if _, ok := download[field]; ok {
+			return false
+		}
+	}
+	for _, field := range []string{"tlsSettings", "realitySettings"} {
+		if raw, present := download[field]; present {
+			settings, ok := raw.(map[string]any)
+			if !ok {
+				return false
+			}
+			for key := range settings {
+				switch key {
+				case "serverName", "fingerprint", "alpn":
+				case "publicKey", "shortId":
+					if field != "realitySettings" {
+						return false
+					}
+				default:
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
 
 // SubscriptionHosts is everything a user's subscription lists: the own servers, then cascades

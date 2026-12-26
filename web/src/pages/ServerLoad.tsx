@@ -88,7 +88,7 @@ export function ServerLoad() {
     return () => window.removeEventListener('hashchange', h)
   }, [])
   const openMode = (next: Mode) => {
-    history.replaceState(null, '', next === 'load' ? '#/overview/servers/load' : '#/overview/servers/availability')
+    history.replaceState(history.state, '', next === 'load' ? '#/overview/servers/load' : '#/overview/servers/availability')
     setModeState(next)
   }
 

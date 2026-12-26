@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/vyto4ka/vynel/internal/panel/store"
@@ -14,7 +15,7 @@ import (
 // SourceXUI names 3x-ui in ExportMeta.Source.
 const SourceXUI = "3x-ui"
 
-// FetchXUI reads a 3x-ui database (x-ui.db, copied from the old server) into the transfer
+// FetchXUI reads a standalone snapshot of a 3x-ui database into the transfer
 // format. Both layouts are understood: clients embedded in each inbound's settings JSON (the
 // classic layout) and the normalized clients/client_traffics tables (3x-ui v3).
 //
@@ -23,10 +24,22 @@ const SourceXUI = "3x-ui"
 // tightest expiry and limit win. When a valid subId is present, it is preserved as SubToken so
 // existing client subscription URLs keep working unless ReissueTokens is requested.
 func FetchXUI(ctx context.Context, path string) (*ExportFile, error) {
-	if _, err := os.Stat(path); err != nil {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
 		return nil, fmt.Errorf("cannot open %s: %w", path, err)
 	}
-	dsn := store.SQLiteURI(path) + "?mode=ro&immutable=1" // never writes the admin's copy
+	for _, file := range []string{resolved, path} {
+		for _, suffix := range []string{"-wal", "-journal", "-shm"} {
+			info, err := os.Stat(file + suffix)
+			if err == nil && info.Size() > 0 {
+				return nil, fmt.Errorf("3x-ui database has a SQLite %s file; create a standalone copy with sqlite3 .backup and import that copy", suffix)
+			}
+			if err != nil && !os.IsNotExist(err) {
+				return nil, fmt.Errorf("inspect 3x-ui database %s file: %w", suffix, err)
+			}
+		}
+	}
+	dsn := store.SQLiteURI(resolved) + "?mode=ro&immutable=1" // only a standalone copy is supported
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", path, err)
@@ -85,20 +98,27 @@ func xuiUsers(ctx context.Context, db *sql.DB) ([]TransferUser, error) {
 }
 
 // mergeXUI folds the same person's second entry into the first: traffic sums, the tightest
-// expiry and limit win, the enabled state of the last entry counts (3x-ui has no global switch).
+// expiry and limits come from enabled entries when there are any.
 func mergeXUI(a, b *xuiClient) {
 	a.Up, a.Down = a.Up+b.Up, a.Down+b.Down
-	if a.TotalGB == 0 || (b.TotalGB != 0 && b.TotalGB < a.TotalGB) {
-		a.TotalGB = b.TotalGB
-	}
-	if a.ExpiryTime == 0 || (b.ExpiryTime != 0 && b.ExpiryTime < a.ExpiryTime) {
-		a.ExpiryTime = b.ExpiryTime
+	switch {
+	case b.Enable && !a.Enable:
+		a.TotalGB, a.ExpiryTime, a.LimitIP, a.Reset = b.TotalGB, b.ExpiryTime, b.LimitIP, b.Reset
+	case a.Enable == b.Enable:
+		if b.TotalGB > 0 && (a.TotalGB <= 0 || b.TotalGB < a.TotalGB) {
+			a.TotalGB = b.TotalGB
+		}
+		if a.ExpiryTime == 0 ||
+			(b.ExpiryTime > 0 && (a.ExpiryTime < 0 || b.ExpiryTime < a.ExpiryTime)) ||
+			(b.ExpiryTime < 0 && a.ExpiryTime < b.ExpiryTime) {
+			a.ExpiryTime = b.ExpiryTime
+		}
+		if b.LimitIP > 0 && (a.LimitIP <= 0 || b.LimitIP < a.LimitIP) {
+			a.LimitIP = b.LimitIP
+		}
 	}
 	if a.SubID == "" && b.SubID != "" {
 		a.SubID = b.SubID
-	}
-	if b.LimitIP != 0 {
-		a.LimitIP = b.LimitIP
 	}
 	if b.TgID != 0 {
 		a.TgID = b.TgID
@@ -106,7 +126,7 @@ func mergeXUI(a, b *xuiClient) {
 	if b.Comment != "" {
 		a.Comment = b.Comment
 	}
-	a.Enable = b.Enable
+	a.Enable = a.Enable || b.Enable
 }
 
 func xuiToTransfer(c *xuiClient) TransferUser {
@@ -129,6 +149,9 @@ func xuiToTransfer(c *xuiClient) TransferUser {
 	if c.ExpiryTime > 0 {
 		v := c.ExpiryTime / 1000 // 3x-ui keeps milliseconds
 		t.ExpireAt = &v
+	} else if c.ExpiryTime < 0 {
+		seconds := -(c.ExpiryTime / 1000)
+		t.Note = appendTag(t.Note, fmt.Sprintf("3x-ui: +%ds after first use", seconds))
 	}
 	if c.LimitIP > 0 {
 		v := c.LimitIP
@@ -177,7 +200,7 @@ func xuiClients(ctx context.Context, db *sql.DB) ([]xuiClient, error) {
 	if xuiClientsHasSubID(ctx, db) {
 		query = `SELECT email, uuid, enable, total_gb, expiry_time, limit_ip, tg_id, comment, reset, COALESCE(sub_id, '') FROM clients`
 	}
-	rows, err := db.QueryContext(ctx, query)
+	rows, err := db.QueryContext(ctx, query+" ORDER BY rowid")
 	if err == nil {
 		defer rows.Close()
 		var out []xuiClient
@@ -199,7 +222,7 @@ func xuiClients(ctx context.Context, db *sql.DB) ([]xuiClient, error) {
 		}
 	}
 	// Classic layout: clients live in inbounds.settings JSON.
-	ibRows, err := db.QueryContext(ctx, `SELECT settings FROM inbounds WHERE settings != ''`)
+	ibRows, err := db.QueryContext(ctx, `SELECT settings FROM inbounds WHERE settings != '' ORDER BY rowid`)
 	if err != nil {
 		return nil, fmt.Errorf("read inbounds: %w", err)
 	}

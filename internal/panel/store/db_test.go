@@ -13,6 +13,60 @@ import (
 	"github.com/pressly/goose/v3"
 )
 
+func TestSQLiteURICleansPathBeforeEscaping(t *testing.T) {
+	if got := SQLiteURI("parent/../panel#?.db"); got != "file:panel%23%3F.db" {
+		t.Fatalf("SQLite URI = %q", got)
+	}
+}
+
+func TestNodeSequenceSeedsFromHistoricalReferences(t *testing.T) {
+	files, err := fs.Sub(migrations, "migrations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		seed string
+		want int64
+	}{
+		{"inventory", `INSERT INTO settings (key, value) VALUES ('node.inventory.123', '{}')`, 124},
+		{"node access", `INSERT INTO group_access (group_id, kind, ref_id) VALUES (1, 'node', 123)`, 124},
+		{"node exclusion", `INSERT INTO group_access (group_id, kind, ref_id) VALUES (1, 'node_exclude', 123)`, 124},
+		{"user history is not scanned", `ALTER TABLE user_ips RENAME TO test_user_ips;
+		ALTER TABLE user_node_daily RENAME TO test_user_node_daily;`, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := sql.Open("sqlite", ":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			db.SetMaxOpenConns(1)
+			p, err := goose.NewProvider(goose.DialectSQLite3, db, files)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := p.UpTo(ctx, 41); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO groups (id, name, created_at) VALUES (1, 'synthetic', 0)`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(ctx, tc.seed); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := p.UpTo(ctx, 42); err != nil {
+				t.Fatal(err)
+			}
+			node := &Node{Name: "new node", Code: "new"}
+			if err := CreateNode(ctx, db, node); err != nil || node.ID != tc.want {
+				t.Fatalf("new node ID = %d, want %d, error = %v", node.ID, tc.want, err)
+			}
+		})
+	}
+}
+
 func TestUserSequenceIncludesHistoricalIDs(t *testing.T) {
 	files, err := fs.Sub(migrations, "migrations")
 	if err != nil {

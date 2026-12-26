@@ -24,6 +24,14 @@ func TestUsersExportImportRoundTrip(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	empty := src.do("GET", "/api/users/export?search=synthetic-no-match", "", false)
+	if empty.Code != 200 || !strings.Contains(empty.Body.String(), `"users":[]`) {
+		t.Fatalf("filtered export: %d %s", empty.Code, empty.Body.String())
+	}
+	emptyImport := src.do("POST", "/api/users/import", `{"file":`+empty.Body.String()+`}`, true)
+	if emptyImport.Code != 200 || !strings.Contains(emptyImport.Body.String(), `"total":0`) {
+		t.Fatalf("empty import: %d %s", emptyImport.Code, emptyImport.Body.String())
+	}
 
 	w := src.do("GET", "/api/users/export", "", false)
 	if w.Code != 200 {

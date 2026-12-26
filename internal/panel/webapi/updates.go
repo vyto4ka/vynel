@@ -38,6 +38,8 @@ const (
 // updates keeps what the panel knows about new versions and the updates it started.
 type updates struct {
 	mu        sync.Mutex
+	source    update.Source
+	checkID   uint64
 	checking  bool
 	latest    string
 	checkErr  string
@@ -58,10 +60,13 @@ type updJob struct {
 
 func (u *updates) check(ctx context.Context, force bool) {
 	u.mu.Lock()
+	src := u.syncSourceLocked()
 	fresh := !force && (u.checking || time.Since(u.checkedAt) < updateCheckEvery)
 	if !fresh {
 		u.checking = true
+		u.checkID++
 	}
+	id := u.checkID
 	u.mu.Unlock()
 	if fresh {
 		return
@@ -70,9 +75,12 @@ func (u *updates) check(ctx context.Context, force bool) {
 	if !force {
 		reqCtx = context.Background()
 	}
-	v, err := update.Latest(reqCtx, update.LoadSource())
+	v, err := update.Latest(reqCtx, src)
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	if u.syncSourceLocked() != src || u.checkID != id {
+		return
+	}
 	u.checking = false
 	if err != nil && errors.Is(err, context.Canceled) {
 		return
@@ -341,8 +349,8 @@ func (s *Server) updateInfo(ctx context.Context, withLog bool) (*UpdateInfo, err
 	runs, _ := s.svc.UpdateRuns(ctx)
 	s.upd.hydrate(runs, now)
 
-	src := update.LoadSource()
 	s.upd.mu.Lock()
+	src := s.upd.syncSourceLocked()
 	info := &UpdateInfo{
 		Release:  src.Release,
 		Channel:  src.Channel(),
@@ -398,8 +406,23 @@ func (s *Server) updateInfo(ctx context.Context, withLog bool) (*UpdateInfo, err
 
 func (u *updates) reset() {
 	u.mu.Lock()
-	u.latest, u.checkErr, u.checkedAt = "", "", time.Time{}
+	u.resetLocked()
 	u.mu.Unlock()
+}
+
+func (u *updates) syncSourceLocked() update.Source {
+	src := update.LoadSource()
+	if u.source != src {
+		u.source = src
+		u.resetLocked()
+	}
+	return src
+}
+
+func (u *updates) resetLocked() {
+	u.checkID++
+	u.checking = false
+	u.latest, u.checkErr, u.checkedAt = "", "", time.Time{}
 }
 
 func (s *Server) getUpdates(r *http.Request) (any, error) { return s.localUpdateInfo(r) }
@@ -464,10 +487,10 @@ func (s *Server) setUpdateChannel(r *http.Request) (any, error) {
 			}
 			return nil, fmt.Errorf("cannot save update channel: %w", err)
 		}
+		s.upd.reset()
 		if s.svc != nil {
 			_ = s.svc.LogPanelAction(r.Context(), actor(r), "update-channel", next.Channel()+" ("+next.Release+")")
 		}
-		s.upd.reset()
 	}
 	s.upd.check(r.Context(), true)
 	return s.localUpdateInfo(r)

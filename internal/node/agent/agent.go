@@ -61,6 +61,7 @@ type Config struct {
 	Version       string
 	Dial          Dialer
 	Log           *slog.Logger
+	Ready         func()                   // called once after the first working snapshot; must return promptly
 	Addresses     func() []*nodev1.Address // defaults to the host's interfaces
 	MaxBackoff    time.Duration            // reconnect backoff cap, default 30s
 	StatsInterval time.Duration            // how often counters are collected, default 10s
@@ -117,7 +118,9 @@ type Agent struct {
 
 	instanceID string
 	startedAt  time.Time
+	ready      sync.Once
 
+	snapshotMu   sync.Mutex
 	mu           sync.Mutex
 	cur          *state.State
 	api          *xray.API
@@ -129,6 +132,8 @@ type Agent struct {
 	invSnap      *inventory.Snapshot
 	lostAt       time.Time // non-zero after an established panel session drops while this agent stays alive
 	metrics      metrics.Collector
+	traffic      map[string]int64 // last enqueued absolute counters of this Xray process
+	xrayStarts   uint64
 	statsCh      chan struct{} // a batch was queued
 	certKick     chan struct{} // a new web config may need certificates: issue now, not at the next tick
 	certReportCh chan struct{} // certificate statuses changed: push a CertStatusReport to the panel
@@ -261,11 +266,18 @@ func New(cfg Config) (*Agent, error) {
 
 // Close stops Xray and closes the state.
 func (a *Agent) Close() {
+	a.snapshotMu.Lock()
+	defer a.snapshotMu.Unlock()
 	if a.vycheck != nil {
 		a.vycheck.Cancel("")
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.api != nil && a.proc.Running() {
+		if err := a.collectLocked(context.Background()); err != nil {
+			a.log.Error("cannot flush Xray stats before shutdown", "err", err)
+		}
+	}
 	a.routesMu.Lock()
 	a.proc.Close()
 	a.routeState = nil
@@ -536,6 +548,8 @@ func (a *Agent) Run(ctx context.Context) error {
 		if webErr != nil || xrayErr != nil {
 			// A matching hash would tell the panel to skip the snapshot needed to recover.
 			a.cur.Hash = ""
+		} else {
+			a.markReady()
 		}
 	}
 	a.mu.Unlock()
@@ -636,7 +650,7 @@ func (a *Agent) session(parentCtx context.Context) error {
 	defer factsTick.Stop()
 	resendTick := time.NewTicker(time.Minute)
 	defer resendTick.Stop()
-	var sentUpTo uint64       // highest seq sent in this session
+	var pendingStats *nodev1.StatsBatch
 	parts := &snapshotParts{} // a snapshot sent in parts, while they come in
 	// Send the update status right after Hello (before flushing queued stats batches) so a
 	// version change in Hello never races ahead of the update's log on the panel.
@@ -660,17 +674,20 @@ func (a *Agent) session(parentCtx context.Context) error {
 		return err
 	}
 	sendStats := func() error {
-		batches, err := a.st.Pending(sentUpTo, 50)
+		// In the local pipe, both directions can fill while this loop sends.
+		// Return to receiving after one batch so the ACK can make progress.
+		if pendingStats != nil {
+			return nil
+		}
+		batches, err := a.st.Pending(0, 1)
 		if err != nil {
 			return err
 		}
-		for _, b := range batches {
-			if err := conn.Send(&nodev1.NodeMessage{Msg: &nodev1.NodeMessage_Stats{Stats: b}}); err != nil {
-				return err
-			}
-			sentUpTo = b.Seq
+		if len(batches) == 0 {
+			return nil
 		}
-		return nil
+		pendingStats = batches[0]
+		return conn.Send(&nodev1.NodeMessage{Msg: &nodev1.NodeMessage_Stats{Stats: pendingStats}})
 	}
 	if err := sendStats(); err != nil {
 		return err
@@ -760,8 +777,8 @@ func (a *Agent) session(parentCtx context.Context) error {
 				return err
 			}
 		case <-resendTick.C:
-			// Anything still queued after a minute was lost or rejected: send it again.
-			sentUpTo = 0
+			// The panel may be paused for migration without closing the stream.
+			pendingStats = nil
 			if err := sendStats(); err != nil {
 				return err
 			}
@@ -775,6 +792,10 @@ func (a *Agent) session(parentCtx context.Context) error {
 			if c, ok := m.Msg.(*nodev1.PanelMessage_Command); ok {
 				res, after := a.command(ctx, c.Command)
 				if err := conn.Send(&nodev1.NodeMessage{Msg: &nodev1.NodeMessage_Result{Result: res}}); err != nil {
+					if c.Command.Action == nodev1.Command_ACTION_SET_PANEL && after != nil {
+						// panel.json now points at the new panel even if the old one lost the reply.
+						after()
+					}
 					return err
 				}
 				if c.Command.Action == nodev1.Command_ACTION_UPDATE && res.Error == "" {
@@ -804,9 +825,14 @@ func (a *Agent) session(parentCtx context.Context) error {
 				continue
 			}
 			if sa, ok := m.Msg.(*nodev1.PanelMessage_StatsAck); ok {
-				if err := a.st.AckStats(sa.StatsAck.Epoch, sa.StatsAck.Seq); err != nil {
+				ack := sa.StatsAck
+				if ack == nil || pendingStats == nil || ack.Epoch != pendingStats.Epoch || ack.Seq != pendingStats.Seq {
+					continue
+				}
+				if err := a.st.AckStats(ack.Epoch, ack.Seq); err != nil {
 					return err
 				}
+				pendingStats = nil
 				if err := sendStats(); err != nil {
 					return err
 				}
@@ -867,7 +893,7 @@ func (a *Agent) command(ctx context.Context, c *nodev1.Command) (res *nodev1.Com
 		if a.cur == nil {
 			err = errors.New("no config applied yet")
 		} else {
-			err = a.restartLocked(ctx, a.cur)
+			err = a.restartXrayLocked(ctx, a.cur, true)
 		}
 		a.mu.Unlock()
 	case nodev1.Command_ACTION_RESTART_CADDY: // the web server: nginx, or Caddy for an old panel
@@ -969,113 +995,131 @@ func (a *Agent) ApplySnapshot(ctx context.Context, s *nodev1.Snapshot) (retErr e
 		}
 		next.Inbounds = append(next.Inbounds, si)
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	a.snapshotMu.Lock()
+	defer a.snapshotMu.Unlock()
 	if a.cfg.Manual {
 		// A manual node applies only the Xray part; the panel sends no web config for it, and
 		// anything that slips through (a mixed-version panel) is ignored rather than applied.
 		next.Caddy, next.Nginx = nil, ""
 	}
-	geoChanged, err := a.stageGeoAssetsLocked(ctx, next)
+	a.mu.Lock()
+	current := a.cur
+	a.mu.Unlock()
+	geoChanged, err := a.stageGeoAssets(ctx, current, next)
 	if err != nil {
 		return err
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	prev := a.cur
-	committed, restarting := false, false
-	if geoChanged {
-		defer func() {
-			if committed {
+	oldStarts := a.xrayStarts
+	changed := false
+	var hotUsers *state.State
+	defer func() {
+		if retErr == nil {
+			if geoChanged {
 				a.cleanGeoGenerations(next.GeoDir)
-				return
 			}
-			if restarting {
-				rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
-				defer cancel()
-				if rollbackErr := a.restoreSnapshotLocked(rctx, prev, a.geoDir(next)); rollbackErr != nil {
-					retErr = errors.Join(retErr, fmt.Errorf("restore previous snapshot: %w", rollbackErr))
-				}
+			return
+		}
+		if changed {
+			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+			defer cancel()
+			xrayChanged := a.xrayStarts != oldStarts || (prev != nil && !a.proc.Running())
+			if err := a.restoreSnapshotLocked(rctx, prev, hotUsers, xrayChanged); err != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("restore previous snapshot: %w", err))
 			}
+		}
+		if geoChanged {
 			if err := os.RemoveAll(a.geoDir(next)); err != nil {
 				retErr = errors.Join(retErr, fmt.Errorf("remove rejected geo assets: %w", err))
 			}
-		}()
-		full, _, _, err := a.resolvedXrayConfig(next)
-		if err != nil {
-			return err
 		}
-		bin := a.cfg.Xray
-		bin.AssetDir = a.geoDir(next)
-		if err := bin.Test(ctx, full); err != nil {
-			return err
-		}
+	}()
+	full, apiAddr, domains, err := a.resolvedXrayConfig(next)
+	if err != nil {
+		return err
 	}
-	var webErr error
+	bin := a.cfg.Xray
+	bin.AssetDir = a.geoDir(next)
+	if err := bin.Test(ctx, full); err != nil {
+		return err
+	}
 	commit := func() error {
-		defer a.syncFirewall(ctx)
-		if err := a.saveSnapshotLocked(next, webErr); err != nil {
-			return errors.Join(webErr, err)
+		if err := a.commitLocked(next); err != nil {
+			return err
 		}
-		committed = true
-		return webErr
+		a.syncFirewall(ctx)
+		a.markReady()
+		return nil
+	}
+	restart := func(force bool) error {
+		return a.startXrayLocked(ctx, next, full, apiAddr, domains, force)
 	}
 	// Handover: when the web server is taking over a TCP port that Xray currently holds (for
 	// example adding a second Reality profile on an all-in-one node moves :443 from Xray to
 	// nginx's SNI router), restart Xray first so it releases the port before nginx tries to bind
 	// it. Otherwise nginx's reload fails with EADDRINUSE while Xray moves to loopback, leaving
 	// :443 with no listener at all.
-	if a.cur != nil && a.proc.Running() && webTakesXrayPort(a.cur.Config, next.Config, next.Caddy, next.Nginx) {
-		restarting = true
-		if err := a.restartLocked(ctx, next); err != nil {
+	changed = true
+	if prev != nil && a.proc.Running() && webTakesXrayPort(prev.Config, next.Config, next.Caddy, next.Nginx) {
+		if err := restart(false); err != nil {
 			return err
 		}
-		webErr = a.applyWebLocked(ctx, next.Caddy, next.Nginx)
+		if err := a.applyWebLocked(ctx, next.Caddy, next.Nginx); err != nil {
+			return err
+		}
 		return commit()
 	}
 	// Normally the web server goes first: the Reality target must exist before clients arrive.
-	// A failure does not stop the VPN config from applying, but the state is saved as "not fully
-	// applied" so the panel keeps retrying and shows the error.
-	webErr = a.applyWebLocked(ctx, next.Caddy, next.Nginx)
-	if webErr == nil {
-		a.syncFirewall(ctx) // e.g. port 80 for certificates, even if Xray then fails
+	if err := a.applyWebLocked(ctx, next.Caddy, next.Nginx); err != nil {
+		return err
 	}
-	if a.cur != nil && !geoChanged && slices.Equal(a.cur.GeoAssets, next.GeoAssets) &&
-		bytes.Equal(a.cur.Config, next.Config) && a.proc.Running() && a.api != nil {
-		err := a.syncUsersLocked(ctx, a.cur, next)
+	force := false
+	if prev != nil && !geoChanged && bytes.Equal(prev.Config, next.Config) && a.proc.Running() && a.api != nil {
+		hotUsers = next
+		err := a.syncUsersLocked(ctx, prev, next)
 		if err == nil {
 			return commit()
 		}
 		a.log.Warn("hot user sync failed, restarting xray with the full config", "err", err)
+		force = true
 	}
-	restarting = true
-	if err := a.restartLocked(ctx, next); err != nil {
-		return errors.Join(err, webErr)
-	}
-	if webErr != nil {
-		// Xray just restarted and may have released a port the web server needed.
-		webErr = a.applyWebLocked(ctx, next.Caddy, next.Nginx)
+	if err := restart(force); err != nil {
+		return err
 	}
 	return commit()
 }
 
-func (a *Agent) restoreSnapshotLocked(ctx context.Context, prev *state.State, rejectedGeoDir string) error {
-	a.routesMu.Lock()
-	// Release the rejected Xray's ports before the previous web server binds them.
-	a.proc.StopUsingAssets(rejectedGeoDir)
-	if !a.proc.Running() {
+func (a *Agent) restoreSnapshotLocked(ctx context.Context, prev, hotUsers *state.State, xrayChanged bool) error {
+	if xrayChanged {
+		if a.api != nil && a.routeState != nil && a.proc.Running() {
+			if err := a.collectLocked(ctx); err != nil {
+				a.log.Error("cannot flush rejected Xray's stats", "err", err)
+			}
+		}
+		// Release the rejected Xray's ports before the previous web server binds them.
+		a.routesMu.Lock()
+		a.proc.Stop()
 		a.routeState = nil
 		a.certDoms = nil
 		if a.api != nil {
 			_ = a.api.Close()
 			a.api, a.apiAddr = nil, ""
 		}
+		a.routesMu.Unlock()
 	}
-	a.routesMu.Unlock()
 	defer a.syncFirewall(ctx)
 	if prev == nil {
 		return a.applyWebLocked(ctx, nil, "")
 	}
 	webErr := a.applyWebLocked(ctx, prev.Caddy, prev.Nginx)
-	xrayErr := a.restartLocked(ctx, prev)
+	var xrayErr error
+	if xrayChanged {
+		xrayErr = a.restartLocked(ctx, prev)
+	} else if hotUsers != nil {
+		xrayErr = a.syncUsersLocked(ctx, hotUsers, prev)
+	}
 	if err := errors.Join(webErr, xrayErr); err != nil {
 		prev.Hash = ""
 		return err
@@ -1404,32 +1448,60 @@ func (a *Agent) resolvedXrayConfig(st *state.State) (full []byte, apiAddr string
 
 // restartLocked writes the full config (structure + clients) and restarts Xray.
 func (a *Agent) restartLocked(ctx context.Context, st *state.State) error {
+	return a.restartXrayLocked(ctx, st, false)
+}
+
+func (a *Agent) restartXrayLocked(ctx context.Context, st *state.State, force bool) error {
 	full, apiAddr, domains, err := a.resolvedXrayConfig(st)
 	if err != nil {
 		return err
 	}
+	bin := a.cfg.Xray
+	bin.AssetDir = a.geoDir(st)
+	if err := bin.Test(ctx, full); err != nil {
+		return err
+	}
+	return a.startXrayLocked(ctx, st, full, apiAddr, domains, force)
+}
+
+func (a *Agent) startXrayLocked(ctx context.Context, st *state.State, full []byte, apiAddr string, domains []string, force bool) error {
 	if a.api != nil && a.proc.Running() {
 		// Xray counters live in memory: collect them before the restart drops them.
-		a.collectLocked(ctx)
+		if err := a.collectLocked(ctx); err != nil {
+			if !force && status.Code(err) != codes.ResourceExhausted {
+				probe, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
+				healthy := a.api.WaitReady(probe) == nil
+				cancel()
+				if healthy || ctx.Err() != nil {
+					return fmt.Errorf("flush Xray stats before restart: %w", err)
+				}
+			}
+			a.log.Warn("restarting Xray without flushing stats", "err", err)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	a.routesMu.Lock()
 	defer a.routesMu.Unlock()
-	if err := a.proc.ApplyWithAssets(ctx, full, a.geoDir(st)); err != nil {
+	if err := a.proc.ApplyValidatedWithAssets(full, a.geoDir(st)); err != nil {
 		if !a.proc.Running() {
 			a.routeState = nil
 		}
 		return err
 	}
+	a.traffic = nil
+	a.xrayStarts++
 	a.routeState, a.appliedBlocks, a.routesDirty = nil, nil, false
-	if a.api == nil || a.apiAddr != apiAddr {
-		if a.api != nil {
-			a.api.Close()
-		}
-		if a.api, err = xray.DialAPI(apiAddr); err != nil {
-			return err
-		}
-		a.apiAddr = apiAddr
+	if a.api != nil {
+		a.api.Close()
 	}
+	api, err := xray.DialAPI(apiAddr)
+	if err != nil {
+		a.api, a.apiAddr = nil, ""
+		return err
+	}
+	a.api, a.apiAddr = api, apiAddr
 	wctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	if err := a.api.WaitReady(wctx); err != nil {
@@ -1453,13 +1525,25 @@ func (a *Agent) commitLocked(next *state.State) error {
 	return nil
 }
 
-func (a *Agent) saveSnapshotLocked(next *state.State, webErr error) error {
-	if webErr != nil {
-		next = next.Clone()
-		next.Hash = ""
-		next.Caddy, next.Nginx = a.caddyCfg, a.nginxCfg
+// Healthy checks the current child, including restarts after the first snapshot.
+func (a *Agent) Healthy(ctx context.Context) bool {
+	if !a.mu.TryLock() {
+		return false
 	}
-	return a.commitLocked(next)
+	defer a.mu.Unlock()
+	if a.cur == nil || a.api == nil || !a.proc.Running() {
+		return false
+	}
+	if a.nginxCfg != "" && (a.nginx == nil || !a.nginx.Running()) {
+		return false
+	}
+	return a.api.WaitReady(ctx) == nil
+}
+
+func (a *Agent) markReady() {
+	if a.cfg.Ready != nil {
+		a.ready.Do(a.cfg.Ready)
+	}
 }
 
 // FullConfig injects clients into the structural config and returns it with the API address.
@@ -1564,27 +1648,32 @@ func (a *Agent) collectLoop(ctx context.Context) {
 			return
 		case <-t.C:
 			a.mu.Lock()
-			a.collectLocked(ctx)
+			if err := a.collectLocked(ctx); err != nil {
+				a.log.Warn("cannot collect stats", "err", err)
+			}
 			a.mu.Unlock()
 		}
 	}
 }
 
-// collectLocked reads and resets Xray counters, samples host metrics and queues a batch.
-func (a *Agent) collectLocked(ctx context.Context) {
+// collectLocked samples cumulative Xray counters and advances the cursor only once
+// the corresponding batch is durable. A restarted agent always launches its own Xray.
+func (a *Agent) collectLocked(ctx context.Context) error {
 	b := &nodev1.StatsBatch{Ts: time.Now().Unix(), Metrics: a.metrics.Sample()}
+	var readings []xray.Stat
+	var readErr error
 	if a.api != nil && a.proc.Running() {
-		cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		users, err := a.api.UserTrafficDeltas(cctx)
-		if err != nil {
-			a.log.Warn("cannot read user stats", "err", err)
-		}
-		for _, u := range users {
-			b.Users = append(b.Users, &nodev1.UserTraffic{Email: u.Email, Up: u.Uplink, Down: u.Downlink})
-		}
-		if b.NodeUp, b.NodeDown, err = a.api.InboundTrafficDeltas(cctx); err != nil {
-			a.log.Warn("cannot read inbound stats", "err", err)
+		for _, prefix := range []string{"user>>>", "inbound>>>"} {
+			cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			values, err := a.api.QueryStats(cctx, prefix, false)
+			cancel()
+			if err != nil {
+				readErr = errors.Join(readErr, fmt.Errorf("read Xray %q counters: %w", prefix, err))
+				continue
+			}
+			readings = append(readings, slices.DeleteFunc(values, func(s xray.Stat) bool {
+				return !strings.HasPrefix(s.Name, prefix)
+			})...)
 		}
 		// Who is online comes from onlineLoop's last reading (not asked again under the lock).
 		if a.online != nil && time.Since(a.onlineAt) < 3*a.cfg.OnlineInterval+5*time.Second {
@@ -1593,12 +1682,61 @@ func (a *Agent) collectLocked(ctx context.Context) {
 			}
 		}
 	}
+	return errors.Join(readErr, a.enqueueStats(b, readings))
+}
+
+func (a *Agent) enqueueStats(b *nodev1.StatsBatch, readings []xray.Stat) error {
+	users := make(map[string]*nodev1.UserTraffic)
+	for _, s := range readings {
+		kind, rest, ok := strings.Cut(s.Name, ">>>")
+		if !ok {
+			continue
+		}
+		id, direction, ok := strings.Cut(rest, ">>>traffic>>>")
+		if !ok || (direction != "uplink" && direction != "downlink") {
+			continue
+		}
+		delta := s.Value
+		if last := a.traffic[s.Name]; s.Value >= last {
+			delta -= last
+		}
+		if delta <= 0 {
+			continue
+		}
+		if kind == "inbound" {
+			if direction == "uplink" {
+				b.NodeUp += delta
+			} else {
+				b.NodeDown += delta
+			}
+		}
+		if kind == "user" {
+			u := users[id]
+			if u == nil {
+				u = &nodev1.UserTraffic{Email: id}
+				users[id] = u
+				b.Users = append(b.Users, u)
+			}
+			if direction == "uplink" {
+				u.Up += delta
+			} else {
+				u.Down += delta
+			}
+		}
+	}
 	if err := a.st.Enqueue(b); err != nil {
-		a.log.Error("cannot queue stats", "err", err)
-		return
+		return fmt.Errorf("queue stats: %w", err)
+	}
+	// A partial read must not reset the other prefix's cursor.
+	if a.traffic == nil && len(readings) != 0 {
+		a.traffic = make(map[string]int64, len(readings))
+	}
+	for _, s := range readings {
+		a.traffic[s.Name] = s.Value
 	}
 	select {
 	case a.statsCh <- struct{}{}:
 	default:
 	}
+	return nil
 }

@@ -1,17 +1,20 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/spf13/cobra"
 
 	"github.com/vyto4ka/vynel/internal/buildinfo"
 	"github.com/vyto4ka/vynel/internal/node/agent"
 	"github.com/vyto4ka/vynel/internal/node/firewall"
+	"github.com/vyto4ka/vynel/internal/ready"
 	"github.com/vyto4ka/vynel/internal/xray"
 )
 
@@ -63,17 +66,35 @@ func nodeCmd() *cobra.Command {
 			if nodeNetworkEnabled(cmd, "firewall", fw, manual) {
 				fwm = &firewall.Manager{Log: slog.Default().With("component", "firewall")}
 			}
-			a, err := agent.New(agent.Config{DataDir: dataDir, Xray: bin, Version: buildinfo.Version, Dial: dial, FetchGeo: fetchGeo, Log: slog.Default(),
+			ctx := cmd.Context()
+			readyCtx, stopReady := context.WithCancel(ctx)
+			defer stopReady()
+			var readyWG sync.WaitGroup
+			var a *agent.Agent
+			a, err = agent.New(agent.Config{DataDir: dataDir, Xray: bin, Version: buildinfo.Version, Dial: dial, FetchGeo: fetchGeo, Log: slog.Default(),
 				CaddyBin: caddyBin, NginxBin: nginxBin, WWWDir: wwwDir,
-				TuneSysctl: nodeNetworkEnabled(cmd, "tune-sysctl", tune, manual), Firewall: fwm, Manual: manual})
+				TuneSysctl: nodeNetworkEnabled(cmd, "tune-sysctl", tune, manual), Firewall: fwm, Manual: manual,
+				Ready: func() {
+					readyWG.Add(1)
+					go func() {
+						defer readyWG.Done()
+						if err := ready.Serve(readyCtx, dataDir, "vynel-node", a.Healthy); err != nil && readyCtx.Err() == nil {
+							slog.Error("cannot serve node readiness", "err", err)
+						}
+					}()
+				}})
 			if err != nil {
 				return err
 			}
-			defer a.Close()
+			defer func() {
+				stopReady()
+				readyWG.Wait()
+				a.Close()
+			}()
 			if fwm != nil {
 				fwm.Trusted = a.TrustedIPs
 			}
-			return a.Run(cmd.Context())
+			return a.Run(ctx)
 		},
 	}
 	run.Flags().StringVar(&token, "token", "", "join token, used only if the node is not joined yet")

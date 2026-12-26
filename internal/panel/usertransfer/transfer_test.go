@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
+	"time"
 
 	"github.com/vyto4ka/vynel/internal/panel/store"
 )
@@ -237,6 +240,213 @@ func TestDryRunAndReissue(t *testing.T) {
 	}
 }
 
+func TestDryRunMatchesImportWithRepeatedAndRejectedRows(t *testing.T) {
+	for _, mode := range []string{ModeSkip, ModeUpsert, ModeRename} {
+		t.Run(mode, func(t *testing.T) {
+			st := testStore(t)
+			ctx := t.Context()
+			_, err := st.DB.ExecContext(ctx, `
+				CREATE TRIGGER reject_test_group BEFORE INSERT ON user_groups
+				WHEN NEW.group_id IN (SELECT id FROM groups WHERE name = 'rejected')
+				BEGIN SELECT RAISE(ABORT, 'rejected test group'); END;`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			first := TransferUser{Username: "test-user", UUID: "uuid-first", SubToken: "token-first", Groups: []string{"accepted"}}
+			rejected := first
+			rejected.Groups = []string{"rejected"}
+			rename := TransferUser{Username: first.Username, UUID: "uuid-second", SubToken: "token-second"}
+			f := &ExportFile{Users: []TransferUser{rejected, first, first, rename}}
+			preview := importTo(t, st, f, ImportOptions{Mode: mode, DryRun: true, CreateGroups: true})
+			users, err := store.ListUsers(ctx, st.DB, store.UserFilter{})
+			if err != nil || len(users) != 0 {
+				t.Fatalf("preview persisted users: %d, %v", len(users), err)
+			}
+			groups, err := store.ListGroups(ctx, st.DB)
+			if err != nil || len(groups) != 0 {
+				t.Fatalf("preview persisted groups: %d, %v", len(groups), err)
+			}
+			actual := importTo(t, st, f, ImportOptions{Mode: mode, CreateGroups: true})
+			if !reflect.DeepEqual(preview, actual) || actual.Failed != 1 || !reflect.DeepEqual(actual.CreatedGroups(), []string{"accepted"}) {
+				t.Fatalf("preview = %+v, actual = %+v", preview, actual)
+			}
+			wantCreated, wantUpdated, wantSkipped, wantRenamed := 1, 0, 2, 0
+			switch mode {
+			case ModeUpsert:
+				wantUpdated, wantSkipped = 2, 0
+			case ModeRename:
+				wantCreated, wantSkipped, wantRenamed = 2, 1, 1
+			}
+			if actual.Created != wantCreated || actual.Updated != wantUpdated || actual.Skipped != wantSkipped || actual.Renamed != wantRenamed {
+				t.Fatalf("unexpected report: %+v", actual)
+			}
+		})
+	}
+}
+
+func TestPreviewDoesNotHoldPanelWriter(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "panel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	seedPanel(t, st)
+	tpl := &store.UserTemplate{Name: "default", ResetStrategy: "no", ClientType: "auto"}
+	if err := store.CreateUserTemplate(ctx, st.DB, tpl); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateUser(ctx, st.DB, &store.User{
+		Username: "templated", UUID: "uuid-templated", SubToken: "token-templated",
+		Status: store.StatusActive, ResetStrategy: "no", TemplateID: &tpl.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	previewTmp := t.TempDir()
+	t.Setenv("TMPDIR", previewTmp)
+
+	f := &ExportFile{Users: []TransferUser{
+		{Username: "preview", UUID: "uuid-preview", Groups: []string{"friends"}},
+		{Username: "alice", UUID: "uuid-alice-other"},
+		{Username: "bob", UUID: "uuid-bob"},
+		{Username: "bad", UUID: ""},
+	}}
+	tokenSeq := 0
+	im := NewImporter(st, ImportOptions{Mode: ModeRename, DryRun: true})
+	im.NewTokenFn = func() (string, error) {
+		if tokenSeq == 0 {
+			if err := store.CreateUser(ctx, st.DB, &store.User{
+				Username: "concurrent", UUID: "uuid-concurrent", SubToken: "token-concurrent", Status: store.StatusActive, ResetStrategy: "no",
+			}); err != nil {
+				return "", err
+			}
+		}
+		tokenSeq++
+		return fmt.Sprintf("token-preview-%d", tokenSeq), nil
+	}
+	rep, err := im.Import(ctx, f)
+	if err != nil || rep.Created != 2 || rep.Renamed != 1 || rep.Skipped != 1 || rep.Failed != 1 {
+		t.Fatalf("preview blocked writes or miscounted: %+v, %v", rep, err)
+	}
+	mustUser(t, st, "concurrent")
+	for _, name := range []string{"preview", "alice-2"} {
+		if _, err := store.GetUserByUsername(ctx, st.DB, name); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("preview reached the main database for %s: %v", name, err)
+		}
+	}
+	if entries, err := os.ReadDir(previewTmp); err != nil || len(entries) != 0 {
+		t.Fatalf("preview created temporary files in TMPDIR: %v, %v", entries, err)
+	}
+
+	upsertRep := importTo(t, st, &ExportFile{Users: []TransferUser{
+		{Username: "templated", UUID: "uuid-templated", SubToken: "token-templated", Status: store.StatusActive, Note: "updated"},
+	}}, ImportOptions{Mode: ModeUpsert, DryRun: true})
+	if upsertRep.Updated != 1 || upsertRep.Failed != 0 {
+		t.Fatalf("upsert preview report: %+v", upsertRep)
+	}
+	if got := mustUser(t, st, "templated"); got.Note != "" {
+		t.Fatalf("upsert preview modified main database: %+v", got)
+	}
+}
+
+func TestImportStopsOnCancellation(t *testing.T) {
+	st := testStore(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	im := NewImporter(st, ImportOptions{})
+	calls := 0
+	im.NewTokenFn = func() (string, error) {
+		calls++
+		cancel()
+		return "token-interrupted", nil
+	}
+	f := &ExportFile{Users: []TransferUser{
+		{Username: "first", UUID: "uuid-first"},
+		{Username: "second", UUID: "uuid-second"},
+	}}
+	if _, err := im.Import(ctx, f); !errors.Is(err, context.Canceled) || calls != 1 {
+		t.Fatalf("canceled import returned %v after %d attempts", err, calls)
+	}
+}
+
+func TestCanceledPreviewRowRollsBackItsSavepoint(t *testing.T) {
+	st := testStore(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	im := NewImporter(st, ImportOptions{DryRun: true})
+	if err := st.Tx(t.Context(), func(q store.DBTX) error {
+		im.preview = q
+		err := im.rowTx(ctx, func(q store.DBTX) error {
+			if err := store.CreateUser(ctx, q, &store.User{
+				Username: "preview", UUID: "uuid-preview", SubToken: "token-preview", Status: store.StatusActive, ResetStrategy: "no",
+			}); err != nil {
+				return err
+			}
+			cancel()
+			return ctx.Err()
+		})
+		if !errors.Is(err, context.Canceled) {
+			return fmt.Errorf("wanted cancellation, got %w", err)
+		}
+		_, err = store.GetUserByUsername(t.Context(), q, "preview")
+		if !errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("canceled savepoint still has the user: %w", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConcurrentImportsResolveDuplicateToken(t *testing.T) {
+	st := testStore(t)
+	const count = 12
+	start, done := make(chan struct{}), make(chan error, count)
+	for i := range count {
+		go func() {
+			<-start
+			suffix := fmt.Sprintf("user-%d", i)
+			im := NewImporter(st, ImportOptions{})
+			im.NewTokenFn = func() (string, error) { return "new-token-" + suffix, nil }
+			rep, err := im.Import(t.Context(), &ExportFile{Users: []TransferUser{{
+				Username: suffix, UUID: "uuid-" + suffix, SubToken: "synthetic-shared",
+			}}})
+			if err == nil && (rep.Created != 1 || rep.Failed != 0) {
+				err = fmt.Errorf("token collision was not resolved: %+v", rep)
+			}
+			done <- err
+		}()
+	}
+	close(start)
+	for range count {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+func TestUpsertPreservesResolvedDuplicateToken(t *testing.T) {
+	st := testStore(t)
+	f := &ExportFile{Users: []TransferUser{
+		{Username: "first", UUID: "uuid-first", SubToken: "token-shared"},
+		{Username: "second", UUID: "uuid-second", SubToken: "token-shared"},
+	}}
+	rep := importTo(t, st, f, ImportOptions{Mode: ModeUpsert})
+	if rep.Created != 2 || rep.Failed != 0 {
+		t.Fatalf("initial import: %+v", rep)
+	}
+	second := mustUser(t, st, "second").SubToken
+	for i := 0; i < 2; i++ {
+		rep = importTo(t, st, f, ImportOptions{Mode: ModeUpsert})
+		if rep.Updated != 2 || rep.Failed != 0 ||
+			mustUser(t, st, "first").SubToken != "token-shared" || mustUser(t, st, "second").SubToken != second {
+			t.Fatalf("repeated import changed token ownership: %+v", rep)
+		}
+	}
+}
+
 func TestUpsertUsesCurrentTrafficAndReset(t *testing.T) {
 	for _, tt := range []struct {
 		name        string
@@ -375,6 +585,17 @@ func TestMarshalUnmarshal(t *testing.T) {
 	}
 	if _, err := Unmarshal([]byte(`{"meta":{"format":1},"users":[]}`)); err == nil {
 		t.Error("empty export accepted")
+	}
+	for _, body := range []string{
+		`{"meta":{"format":1,"source":"vynel","users":0}}`,
+		`{"meta":{"format":1,"source":"vynel","users":0},"users":null}`,
+	} {
+		if _, err := Unmarshal([]byte(body)); err == nil {
+			t.Errorf("missing users array accepted: %s", body)
+		}
+	}
+	if _, err := Unmarshal([]byte(`{"meta":{"format":1,"source":"vynel","users":0},"users":[]}`)); err != nil {
+		t.Errorf("empty users array rejected: %v", err)
 	}
 	if _, err := Unmarshal([]byte(`not json`)); err == nil {
 		t.Error("junk accepted")

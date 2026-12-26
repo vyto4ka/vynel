@@ -52,6 +52,78 @@ func TestCaddyNodeConfigRejectsLayoutRequiringSNIRouter(t *testing.T) {
 	}
 }
 
+func TestApplyNodeConfigGrantsDefaultGroupOnlyOnFirstConfig(t *testing.T) {
+	f := newFixture(t)
+	g := must(f.s.GroupByName(f.ctx, "Основная"))
+	must0(t, f.s.RevokeAccess(f.ctx, ActorCLI, g.ID, store.AccessAll, 0))
+	config := NodeConfigApplyInput{
+		TemplateIDs: []string{"vless-reality-selfsteal", "hysteria2"}, GrantDefaultGroup: true,
+	}
+	n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "FI", Domain: "fi.example.test"}))
+	detail := must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, config))
+	inbounds := must(f.s.NodeInbounds(f.ctx, n.ID))
+	count := func() int {
+		rules := must(f.s.AccessRules(f.ctx, g.ID))
+		return len(ResolveAccess(rules, must(f.s.NodeInbounds(f.ctx, n.ID)))[g.ID])
+	}
+	if count() != 2 {
+		t.Fatal("explicit initial grant should cover both inbounds")
+	}
+	must0(t, f.s.RevokeAccess(f.ctx, ActorCLI, g.ID, store.AccessNode, n.ID))
+	must0(t, f.s.GrantAccess(f.ctx, ActorCLI, g.ID, store.AccessNodeInbound, inbounds[0].ID))
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{
+		ConfigJSON: detail.ConfigJSON, Ports: detail.Ports, GrantDefaultGroup: true,
+	}))
+	if count() != 1 {
+		t.Fatal("saving an existing config expanded group access")
+	}
+
+	n, _ = must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "DE", Domain: "de.example.test"}))
+	must0(t, f.s.GrantAccess(f.ctx, ActorCLI, g.ID, store.AccessNodeExclude, n.ID))
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, config))
+	if count() != 0 {
+		t.Fatal("initial config overrode a node exclusion")
+	}
+	must0(t, store.DeleteGroup(f.ctx, f.s.Store().DB, g.ID))
+	n, _ = must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "NL", Domain: "nl.example.test"}))
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, config))
+}
+
+func TestSaveAsTemplateRequiresExplicitReplacement(t *testing.T) {
+	f := newFixture(t)
+	const title = "Shared template"
+	const original = `{"inbounds":[{"tag":"original","protocol":"vmess","port":8388}]}`
+	const replacement = `{"inbounds":[{"tag":"replacement","protocol":"vmess","port":8389}]}`
+	customClient := &ProfileClient{Custom: true, Mode: "json", Config: `{"dns":{"servers":["192.0.2.53"]}}`}
+	must(f.s.SaveXrayTemplate(f.ctx, ActorCLI, "", XrayTemplateInput{Title: title, ConfigJSON: original, Client: customClient}, true))
+	n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "Manual", Manual: true}))
+	slug := slugifyTemplateTitle(title)
+	get := func() *store.XrayTemplate {
+		return must(store.GetXrayTemplate(f.ctx, f.s.Store().DB, slug))
+	}
+	before := get()
+	if before.ClientJSON == "" {
+		t.Fatal("original template lost custom client JSON")
+	}
+	if _, err := f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{ConfigJSON: replacement, SaveAsTemplate: &SaveAsTemplateSpec{Title: "   "}}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("blank template title: %v", err)
+	}
+	in := NodeConfigApplyInput{
+		ConfigJSON: replacement, SaveAsTemplate: &SaveAsTemplateSpec{Title: "shared-template"},
+	}
+	if _, err := f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, in); !errors.Is(err, ErrConflict) {
+		t.Fatalf("same normalized slug: want conflict, got %v", err)
+	}
+	if got := get(); got.Version != before.Version || got.ConfigJSON != before.ConfigJSON {
+		t.Fatal("conflicting create modified existing template")
+	}
+	in.SaveAsTemplate = &SaveAsTemplateSpec{ID: slug, Title: title, Replace: true}
+	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, in))
+	if got := get(); got.Version != before.Version+1 || !strings.Contains(got.ConfigJSON, "replacement") || got.ClientJSON != before.ClientJSON {
+		t.Fatalf("explicit replacement failed or cleared ClientJSON: version=%d client=%q", got.Version, got.ClientJSON)
+	}
+}
+
 func TestCaddyNodeConfigReportsBlockedPanelSite(t *testing.T) {
 	f := newFixture(t)
 	n := must(f.s.EnsureLocalNode(f.ctx, NodeInput{Name: "NL", Country: "nl", Domain: "nl.example.com"}))

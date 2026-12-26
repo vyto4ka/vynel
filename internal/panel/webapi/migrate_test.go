@@ -6,16 +6,20 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/vyto4ka/vynel/internal/migratetoken"
 	"github.com/vyto4ka/vynel/internal/panel/backup"
+	"github.com/vyto4ka/vynel/internal/panel/bot"
 	"github.com/vyto4ka/vynel/internal/panel/ca"
 	"github.com/vyto4ka/vynel/internal/panel/service"
 	"github.com/vyto4ka/vynel/internal/panel/store"
@@ -138,6 +142,29 @@ func TestMigratePullAndCommitEndToEnd(t *testing.T) {
 	tok.URL = "https://moved-dns.invalid:" + tsPort + webPath
 	tok.IP = tsHost
 
+	var calls atomic.Int32
+	bodies := make(chan string, 3)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		raw, _ := io.ReadAll(req.Body)
+		bodies <- string(raw)
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer receiver.Close()
+	hook := &store.Webhook{Name: "pending", URL: receiver.URL, AllowPrivate: true, Enabled: true, Events: []string{"user.created"}}
+	if err := store.CreateWebhook(ctx, st.DB, hook); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreateUser(ctx, service.ActorCLI, service.CreateUserInput{Username: "before"}); err != nil {
+		t.Fatal(err)
+	}
+	queued, err := store.DueDeliveries(ctx, st.DB, 10)
+	if err != nil || len(queued) != 1 {
+		t.Fatalf("before pull %v %v", queued, err)
+	}
 	outArchive := filepath.Join(t.TempDir(), "pulled.tar.gz")
 	pullRes, err := backup.PullMigration(ctx, tok, backup.PullOptions{OutPath: outArchive})
 	if err != nil {
@@ -171,8 +198,11 @@ func TestMigratePullAndCommitEndToEnd(t *testing.T) {
 	if !dstSvc.BotPaused(ctx) {
 		t.Fatal("expected restored snapshot to boot with bot paused")
 	}
+	if !dstSvc.WebhooksPaused(ctx) {
+		t.Fatal("expected restored snapshot to boot with webhooks paused")
+	}
 
-	// Commit handoff: pauses source bot, switches external nodes, and consumes the token.
+	// Commit handoff: pauses source bot and webhooks, switches external nodes, and consumes the token.
 	commitRes, err := backup.CommitMigration(ctx, tok, backup.CommitOptions{
 		NewIP:       "203.0.113.99",
 		GatewayAddr: "203.0.113.99:9443",
@@ -189,13 +219,42 @@ func TestMigratePullAndCommitEndToEnd(t *testing.T) {
 	if !svc.BotPaused(ctx) {
 		t.Fatal("source panel bot was not paused on commit")
 	}
+	if !svc.WebhooksPaused(ctx) {
+		t.Fatal("source panel webhooks were not paused on commit")
+	}
 
-	// Replay pull & commit must be rejected.
+	// Idempotent commit retry for the exact same target succeeds.
+	commitRetry, err := backup.CommitMigration(ctx, tok, backup.CommitOptions{
+		NewIP:       "203.0.113.99",
+		GatewayAddr: "203.0.113.99:9443",
+	})
+	if err != nil || !commitRetry.OK || !commitRetry.BotPaused {
+		t.Fatalf("idempotent commit retry: %+v %v", commitRetry, err)
+	}
+
+	if _, err := dstSvc.CreateUser(ctx, service.ActorCLI, service.CreateUserInput{Username: "after"}); err != nil {
+		t.Fatal(err)
+	}
+	events, err := store.ListAPIEvents(ctx, dstStore.DB, queued[0].EventID, []string{"user.created"}, 10)
+	if err != nil || len(events) != 1 || events[0].ID <= queued[0].EventID {
+		t.Fatalf("cursor not advanced: %v %v", events, err)
+	}
+	remaining, err := store.ListDeliveries(ctx, dstStore.DB, hook.ID, 10)
+	if err != nil || len(remaining) != 2 || remaining[1].ID != queued[0].ID || remaining[1].State != "pending" {
+		t.Fatalf("pending queue: %v %v", remaining, err)
+	}
+	for i, row := range []*store.Delivery{queued[0], queued[0], remaining[0]} {
+		sent, err := dstSvc.RetryDelivery(ctx, hook.ID, row.ID)
+		if err != nil || sent.Status != []int{503, 204, 204}[i] || calls.Load() != int32(i+1) || <-bodies != row.Body {
+			t.Fatalf("delivery %d: %+v, %v", i, sent, err)
+		}
+	}
+	// Replay pull and redirecting a committed transfer must be rejected.
 	if _, err := backup.PullMigration(ctx, tok, backup.PullOptions{OutPath: filepath.Join(t.TempDir(), "again.tar.gz")}); err == nil {
 		t.Fatal("expected replay pull after commit to fail")
 	}
 	if _, err := backup.CommitMigration(ctx, tok, backup.CommitOptions{NewIP: "203.0.113.99"}); err == nil {
-		t.Fatal("expected replay commit to fail")
+		t.Fatal("expected commit with mismatched gatewayAddr to fail")
 	}
 }
 
@@ -218,5 +277,46 @@ func TestValidRemoteGatewayAddr(t *testing.T) {
 		if got := validRemoteGatewayAddr(tc.in); got != tc.want {
 			t.Errorf("validRemoteGatewayAddr(%q) = %q, want %q", tc.in, got, tc.want)
 		}
+	}
+}
+
+func TestMigrateCommitBotBarrier(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dir, "panel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	svc := service.New(st)
+	if err := svc.EnsureDefaults(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SetBotToken(ctx, service.ActorCLI, "123456789:AABBCCDDEEFFGGHHIIJJKKLL"); err != nil {
+		t.Fatal(err)
+	}
+	secret, _, err := svc.CreateMigrationToken(ctx, service.ActorCLI, service.MigrationTokenInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := New(Config{
+		Service: svc,
+		DataDir: dir,
+		Bot:     bot.New(bot.Config{Service: svc, API: "http://127.0.0.1:1"}),
+	})
+	botCtx, stop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { defer close(done); _ = srv.cfg.Bot.Run(botCtx) }()
+	defer func() { stop(); <-done }()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/migrate/commit", strings.NewReader(`{"newIp":"203.0.113.99"}`))
+	req.Header.Set("Authorization", "Bearer "+secret)
+	rec := httptest.NewRecorder()
+	srv.migrateCommit(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("commit returned %d: %s", rec.Code, rec.Body.String())
+	}
+	if !srv.cfg.Bot.Status().Paused {
+		t.Fatal("commit returned before source bot paused")
 	}
 }

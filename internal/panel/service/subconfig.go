@@ -738,7 +738,13 @@ func CheckClientTemplate(format, text string) error {
 				return invalid("proxies должен быть списком")
 			}
 		}
-	case "singbox", "xray", "happ":
+	case "xray":
+		_, err := ParseClientConfig(text)
+		return err
+	case "happ":
+		_, err := ParseHappClientConfig(text)
+		return err
+	case "singbox":
 		var doc any
 		if err := json.Unmarshal([]byte(text), &doc); err != nil {
 			var se *json.SyntaxError
@@ -747,9 +753,6 @@ func CheckClientTemplate(format, text string) error {
 			}
 			return invalid("ошибка JSON: %v", err)
 		}
-		if l, ok := doc.([]any); ok && (format == "xray" || format == "happ") && len(l) == 1 {
-			doc = l[0] // a subscription of one config: its config is the template
-		}
 		m, ok := doc.(map[string]any)
 		if !ok {
 			return invalid("нужен объект {…}")
@@ -757,34 +760,6 @@ func CheckClientTemplate(format, text string) error {
 		if o, ok := m["outbounds"]; ok {
 			if _, ok := o.([]any); !ok {
 				return invalid("outbounds должен быть списком")
-			}
-		}
-		if format == "happ" {
-			if meta, ok := m["meta"]; ok && meta != nil {
-				if _, ok := meta.(map[string]any); !ok {
-					return invalid("meta должен быть объектом")
-				}
-			}
-			if rt, ok := m["routing"]; ok && rt != nil {
-				if _, ok := rt.(map[string]any); !ok {
-					return invalid("routing должен быть объектом")
-				}
-			}
-			if dns, ok := m["dns"]; ok && dns != nil {
-				if _, ok := dns.(map[string]any); !ok {
-					return invalid("dns должен быть объектом")
-				}
-			}
-			if inbs, ok := m["inbounds"]; ok && inbs != nil {
-				list, ok := inbs.([]any)
-				if !ok {
-					return invalid("inbounds должен быть списком")
-				}
-				for _, item := range list {
-					if im, ok := item.(map[string]any); ok && im["protocol"] == "mixed" {
-						return invalid("в Happ JSON локальный inbound mixed не работает на iOS — используйте отдельные socks и http")
-					}
-				}
 			}
 		}
 	default:

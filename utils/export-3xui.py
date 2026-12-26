@@ -150,7 +150,7 @@ class ExportStats:
     exported_users: int = 0
     kept_sub_tokens: int = 0
     missing_or_invalid_sub_tokens: int = 0
-    duplicate_sub_ids: list[str] = field(default_factory=list)
+    duplicate_sub_ids: list[tuple[int, int]] = field(default_factory=list)
     merged_by_sub_id: int = 0
     negative_expiry_count: int = 0
     skipped_bad_uuid: list[str] = field(default_factory=list)
@@ -162,24 +162,33 @@ def merge_clients(dst: RawClient, src: RawClient) -> None:
     dst.down += max(src.down, 0)
     if not dst.sub_id and src.sub_id:
         dst.sub_id = src.sub_id
-    if dst.total_gb == 0 or (src.total_gb > 0 and src.total_gb < dst.total_gb):
-        dst.total_gb = src.total_gb
-    if dst.expiry_time == 0 or (src.expiry_time > 0 and (dst.expiry_time < 0 or src.expiry_time < dst.expiry_time)):
+    if src.enable and not dst.enable:
+        dst.total_gb, dst.limit_ip, dst.limit_hwid = src.total_gb, src.limit_ip, src.limit_hwid
         dst.expiry_time = src.expiry_time
-    if src.limit_ip > 0 and (dst.limit_ip == 0 or src.limit_ip < dst.limit_ip):
-        dst.limit_ip = src.limit_ip
-    if src.limit_hwid > 0 and (dst.limit_hwid == 0 or src.limit_hwid < dst.limit_hwid):
-        dst.limit_hwid = src.limit_hwid
+        dst.reset, dst.traffic_reset = src.reset, src.traffic_reset
+    elif dst.enable == src.enable:
+        if src.total_gb > 0 and (dst.total_gb <= 0 or src.total_gb < dst.total_gb):
+            dst.total_gb = src.total_gb
+        if (
+            dst.expiry_time == 0
+            or (src.expiry_time > 0 and (dst.expiry_time < 0 or src.expiry_time < dst.expiry_time))
+            or (src.expiry_time < 0 and dst.expiry_time < src.expiry_time)
+        ):
+            dst.expiry_time = src.expiry_time
+        if src.limit_ip > 0 and (dst.limit_ip <= 0 or src.limit_ip < dst.limit_ip):
+            dst.limit_ip = src.limit_ip
+        if src.limit_hwid > 0 and (dst.limit_hwid <= 0 or src.limit_hwid < dst.limit_hwid):
+            dst.limit_hwid = src.limit_hwid
+        if not dst.traffic_reset and src.traffic_reset:
+            dst.traffic_reset = src.traffic_reset
+        if not dst.reset and src.reset:
+            dst.reset = src.reset
     if not dst.tg_id and src.tg_id:
         dst.tg_id = src.tg_id
     if not dst.comment and src.comment:
         dst.comment = src.comment
     if not dst.group_name and src.group_name:
         dst.group_name = src.group_name
-    if not dst.traffic_reset and src.traffic_reset:
-        dst.traffic_reset = src.traffic_reset
-    if not dst.reset and src.reset:
-        dst.reset = src.reset
     dst.enable = dst.enable or src.enable
 
 
@@ -239,11 +248,11 @@ def build_export(
             deduped.append(c)
         merged_list = deduped
 
-    seen_sub_tokens: dict[str, str] = {}
+    seen_sub_tokens: dict[str, int] = {}
     users_out: list[dict[str, Any]] = []
     target_group = target_group.strip()
 
-    for c in merged_list:
+    for row, c in enumerate(merged_list, 1):
         if not valid_uuid(c.uuid):
             stats.skipped_bad_uuid.append(c.email)
             continue
@@ -264,12 +273,10 @@ def build_export(
         sub_token = ""
         if c.sub_id and valid_sub_token(c.sub_id):
             if c.sub_id in seen_sub_tokens:
-                stats.duplicate_sub_ids.append(
-                    f"{c.sub_id} ({seen_sub_tokens[c.sub_id]}, {c.email})"
-                )
+                stats.duplicate_sub_ids.append((seen_sub_tokens[c.sub_id], row))
                 stats.missing_or_invalid_sub_tokens += 1
             else:
-                seen_sub_tokens[c.sub_id] = c.email
+                seen_sub_tokens[c.sub_id] = row
                 sub_token = c.sub_id
                 stats.kept_sub_tokens += 1
         else:
@@ -326,18 +333,18 @@ def build_export(
 def _open_sqlite_readonly(path: str) -> sqlite3.Connection:
     if not os.path.isfile(path):
         raise FileNotFoundError(f"Файл базы 3x-ui не найден: {path}")
-    encoded = urllib.parse.quote(os.path.abspath(path))
+    encoded = urllib.parse.quote("/" + os.path.abspath(path).lstrip("/"))
+    mem = sqlite3.connect(":memory:")
     try:
         src = sqlite3.connect(f"file:{encoded}?mode=ro", uri=True, timeout=5.0)
         try:
-            mem = sqlite3.connect(":memory:")
             src.backup(mem)
             return mem
         finally:
             src.close()
-    except sqlite3.OperationalError:
-        # На read-only ФС с WAL SQLite может не смочь создать -shm: открываем immutable=1.
-        return sqlite3.connect(f"file:{encoded}?mode=ro&immutable=1", uri=True, timeout=5.0)
+    except sqlite3.Error as exc:
+        mem.close()
+        raise RuntimeError("Не удалось прочитать снимок SQLite. Создайте отдельную копию командой sqlite3 .backup.") from exc
 
 
 def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
@@ -801,10 +808,10 @@ def print_summary(stats: ExportStats, out_path: str, target_group: str) -> None:
             f"{stats.missing_or_invalid_sub_tokens}\n"
         )
     if stats.duplicate_sub_ids:
-        w("Внимание: обнаружены разные email с одинаковым subId (первый сохранил токен, остальным выдан пустой;\n")
+        w(f"Дубли ссылки подписки: {len(stats.duplicate_sub_ids)} (токен сохраняется у первой строки;\n")
         w("  перезапустите с --merge-by-subid, если это один человек на нескольких инбаундах):\n")
-        for line in stats.duplicate_sub_ids[:10]:
-            w(f"  - {line}\n")
+        for first, duplicate in stats.duplicate_sub_ids[:10]:
+            w(f"  - строки после объединения: {first}, {duplicate}\n")
         if len(stats.duplicate_sub_ids) > 10:
             w(f"  ... и ещё {len(stats.duplicate_sub_ids) - 10}\n")
     if stats.negative_expiry_count:

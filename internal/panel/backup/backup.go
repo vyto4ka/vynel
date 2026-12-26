@@ -49,8 +49,9 @@ type CreateOptions struct {
 	// IncludeCerts packs real (non-placeholder) TLS certificates and ACME account keys from
 	// web/tls and node/web/tls for zero-downtime HTTPS after the move.
 	IncludeCerts bool
-	// PauseBot sets bot.paused=true inside the snapshot so the restored panel starts in standby
-	// without competing with the source panel's Telegram bot until handoff commits.
+	// PauseBot sets bot.paused=true and webhooks.paused=true inside the snapshot so the restored
+	// panel starts without competing with the source panel's Telegram bot or webhooks until
+	// handoff commits.
 	PauseBot bool
 }
 
@@ -289,6 +290,8 @@ func prepareSnapshot(ctx context.Context, snap string, opts CreateOptions) error
 	if opts.PauseBot {
 		stmts = append(stmts,
 			`INSERT INTO settings(key, value) VALUES ('bot.paused', 'true')
+			 ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+			`INSERT INTO settings(key, value) VALUES ('webhooks.paused', 'true')
 			 ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
 		)
 	}

@@ -2,6 +2,7 @@ package geostore
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -265,6 +266,46 @@ func TestStoreDownloadAndFallback(t *testing.T) {
 	ipHits := st.SearchNames([]string{"custom-site.dat", SystemGeoIP}, "cloud", KindGeoIP, 20)
 	if len(ipHits) != 1 || ipHits[0].Rule != "geoip:cloudflare" || !ipHits[0].IsSystem {
 		t.Fatalf("unexpected geoip hits: %+v", ipHits)
+	}
+}
+
+func TestPublishRestoresSystemSymlinkOnCommitFailure(t *testing.T) {
+	sys := t.TempDir()
+	data := buildTestGeoSite()
+	systemPath := filepath.Join(sys, SystemGeoSite)
+	if err := os.WriteFile(systemPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st := New(t.TempDir(), sys, nil)
+	if err := st.EnsureTesterDir(); err != nil {
+		t.Fatal(err)
+	}
+	stage := filepath.Join(st.Dir, "staged")
+	if err := os.WriteFile(stage, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res := &DownloadResult{store: st, Name: SystemGeoSite, tempPath: stage}
+	failure := errors.New("commit rejected")
+	dst := st.CustomPath(SystemGeoSite)
+	if err := res.Publish(func() error {
+		if !st.HasCustomFile(SystemGeoSite) {
+			t.Error("new file unavailable before committing")
+		}
+		if _, _, _, err := st.Index(SystemGeoSite); err != nil {
+			t.Error(err)
+		}
+		return failure
+	}); !errors.Is(err, failure) {
+		t.Fatalf("publish: %v", err)
+	}
+	if target, err := os.Readlink(dst); err != nil || target != systemPath {
+		t.Fatalf("system symlink after rollback: %q, %v", target, err)
+	}
+	if _, ok := st.cache[dst]; ok {
+		t.Fatal("rolled-back publication left its custom index cached")
+	}
+	if err := res.Publish(nil); err == nil {
+		t.Fatal("empty staging path was accepted")
 	}
 }
 

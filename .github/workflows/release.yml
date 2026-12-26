@@ -119,7 +119,9 @@ jobs:
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
         # The installer of a release installs that release's binary and, later, its successors.
-        run: scripts/release-assets.sh bin "$TAG" "$FOLLOWS" main
+        run: |
+          scripts/release-assets.sh bin "$TAG" "$FOLLOWS" main
+          test -s bin/SHA256SUMS.signed
       - name: Build provenance
         # Proves that the files were built by this workflow from this commit:
         # gh attestation verify vynel-linux-amd64 --repo vyto4ka/vynel
@@ -147,17 +149,12 @@ jobs:
           Update a server: \`vynel update\` (or the button in the panel).
           NOTES
           pre=(); [ -n "$PRERELEASE" ] && pre=(--prerelease)
-          assets=(bin/vynel-linux-* bin/install.sh bin/SHA256SUMS bin/VERSION)
-          if [[ -f bin/SHA256SUMS.signed ]]; then assets+=(bin/SHA256SUMS.signed); fi
+          assets=(bin/vynel-linux-* bin/install.sh bin/SHA256SUMS bin/SHA256SUMS.signed bin/VERSION)
           existing="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" | jq -c --arg tag "$TAG" '.[] | select(.tag_name == $tag)')"
           if [[ -z "$existing" ]]; then
             gh release create "$TAG" "${assets[@]}" --draft --verify-tag --title "$TAG" \
               --notes-file "$RUNNER_TEMP/notes.md" --generate-notes "${pre[@]}"
           elif [[ "$(jq -r '.draft' <<<"$existing")" == true ]]; then
-            if [[ ! -f bin/SHA256SUMS.signed ]]; then
-              signed="$(jq -r '.assets[] | select(.name == "SHA256SUMS.signed") | .id' <<<"$existing")"
-              if [[ -n "$signed" ]]; then gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$signed"; fi
-            fi
             gh release upload "$TAG" "${assets[@]}" --clobber
           else
             echo "::error::the release $TAG is already published"; exit 1

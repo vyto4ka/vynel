@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/vyto4ka/vynel/internal/node/inventory"
 	nodev1 "github.com/vyto4ka/vynel/internal/proto/vynel/node/v1"
 )
 
@@ -156,5 +157,67 @@ func TestCommandSetPanel(t *testing.T) {
 	})
 	if res.Error == "" || after != nil {
 		t.Fatalf("expected missing panel.json rejection, got res=%+v after=%v", res, after != nil)
+	}
+}
+
+type lostPanelSwitchAck struct {
+	ctx     context.Context
+	command *nodev1.Command
+}
+
+func (c *lostPanelSwitchAck) Send(m *nodev1.NodeMessage) error {
+	if result := m.GetResult(); result != nil {
+		return io.ErrClosedPipe
+	}
+	return nil
+}
+
+func (c *lostPanelSwitchAck) Recv() (*nodev1.PanelMessage, error) {
+	if c.command != nil {
+		m := &nodev1.PanelMessage{Msg: &nodev1.PanelMessage_Command{Command: c.command}}
+		c.command = nil
+		return m, nil
+	}
+	<-c.ctx.Done()
+	return nil, c.ctx.Err()
+}
+
+func TestPanelSwitchRestartsAfterLostAck(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, filePanel)
+	if err := writeAtomic(path, []byte(`{"addr":"127.0.0.1:2000","sni":"panel.example.test","node_id":5}`)); err != nil {
+		t.Fatal(err)
+	}
+	// A temporary file left by process termination before rename cannot obscure panel.json.
+	if err := os.WriteFile(filepath.Join(dir, ".panel.json-interrupted"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := loadPanelInfo(dir)
+	if err != nil || before.Addr != "127.0.0.1:2000" {
+		t.Fatalf("previous panel: %+v, %v", before, err)
+	}
+	restarts := 0
+	a, err := New(Config{
+		DataDir: dir, Manual: true,
+		Restart:    func() { restarts++ },
+		CheckFacts: func() []string { return nil },
+		Addresses:  func() []*nodev1.Address { return nil },
+		Inventory:  func(context.Context) inventory.Snapshot { return inventory.Snapshot{} },
+		Dial: func(ctx context.Context) (Conn, error) {
+			return &lostPanelSwitchAck{ctx: ctx, command: &nodev1.Command{
+				Id: "switch", Action: nodev1.Command_ACTION_SET_PANEL, Payload: []byte(`{"addr":"127.0.0.1:2001"}`),
+			}}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if err := a.session(t.Context()); !errors.Is(err, io.ErrClosedPipe) || restarts != 1 {
+		t.Fatalf("lost ack: err=%v, restarts=%d", err, restarts)
+	}
+	after, err := loadPanelInfo(dir)
+	if err != nil || after.Addr != "127.0.0.1:2001" || after.SNI != before.SNI || after.NodeID != before.NodeID {
+		t.Fatalf("panel config after restart: %+v, %v", after, err)
 	}
 }

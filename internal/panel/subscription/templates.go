@@ -30,6 +30,9 @@ func MihomoFromTemplate(hosts []service.Host, uuid, tpl string) ([]byte, error) 
 	if err := yaml.Unmarshal([]byte(tpl), &doc); err != nil {
 		return nil, err
 	}
+	if doc == nil {
+		return nil, fmt.Errorf("Mihomo template must be an object")
+	}
 	var reserved = []string{"DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL"}
 	if own, ok := doc["proxies"].([]any); ok {
 		for _, item := range own {
@@ -125,6 +128,9 @@ func SingBoxFromTemplate(hosts []service.Host, uuid, tpl string) ([]byte, error)
 	var doc map[string]any
 	if err := json.Unmarshal([]byte(tpl), &doc); err != nil {
 		return nil, err
+	}
+	if doc == nil {
+		return nil, fmt.Errorf("sing-box template must be an object")
 	}
 	delete(doc, "remnawave")
 	own, _ := doc["outbounds"].([]any)

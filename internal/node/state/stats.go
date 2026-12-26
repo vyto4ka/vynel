@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 
 	bolt "go.etcd.io/bbolt"
 	"google.golang.org/protobuf/proto"
@@ -18,8 +19,10 @@ var (
 	keySeq      = []byte("stats_seq")
 )
 
-// MaxQueuedBatches caps the stats queue (~2.3 days at one batch per 10s); the oldest are dropped.
+// MaxQueuedBatches caps the stats queue (~2.3 days at one batch per 10s).
 const MaxQueuedBatches = 20000
+
+var ErrStatsQueueFull = errors.New("stats queue is full")
 
 func (s *Store) ensureStats(tx *bolt.Tx) (*bolt.Bucket, *bolt.Bucket, error) {
 	st, err := tx.CreateBucketIfNotExists(bucketStats)
@@ -53,6 +56,11 @@ func (s *Store) Enqueue(b *nodev1.StatsBatch) error {
 		if v := meta.Get(keySeq); v != nil {
 			seq = binary.BigEndian.Uint64(v)
 		}
+		// Pending sequence numbers form a contiguous suffix. Preserve every committed
+		// batch and leave the new traffic in Xray until the panel frees space.
+		if oldest, _ := st.Cursor().First(); oldest != nil && seq-binary.BigEndian.Uint64(oldest)+1 >= MaxQueuedBatches {
+			return ErrStatsQueueFull
+		}
 		seq++
 		b.Epoch, b.Seq = string(meta.Get(keyEpoch)), seq
 		raw, err := proto.Marshal(b)
@@ -64,15 +72,7 @@ func (s *Store) Enqueue(b *nodev1.StatsBatch) error {
 		if err := st.Put(key, raw); err != nil {
 			return err
 		}
-		if err := meta.Put(keySeq, key); err != nil {
-			return err
-		}
-		// Sequence numbers are contiguous and acknowledgements only remove a prefix.
-		// At most one batch falls outside the window when the new batch is appended.
-		if seq > MaxQueuedBatches {
-			return st.Delete(binary.BigEndian.AppendUint64(nil, seq-MaxQueuedBatches))
-		}
-		return nil
+		return meta.Put(keySeq, key)
 	})
 }
 

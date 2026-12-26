@@ -390,19 +390,22 @@ type Delivery struct {
 	Status    int
 	Error     string
 	TookMS    int64
+	Revision  int64 `json:"-"`
 }
 
-const deliveryCols = `id, webhook_id, event_id, type, body, state, attempts, next_at, created_at, status, error, took_ms`
+const deliveryCols = `id, webhook_id, event_id, type, body, state, attempts, next_at, created_at, status, error, took_ms, revision`
 
 func scanDelivery(sc interface{ Scan(...any) error }) (*Delivery, error) {
 	d := &Delivery{}
-	err := sc.Scan(&d.ID, &d.WebhookID, &d.EventID, &d.Type, &d.Body, &d.State, &d.Attempts, &d.NextAt, &d.CreatedAt, &d.Status, &d.Error, &d.TookMS)
+	err := sc.Scan(&d.ID, &d.WebhookID, &d.EventID, &d.Type, &d.Body, &d.State, &d.Attempts, &d.NextAt, &d.CreatedAt, &d.Status, &d.Error, &d.TookMS, &d.Revision)
 	return d, mapErr(err)
 }
 
 // DueDeliveries returns deliveries that should be tried now, oldest first.
 func DueDeliveries(ctx context.Context, q DBTX, limit int) ([]*Delivery, error) {
-	rows, err := q.QueryContext(ctx, `SELECT `+deliveryCols+` FROM webhook_deliveries WHERE state='pending' AND next_at <= ? ORDER BY id LIMIT ?`, unix(), limit)
+	rows, err := q.QueryContext(ctx, `SELECT `+deliveryCols+` FROM webhook_deliveries WHERE id IN (
+		SELECT min(id) FROM webhook_deliveries WHERE state='pending' AND type<>'ping' GROUP BY webhook_id
+	) AND next_at <= ? ORDER BY id LIMIT ?`, unix(), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -421,7 +424,7 @@ func DueDeliveries(ctx context.Context, q DBTX, limit int) ([]*Delivery, error) 
 // NextDeliveryAt is when the next waiting delivery is due (0 = none waits).
 func NextDeliveryAt(ctx context.Context, q DBTX) (int64, error) {
 	var at sql.NullInt64
-	err := q.QueryRowContext(ctx, `SELECT min(next_at) FROM webhook_deliveries WHERE state='pending'`).Scan(&at)
+	err := q.QueryRowContext(ctx, `SELECT min(next_at) FROM webhook_deliveries WHERE state='pending' AND type<>'ping'`).Scan(&at)
 	return at.Int64, err
 }
 
@@ -448,10 +451,16 @@ func ListDeliveries(ctx context.Context, q DBTX, webhookID int64, limit int) ([]
 	return out, rows.Err()
 }
 
+// BeginDelivery claims the observed revision before sending. A manual retry supersedes an older attempt.
+func BeginDelivery(ctx context.Context, q DBTX, d *Delivery, lease int64, manual bool) error {
+	return mapErr(q.QueryRowContext(ctx, `UPDATE webhook_deliveries SET revision=revision+1, next_at=?
+		WHERE id=? AND (? OR revision=?) RETURNING revision`, unix()+lease, d.ID, manual, d.Revision).Scan(&d.Revision))
+}
+
 // SaveDelivery writes the outcome of an attempt.
 func SaveDelivery(ctx context.Context, q DBTX, d *Delivery) error {
-	return execOne(ctx, q, `UPDATE webhook_deliveries SET state=?, attempts=?, next_at=?, status=?, error=?, took_ms=? WHERE id=?`,
-		d.State, d.Attempts, d.NextAt, d.Status, d.Error, d.TookMS, d.ID)
+	return execOne(ctx, q, `UPDATE webhook_deliveries SET state=?, attempts=?, next_at=?, status=?, error=?, took_ms=?, revision=revision+1 WHERE id=? AND revision=?`,
+		d.State, d.Attempts, d.NextAt, d.Status, d.Error, d.TookMS, d.ID, d.Revision)
 }
 
 // AddDelivery queues a delivery of a body outside any event (a webhook test, a manual retry).

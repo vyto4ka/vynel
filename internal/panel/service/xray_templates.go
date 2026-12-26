@@ -742,13 +742,8 @@ func (s *Service) SaveXrayTemplate(ctx context.Context, actor Actor, id string, 
 		diff:   map[string]any{"id": slug, "title": in.Title},
 	}, func(q store.DBTX) error {
 		if create {
-			if xrayconf.IsBuiltinPreset(slug) {
-				return fmt.Errorf("%w: built-in template %s already exists", ErrConflict, slug)
-			}
-			if _, gErr := store.GetXrayTemplate(ctx, q, slug); gErr == nil {
-				return fmt.Errorf("%w: template %s already exists", ErrConflict, slug)
-			} else if !errors.Is(gErr, store.ErrNotFound) {
-				return gErr
+			if err := requireNewTemplateID(ctx, q, slug); err != nil {
+				return err
 			}
 		}
 		if in.Client == nil && !create {
@@ -920,6 +915,20 @@ func nonNilPortSlice(ps []xrayconf.PortRule) []xrayconf.PortRule {
 		return []xrayconf.PortRule{}
 	}
 	return ps
+}
+
+func requireNewTemplateID(ctx context.Context, q store.DBTX, slug string) error {
+	if xrayconf.IsBuiltinPreset(slug) {
+		return fmt.Errorf("%w: built-in template %s already exists", ErrConflict, slug)
+	}
+	_, err := store.GetXrayTemplate(ctx, q, slug)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err == nil {
+		return fmt.Errorf("%w: template %s already exists", ErrConflict, slug)
+	}
+	return err
 }
 
 func encodeClient(c ProfileClient) (string, error) {

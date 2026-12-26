@@ -23,6 +23,7 @@ set -euo pipefail
 dir="$(cd "$1" && pwd)"
 version="$2" built_release="$3" built_ref="${4:-main}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
+install_src="${VYNEL_INSTALL_SRC:-$root/scripts/install.sh}"
 
 # The values go into a sed replacement and into a shell assignment: nothing but plain names.
 for v in "$version" "$built_ref"; do
@@ -33,7 +34,25 @@ for f in vynel-linux-amd64 vynel-linux-arm64; do
   [[ -s "$dir/$f" ]] || { echo "release-assets: $dir/$f is missing (make build-all)" >&2; exit 1; }
 done
 
-install_src="${VYNEL_INSTALL_SRC:-$root/scripts/install.sh}"
+if [[ "$built_release" == edge-* ]]; then
+  key="${EDGE_SIGNING_KEY:-}"
+  key_name="EDGE_SIGNING_KEY"
+  pub_var="VYNEL_EDGE_PUBKEY"
+else
+  key="${RELEASE_SIGNING_KEY:-}"
+  key_name="RELEASE_SIGNING_KEY"
+  pub_var="VYNEL_RELEASE_PUBKEY"
+fi
+pub="$(grep -o "${pub_var}:-[^}]*" "$install_src" | cut -d- -f2- || true)"
+if [[ -n "$pub" && -z "$key" ]]; then
+  echo "::error::$pub_var is configured but $key_name is missing" >&2
+  exit 1
+fi
+if [[ -n "$key" && -z "$pub" ]]; then
+  echo "::error::$key_name is set, but $pub_var in scripts/install.sh is empty (nobody can verify the signature)" >&2
+  exit 1
+fi
+
 sed -e "s|^BUILT_RELEASE=\"\"\$|BUILT_RELEASE=\"$built_release\"|" \
     -e "s|^BUILT_REF=\"\"\$|BUILT_REF=\"$built_ref\"|" "$install_src" >"$dir/install.sh"
 grep -q "^BUILT_RELEASE=\"$built_release\"\$" "$dir/install.sh" || { echo "release-assets: BUILT_RELEASE not found in install.sh" >&2; exit 1; }
@@ -50,33 +69,19 @@ done
 (cd "$dir" && sha256sum vynel-linux-amd64 vynel-linux-arm64 vynel-linux-amd64.xz vynel-linux-arm64.xz install.sh >SHA256SUMS)
 cat "$dir/SHA256SUMS"
 
-if [[ "$built_release" == edge-* ]]; then
-  key="${EDGE_SIGNING_KEY:-}"
-  key_name="EDGE_SIGNING_KEY"
-  pub_var="VYNEL_EDGE_PUBKEY"
-else
-  key="${RELEASE_SIGNING_KEY:-}"
-  key_name="RELEASE_SIGNING_KEY"
-  pub_var="VYNEL_RELEASE_PUBKEY"
-fi
 if [[ -z "$key" ]]; then
   echo "no $key_name: the release is not signed (scripts/release-key.sh)"
   exit 0
-fi
-pub="$(grep -o "${pub_var}:-[^}]*" "$install_src" | cut -d- -f2- || true)"
-if [[ -z "$pub" ]]; then
-  echo "::error::$key_name is set, but $pub_var in scripts/install.sh is empty (nobody can verify the signature)" >&2
-  exit 1
 fi
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 umask 077
 printf '%s\n' "$key" >"$tmp/release.pem"
 openssl pkeyutl -sign -rawin -inkey "$tmp/release.pem" -in "$dir/SHA256SUMS" -out "$tmp/sums.sig"
-# SHA256SUMS.signed = the checksums plus "# ed25519 <signature>" in one file, uploaded in one go,
-# so a downloader never sees checksums and a signature from different builds.
-{ cat "$dir/SHA256SUMS"; printf '# ed25519 %s\n' "$(base64 -w0 "$tmp/sums.sig")"; } >"$dir/SHA256SUMS.signed"
 # The key in scripts/install.sh must match, or every install would fail.
 printf -- '-----BEGIN PUBLIC KEY-----\n%s\n-----END PUBLIC KEY-----\n' "$pub" >"$tmp/release.pub"
 openssl pkeyutl -verify -pubin -inkey "$tmp/release.pub" -rawin -in "$dir/SHA256SUMS" -sigfile "$tmp/sums.sig"
+# Keep the checksums and their signature in one asset.
+signature="$(base64 -w0 "$tmp/sums.sig")"
+{ cat "$dir/SHA256SUMS"; printf '# ed25519 %s\n' "$signature"; } >"$dir/SHA256SUMS.signed"
 echo "signed: SHA256SUMS.signed ($key_name)"

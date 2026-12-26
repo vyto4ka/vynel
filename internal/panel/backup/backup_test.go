@@ -633,9 +633,12 @@ func TestBackupMigrationKeepRemoteNodesCertsAndPauseBot(t *testing.T) {
 	if !meta.Migration || !meta.KeepRemoteNodes || !meta.HasCerts || meta.Nodes != 2 {
 		t.Fatalf("unexpected meta: %+v", meta)
 	}
-	// Source panel must not have bot.paused set.
+	// Source panel must not have bot.paused or webhooks.paused set.
 	if v, _ := svc.Setting(ctx, "bot.paused", ""); v != "" {
 		t.Fatalf("source panel mutated: bot.paused=%q", v)
+	}
+	if v, _ := svc.Setting(ctx, service.SettingWebhooksPaused, ""); v != "" {
+		t.Fatalf("source panel mutated: webhooks.paused=%q", v)
 	}
 
 	archive := filepath.Join(t.TempDir(), "panel-move.tar.gz")
@@ -723,6 +726,9 @@ func TestBackupMigrationKeepRemoteNodesCertsAndPauseBot(t *testing.T) {
 	}
 	if v, _ := svc2.Setting(ctx, "bot.paused", ""); v != "true" {
 		t.Fatalf("expected bot.paused=true in snapshot, got %q", v)
+	}
+	if v, _ := svc2.Setting(ctx, service.SettingWebhooksPaused, ""); v != "true" {
+		t.Fatalf("expected webhooks.paused=true in snapshot, got %q", v)
 	}
 	for _, clearedKey := range []string{"bot.alert_state", "web.address", "sub.address", "gateway.addr", "migrate.token"} {
 		if v, _ := svc2.Setting(ctx, clearedKey, ""); v != "" {

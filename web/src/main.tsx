@@ -30,6 +30,7 @@ import { GeoFiles } from './pages/GeoFiles'
 import { languages, lang, setLang, t } from './i18n'
 import { Mode, ModeProvider, isMigrant, markModeChosen, modeChosen, modeRank, setMigrant, useDemo, useEngineer, useMode } from './mode'
 import { confirmPageLeave } from './unsaved'
+import { routeHistoryIndex } from './routeHistory'
 
 type RouteTarget = { page: string; sub?: string }
 
@@ -114,7 +115,7 @@ function parseRoute(): RouteTarget {
 function useSyncSavedTab(page: string, initialTab: string | undefined, tab: string, def: string, onSubChange?: (sub?: string) => void) {
   useEffect(() => {
     if (!initialTab && tab !== def) {
-      history.replaceState(null, '', `#/${page}/${tab}`)
+      history.replaceState(history.state, '', `#/${page}/${tab}`)
       onSubChange?.(tab)
     }
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
@@ -144,7 +145,7 @@ function OverviewHub({ initialTab, onSubChange }: { initialTab?: string; onSubCh
   const pick = (next: string) => {
     setUIState('hub.overview', next)
     const sub = next === 'summary' ? undefined : next
-    history.replaceState(null, '', sub ? `#/overview/${sub}` : '#/overview')
+    history.replaceState(history.state, '', sub ? `#/overview/${sub}` : '#/overview')
     onSubChange?.(sub)
     setTab(next)
   }
@@ -194,7 +195,7 @@ function UsersHub({ initialTab, onSubChange }: { initialTab?: string; onSubChang
   const pick = (next: string) => {
     setUIState('hub.users', next)
     const sub = next === 'list' ? undefined : next
-    location.replace(sub ? `#/users/${sub}` : '#/users')
+    history.replaceState(history.state, '', sub ? `#/users/${sub}` : '#/users')
     onSubChange?.(sub)
     setTabState(next)
   }
@@ -251,9 +252,10 @@ function NodesHub({ initialTab, onSubChange }: { initialTab?: string; onSubChang
   useSyncSavedTab('nodes', initialTab, tab, 'servers', onSubChange)
   const prevInitial = useRef(initialTab)
   const pick = (next: string) => {
+    if (next === tab || !confirmPageLeave()) return
     setUIState('hub.nodes', next)
     const sub = next === 'servers' ? undefined : next
-    location.replace(sub ? `#/nodes/${sub}` : '#/nodes')
+    history.replaceState(history.state, '', sub ? `#/nodes/${sub}` : '#/nodes')
     onSubChange?.(sub)
     setTabState(next)
   }
@@ -284,7 +286,7 @@ function NodesHub({ initialTab, onSubChange }: { initialTab?: string; onSubChang
           { id: 'billing', label: t('main.billing') },
         ]}
       />
-      {tab === 'servers' && <Nodes />}
+      {tab === 'servers' && <Nodes route={initialTab} onRouteChange={onSubChange} />}
       {tab === 'vycheck' && <NodesVycheck />}
       {tab === 'billing' && <Billing />}
     </>
@@ -303,7 +305,7 @@ function ProtocolsHub({ initialTab, onSubChange }: { initialTab?: string; onSubC
     if (next === tab || !confirmPageLeave()) return
     setUIState('hub.protocols', next)
     const sub = next === 'templates' ? undefined : next
-    history.replaceState(null, '', sub ? `#/protocols/${sub}` : '#/protocols')
+    history.replaceState(history.state, '', sub ? `#/protocols/${sub}` : '#/protocols')
     onSubChange?.(sub)
     setTabState(next)
   }
@@ -362,7 +364,7 @@ function SystemHub({ initialTab, onSubChange }: { initialTab?: string; onSubChan
   const pick = (next: string) => {
     setUIState('hub.system', next)
     const sub = next === 'settings' ? undefined : next
-    history.replaceState(null, '', sub ? `#/system/${sub}` : '#/system')
+    history.replaceState(history.state, '', sub ? `#/system/${sub}` : '#/system')
     onSubChange?.(sub)
     setTabState(next)
   }
@@ -439,6 +441,7 @@ function useIsMobile(maxWidth = 860): boolean {
 
 function Shell({ login, version, onLogout, inTelegram }: { login: string; version: string; onLogout: () => void; inTelegram?: boolean }) {
   const [route, setRoute] = useState(parseRoute)
+  const routeIndex = useRef(0)
   const [collapsed, setCollapsed] = useState(() => load('vynel.sidebar', 'open') === 'collapsed')
   const [mobileOpen, setMobileOpen] = useState(false)
   const isMobile = useIsMobile(860)
@@ -501,14 +504,21 @@ function Shell({ login, version, onLogout, inTelegram }: { login: string; versio
   }, [])
 
   useEffect(() => {
-    const h = (event: HashChangeEvent) => {
+    routeIndex.current = routeHistoryIndex(routeIndex.current)
+    const h = () => {
+      const index = routeHistoryIndex(routeIndex.current + 1)
       const next = parseRoute()
-      if (next.page === route.page && next.sub === route.sub) return
-      const leavingEditor = next.page !== route.page || (next.page === 'protocols' && next.sub !== 'xray')
-      if (leavingEditor && !confirmPageLeave()) {
-        history.replaceState(null, '', event.oldURL)
+      if (next.page === route.page && next.sub === route.sub) {
+        routeIndex.current = index
         return
       }
+      const leavingEditor = next.page !== route.page || next.page === 'nodes' || (next.page === 'protocols' && next.sub !== 'xray')
+      if (leavingEditor && !confirmPageLeave()) {
+        const delta = routeIndex.current - index
+        if (delta) history.go(delta)
+        return
+      }
+      routeIndex.current = index
       setRoute(next)
       setMobileOpen(false)
     }
