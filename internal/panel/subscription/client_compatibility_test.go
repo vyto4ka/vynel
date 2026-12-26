@@ -100,6 +100,9 @@ func TestRawClientTLSVerificationAndCredentials(t *testing.T) {
 	if !ok || !strings.Contains(mustJSON(t, mask["udp"]), "salamander") || stream["udpmasks"] != nil {
 		t.Fatal("Hysteria2 obfuscation was not written as finalmask.udp")
 	}
+	if _, remark, ok := xrayRawOutbound("trojan://synthetic@source.example.test:443?insecure=FALSE#Node%2520Name", "proxy"); !ok || remark != "Node%20Name" {
+		t.Fatalf("Xray rejected insecure=FALSE or double-unescaped fragment: ok=%v remark=%q", ok, remark)
+	}
 }
 
 func mustJSON(t *testing.T, data any) string {

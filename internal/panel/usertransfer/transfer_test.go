@@ -284,7 +284,7 @@ func TestDryRunMatchesImportWithRepeatedAndRejectedRows(t *testing.T) {
 	}
 }
 
-func TestPreviewDoesNotHoldPanelWriterAndRejectsFrozenPanel(t *testing.T) {
+func TestPreviewDoesNotHoldPanelWriter(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "panel.db"))
@@ -292,27 +292,62 @@ func TestPreviewDoesNotHoldPanelWriterAndRejectsFrozenPanel(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	f := &ExportFile{Users: []TransferUser{{Username: "preview", UUID: "uuid-preview"}}}
-	im := NewImporter(st, ImportOptions{DryRun: true})
-	im.NewTokenFn = func() (string, error) {
-		err := store.CreateUser(ctx, st.DB, &store.User{
-			Username: "concurrent", UUID: "uuid-concurrent", SubToken: "token-concurrent", Status: store.StatusActive, ResetStrategy: "no",
-		})
-		return "token-preview", err
-	}
-	rep, err := im.Import(ctx, f)
-	if err != nil || rep.Created != 1 || rep.Failed != 0 {
-		t.Fatalf("preview blocked writes to the panel: %+v, %v", rep, err)
-	}
-	mustUser(t, st, "concurrent")
-	if _, err := store.GetUserByUsername(ctx, st.DB, "preview"); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("preview reached the main database: %v", err)
-	}
-	if err := store.Standby(ctx, st.DB, "synthetic"); err != nil {
+	seedPanel(t, st)
+	tpl := &store.UserTemplate{Name: "default", ResetStrategy: "no", ClientType: "auto"}
+	if err := store.CreateUserTemplate(ctx, st.DB, tpl); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := im.Import(ctx, f); !errors.Is(err, store.ErrWritesPaused) {
-		t.Fatalf("expected migration fence before preview, got %v", err)
+	if err := store.CreateUser(ctx, st.DB, &store.User{
+		Username: "templated", UUID: "uuid-templated", SubToken: "token-templated",
+		Status: store.StatusActive, ResetStrategy: "no", TemplateID: &tpl.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	previewTmp := t.TempDir()
+	t.Setenv("TMPDIR", previewTmp)
+
+	f := &ExportFile{Users: []TransferUser{
+		{Username: "preview", UUID: "uuid-preview", Groups: []string{"friends"}},
+		{Username: "alice", UUID: "uuid-alice-other"},
+		{Username: "bob", UUID: "uuid-bob"},
+		{Username: "bad", UUID: ""},
+	}}
+	tokenSeq := 0
+	im := NewImporter(st, ImportOptions{Mode: ModeRename, DryRun: true})
+	im.NewTokenFn = func() (string, error) {
+		if tokenSeq == 0 {
+			if err := store.CreateUser(ctx, st.DB, &store.User{
+				Username: "concurrent", UUID: "uuid-concurrent", SubToken: "token-concurrent", Status: store.StatusActive, ResetStrategy: "no",
+			}); err != nil {
+				return "", err
+			}
+		}
+		tokenSeq++
+		return fmt.Sprintf("token-preview-%d", tokenSeq), nil
+	}
+	rep, err := im.Import(ctx, f)
+	if err != nil || rep.Created != 2 || rep.Renamed != 1 || rep.Skipped != 1 || rep.Failed != 1 {
+		t.Fatalf("preview blocked writes or miscounted: %+v, %v", rep, err)
+	}
+	mustUser(t, st, "concurrent")
+	for _, name := range []string{"preview", "alice-2"} {
+		if _, err := store.GetUserByUsername(ctx, st.DB, name); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("preview reached the main database for %s: %v", name, err)
+		}
+	}
+	if entries, err := os.ReadDir(previewTmp); err != nil || len(entries) != 0 {
+		t.Fatalf("preview created temporary files in TMPDIR: %v, %v", entries, err)
+	}
+
+	upsertRep := importTo(t, st, &ExportFile{Users: []TransferUser{
+		{Username: "templated", UUID: "uuid-templated", SubToken: "token-templated", Status: store.StatusActive, Note: "updated"},
+	}}, ImportOptions{Mode: ModeUpsert, DryRun: true})
+	if upsertRep.Updated != 1 || upsertRep.Failed != 0 {
+		t.Fatalf("upsert preview report: %+v", upsertRep)
+	}
+	if got := mustUser(t, st, "templated"); got.Note != "" {
+		t.Fatalf("upsert preview modified main database: %+v", got)
 	}
 }
 

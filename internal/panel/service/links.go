@@ -749,11 +749,6 @@ func (s *Service) PreviewDevice(ctx context.Context, u *store.User, d DeviceInfo
 
 // CheckDevice applies the HWID policy (docs/ARCHITECTURE.md §8.2) and registers new devices.
 func (s *Service) CheckDevice(ctx context.Context, u *store.User, d DeviceInfo) (DeviceVerdict, error) {
-	if paused, err := store.WritesPaused(ctx, s.st.DB); err != nil {
-		return DeviceVerdict{}, err
-	} else if paused {
-		return s.PreviewDevice(ctx, u, d)
-	}
 	v, done := s.devicePolicy(ctx, u, d)
 	if done {
 		return v, nil
@@ -787,9 +782,6 @@ func (s *Service) CheckDevice(ctx context.Context, u *store.User, d DeviceInfo) 
 		v.OK, v.Count = true, v.Count+1
 		return store.AddEvent(ctx, q, "device.added", u.ID, map[string]string{"hwid": d.HWID, "model": d.Model})
 	})
-	if errors.Is(err, store.ErrWritesPaused) {
-		return s.PreviewDevice(ctx, u, d)
-	}
 	if err == nil && v.OK {
 		s.rememberDevice(u.ID, d.HWID, v.Count)
 	}

@@ -267,15 +267,13 @@ func (r *Reconciler) Connected(nodeID int64) bool {
 
 // session is one live connection of a node.
 type session struct {
-	r           *Reconciler
-	nodeID      int64
-	stream      Stream
-	wakeCh      chan struct{}
-	out         chan *nodev1.PanelMessage // replies (stats acks) sent by the push loop
-	done        chan struct{}             // closed when Serve exits
-	cancel      context.CancelFunc
-	statsPaused bool // read loop only
-	local       bool // protected by mu, set with Hello
+	r      *Reconciler
+	nodeID int64
+	stream Stream
+	wakeCh chan struct{}
+	out    chan *nodev1.PanelMessage // replies (stats acks) sent by the push loop
+	done   chan struct{}             // closed when Serve exits
+	cancel context.CancelFunc
 
 	mu        sync.Mutex
 	applied   *service.DesiredState // what the node runs, when known exactly
@@ -450,7 +448,6 @@ func (s *session) handle(ctx context.Context, msg *nodev1.NodeMessage) error {
 			}
 		}
 		s.mu.Lock()
-		s.local = prev.Local
 		if !refresh || capsChanged {
 			s.hello, s.appliedH, s.applied, s.pending = h, h.AppliedHash, nil, nil
 			if ds := s.r.desiredFor(s.nodeID); ds != nil && ds.Hash == h.AppliedHash {
@@ -523,14 +520,6 @@ func (s *session) handle(ctx context.Context, msg *nodev1.NodeMessage) error {
 		}
 		return nil
 	case *nodev1.NodeMessage_Stats:
-		// Keep the command channel live for set-panel. Without an ACK the agent retains its queue.
-		if paused, err := store.WritesPaused(ctx, svc.Store().DB); err != nil || paused {
-			s.statsPaused = paused
-			return err
-		}
-		if s.statsPaused {
-			return errors.New("migration canceled: reconnect to replay held statistics")
-		}
 		b := m.Stats
 		if err := svc.IngestStats(ctx, s.nodeID, b); err != nil {
 			return err // no ack: the node resends the batch
@@ -701,8 +690,7 @@ func (s *session) pushLoop(ctx context.Context) {
 		case <-s.wakeCh:
 		case <-tick.C:
 		}
-		mayPush := sync.OnceValue(func() bool { return s.mayPushConfig(ctx) })
-		for _, msg := range append(s.next(mayPush), s.nextBlocks(mayPush)...) {
+		for _, msg := range append(s.next(), s.nextBlocks()...) {
 			if err := s.stream.Send(msg); err != nil {
 				s.r.log.Warn("send to node failed", "node", s.nodeID, "err", err)
 				return
@@ -711,23 +699,9 @@ func (s *session) pushLoop(ctx context.Context) {
 	}
 }
 
-// mayPushConfig runs under the session lock, only when there is a config or
-// block update to send. Commands and the local node's bootstrap bypass it.
-func (s *session) mayPushConfig(ctx context.Context) bool {
-	if s.local {
-		return true
-	}
-	_, _, phase, err := store.Handoff(ctx, s.r.svc.Store().DB)
-	if err != nil {
-		s.r.log.Warn("cannot check migration phase before pushing config", "node", s.nodeID, "err", err)
-		return false
-	}
-	return phase != "standby" && phase != "committed"
-}
-
 // nextBlocks returns the IP blocks when the node does not have the latest ones yet. A fresh
 // session always gets them, empty or not: the node may still apply blocks from before.
-func (s *session) nextBlocks(mayPush func() bool) []*nodev1.PanelMessage {
+func (s *session) nextBlocks() []*nodev1.PanelMessage {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.hello == nil || !slices.Contains(s.hello.Capabilities, CapIPLimit) {
@@ -736,7 +710,7 @@ func (s *session) nextBlocks(mayPush func() bool) []*nodev1.PanelMessage {
 	s.r.mu.Lock()
 	blocks, ver := s.r.blocks, s.r.blocksVer
 	s.r.mu.Unlock()
-	if ver == s.blocksVer || !mayPush() {
+	if ver == s.blocksVer {
 		return nil
 	}
 	s.blocksVer = ver
@@ -747,7 +721,7 @@ func (s *session) nextBlocks(mayPush func() bool) []*nodev1.PanelMessage {
 }
 
 // next decides what to send, if anything.
-func (s *session) next(mayPush func() bool) []*nodev1.PanelMessage {
+func (s *session) next() []*nodev1.PanelMessage {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.hello == nil {
@@ -769,7 +743,7 @@ func (s *session) next(mayPush func() bool) []*nodev1.PanelMessage {
 	s.r.mu.Lock()
 	ds, rev := s.r.desired[s.nodeID], s.r.revision[s.nodeID]
 	s.r.mu.Unlock()
-	if ds == nil || ds.Hash == s.appliedH || !mayPush() {
+	if ds == nil || ds.Hash == s.appliedH {
 		return nil
 	}
 	s.pending, s.pendingAt = ds, now

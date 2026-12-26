@@ -139,29 +139,7 @@ func (s *Server) preparePull(ctx context.Context, secret string) (*os.File, *bac
 	if err != nil {
 		return nil, nil, err
 	}
-	var tmp *os.File
-	ready := false
-	defer func() {
-		if ready {
-			return
-		}
-		if tmp != nil {
-			_ = tmp.Close()
-			_ = os.Remove(tmp.Name())
-		}
-		rollback, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-		defer cancel()
-		if err := s.svc.AbortMigrationPull(rollback, st.Snapshot); err != nil {
-			s.log.Error("cannot roll back migration pull", "err", err)
-		}
-		if s.cfg.Bot != nil {
-			s.cfg.Bot.SyncNow()
-		}
-	}()
-	if err := s.pauseMigrationBot(ctx); err != nil {
-		return nil, nil, err
-	}
-	tmp, err = os.CreateTemp(s.cfg.DataDir, ".vynel-migrate-pull-*")
+	tmp, err := os.CreateTemp(s.cfg.DataDir, ".vynel-migrate-pull-*")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -169,21 +147,20 @@ func (s *Server) preparePull(ctx context.Context, secret string) (*os.File, *bac
 		Migration: true, KeepRemoteNodes: st.KeepRemoteNodes, IncludeCerts: st.IncludeCerts, PauseBot: true,
 	})
 	if err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
 		return nil, nil, err
 	}
 	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
 		return nil, nil, err
 	}
-	ready = true
 	return tmp, meta, nil
 }
 
 func (s *Server) migratePull(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set(backup.MigrateHeader, backup.HandoffVersion)
-	if r.Header.Get(backup.MigrateHeader) != backup.HandoffVersion {
-		writeError(w, r, &httpError{http.StatusUpgradeRequired, "update the receiving panel before migration"})
-		return
-	}
+	w.Header().Set(backup.MigrateHeader, "1")
 	w.Header().Set("Cache-Control", "no-store")
 	done, err := s.guard.beginFast(clientIP(r))
 	if err != nil {
@@ -231,11 +208,7 @@ func (s *Server) migratePull(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) migrateCommit(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set(backup.MigrateHeader, backup.HandoffVersion)
-	if r.Header.Get(backup.MigrateHeader) != backup.HandoffVersion {
-		writeError(w, r, &httpError{http.StatusUpgradeRequired, "update the receiving panel before migration"})
-		return
-	}
+	w.Header().Set(backup.MigrateHeader, "1")
 	w.Header().Set("Cache-Control", "no-store")
 	done, err := s.guard.beginFast(clientIP(r))
 	if err != nil {
@@ -292,8 +265,6 @@ func (s *Server) migrateCommit(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"ok":            true,
-		"recipient":     in.Recipient,
-		"snapshot":      in.Snapshot,
 		"botPaused":     outcome.BotPaused,
 		"nodesSwitched": nodesSwitched,
 		"nodesFailed":   nodesFailed,

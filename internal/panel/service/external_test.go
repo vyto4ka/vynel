@@ -62,9 +62,17 @@ func TestExternalLinkRoundTripPreservesTransportOptions(t *testing.T) {
 		"vless://synthetic@source.example.test:443?security=tls&fm=%7B%22tcp%22%3A%5B%5D%7D#Mask",
 		"hysteria2://synthetic@source.example.test:443?insecure=true#Explicit",
 		"hy2://synthetic@source.example.test:443?insecure=TRUE#Explicit",
+		"hy2://synthetic@source.example.test:443?insecure=1#Explicit",
+		"vless://synthetic@source.example.test:443?security=tls&allow_insecure=1#AllowInsecure",
+		"vless://synthetic@source.example.test:443?security=tls&skip-cert-verify=true#SkipVerify",
 		"vless://synthetic@source.example.test:443?security=tls&pcs=cert&vcn=verify.example.test#Pinned",
-		"vless://synthetic@source.example.test:443?security=tls&type=tcp&path=%2Fignored#TCP",
-		"vless://synthetic@source.example.test:443?security=tls&pbk=ignored#TLS",
+		"vless://synthetic@source.example.test:443?security=tls&pinSHA256=deadbeef#Pin",
+		"vless://synthetic@source.example.test:443?security=tls&ech=config#ECH",
+		"vless://synthetic@source.example.test:443?security=tls&disable_sni=1#NoSNI",
+		"hy2://synthetic@source.example.test:443?sni=hy2.example.test&mport=20000-20010#Hopping",
+		"hy2://synthetic@source.example.test:443?sni=hy2.example.test&ports=20000-20010#Ports",
+		"hy2://synthetic@source.example.test:443?sni=hy2.example.test&obfs=salamander&obfs-password=secret#Obfs",
+		"vless://synthetic@source.example.test:443?security=tls&sni=a.example.test&sni=b.example.test#DupKey",
 	} {
 		h := ParseLinks(raw)[0]
 		if got := HostLink(h, h.UUID); got != raw {
@@ -94,6 +102,16 @@ func TestExternalLinkRoundTripPreservesTransportOptions(t *testing.T) {
 	link := must(url.Parse(HostLink(h, h.UUID)))
 	if h.Raw != "" || link.User.Username() != "a@b" || link.Query().Get("insecure") != "0" {
 		t.Fatalf("verified link changed semantics: %s", link)
+	}
+
+	vless := ParseLinks("vless://synthetic@source.example.test:443?type=tcp&path=/&security=reality&pbk=pubKey123&sni=reality.example.test&fp=chrome&alpn=h2,http/1.1&packetEncoding=xudp#3xui")[0]
+	if vless.Raw != "" || vless.Protocol != "vless" || vless.Network != "tcp" || vless.Security != "reality" ||
+		vless.PublicKey != "pubKey123" || vless.SNI != "reality.example.test" {
+		t.Fatalf("harmless VLESS options forced link into Raw: %+v", vless)
+	}
+	hy2 := ParseLinks("hy2://synthetic@source.example.test:443?sni=hy2.example.test&upmbps=100&downmbps=100&peer=hy2.example.test&insecure=FALSE#Hy2")[0]
+	if hy2.Raw != "" || hy2.Protocol != "hysteria" || hy2.SNI != "hy2.example.test" {
+		t.Fatalf("harmless Hysteria2 options forced link into Raw: %+v", hy2)
 	}
 }
 

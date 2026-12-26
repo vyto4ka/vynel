@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useRef, useState } from 'react'
-import { del, get, Inbound, JoinInfo, Node, NodeWizard, patch, post, SelfHost, XrayTemplateInfo } from '../api'
+import { del, get, Group, Inbound, JoinInfo, Node, NodeWizard, patch, post, SelfHost, XrayTemplateInfo } from '../api'
 import { invalidateCache, prefetch } from '../cache'
 import { CodeEditor, parseObject, pretty } from '../code'
 import { NodeConfigApplyModal } from '../components/NodeConfigApplyModal'
@@ -801,6 +801,21 @@ function NodeWizardModal({
   const act = useAction()
 
   const cur = nodes.data?.find((n) => n.id === initial.id) || node
+  const firstConfig = !cur.hasConfig && !cur.inbounds?.length
+  const groups = useLoad(() => get<Group[]>('groups'), [], 0, {
+    cacheKey: 'groups',
+    staleTimeMs: 15000,
+    enabled: firstConfig,
+  })
+  const defaultGroup = groups.data?.find((g) => g.name === 'Основная')
+  const defaultGroupCovered = groups.data != null && (
+    !defaultGroup ||
+    defaultGroup.rules?.some((r) =>
+      r.kind === 'all' || r.kind === 'all_everything' ||
+      ((r.kind === 'node' || r.kind === 'node_exclude') && r.refId === cur.id),
+    )
+  )
+  const showGrantDefaultGroup = firstConfig && !defaultGroupCovered
   useEffect(() => {
     const found = nodes.data?.find((n) => n.id === initial.id)
     if (found) setNode(found)
@@ -816,7 +831,7 @@ function NodeWizardModal({
       () =>
         post(`nodes/${cur.id}/xray-config/apply`, {
           templateIds: selectedIds,
-          grantDefaultGroup,
+          grantDefaultGroup: showGrantDefaultGroup && grantDefaultGroup,
           ...(domainDraft.trim() && domainDraft.trim() !== cur.domain ? { domain: domainDraft.trim() } : {}),
         }),
       t('nodes.config_applied_ok'),
@@ -885,10 +900,12 @@ function NodeWizardModal({
               <input className="input mono" value={domainDraft} onChange={(e) => setDomainDraft(e.target.value)} placeholder="nl.example.com" />
             </Field>
           )}
-          <label className="check">
-            <input type="checkbox" checked={grantDefaultGroup} onChange={(e) => setGrantDefaultGroup(e.target.checked)} />
-            {t('nodes.grant_default_group')}
-          </label>
+          {showGrantDefaultGroup && (
+            <label className="check">
+              <input type="checkbox" checked={grantDefaultGroup} onChange={(e) => setGrantDefaultGroup(e.target.checked)} />
+              {t('nodes.grant_default_group')}
+            </label>
+          )}
           <div className="row" style={{ marginTop: 14, gap: 8 }}>
             <button
               type="button"

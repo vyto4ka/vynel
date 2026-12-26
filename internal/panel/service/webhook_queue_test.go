@@ -190,11 +190,54 @@ func TestWebhookPingIsNotQueuedAndRequiresOwnership(t *testing.T) {
 	if stale.Revision <= real.Revision {
 		t.Fatal("manual claim did not supersede automatic claim")
 	}
-	must0(t, f.s.st.Tx(f.ctx, func(q store.DBTX) error { return store.Standby(f.ctx, q, "snapshot") }))
-	if _, err := f.s.TestWebhook(f.ctx, ActorCLI, w.ID); !errors.Is(err, store.ErrWritesPaused) {
-		t.Fatalf("standby ping: %v", err)
+}
+
+func TestRunWebhooksPausedSkipsDeliveryAndPolling(t *testing.T) {
+	f := newFixture(t)
+	delivered := make(chan struct{}, 1)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case delivered <- struct{}{}:
+		default:
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer receiver.Close()
+	hook := must(f.s.CreateWebhook(f.ctx, ActorCLI, WebhookInput{
+		Name: "paused", URL: receiver.URL, Enabled: true, AllowPrivate: true,
+	}))
+	must0(t, store.AddDelivery(f.ctx, f.s.st.DB, &store.Delivery{
+		WebhookID: hook.ID, Type: "user.created", Body: "{}",
+	}))
+	must0(t, f.s.SetWebhooksPaused(f.ctx, ActorCLI, true))
+	if !f.s.WebhooksPaused(f.ctx) {
+		t.Fatal("expected WebhooksPaused=true")
 	}
-	if got := must(store.ListDeliveries(f.ctx, f.s.st.DB, w.ID, 10)); len(got) != 2 {
-		t.Fatal("standby left a pending ping")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = f.s.RunWebhooks(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	select {
+	case <-delivered:
+		t.Fatal("delivered webhook while webhooks.paused=true")
+	case <-time.After(1300 * time.Millisecond):
+	}
+	if due := must(store.DueDeliveries(f.ctx, f.s.st.DB, 10)); len(due) != 1 {
+		t.Fatalf("expected queued delivery to remain pending while paused, got %d", len(due))
+	}
+
+	must0(t, f.s.SetWebhooksPaused(f.ctx, ActorCLI, false))
+	select {
+	case <-delivered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("queued delivery was not sent after resuming webhooks")
 	}
 }

@@ -18,34 +18,6 @@ import (
 	"github.com/vyto4ka/vynel/internal/panel/store"
 )
 
-func TestPrepareRestoreDBRejectsMigrationSource(t *testing.T) {
-	for _, phase := range []string{"frozen", "committed"} {
-		t.Run(phase, func(t *testing.T) {
-			ctx := t.Context()
-			path := filepath.Join(t.TempDir(), "panel.db")
-			st, err := store.Open(ctx, path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := st.Tx(ctx, func(q store.DBTX) error {
-				if err := store.FreezeWrites(ctx, q, "synthetic", time.Now().Add(time.Hour).Unix()); err != nil || phase == "frozen" {
-					return err
-				}
-				_, err := q.ExecContext(ctx, `UPDATE migration_handoff SET phase='committed'`)
-				return err
-			}); err != nil {
-				t.Fatal(err)
-			}
-			if err := st.Close(); err != nil {
-				t.Fatal(err)
-			}
-			if err := prepareRestoreDB(path); err == nil || !strings.Contains(err.Error(), "cannot restore a "+phase+" migration source") {
-				t.Fatalf("restore of %s snapshot returned %v", phase, err)
-			}
-		})
-	}
-}
-
 func TestBackupRestore(t *testing.T) {
 	ctx := context.Background()
 	src := t.TempDir()
@@ -648,13 +620,6 @@ func TestBackupMigrationKeepRemoteNodesCertsAndPauseBot(t *testing.T) {
 	writeCert("node/web/tls/vpn.example.com/fullchain.pem", "AIO-CHAIN")
 	writeCert("node/web/tls/vpn.example.com/privkey.pem", "AIO-KEY")
 
-	secret, _, err := svc.CreateMigrationToken(ctx, service.ActorCLI, service.MigrationTokenInput{KeepRemoteNodes: true, IncludeCerts: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := svc.VerifyMigrationPull(ctx, secret); err != nil {
-		t.Fatal(err)
-	}
 	var buf bytes.Buffer
 	meta, err := CreateWithOptions(ctx, st, src, "v1.2.3", &buf, CreateOptions{
 		Migration:       true,
@@ -668,9 +633,12 @@ func TestBackupMigrationKeepRemoteNodesCertsAndPauseBot(t *testing.T) {
 	if !meta.Migration || !meta.KeepRemoteNodes || !meta.HasCerts || meta.Nodes != 2 {
 		t.Fatalf("unexpected meta: %+v", meta)
 	}
-	// Source panel must not have bot.paused set.
+	// Source panel must not have bot.paused or webhooks.paused set.
 	if v, _ := svc.Setting(ctx, "bot.paused", ""); v != "" {
 		t.Fatalf("source panel mutated: bot.paused=%q", v)
+	}
+	if v, _ := svc.Setting(ctx, service.SettingWebhooksPaused, ""); v != "" {
+		t.Fatalf("source panel mutated: webhooks.paused=%q", v)
 	}
 
 	archive := filepath.Join(t.TempDir(), "panel-move.tar.gz")
@@ -758,6 +726,9 @@ func TestBackupMigrationKeepRemoteNodesCertsAndPauseBot(t *testing.T) {
 	}
 	if v, _ := svc2.Setting(ctx, "bot.paused", ""); v != "true" {
 		t.Fatalf("expected bot.paused=true in snapshot, got %q", v)
+	}
+	if v, _ := svc2.Setting(ctx, service.SettingWebhooksPaused, ""); v != "true" {
+		t.Fatalf("expected webhooks.paused=true in snapshot, got %q", v)
 	}
 	for _, clearedKey := range []string{"bot.alert_state", "web.address", "sub.address", "gateway.addr", "migrate.token"} {
 		if v, _ := svc2.Setting(ctx, clearedKey, ""); v != "" {

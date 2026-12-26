@@ -3,6 +3,7 @@ import {
   AnalyzedConfig,
   ApiError,
   get,
+  Group,
   Node,
   NodeConfigPreviewResult,
   PortRule,
@@ -37,15 +38,29 @@ export function NodeConfigApplyModal({
   onApplied: () => void
 }) {
   const { demo } = useDemo()
+  const firstConfig = !node.hasConfig && !node.inbounds?.length
   const templates = useLoad(() => get<XrayTemplateInfo[]>('xray/templates'), [], 0, {
     cacheKey: 'xray/templates',
     staleTimeMs: 15000,
   })
+  const groups = useLoad(() => get<Group[]>('groups'), [], 0, {
+    cacheKey: 'groups',
+    staleTimeMs: 15000,
+    enabled: firstConfig,
+  })
+  const defaultGroup = groups.data?.find((g) => g.name === 'Основная')
+  const defaultGroupCovered = groups.data != null && (
+    !defaultGroup ||
+    defaultGroup.rules?.some((r) =>
+      r.kind === 'all' || r.kind === 'all_everything' ||
+      ((r.kind === 'node' || r.kind === 'node_exclude') && r.refId === node.id),
+    )
+  )
+  const showGrantDefaultGroup = firstConfig && !defaultGroupCovered
   const [mode, setMode] = useState<'template' | 'paste'>(initialMode)
   const [selection, setSelection] = useState<string[] | null>(null)
   const [appendRequested, setAppend] = useState(false)
   const append = !!node.hasConfig && appendRequested
-  const firstConfig = !node.hasConfig && !node.inbounds?.length
   const [grantDefaultGroup, setGrantDefaultGroup] = useState(false)
   const [domainDraft, setDomainDraft] = useState<string>(node.domain || '')
 
@@ -117,8 +132,9 @@ export function NodeConfigApplyModal({
     }
   }, [rawPaste, mode])
 
-  const templateSaveIncomplete = mode === 'paste' && !append && saveAsTpl &&
-    (!tplTitle.trim() || (!!replaceTemplateID && !replaceTemplate))
+  const templateTitleMissing = mode === 'paste' && !append && saveAsTpl && !tplTitle.trim()
+  const replaceTemplateMissing = mode === 'paste' && !append && saveAsTpl && !!replaceTemplateID && !replaceTemplate
+  const templateSaveIncomplete = templateTitleMissing || replaceTemplateMissing
   const applyPayload = useMemo(() => {
     const dom = domainDraft.trim()
     const domainPart = dom && dom !== node.domain ? { domain: dom } : {}
@@ -127,7 +143,7 @@ export function NodeConfigApplyModal({
       if (selectedIds.length === 0) return null
       return {
         ...(selectedIds.length === 1 ? { templateId: selectedIds[0] } : { templateIds: selectedIds }),
-        grantDefaultGroup: firstConfig && grantDefaultGroup,
+        grantDefaultGroup: showGrantDefaultGroup && grantDefaultGroup,
         ...domainPart,
         ...appendPart,
       }
@@ -139,7 +155,7 @@ export function NodeConfigApplyModal({
       configJson: analyzed.configJson,
       ports: pastePorts,
       importClients: importClients && (analyzed.clients?.length || 0) > 0,
-      grantDefaultGroup: firstConfig && grantDefaultGroup,
+      grantDefaultGroup: showGrantDefaultGroup && grantDefaultGroup,
       detachTemplate: !saveTemplate,
       ...(saveTemplate ? { saveAsTemplate: {
         id: replaceTemplate?.id ?? '', title, summary: replaceTemplate?.summary ?? '', replace: !!replaceTemplate,
@@ -147,7 +163,7 @@ export function NodeConfigApplyModal({
       ...domainPart,
       ...appendPart,
     }
-  }, [mode, selectedIds, analyzed, pastePorts, importClients, saveAsTpl, tplTitle, templateSaveIncomplete, replaceTemplate, domainDraft, node.domain, append, firstConfig, grantDefaultGroup])
+  }, [mode, selectedIds, analyzed, pastePorts, importClients, saveAsTpl, tplTitle, templateSaveIncomplete, replaceTemplate, domainDraft, node.domain, append, showGrantDefaultGroup, grantDefaultGroup])
 
   // Live preview of what will happen on the node
   useEffect(() => {
@@ -286,7 +302,7 @@ export function NodeConfigApplyModal({
             {t('nodes.append_to_current_config')}
           </label>
         )}
-        {firstConfig && (
+        {showGrantDefaultGroup && (
           <label className="check">
             <input type="checkbox" checked={grantDefaultGroup} onChange={(e) => setGrantDefaultGroup(e.target.checked)} />
             {t('nodes.grant_default_group')}
@@ -426,7 +442,11 @@ export function NodeConfigApplyModal({
                           ))}
                         </select>
                       </Field>
-                      {templateSaveIncomplete && <div className="small amber-text" role="status">{t('nodes.template_save_incomplete')}</div>}
+                      {templateSaveIncomplete && (
+                        <div className="small amber-text" role="status">
+                          {templateTitleMissing ? t('nodes.template_save_incomplete') : t('nodes.template_save_target_missing')}
+                        </div>
+                      )}
                     </>
                   )}
 

@@ -85,7 +85,7 @@ export default {
   backup_pull_revoked: 'Migration token revoked',
   backup_pull_issued: 'Migration token issued (valid for 15 minutes)',
   backup_pull_cmd_label: 'Move command to run on the new server',
-  backup_pull_cmd_help: 'Both panels must support migration protocol 2. Downloading the snapshot pauses writes, the bot and webhook delivery. The new server takes over after confirmation. You can revoke the token before confirmation.',
+  backup_pull_cmd_help: 'The new server pulls the snapshot over TLS, pauses the Telegram bot and webhook delivery here on handoff, and resumes them on the new server automatically.',
   backup_pull_status_active: 'Token active until {time}',
   backup_pull_status_pulled: 'Snapshot pulled at {time}, waiting for handoff',
   backup_pull_status_committed: 'Migration completed {time} (new server: {ip})',

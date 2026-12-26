@@ -49,8 +49,9 @@ type CreateOptions struct {
 	// IncludeCerts packs real (non-placeholder) TLS certificates and ACME account keys from
 	// web/tls and node/web/tls for zero-downtime HTTPS after the move.
 	IncludeCerts bool
-	// PauseBot sets bot.paused=true inside the snapshot so the restored panel starts in standby
-	// without competing with the source panel's Telegram bot until handoff commits.
+	// PauseBot sets bot.paused=true and webhooks.paused=true inside the snapshot so the restored
+	// panel starts without competing with the source panel's Telegram bot or webhooks until
+	// handoff commits.
 	PauseBot bool
 }
 
@@ -246,21 +247,6 @@ func prepareSnapshot(ctx context.Context, snap string, opts CreateOptions) error
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	snapshot, _, phase, err := store.Handoff(ctx, tx)
-	if err != nil {
-		return err
-	}
-	if !opts.Migration || !opts.PauseBot {
-		if paused, err := store.WritesPaused(ctx, tx); err != nil {
-			return err
-		} else if paused {
-			return fmt.Errorf("cannot back up a panel during migration or after handoff")
-		}
-	}
-	if err := store.ClearHandoff(ctx, tx); err != nil {
-		return err
-	}
 	// Never leak an active one-time migration token into any backup archive.
 	stmts := []string{
 		`DELETE FROM settings WHERE key = 'migrate.token'`,
@@ -305,6 +291,8 @@ func prepareSnapshot(ctx context.Context, snap string, opts CreateOptions) error
 		stmts = append(stmts,
 			`INSERT INTO settings(key, value) VALUES ('bot.paused', 'true')
 			 ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+			`INSERT INTO settings(key, value) VALUES ('webhooks.paused', 'true')
+			 ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
 		)
 	}
 	for _, q := range stmts {
@@ -326,14 +314,6 @@ func prepareSnapshot(ctx context.Context, snap string, opts CreateOptions) error
 					}
 				}
 			}
-		}
-	}
-	if opts.Migration && opts.PauseBot {
-		if phase != "frozen" {
-			return errors.New("migration requires an active pull")
-		}
-		if err := store.Standby(ctx, tx, snapshot); err != nil {
-			return err
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -633,20 +613,6 @@ func prepareRestoreDB(path string) error {
 	}
 	st, err := store.Open(ctx, path)
 	if err != nil {
-		return err
-	}
-	_, _, phase, err := store.Handoff(ctx, st.DB)
-	if err != nil {
-		st.Close()
-		return err
-	}
-	if phase == "frozen" || phase == "committed" {
-		st.Close()
-		return fmt.Errorf("cannot restore a %s migration source, use a completed backup or pull archive", phase)
-	}
-	// Restoring the same archive twice must not authorize both destinations.
-	if _, err := st.DB.ExecContext(ctx, `UPDATE migration_handoff SET recipient=lower(hex(randomblob(16))) WHERE phase='standby'`); err != nil {
-		st.Close()
 		return err
 	}
 	return st.Close()

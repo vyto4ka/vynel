@@ -13,7 +13,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -355,22 +354,13 @@ func parseLink(l string) (Host, bool) {
 		return Host{}, false
 	}
 	q, err := url.ParseQuery(u.RawQuery)
-	if err != nil {
+	if err != nil || hasDuplicateQueryKey(q) {
 		return Host{}, false
 	}
-	for _, values := range q {
-		if len(values) != 1 {
-			return Host{}, false
-		}
-	}
-	for _, key := range []string{"allowInsecure", "insecure"} {
-		switch q.Get(key) {
-		case "", "0", "false":
-		default:
-			return Host{}, false // keep a verification override only in the original link
-		}
-	}
 	if _, ok := u.User.Password(); ok {
+		return Host{}, false
+	}
+	if hasUnsupportedLinkOption(q, u.Scheme) {
 		return Host{}, false
 	}
 	h := Host{Remark: u.Fragment, Address: u.Hostname(), Port: port, UUID: u.User.Username(), SNI: q.Get("sni")}
@@ -379,16 +369,12 @@ func parseLink(l string) (Host, bool) {
 	}
 	switch u.Scheme {
 	case "hysteria2", "hy2":
-		if !onlyLinkOptions(q, "sni", "alpn", "allowInsecure", "insecure") {
-			return Host{}, false
-		}
 		h.Protocol, h.Network, h.Security = "hysteria", "hysteria", "tls"
 		if h.SNI == "" && net.ParseIP(h.Address) == nil {
 			h.SNI = h.Address
 		}
 		return h, true
 	case "vless":
-		fields := []string{"type", "security", "flow", "encryption", "allowInsecure", "insecure"}
 		h.Protocol, h.Security, h.Flow, h.Fingerprint = "vless", q.Get("security"), q.Get("flow"), q.Get("fp")
 		if h.Security == "" {
 			h.Security = "none"
@@ -398,13 +384,11 @@ func parseLink(l string) (Host, bool) {
 		}
 		switch q.Get("type") {
 		case "", "tcp", "raw":
-			fields = append(fields, "headerType")
 			h.Network = "tcp"
 			if q.Get("headerType") != "" && q.Get("headerType") != "none" {
 				return Host{}, false
 			}
 		case "xhttp":
-			fields = append(fields, "path", "host", "mode", "extra")
 			h.Network, h.Path, h.HostHeader, h.Mode = "xhttp", q.Get("path"), q.Get("host"), q.Get("mode")
 			if x := q.Get("extra"); x != "" {
 				if json.Unmarshal([]byte(x), &h.Extra) != nil || h.Extra == nil || !ExternalXHTTPDownloadSupported(h.Extra) {
@@ -418,30 +402,51 @@ func parseLink(l string) (Host, bool) {
 		}
 		switch h.Security {
 		case "reality":
-			fields = append(fields, "sni", "fp", "pbk", "sid", "pqv", "spx")
 			h.PublicKey, h.ShortID, h.PQV, h.SpiderX = q.Get("pbk"), q.Get("sid"), q.Get("pqv"), q.Get("spx")
 			h.MLKEM = true
 			if h.PublicKey == "" {
 				return Host{}, false
 			}
 		case "tls":
-			fields = append(fields, "sni", "fp", "alpn")
 		case "none":
 		default:
 			return Host{}, false
 		}
-		return h, onlyLinkOptions(q, fields...)
+		return h, true
 	}
 	return Host{}, false
 }
 
-func onlyLinkOptions(q url.Values, fields ...string) bool {
-	for key := range q {
-		if !slices.Contains(fields, key) {
-			return false
+func hasDuplicateQueryKey(q url.Values) bool {
+	for _, values := range q {
+		if len(values) != 1 {
+			return true
 		}
 	}
-	return true
+	return false
+}
+
+func hasUnsupportedLinkOption(q url.Values, scheme string) bool {
+	for key, values := range q {
+		val := values[0]
+		switch strings.ToLower(key) {
+		case "insecure", "allowinsecure", "allow_insecure", "skip-cert-verify":
+			if val != "" && val != "0" && !strings.EqualFold(val, "false") {
+				return true // keep a verification override only in the original link
+			}
+		case "fm", "finalmask", "pcs", "pinsha256", "pinnedpeercertsha256",
+			"vcn", "verifypeercertbyname", "ech", "echconfiglist", "mldsa65verify",
+			"disable_sni", "mport", "ports":
+			if val != "" {
+				return true
+			}
+		case "obfs", "obfs-password":
+			if (scheme == "hysteria2" || scheme == "hy2") && val != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ExternalXHTTPDownloadSupported reports whether structured clients can preserve the

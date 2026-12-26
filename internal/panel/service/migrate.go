@@ -41,7 +41,6 @@ type MigrationTokenInput struct {
 
 // MigrationStatus describes the state of the active or most recently committed migration token.
 type MigrationStatus struct {
-	Snapshot        string `json:"-"`
 	Active          bool   `json:"active"`
 	ExpiresAt       int64  `json:"expiresAt,omitempty"`
 	KeepRemoteNodes bool   `json:"keepRemoteNodes,omitempty"`
@@ -61,6 +60,7 @@ type migrationTokenRecord struct {
 	CommittedAt     int64          `json:"committedAt,omitempty"`
 	NewIP           string         `json:"newIp,omitempty"`
 	Gateway         string         `json:"gateway,omitempty"`
+	Recipient       string         `json:"recipient,omitempty"`
 	Switched        map[int64]bool `json:"switched,omitempty"`
 	BotPaused       bool           `json:"botPaused,omitempty"`
 }
@@ -132,9 +132,6 @@ func (s *Service) CreateMigrationToken(ctx context.Context, actor Actor, in Migr
 			"expiresAt":       rec.ExpiresAt,
 		},
 	}, func(tx store.DBTX) error {
-		if err := cancelHandoff(ctx, tx); err != nil {
-			return err
-		}
 		return store.SetSetting(ctx, tx, settingMigrateToken, string(encoded))
 	})
 	if err != nil {
@@ -155,22 +152,8 @@ func (s *Service) MigrationTokenStatus(ctx context.Context) (MigrationStatus, er
 // RevokeMigrationToken clears any active migration token.
 func (s *Service) RevokeMigrationToken(ctx context.Context, actor Actor) error {
 	return s.mutate(ctx, change{actor: actor, action: "migrate.token.revoke", entity: "setting"}, func(tx store.DBTX) error {
-		if err := cancelHandoff(ctx, tx); err != nil {
-			return err
-		}
 		return store.SetSetting(ctx, tx, settingMigrateToken, "")
 	})
-}
-
-func cancelHandoff(ctx context.Context, tx store.DBTX) error {
-	_, _, phase, err := store.Handoff(ctx, tx)
-	if err != nil {
-		return err
-	}
-	if phase == "committed" || phase == "standby" {
-		return invalid("панель не владеет данными после переезда")
-	}
-	return store.ClearHandoff(ctx, tx)
 }
 
 // VerifyMigrationPull validates a migration bearer secret, records pull time and returns the
@@ -180,7 +163,7 @@ func (s *Service) VerifyMigrationPull(ctx context.Context, secret string) (Migra
 	if len(secret) < 16 {
 		return MigrationStatus{}, ErrMigrationTokenInvalid
 	}
-	// Drain in-flight deliveries before freezing their queue for the snapshot.
+	// Wait for in-flight webhook deliveries to settle before taking the snapshot.
 	s.deliveryMu.Lock()
 	defer s.deliveryMu.Unlock()
 	gotHash := hashMigrationSecret(secret)
@@ -197,45 +180,13 @@ func (s *Service) VerifyMigrationPull(ctx context.Context, secret string) (Migra
 			return ErrMigrationTokenInvalid
 		}
 		rec.PulledAt = s.now().Unix()
-		var id [16]byte
-		if _, err := rand.Read(id[:]); err != nil {
-			return err
-		}
-		snapshot := hex.EncodeToString(id[:])
-		if err := store.FreezeWrites(ctx, tx, snapshot, rec.ExpiresAt); err != nil {
-			if errors.Is(err, store.ErrWritesPaused) {
-				return ErrMigrationTokenInvalid
-			}
-			return err
-		}
-		encoded, err := json.Marshal(rec)
-		if err != nil {
-			return err
-		}
-		if err := store.SetSetting(ctx, tx, settingMigrateToken, string(encoded)); err != nil {
+		if err := saveMigration(ctx, tx, rec); err != nil {
 			return err
 		}
 		out = s.migrationStatusFrom(rec)
-		out.Snapshot = snapshot
 		return nil
 	})
 	return out, err
-}
-
-// AbortMigrationPull releases only this failed preparation, leaving the token reusable.
-func (s *Service) AbortMigrationPull(ctx context.Context, snapshot string) error {
-	return s.st.Tx(ctx, func(q store.DBTX) error {
-		ok, err := store.AbortFreeze(ctx, q, snapshot)
-		if err != nil || !ok {
-			return err
-		}
-		rec, err := s.loadMigrationRecord(ctx, q)
-		if err != nil || rec == nil {
-			return err
-		}
-		rec.PulledAt = 0
-		return saveMigration(ctx, q, rec)
-	})
 }
 
 // CommitMigrationOutcome summarizes what CommitMigration did on the source panel.
@@ -244,56 +195,50 @@ type CommitMigrationOutcome struct {
 	KeepRemoteNodes bool
 }
 
-// MigrationTarget binds retries to one restored snapshot, installation and gateway.
+// MigrationTarget binds commit retries to one target server and gateway.
 type MigrationTarget struct {
-	Snapshot    string `json:"snapshot"`
-	Recipient   string `json:"recipient"`
 	NewIP       string `json:"newIp"`
 	GatewayAddr string `json:"gatewayAddr"`
+	Recipient   string `json:"recipient,omitempty"`
 }
 
-// CommitMigration consumes the pull once. A lost response can be replayed only for the same target.
+// CommitMigration consumes the token, pauses the local Telegram bot and webhook delivery, and
+// allows idempotent retries for the same target until the token expires.
 func (s *Service) CommitMigration(ctx context.Context, secret string, target MigrationTarget) (CommitMigrationOutcome, error) {
 	var out CommitMigrationOutcome
-	if len(secret) < 16 || len(target.Recipient) != 32 || target.Snapshot == "" || (target.NewIP != "" && net.ParseIP(target.NewIP) == nil) {
+	secret = strings.TrimSpace(secret)
+	target.NewIP = strings.TrimSpace(target.NewIP)
+	target.GatewayAddr = strings.TrimSpace(target.GatewayAddr)
+	target.Recipient = strings.TrimSpace(target.Recipient)
+	if len(secret) < 16 || (target.NewIP != "" && net.ParseIP(target.NewIP) == nil) {
 		return out, ErrMigrationTokenInvalid
 	}
+	// Wait for in-flight webhook deliveries before pausing them on the source panel.
+	s.deliveryMu.Lock()
+	defer s.deliveryMu.Unlock()
 	gotHash := hashMigrationSecret(secret)
+	committedNow := false
 	err := s.st.Tx(ctx, func(tx store.DBTX) error {
 		rec, err := s.loadMigrationRecord(ctx, tx)
 		if err != nil {
 			return err
 		}
-		if rec == nil || rec.PulledAt == 0 || subtle.ConstantTimeCompare([]byte(rec.Hash), []byte(gotHash)) != 1 {
+		if rec == nil || rec.Hash == "" || subtle.ConstantTimeCompare([]byte(rec.Hash), []byte(gotHash)) != 1 {
 			return ErrMigrationTokenInvalid
 		}
-		snapshot, recipient, phase, err := store.Handoff(ctx, tx)
-		if err != nil {
-			return err
-		}
-		if snapshot != target.Snapshot {
+		if s.now().Unix() >= rec.ExpiresAt {
 			return ErrMigrationTokenInvalid
 		}
 		out.KeepRemoteNodes = rec.KeepRemoteNodes
 		if rec.CommittedAt != 0 {
-			if phase != "committed" || target.Recipient != recipient || rec.NewIP != target.NewIP || rec.Gateway != target.GatewayAddr {
+			if rec.NewIP != target.NewIP || rec.Gateway != target.GatewayAddr || rec.Recipient != target.Recipient {
 				return ErrMigrationTokenInvalid
 			}
 			out.BotPaused = rec.BotPaused
 			return nil
 		}
-		if phase != "frozen" || s.now().Unix() >= rec.ExpiresAt {
-			return ErrMigrationTokenInvalid
-		}
-		res, err := tx.ExecContext(ctx, `UPDATE migration_handoff SET phase='committed',recipient=? WHERE phase='frozen' AND deadline>unixepoch()`, target.Recipient)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n != 1 {
-			return ErrMigrationTokenInvalid
-		}
 		rec.CommittedAt = s.now().Unix()
-		rec.NewIP, rec.Gateway = target.NewIP, target.GatewayAddr
+		rec.NewIP, rec.Gateway, rec.Recipient = target.NewIP, target.GatewayAddr, target.Recipient
 		tok, _, err := store.GetSetting(ctx, tx, SettingBotToken)
 		if err != nil {
 			return err
@@ -305,12 +250,19 @@ func (s *Service) CommitMigration(ctx context.Context, secret string, target Mig
 			rec.BotPaused = true
 			out.BotPaused = true
 		}
+		if err := store.SetSetting(ctx, tx, SettingWebhooksPaused, "true"); err != nil {
+			return err
+		}
 		if err := saveMigration(ctx, tx, rec); err != nil {
 			return err
 		}
 		diff, _ := json.Marshal(map[string]string{"newIp": target.NewIP})
+		committedNow = true
 		return store.AddAudit(ctx, tx, store.AuditEntry{Actor: ActorSystem.Kind, Action: "migrate.commit", Entity: "setting", Diff: string(diff)})
 	})
+	if err == nil && committedNow {
+		s.changed()
+	}
 	return out, err
 }
 

@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -18,7 +17,6 @@ import (
 	"github.com/vyto4ka/vynel/internal/panel/reconciler"
 	"github.com/vyto4ka/vynel/internal/panel/service"
 	"github.com/vyto4ka/vynel/internal/panel/store"
-	nodev1 "github.com/vyto4ka/vynel/internal/proto/vynel/node/v1"
 )
 
 const sni = "gw-test.internal"
@@ -223,26 +221,5 @@ func TestJoinRateLimit(t *testing.T) {
 	_, err := agent.Join(e.ctx, filepath.Join(t.TempDir(), "blocked"), bad, "")
 	if err == nil || code(unwrap(err)) != codes.ResourceExhausted {
 		t.Fatalf("9th attempt: got %v, want ResourceExhausted", err)
-	}
-}
-
-type standbyStream struct {
-	grpc.BidiStreamingServer[nodev1.NodeMessage, nodev1.PanelMessage]
-	ctx context.Context
-}
-
-func (s standbyStream) Context() context.Context { return s.ctx }
-
-func TestStandbyRejectsJoinAndExternalConnections(t *testing.T) {
-	e := newEnv(t)
-	g := gateway.New(e.svc, e.ca, reconciler.New(e.svc, nil), sni, nil)
-	if err := e.svc.Store().Tx(e.ctx, func(q store.DBTX) error { return store.Standby(e.ctx, q, "snapshot") }); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := g.Join(e.ctx, &nodev1.JoinRequest{}); status.Code(err) != codes.Unavailable {
-		t.Fatalf("join: %v", err)
-	}
-	if err := g.Connect(standbyStream{ctx: e.ctx}); status.Code(err) != codes.Unavailable {
-		t.Fatalf("connect: %v", err)
 	}
 }

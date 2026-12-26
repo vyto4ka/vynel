@@ -315,13 +315,6 @@ func (s *Service) SetSetting(ctx context.Context, actor Actor, key, value string
 		}
 	}()
 	err := s.mutate(ctx, change{actor: actor, action: "setting.set", entity: "setting", event: EvSettingChanged, diff: map[string]string{key: shown}}, func(q store.DBTX) error {
-		if key == settingMigrateToken {
-			if paused, err := store.WritesPaused(ctx, q); err != nil {
-				return err
-			} else if paused {
-				return invalid("переезд уже начат")
-			}
-		}
 		if listenerChange {
 			// Check and persist against one SQLite write transaction, including other CLI writers.
 			settings, err := store.AllSettings(ctx, q)

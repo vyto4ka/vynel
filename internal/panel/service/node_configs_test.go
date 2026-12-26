@@ -94,13 +94,17 @@ func TestSaveAsTemplateRequiresExplicitReplacement(t *testing.T) {
 	const title = "Shared template"
 	const original = `{"inbounds":[{"tag":"original","protocol":"vmess","port":8388}]}`
 	const replacement = `{"inbounds":[{"tag":"replacement","protocol":"vmess","port":8389}]}`
-	must(f.s.SaveXrayTemplate(f.ctx, ActorCLI, "", XrayTemplateInput{Title: title, ConfigJSON: original}, true))
+	customClient := &ProfileClient{Custom: true, Mode: "json", Config: `{"dns":{"servers":["192.0.2.53"]}}`}
+	must(f.s.SaveXrayTemplate(f.ctx, ActorCLI, "", XrayTemplateInput{Title: title, ConfigJSON: original, Client: customClient}, true))
 	n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "Manual", Manual: true}))
 	slug := slugifyTemplateTitle(title)
 	get := func() *store.XrayTemplate {
 		return must(store.GetXrayTemplate(f.ctx, f.s.Store().DB, slug))
 	}
 	before := get()
+	if before.ClientJSON == "" {
+		t.Fatal("original template lost custom client JSON")
+	}
 	if _, err := f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{ConfigJSON: replacement, SaveAsTemplate: &SaveAsTemplateSpec{Title: "   "}}); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("blank template title: %v", err)
 	}
@@ -115,8 +119,8 @@ func TestSaveAsTemplateRequiresExplicitReplacement(t *testing.T) {
 	}
 	in.SaveAsTemplate = &SaveAsTemplateSpec{ID: slug, Title: title, Replace: true}
 	must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, in))
-	if got := get(); got.Version != before.Version+1 || !strings.Contains(got.ConfigJSON, "replacement") {
-		t.Fatal("explicit replacement failed")
+	if got := get(); got.Version != before.Version+1 || !strings.Contains(got.ConfigJSON, "replacement") || got.ClientJSON != before.ClientJSON {
+		t.Fatalf("explicit replacement failed or cleared ClientJSON: version=%d client=%q", got.Version, got.ClientJSON)
 	}
 }
 

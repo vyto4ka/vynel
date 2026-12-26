@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"net"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -15,7 +13,6 @@ import (
 	"github.com/vyto4ka/vynel/internal/migratetoken"
 	"github.com/vyto4ka/vynel/internal/panel/backup"
 	"github.com/vyto4ka/vynel/internal/panel/service"
-	"github.com/vyto4ka/vynel/internal/panel/store"
 )
 
 func adminMigrateCmd() *cobra.Command {
@@ -139,34 +136,7 @@ func adminMigrateCmd() *cobra.Command {
 		}),
 	}
 
-	var sourceStopped bool
-	activate := &cobra.Command{
-		Use: "activate", Short: "Recover a standby panel only after permanently stopping its source", Args: cobra.NoArgs,
-		RunE: withService(func(ctx context.Context, s *service.Service, cmd *cobra.Command, _ []string) error {
-			if !sourceStopped {
-				return fmt.Errorf("permanently stop the old panel first, then confirm with --source-stopped")
-			}
-			if err := s.Store().Tx(ctx, func(q store.DBTX) error {
-				_, _, phase, err := store.Handoff(ctx, q)
-				if err != nil {
-					return err
-				}
-				if phase != "standby" {
-					return fmt.Errorf("only a restored standby panel can be activated")
-				}
-				if err := store.ClearHandoff(ctx, q); err != nil {
-					return err
-				}
-				return store.AddAudit(ctx, q, store.AuditEntry{Actor: service.ActorCLI.Kind, Action: "migrate.activate", Entity: "setting", Diff: "{}"})
-			}); err != nil {
-				return err
-			}
-			fmt.Fprintln(cmd.OutOrStdout(), "standby activated, check the panel before running vynel admin bot resume")
-			return nil
-		}),
-	}
-	activate.Flags().BoolVar(&sourceStopped, "source-stopped", false, "confirm the old panel is permanently stopped")
-	c.AddCommand(start, statusCmd, revoke, activate)
+	c.AddCommand(start, statusCmd, revoke)
 	return c
 }
 
@@ -213,7 +183,7 @@ func migrateCmd() *cobra.Command {
 	pull.Flags().StringVar(&sourceIP, "source-ip", "", "connect to this source IP directly (keeps TLS SNI and Host)")
 	pull.Flags().StringVar(&overrideURL, "url", "", "override source panel URL from the token")
 
-	var newIP, gatewayAddr, commitSourceIP, commitURL, dataDir string
+	var newIP, gatewayAddr, commitSourceIP, commitURL string
 	commit := &cobra.Command{
 		Use:   "commit TOKEN",
 		Short: "Confirm migration completion on the source panel, pause its Telegram bot, and switch external nodes",
@@ -223,17 +193,7 @@ func migrateCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			dbPath := filepath.Join(dataDir, "panel.db")
-			if _, err := os.Stat(dbPath); err != nil {
-				return err
-			}
-			dst, err := store.Open(cmd.Context(), dbPath)
-			if err != nil {
-				return err
-			}
-			defer dst.Close()
 			res, err := backup.CommitMigration(cmd.Context(), tok, backup.CommitOptions{
-				Destination: dst,
 				NewIP:       newIP,
 				GatewayAddr: gatewayAddr,
 				SourceIP:    commitSourceIP,
@@ -258,7 +218,6 @@ func migrateCmd() *cobra.Command {
 			return nil
 		},
 	}
-	commit.Flags().StringVar(&dataDir, "data-dir", DefaultPanelDataDir, "restored panel data directory")
 	commit.Flags().StringVar(&newIP, "new-ip", "", "public IP of this new server (recorded in source audit log)")
 	commit.Flags().StringVar(&gatewayAddr, "gateway-addr", "", "public host:port of this server's node gateway (auto-switches external nodes)")
 	commit.Flags().StringVar(&commitSourceIP, "source-ip", "", "connect to this source IP directly")

@@ -63,29 +63,15 @@ func TestDelayedLoad(t *testing.T) {
 	f := newFixture(t)
 	n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "FI", Country: "fi"}))
 	for i, delay := range []time.Duration{2 * time.Hour, 10 * time.Minute} {
-		must0(t, f.s.IngestStats(f.ctx, n.ID, &nodev1.StatsBatch{Epoch: "a", Seq: uint64(i + 1), Ts: f.now.Add(-delay).Unix(), Metrics: &nodev1.Metrics{Cpu: 65}}))
+		b := &nodev1.StatsBatch{Epoch: "a", Seq: uint64(i + 1), Ts: f.now.Add(-delay).Unix(), Metrics: &nodev1.Metrics{Cpu: 65}}
+		must0(t, f.s.IngestStats(f.ctx, n.ID, b))
+		must0(t, f.s.IngestStats(f.ctx, n.ID, b))
 	}
 	must0(t, f.s.Maintenance(f.ctx, false))
 	must0(t, f.s.Maintenance(f.ctx, false))
 	load := must(f.s.ServerLoad(f.ctx, "24h"))
 	if len(load.Nodes[0].Points) != 2 {
 		t.Errorf("two samples 110 min apart, got %d buckets", len(load.Nodes[0].Points))
-	}
-}
-
-func TestDelayedAfterRawPrune(t *testing.T) {
-	f := newFixture(t)
-	n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "FI", Country: "fi"}))
-	bucket := f.now.Unix()/300*300 - 8*86400
-	for i, cpu := range []float64{25, 75} {
-		b := &nodev1.StatsBatch{Epoch: "a", Seq: uint64(i + 1), Ts: bucket + int64(i*10), Metrics: &nodev1.Metrics{Cpu: cpu}}
-		must0(t, f.s.IngestStats(f.ctx, n.ID, b))
-		must0(t, f.s.IngestStats(f.ctx, n.ID, b))
-		must0(t, f.s.Maintenance(f.ctx, true))
-	}
-	points := must(store.LoadSeries(f.ctx, f.s.st.DB, bucket, bucket+300, 300))
-	if len(points) != 1 || points[0].CPU != 50 || points[0].CPUMax != 75 {
-		t.Fatalf("after prune: %+v", points)
 	}
 }
 

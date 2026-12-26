@@ -1430,12 +1430,17 @@ func (s *Service) ApplyNodeConfig(ctx context.Context, actor Actor, nodeID int64
 			if !templateSlugRe.MatchString(slug) {
 				return InField("id", invalid("template id must use lowercase latin letters, digits, '-' or '_'"))
 			}
+			tplClientJSON := resolved.clientJSON
 			if in.SaveAsTemplate.Replace {
 				if xrayconf.IsBuiltinPreset(slug) {
 					return InField("id", invalid("choose a custom template to replace"))
 				}
-				if _, err := store.GetXrayTemplate(ctx, q, slug); err != nil {
+				existing, err := store.GetXrayTemplate(ctx, q, slug)
+				if err != nil {
 					return err
+				}
+				if in.Client == nil && tplClientJSON == "" {
+					tplClientJSON = existing.ClientJSON
 				}
 			} else if err := requireNewTemplateID(ctx, q, slug); err != nil {
 				return err
@@ -1454,7 +1459,7 @@ func (s *Service) ApplyNodeConfig(ctx context.Context, actor Actor, nodeID int64
 				Summary:    strings.TrimSpace(in.SaveAsTemplate.Summary),
 				ConfigJSON: tokenized.ConfigJSON,
 				Ports:      tplPorts,
-				ClientJSON: resolved.clientJSON,
+				ClientJSON: tplClientJSON,
 			}
 			if err := store.SaveXrayTemplate(ctx, q, newTpl); err != nil {
 				return err

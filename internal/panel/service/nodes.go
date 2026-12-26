@@ -416,9 +416,6 @@ type ReportedAddress struct {
 // NAT listens on them); loopback and link-local ones are skipped. Addresses added by hand that the
 // agent does not see stay, flagged on_interface=false (docs/INBOUNDS.md §2.2).
 func (s *Service) SyncAddresses(ctx context.Context, nodeID int64, reported []ReportedAddress) error {
-	if paused, err := store.WritesPaused(ctx, s.st.DB); err != nil || paused {
-		return err
-	}
 	changed := false
 	err := s.st.Tx(ctx, func(q store.DBTX) error {
 		before, err := store.ListAddresses(ctx, q, nodeID)

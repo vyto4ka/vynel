@@ -34,8 +34,28 @@ const (
 	HeaderDelivery  = "X-Vynel-Delivery"
 )
 
+// SettingWebhooksPaused pauses webhook delivery and node polling without touching queued deliveries.
+const SettingWebhooksPaused = "webhooks.paused"
+
 // OffReasonFailures is why the panel switched a webhook off: deliveries kept failing.
 const OffReasonFailures = "failures"
+
+// WebhooksPaused reports whether webhook delivery is paused (e.g. during migration).
+func (s *Service) WebhooksPaused(ctx context.Context) bool {
+	v, _ := s.settingFresh(ctx, SettingWebhooksPaused, "")
+	return strings.TrimSpace(v) == "true"
+}
+
+// SetWebhooksPaused pauses or resumes webhook delivery without touching queued deliveries.
+func (s *Service) SetWebhooksPaused(ctx context.Context, actor Actor, paused bool) error {
+	val, action := "", "webhooks.resumed"
+	if paused {
+		val, action = "true", "webhooks.paused"
+	}
+	return s.mutate(ctx, change{actor: actor, action: action, entity: "setting", diff: map[string]any{"key": SettingWebhooksPaused, "paused": paused}}, func(tx store.DBTX) error {
+		return store.SetSetting(ctx, tx, SettingWebhooksPaused, val)
+	})
+}
 
 const (
 	webhookTimeout   = 10 * time.Second
@@ -220,9 +240,6 @@ func (s *Service) WebhookDeliveries(ctx context.Context, id int64, limit int) ([
 func (s *Service) TestWebhook(ctx context.Context, actor Actor, id int64) (*store.Delivery, error) {
 	s.deliveryMu.RLock()
 	defer s.deliveryMu.RUnlock()
-	if err := store.CheckWrites(ctx, s.st.DB); err != nil {
-		return nil, err
-	}
 	w, err := store.GetWebhook(ctx, s.st.DB, id)
 	if err != nil {
 		return nil, err
@@ -374,7 +391,7 @@ func (s *Service) RunWebhooks(ctx context.Context) error {
 			delete(busy, id)
 		case <-tick.C:
 		}
-		if paused, err := store.WritesPaused(ctx, s.st.DB); err != nil || paused {
+		if s.WebhooksPaused(ctx) {
 			continue
 		}
 		if time.Since(lastNodes) >= 10*time.Second {

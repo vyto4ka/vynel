@@ -132,18 +132,23 @@ func CreateExternalSub(ctx context.Context, q DBTX, e *ExternalSub) error {
 
 // UpdateExternalSub saves name, link, identity and switch.
 func UpdateExternalSub(ctx context.Context, q DBTX, e *ExternalSub) error {
-	return execOne(ctx, q, `WITH next(url, user_agent, hwid, device_os, os_version, device_model) AS (VALUES (?, ?, ?, ?, ?, ?))
-		UPDATE external_subs SET name=?, enabled=?,
-			(url, user_agent, hwid, device_os, os_version, device_model)=(SELECT * FROM next),
-			(links, fetched_at, attempted_at, error, source_version)=(
-				SELECT '', NULL, NULL, '', source_version+1
-				WHERE (url, user_agent, hwid, device_os, os_version, device_model) != (SELECT * FROM next)
-				UNION ALL
-				SELECT links, fetched_at, attempted_at, error, source_version
-				WHERE (url, user_agent, hwid, device_os, os_version, device_model) = (SELECT * FROM next)
-			)
-		WHERE id=?`,
-		e.URL, e.UserAgent, e.HWID, e.DeviceOS, e.OSVersion, e.DeviceModel, e.Name, e.Enabled, e.ID)
+	const sourceChanged = `(url, user_agent, hwid, device_os, os_version, device_model) != (?3, ?4, ?5, ?6, ?7, ?8)`
+	return execOne(ctx, q, `UPDATE external_subs SET
+		name = ?1,
+		enabled = ?2,
+		url = ?3,
+		user_agent = ?4,
+		hwid = ?5,
+		device_os = ?6,
+		os_version = ?7,
+		device_model = ?8,
+		links = CASE WHEN `+sourceChanged+` THEN '' ELSE links END,
+		fetched_at = CASE WHEN `+sourceChanged+` THEN NULL ELSE fetched_at END,
+		attempted_at = CASE WHEN `+sourceChanged+` THEN NULL ELSE attempted_at END,
+		error = CASE WHEN `+sourceChanged+` THEN '' ELSE error END,
+		source_version = CASE WHEN `+sourceChanged+` THEN source_version + 1 ELSE source_version END
+	WHERE id = ?9`,
+		e.Name, e.Enabled, e.URL, e.UserAgent, e.HWID, e.DeviceOS, e.OSVersion, e.DeviceModel, e.ID)
 }
 
 // BeginExternalFetch identifies the latest attempt before performing network I/O.

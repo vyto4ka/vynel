@@ -2257,16 +2257,18 @@ restore_backup() {
 # bot, switching connected external nodes to this gateway, and consuming the one-time token.
 commit_migration_handoff() {
   [[ -n "${MIGRATE_FROM:-}" ]] || return 0
-  local commit_args=("$MIGRATE_FROM" --data-dir "$DATA")
+  local commit_args=("$MIGRATE_FROM")
   [[ -n "${PUBLIC_IP:-}" ]] && commit_args+=(--new-ip "$PUBLIC_IP")
   if [[ "${BACKUP_REMOTE_NODES:-0}" =~ ^[1-9][0-9]*$ && -n "${PUBLIC_IP:-}" && "$(gateway_port_spec "$GATEWAY_LISTEN")" == *:any ]]; then
     commit_args+=(--gateway-addr "${PUBLIC_IP}:$(gateway_port "$GATEWAY_LISTEN")")
   fi
   [[ -n "${MIGRATE_SOURCE_IP:-}" ]] && commit_args+=(--source-ip "$MIGRATE_SOURCE_IP")
   [[ -n "${MIGRATE_URL:-}" ]] && commit_args+=(--url "$MIGRATE_URL")
-  local out retry
-  printf -v retry ' %q' "${commit_args[@]:1}"
-  if ! wait_active vynel 30 standby; then
+  local out retry=""
+  if (( ${#commit_args[@]} > 1 )); then
+    printf -v retry ' %q' "${commit_args[@]:1}"
+  fi
+  if ! wait_active vynel 30 ready; then
     MIGRATE_HANDOFF="skipped"
     red "  Новая панель не готова. После исправления запуска повторите vynel migrate commit ТОКЕН$retry"
     return 0
@@ -2283,9 +2285,10 @@ commit_migration_handoff() {
     green "  $out"
   else
     MIGRATE_HANDOFF="warn"
-    red "  передача не подтверждена ($out). На этом сервере повторите vynel migrate commit ТОКЕН$retry и только после успеха — vynel admin bot resume."
+    red "  передача не подтверждена ($out). На этом сервере повторите vynel migrate commit ТОКЕН$retry и только после успеха — vynel admin setting webhooks.paused false && vynel admin bot resume."
     return 0
   fi
+  admin setting webhooks.paused false >/dev/null 2>&1 || true
   if ! admin bot resume >/dev/null 2>&1; then
     MIGRATE_HANDOFF="resume_failed"
     red "  передача подтверждена, бот на паузе. Повторите vynel admin bot resume"
@@ -2537,10 +2540,6 @@ do_aio() {
   ensure_ntp
   write_panel_unit " --with-node"
   start_unit vynel
-  commit_migration_handoff
-  if [[ "$MIGRATE_HANDOFF" == warn || "$MIGRATE_HANDOFF" == skipped ]]; then
-    die "переезд приостановлен. Проверьте vynel admin migrate status на исходной панели"
-  fi
 
   info "waiting for the node to start"
   local ok=0 node_out="" bind_fails=0
@@ -2580,6 +2579,7 @@ do_aio() {
   CERT_OK=$all_certs_ok
   apply_firewall
   apply_ssh
+  commit_migration_handoff
 
   local sub_prefix
   sub_prefix="$(admin setting sub.prefix 2>/dev/null || true)"
@@ -2690,10 +2690,6 @@ do_panel() {
 
   write_panel_unit ""
   start_unit vynel
-  commit_migration_handoff
-  if [[ "$MIGRATE_HANDOFF" == warn || "$MIGRATE_HANDOFF" == skipped ]]; then
-    die "переезд приостановлен. Проверьте vynel admin migrate status на исходной панели"
-  fi
   sleep 2
   local all_certs_ok=1
   CERT_FAIL_REASON=""
@@ -2704,6 +2700,7 @@ do_panel() {
   CERT_OK=$all_certs_ok
   apply_firewall
   apply_ssh
+  commit_migration_handoff
 
   echo
   pink "══════════════════════════  vynel установлен: панель  ══════════════════════════"
@@ -2886,12 +2883,12 @@ do_node() (
 )
 
 # ================================================================== update
-# wait_active UNIT SECONDS: the unit is active and stays up (a crash loop would flip it back).
+# wait_active UNIT SECONDS [ready]: the unit is active and stays up (a crash loop would flip it back).
 wait_active() {
-  local i before after socket pid
-  for ((i = 0; i < $2; i++)); do
+  local start=$SECONDS deadline=$((SECONDS + $2)) before after socket pid
+  while (( SECONDS < deadline )); do
     sleep 1
-    if [[ "$(systemctl is-active "$1" 2>/dev/null)" == active ]] && (( i >= 4 )); then
+    if [[ "$(systemctl is-active "$1" 2>/dev/null)" == active ]] && (( SECONDS - start >= 4 )); then
       before="$(systemctl show -p MainPID --value "$1")" || continue
       sleep 2
       after="$(systemctl show -p MainPID --value "$1")" || continue
@@ -2899,7 +2896,6 @@ wait_active() {
       # Rollback may start a version that predates the readiness socket.
       [[ -n "${3:-}" ]] || return 0
       case "$1:$3" in
-        vynel:standby) socket="$DATA/vynel-standby.ready.sock" ;;
         vynel:ready) socket="$DATA/vynel.ready.sock" ;;
         vynel-node:ready) socket="$NODE_DATA/vynel-node.ready.sock" ;;
         *) return 1 ;;

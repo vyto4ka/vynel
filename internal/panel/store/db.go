@@ -56,8 +56,7 @@ func (db *Database) conn(ctx context.Context) DBTX {
 }
 
 func (db *Database) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
-	res, err := db.conn(ctx).ExecContext(ctx, query, args...)
-	return res, writeErr(err)
+	return db.conn(ctx).ExecContext(ctx, query, args...)
 }
 
 func (db *Database) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
@@ -123,12 +122,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
-	st := &Store{DB: &Database{db}}
-	if err := st.ClearExpiredHandoff(ctx); err != nil {
-		db.Close()
-		return nil, err
-	}
-	return st, nil
+	return &Store{DB: &Database{db}}, nil
 }
 
 // Close closes the database.
@@ -152,16 +146,9 @@ func (s *Store) Tx(ctx context.Context, fn func(q DBTX) error) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 	if err := fn(tx); err != nil {
-		return writeErr(err)
+		return err
 	}
 	return tx.Commit()
-}
-
-func writeErr(err error) error {
-	if err != nil && strings.Contains(err.Error(), ErrWritesPaused.Error()) {
-		return ErrWritesPaused
-	}
-	return err
 }
 
 // mapErr converts driver errors into package errors.
@@ -174,7 +161,7 @@ func mapErr(err error) error {
 	case strings.Contains(err.Error(), "UNIQUE constraint failed"):
 		return fmt.Errorf("%w: %w", ErrConflict, err)
 	}
-	return writeErr(err)
+	return err
 }
 
 // Now is the clock used for created_at/updated_at; tests may replace it.

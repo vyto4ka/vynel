@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -88,9 +86,6 @@ func (im *Importer) Import(ctx context.Context, f *ExportFile) (*Report, error) 
 	if im.opt.Mode != ModeSkip && im.opt.Mode != ModeUpsert && im.opt.Mode != ModeRename {
 		return nil, errFormat("unknown import mode %q", im.opt.Mode)
 	}
-	if err := store.CheckWrites(ctx, im.st.DB); err != nil {
-		return nil, err
-	}
 	rep := newReport()
 	im.report = rep
 	if im.opt.DryRun {
@@ -135,37 +130,145 @@ func (im *Importer) previewStore(ctx context.Context) (*store.Store, func(), err
 	if err := im.st.DB.QueryRowContext(ctx, `SELECT file FROM pragma_database_list WHERE name='main'`).Scan(&filename); err != nil {
 		return nil, nil, err
 	}
-	dir, err := os.MkdirTemp("", "vynel-import-preview-*")
+	preview, err := store.Open(ctx, ":memory:")
 	if err != nil {
 		return nil, nil, err
 	}
-	path := filepath.Join(dir, "snapshot.db")
-	var preview *store.Store
+	ok := false
 	defer func() {
-		if preview == nil {
-			_ = os.RemoveAll(dir)
+		if !ok {
+			_ = preview.Close()
 		}
 	}()
-	var source store.DBTX = im.st.DB
+
+	srcDB := im.st.DB.DB
 	if filename != "" {
 		reader, err := sql.Open("sqlite", store.SQLiteURI(filename)+"?mode=ro&_pragma=busy_timeout(10000)")
 		if err != nil {
 			return nil, nil, err
 		}
+		reader.SetMaxOpenConns(1)
 		defer reader.Close()
-		source = reader
+		srcDB = reader
 	}
-	if _, err := source.ExecContext(ctx, `VACUUM main INTO ?`, store.SQLiteURI(path)); err != nil {
-		return nil, nil, err
-	}
-	preview, err = store.Open(ctx, path)
+
+	srcTx, err := srcDB.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, nil, err
 	}
-	return preview, func() {
-		_ = preview.Close()
-		_ = os.RemoveAll(dir)
-	}, nil
+	defer func() { _ = srcTx.Rollback() }()
+
+	dstTx, err := preview.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = dstTx.Rollback() }()
+
+	for _, table := range []string{"groups", "user_templates", "users", "user_groups"} {
+		if err := copyTable(ctx, srcTx, dstTx, table); err != nil {
+			return nil, nil, err
+		}
+	}
+	var lastID int64
+	if err := srcTx.QueryRowContext(ctx, `SELECT last_id FROM user_sequence`).Scan(&lastID); err != nil {
+		return nil, nil, err
+	}
+	if _, err := dstTx.ExecContext(ctx, `UPDATE user_sequence SET last_id = ?`, lastID); err != nil {
+		return nil, nil, err
+	}
+	if err := copyUserTriggers(ctx, srcTx, dstTx); err != nil {
+		return nil, nil, err
+	}
+	if err := dstTx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	ok = true
+	return preview, func() { _ = preview.Close() }, nil
+}
+
+func copyTable(ctx context.Context, src, dst *sql.Tx, table string) error {
+	rows, err := src.QueryContext(ctx, `SELECT * FROM `+table)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	cols, err := rows.Columns()
+	if err != nil {
+		return err
+	}
+	if len(cols) == 0 {
+		return nil
+	}
+
+	quoted := make([]string, len(cols))
+	placeholders := make([]string, len(cols))
+	for i, c := range cols {
+		quoted[i] = `"` + strings.ReplaceAll(c, `"`, `""`) + `"`
+		placeholders[i] = "?"
+	}
+	stmt, err := dst.PrepareContext(ctx, `INSERT INTO `+table+` (`+strings.Join(quoted, ", ")+`) VALUES (`+strings.Join(placeholders, ", ")+`)`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stmt.Close() }()
+
+	vals := make([]any, len(cols))
+	ptrs := make([]any, len(cols))
+	for i := range vals {
+		ptrs[i] = &vals[i]
+	}
+	for rows.Next() {
+		if err := rows.Scan(ptrs...); err != nil {
+			return err
+		}
+		if _, err := stmt.ExecContext(ctx, vals...); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+func copyUserTriggers(ctx context.Context, src, dst *sql.Tx) error {
+	existing := map[string]bool{}
+	dstRows, err := dst.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='trigger'`)
+	if err != nil {
+		return err
+	}
+	for dstRows.Next() {
+		var name string
+		if err := dstRows.Scan(&name); err != nil {
+			dstRows.Close()
+			return err
+		}
+		existing[name] = true
+	}
+	if err := dstRows.Err(); err != nil {
+		dstRows.Close()
+		return err
+	}
+	dstRows.Close()
+
+	rows, err := src.QueryContext(ctx, `SELECT name, sql FROM sqlite_master
+		WHERE type='trigger' AND sql IS NOT NULL
+		AND tbl_name IN ('groups', 'user_templates', 'users', 'user_groups', 'group_access', 'user_sequence')`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name, ddl string
+		if err := rows.Scan(&name, &ddl); err != nil {
+			return err
+		}
+		if existing[name] {
+			continue
+		}
+		if _, err := dst.ExecContext(ctx, ddl); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
 }
 
 func (im *Importer) importRows(ctx context.Context, q store.DBTX, f *ExportFile, rep *Report) {

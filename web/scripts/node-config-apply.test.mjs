@@ -12,10 +12,11 @@ const { outputText } = ts.transpileModule(source, {
 })
 const loadModal = new Function('require', 'exports', outputText)
 
-function renderModal({ tab = 'summary', preview = null, paste = false, append = false, node = {}, templates = [], initialTemplateId = 'new', saveAsTemplate = false, title = '', replace = '', needsDomain = false, onPreviewPayload } = {}) {
+function renderModal({ tab = 'summary', preview = null, paste = false, append = false, grantDefaultGroup = false, node = {}, templates = [], groups = null, initialTemplateId = 'new', saveAsTemplate = false, title = '', replace = '', needsDomain = false, onPreviewPayload } = {}) {
   // Seed the modal between requests so all preview tabs can be rendered without a browser.
   const states = {
     2: append,
+    3: grantDefaultGroup,
     6: paste ? { configJson: '{"inbounds":[]}', needs: { needsDomain } } : null,
     8: [{ kind: 'open_port', port: 8080 }, { kind: 'open_port', port: 70000 }],
     10: saveAsTemplate,
@@ -47,7 +48,9 @@ function renderModal({ tab = 'summary', preview = null, paste = false, append = 
       Field: ({ children }) => children,
       Icon: () => null,
       Modal: ({ children, footer }) => createElement('section', null, children, footer),
-      useLoad: () => ({ data: templates }),
+      useLoad: (_fn, _deps, _refresh, opts) => ({
+        data: (typeof opts === 'string' ? opts : opts?.cacheKey) === 'groups' ? groups : templates,
+      }),
       useAction: () => {},
     },
     '../xrayRouting': { hasBlockRuTraffic: () => false },
@@ -84,7 +87,10 @@ test('append preview highlights the pasted row and explains errors in retained p
 })
 
 test('an unfinished template save keeps the preview and domain field active, but blocks Apply', () => {
-  for (const draft of [{}, { title: 'Template', replace: 'missing' }]) {
+  for (const [draft, wantKey] of [
+    [{}, /nodes\.template_save_incomplete/],
+    [{ title: 'Template', replace: 'missing' }, /nodes\.template_save_target_missing/],
+  ]) {
     let payload
     const html = renderModal({
       paste: true, saveAsTemplate: true, ...draft, needsDomain: true,
@@ -95,7 +101,7 @@ test('an unfinished template save keeps the preview and domain field active, but
     assert.equal(payload.configJson, '{"inbounds":[]}')
     assert.equal(payload.saveAsTemplate, undefined)
     assert.equal(payload.grantDefaultGroup, false)
-    assert.match(html, /nodes\.template_save_incomplete/)
+    assert.match(html, wantKey)
     assert.match(html, /preview-pane[\s\S]+placeholder=/)
     assert.match(html, /class="btn primary" disabled=""/)
   }
@@ -178,5 +184,40 @@ test('multi-template node preselects all applied templates when initialTemplateI
   assert.match(html, /class="tpl-pick-btn selected"><div[^>]*><b[^>]*>hy2<\/b>/)
   assert.match(html, /class="tpl-pick-btn"><div[^>]*><b[^>]*>vision<\/b>/)
 })
+
+test('grantDefaultGroup checkbox is shown only on unconfigured nodes when default group lacks AccessAll', () => {
+  for (const tc of [
+    { name: 'default group absent', groups: [], node: { hasConfig: false } },
+    { name: 'default group has all', groups: [{ id: 1, name: 'Основная', rules: [{ kind: 'all', refId: 0 }] }], node: { hasConfig: false } },
+    { name: 'default group has all_everything', groups: [{ id: 1, name: 'Основная', rules: [{ kind: 'all_everything', refId: 0 }] }], node: { hasConfig: false } },
+    { name: 'default group excludes node', groups: [{ id: 1, name: 'Основная', rules: [{ kind: 'node_exclude', refId: 1 }] }], node: { id: 1, hasConfig: false } },
+    { name: 'configured node', groups: [{ id: 1, name: 'Основная', rules: [] }], node: { hasConfig: true } },
+  ]) {
+    let payload
+    const html = renderModal({
+      ...tc,
+      grantDefaultGroup: true,
+      onPreviewPayload: value => { payload = value },
+    })
+    assert.doesNotMatch(html, /nodes\.grant_default_group/, tc.name)
+    assert.equal(payload.grantDefaultGroup, false, tc.name)
+  }
+
+  for (const tc of [
+    { name: 'loading groups', groups: null },
+    { name: 'granular default group', groups: [{ id: 1, name: 'Основная', rules: [{ kind: 'node', refId: 99 }] }] },
+  ]) {
+    let payload
+    const html = renderModal({
+      node: { id: 1, hasConfig: false, inbounds: [] },
+      groups: tc.groups,
+      grantDefaultGroup: true,
+      onPreviewPayload: value => { payload = value },
+    })
+    assert.match(html, /nodes\.grant_default_group/, tc.name)
+    assert.equal(payload.grantDefaultGroup, true, tc.name)
+  }
+})
+
 
 

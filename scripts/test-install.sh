@@ -454,24 +454,29 @@ TEST
   eval "$(sed -n '/^commit_migration_handoff()/,/^}/p; /^wait_active()/,/^}/p' scripts/install.sh)"
   DATA="$tmp/panel" NODE_DATA="$tmp/node" MIGRATE_FROM=fixture
   PUBLIC_IP="" BACKUP_REMOTE_NODES=0 MIGRATE_SOURCE_IP="" MIGRATE_URL=""
-  red() { :; }; green() { :; }; info() { :; }; sleep() { :; }
+  red() { :; }; green() { :; }; info() { :; }
+  slept=0
+  sleep() { slept=$((slept + $1)); SECONDS=$((SECONDS + $1)); }
   systemctl() { if [[ $1 == is-active ]]; then echo active; else echo 42; fi; }
   curl() {
     [[ "$*" == *"--unix-socket $want "* ]] || return 1
     if [[ -e "$tmp/slow" ]]; then rm "$tmp/slow"; return 1; fi
     echo "$pid_reply"
   }
-  want="$NODE_DATA/vynel-node.ready.sock" pid_reply=41
-  if wait_active vynel-node 7 ready; then exit 1; fi
+  want="$NODE_DATA/vynel-node.ready.sock" pid_reply=41 slept=0
+  if wait_active vynel-node 30 ready; then exit 1; fi
+  (( slept >= 30 && slept <= 34 )) || exit 1
   pid_reply=42
   touch "$tmp/slow"
-  wait_active vynel-node 7 ready || exit 1
+  wait_active vynel-node 30 ready || exit 1
   want="$DATA/vynel.ready.sock"
-  wait_active vynel 6 ready || exit 1
-  want="$DATA/vynel-standby.ready.sock"
-  admin() { echo "$*" >>"$tmp/resumes"; [[ $mode != resume-fails ]]; }
+  wait_active vynel 30 ready || exit 1
+  admin() {
+    echo "$*" >>"$tmp/resumes"
+    [[ "$*" != "bot resume" || $mode != resume-fails ]]
+  }
   vynel() {
-    [[ "$*" == "migrate commit fixture --data-dir $DATA" ]] || return 1
+    [[ "$*" == "migrate commit fixture" ]] || return 1
     [[ $mode != rejected ]] || return 1
     if [[ -f "$tmp/lost" ]]; then rm "$tmp/lost"; return 1; fi
     echo "handoff committed"
@@ -482,7 +487,7 @@ TEST
   mode=lost
   touch "$tmp/lost"
   commit_migration_handoff
-  [[ $MIGRATE_HANDOFF == ok && "$(cat "$tmp/resumes")" == "bot resume" ]] || exit 1
+  [[ $MIGRATE_HANDOFF == ok && "$(cat "$tmp/resumes")" == $'setting webhooks.paused false\nbot resume' ]] || exit 1
   mode=resume-fails
   commit_migration_handoff
   [[ $MIGRATE_HANDOFF == resume_failed ]]

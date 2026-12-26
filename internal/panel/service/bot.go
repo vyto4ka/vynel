@@ -84,9 +84,6 @@ func (s *Service) BotToken(ctx context.Context) string {
 
 // BotPaused reports whether the Telegram bot is paused (standby or handed off to a new server).
 func (s *Service) BotPaused(ctx context.Context) bool {
-	if paused, err := store.WritesPaused(ctx, s.st.DB); err != nil || paused {
-		return true
-	}
 	v, _ := s.settingFresh(ctx, SettingBotPaused, "")
 	return strings.TrimSpace(v) == "true"
 }

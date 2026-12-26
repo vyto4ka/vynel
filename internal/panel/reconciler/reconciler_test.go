@@ -14,47 +14,6 @@ import (
 	"github.com/vyto4ka/vynel/internal/xrayconf"
 )
 
-func alwaysPush() bool { return true }
-
-func TestHandoffHoldsRemoteConfigUntilActive(t *testing.T) {
-	ctx := t.Context()
-	st, err := store.Open(ctx, ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	r := New(service.New(st), nil)
-	r.desired[1] = bigDesired(1, "pending")
-	r.blocks = &nodev1.IPBlocks{}
-	hello := &nodev1.Hello{Capabilities: []string{CapIPLimit}}
-	remote := &session{r: r, nodeID: 1, hello: hello, blocksVer: -1}
-	push := func(s *session) []*nodev1.PanelMessage {
-		allowed := func() bool { return s.mayPushConfig(ctx) }
-		return append(s.next(allowed), s.nextBlocks(allowed)...)
-	}
-	setPhase := func(phase string) {
-		t.Helper()
-		if _, err := st.DB.ExecContext(ctx, `INSERT INTO migration_handoff(id,snapshot,phase) VALUES(1,'test',?)
-			ON CONFLICT(id) DO UPDATE SET phase=excluded.phase`, phase); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for _, phase := range []string{"standby", "committed"} {
-		setPhase(phase)
-		if msgs := push(remote); len(msgs) != 0 || remote.pending != nil || remote.blocksVer != -1 {
-			t.Fatalf("%s advanced remote delivery: %v", phase, msgs)
-		}
-		local := &session{r: r, nodeID: 1, local: true, hello: hello, blocksVer: -1}
-		if msgs := push(local); len(msgs) != 2 || msgs[0].GetSnapshot() == nil || msgs[1].GetIpBlocks() == nil {
-			t.Fatalf("%s blocked local bootstrap: %v", phase, msgs)
-		}
-	}
-	setPhase("active")
-	if msgs := push(remote); len(msgs) != 2 || msgs[0].GetSnapshot() == nil || msgs[1].GetIpBlocks() == nil {
-		t.Fatalf("active did not send retained updates: %v", msgs)
-	}
-}
-
 func TestStatsFailureStopsCumulativeAcknowledgments(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -128,12 +87,12 @@ func TestAckTimeoutAfterDesiredStateReverts(t *testing.T) {
 	original, change := bigDesired(1, "original"), bigDesired(2, "change")
 	s := &session{r: r, nodeID: 1, applied: original, appliedH: original.Hash, hello: &nodev1.Hello{}}
 	r.desired[1] = change
-	if msgs := s.next(alwaysPush); len(msgs) != 1 || msgs[0].GetDelta().GetHash() != change.Hash {
+	if msgs := s.next(); len(msgs) != 1 || msgs[0].GetDelta().GetHash() != change.Hash {
 		t.Fatal("expected a delta for the change")
 	}
 
 	r.desired[1] = original
-	if msgs := s.next(alwaysPush); len(msgs) != 1 || msgs[0].GetSnapshot().GetHash() != original.Hash {
+	if msgs := s.next(); len(msgs) != 1 || msgs[0].GetSnapshot().GetHash() != original.Hash {
 		t.Fatal("did not resend the original config after the missing acknowledgement")
 	}
 }
@@ -144,7 +103,7 @@ func TestFlowChangeSendsSnapshot(t *testing.T) {
 	to.Inbounds[0].Flow = "xtls-rprx-vision"
 	s := &session{r: r, nodeID: 1, applied: from, appliedH: from.Hash, hello: &nodev1.Hello{}}
 	r.desired[1] = to
-	msgs := s.next(alwaysPush)
+	msgs := s.next()
 	if len(msgs) != 1 || msgs[0].GetSnapshot() == nil {
 		t.Fatal("inbound flow change requires a snapshot for existing users")
 	}
@@ -197,11 +156,11 @@ func TestNextSendsParts(t *testing.T) {
 	r.desired[1], r.revision[1] = ds, 3
 
 	s.hello = &nodev1.Hello{}
-	if msgs := s.next(alwaysPush); len(msgs) != 1 || msgs[0].GetSnapshot().GetParts() != 0 {
+	if msgs := s.next(); len(msgs) != 1 || msgs[0].GetSnapshot().GetParts() != 0 {
 		t.Fatalf("old agent: %d messages", len(msgs))
 	}
 	s.pending, s.hello = nil, &nodev1.Hello{Capabilities: []string{CapChunks}}
-	msgs := s.next(alwaysPush)
+	msgs := s.next()
 	if len(msgs) < 4 {
 		t.Fatalf("agent with chunks: %d messages", len(msgs))
 	}
@@ -215,13 +174,13 @@ func TestNextSendsParts(t *testing.T) {
 	}
 	// The node acknowledged the small state; now almost every user changes.
 	s.pending, s.applied, s.appliedH = nil, bigDesired(10, "small"), "small"
-	if msgs := s.next(alwaysPush); len(msgs) < 4 || msgs[0].GetSnapshot() == nil {
+	if msgs := s.next(); len(msgs) < 4 || msgs[0].GetSnapshot() == nil {
 		t.Fatalf("huge delta: %d messages, first %T", len(msgs), msgs[0].Msg)
 	}
 	// A small change stays a delta.
 	r.desired[1] = bigDesired(11, "small+1")
 	s.pending = nil
-	if msgs := s.next(alwaysPush); len(msgs) != 1 || msgs[0].GetDelta() == nil {
+	if msgs := s.next(); len(msgs) != 1 || msgs[0].GetDelta() == nil {
 		t.Fatalf("small delta: %d messages", len(msgs))
 	}
 }

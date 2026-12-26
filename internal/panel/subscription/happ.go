@@ -505,7 +505,7 @@ func xrayRawOutbound(raw, tag string) (map[string]any, string, bool) {
 	if err != nil || port < 1 || port > 65535 {
 		return nil, "", false
 	}
-	remark, _ := url.PathUnescape(u.Fragment)
+	remark := u.Fragment
 	if idx := strings.Index(remark, "?serverDescription="); idx >= 0 {
 		remark = remark[:idx]
 	}
@@ -531,8 +531,6 @@ func xrayRawOutbound(raw, tag string) (map[string]any, string, bool) {
 		tls := map[string]any{"serverName": sni}
 		if pcs := q.Get("pcs"); pcs != "" {
 			tls["pinnedPeerCertSha256"] = pcs
-		} else if pin := q.Get("pinSHA256"); pin != "" {
-			tls["pinnedPeerCertSha256"] = pin
 		}
 		if vcn := q.Get("vcn"); vcn != "" {
 			tls["verifyPeerCertByName"] = vcn
@@ -624,13 +622,11 @@ func xrayRawOutbound(raw, tag string) (map[string]any, string, bool) {
 			}
 		}
 		ob := service.HostOutbound(h, userStr, tag)
-		if sec == "tls" && (q.Get("pcs") != "" || q.Get("pinSHA256") != "" || q.Get("vcn") != "") {
+		if sec == "tls" && (q.Get("pcs") != "" || q.Get("vcn") != "") {
 			if ss, ok := ob["streamSettings"].(map[string]any); ok {
 				if ts, ok := ss["tlsSettings"].(map[string]any); ok {
 					if pcs := q.Get("pcs"); pcs != "" {
 						ts["pinnedPeerCertSha256"] = pcs
-					} else if pin := q.Get("pinSHA256"); pin != "" {
-						ts["pinnedPeerCertSha256"] = pin
 					}
 					if vcn := q.Get("vcn"); vcn != "" {
 						ts["verifyPeerCertByName"] = vcn
@@ -780,9 +776,7 @@ func xrayVMessOutbound(encoded, tag string) (map[string]any, string, bool) {
 
 func xrayVerifiedTLS(values ...string) bool {
 	for _, v := range values {
-		switch v {
-		case "", "0", "false":
-		default:
+		if v != "" && v != "0" && !strings.EqualFold(v, "false") {
 			return false
 		}
 	}

@@ -48,7 +48,7 @@ func TestIPBlocksLatestEvaluationWins(t *testing.T) {
 
 	r.setBlocks()
 	existing := &session{r: r, nodeID: 2, hello: s.hello, blocksVer: -1}
-	if prev := existing.nextBlocks(alwaysPush); len(prev) != 1 || len(prev[0].GetIpBlocks().GetBlocks()) == 0 {
+	if prev := existing.nextBlocks(); len(prev) != 1 || len(prev[0].GetIpBlocks().GetBlocks()) == 0 {
 		t.Fatal("connected node did not receive initial block")
 	}
 	ips.SetLimits(2, nil)
@@ -67,10 +67,10 @@ func TestIPBlocksLatestEvaluationWins(t *testing.T) {
 	if len(ips.Blocks()) != 0 {
 		t.Fatal("tracker unexpectedly blocks an address after raising the limit")
 	}
-	if cleared := existing.nextBlocks(alwaysPush); len(cleared) != 1 || len(cleared[0].GetIpBlocks().GetBlocks()) != 0 {
+	if cleared := existing.nextBlocks(); len(cleared) != 1 || len(cleared[0].GetIpBlocks().GetBlocks()) != 0 {
 		t.Fatal("connected node retained stale block")
 	}
-	sent := s.nextBlocks(alwaysPush)
+	sent := s.nextBlocks()
 	if len(sent) != 1 {
 		t.Fatalf("fresh session got %d block messages, want 1", len(sent))
 	}

@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -85,20 +84,13 @@ func Open(ctx context.Context, cfg Config) (*Panel, func(), error) {
 		return nil, nil, err
 	}
 	svc := service.New(st)
-	paused, err := store.WritesPaused(ctx, st.DB)
-	if err != nil {
+	if err := svc.EnsureDefaults(ctx); err != nil {
 		st.Close()
 		return nil, nil, err
 	}
-	if !paused {
-		if err := svc.EnsureDefaults(ctx); err != nil {
-			st.Close()
-			return nil, nil, err
-		}
-		if err := svc.EnsureWebDefaults(ctx); err != nil {
-			st.Close()
-			return nil, nil, err
-		}
+	if err := svc.EnsureWebDefaults(ctx); err != nil {
+		st.Close()
+		return nil, nil, err
 	}
 	authority, err := ca.LoadOrCreate(filepath.Join(cfg.DataDir, "ca"))
 	if err != nil {
@@ -110,7 +102,7 @@ func Open(ctx context.Context, cfg Config) (*Panel, func(), error) {
 		st.Close()
 		return nil, nil, err
 	}
-	if sni == "" && !paused {
+	if sni == "" {
 		b := make([]byte, 3)
 		_, _ = rand.Read(b)
 		sni = "gw-" + hex.EncodeToString(b) + ".internal"
@@ -121,7 +113,7 @@ func Open(ctx context.Context, cfg Config) (*Panel, func(), error) {
 	}
 	for _, setting := range [][2]string{{service.SettingGatewayAddr, cfg.GatewayAddr}, {service.SettingGatewayListen, cfg.GatewayListen}} {
 		key, value := setting[0], setting[1]
-		if value != "" && !paused {
+		if value != "" {
 			cur, _ := svc.Setting(ctx, key, "")
 			if cur != value {
 				if err := svc.SetSetting(ctx, service.ActorSystem, key, value); err != nil {
@@ -393,40 +385,6 @@ func nodeAction(rec *reconciler.Reconciler) func(ctx context.Context, nodeID int
 	}
 }
 
-// The restored installation must not accept traffic or run workers before confirmation.
-func waitForHandoff(ctx context.Context, svc *service.Service, dataDir string, probe func(context.Context) bool) error {
-	_, _, phase, err := store.Handoff(ctx, svc.Store().DB)
-	if err != nil || phase != "standby" {
-		return err
-	}
-	wait, cancel := context.WithCancel(ctx)
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- ready.Serve(wait, dataDir, "vynel-standby", probe) }()
-	tick := time.NewTicker(250 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case err := <-done:
-			if err == nil {
-				return ctx.Err()
-			}
-			return err
-		case <-tick.C:
-			_, _, phase, err = store.Handoff(ctx, svc.Store().DB)
-			if err != nil {
-				return err
-			}
-			if phase != "standby" {
-				svc.Invalidate()
-				return nil
-			}
-		}
-	}
-}
-
 // Run runs the panel until ctx ends.
 func Run(ctx context.Context, cfg Config) error {
 	if cfg.Log == nil {
@@ -437,21 +395,6 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 	defer closeFn()
-	_, _, phase, err := store.Handoff(ctx, p.Service.Store().DB)
-	if err != nil {
-		return err
-	}
-	var standby atomic.Bool
-	standby.Store(phase == "standby")
-	guard := func(handler http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if standby.Load() {
-				http.Error(w, "migration in progress", http.StatusServiceUnavailable)
-				return
-			}
-			handler.ServeHTTP(w, r)
-		})
-	}
 	gatewayReady, siteReady := make(chan struct{}), make(chan struct{})
 	p.Gateway.Ready = func() { close(gatewayReady) }
 	siteStarted := sync.OnceFunc(func() { close(siteReady) })
@@ -469,8 +412,8 @@ func Run(ctx context.Context, cfg Config) error {
 			}
 		}()
 	}
-	subHTTP := newRebindableHTTP("subscriptions", guard(p.Subscriptions), p.Service.EffectiveSubListen, cfg.Log.With("component", "subscriptions"))
-	webHTTP := newRebindableHTTP("web panel", guard(p.Web), p.Service.EffectiveWebListen, cfg.Log.With("component", "web"))
+	subHTTP := newRebindableHTTP("subscriptions", p.Subscriptions, p.Service.EffectiveSubListen, cfg.Log.With("component", "subscriptions"))
+	webHTTP := newRebindableHTTP("web panel", p.Web, p.Service.EffectiveWebListen, cfg.Log.With("component", "web"))
 	p.Service.ReserveListener = func(key, addr string) (func(), error) {
 		if key == service.SettingSubListen {
 			return subHTTP.Reserve(addr)
@@ -534,6 +477,7 @@ func Run(ctx context.Context, cfg Config) error {
 			return nil
 		})
 	}
+	var siteRunning func() bool
 	decoySeed, _ := p.Service.Setting(ctx, service.SettingDecoySeed, "")
 	if cfg.WithNode {
 		node, err := p.Service.EnsureLocalNode(ctx, cfg.LocalNode)
@@ -565,6 +509,8 @@ func Run(ctx context.Context, cfg Config) error {
 			return err
 		}
 		defer m.Close()
+		var nginxNeeded atomic.Bool
+		siteRunning = func() bool { return !nginxNeeded.Load() || m.Running() }
 		// The «Ноды» page shows this server's certificates: read them from the same manager.
 		p.Service.SelfCertStatus = func(domain string) (certs.Status, bool) {
 			st, err := m.Certs.Status(domain)
@@ -573,6 +519,7 @@ func Run(ctx context.Context, cfg Config) error {
 		p.Service.SelfCertRenew = m.ForceRenewCerts
 		run("nginx", func() error {
 			return panelNginxLoop(ctx, p.Service, m, panelWebKick, func(conf string) {
+				nginxNeeded.Store(conf != "")
 				if updateProxyPorts != nil {
 					updateProxyPorts(firewall.NginxPorts(conf))
 				}
@@ -596,21 +543,7 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	// Requests can read the certificate callbacks as soon as the listeners start.
 	// Initialize the local node or web server above before exposing the service.
-	geoStart := make(chan struct{})
-	if !standby.Load() {
-		close(geoStart)
-	}
-	run("geo files", func() error {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-geoStart:
-		}
-		if err := store.CheckWrites(ctx, p.Service.Store().DB); err == nil {
-			p.Service.EnsureGeoFiles(ctx)
-		}
-		return nil
-	})
+	run("geo files", func() error { p.Service.EnsureGeoFiles(ctx); return nil })
 	run("reconciler", func() error { return p.Reconciler.Run(ctx) })
 	run("webhooks", func() error { return p.Service.RunWebhooks(ctx) })
 	run("gateway", func() error { return p.Gateway.Serve(ctx, cfg.GatewayListen) })
@@ -633,15 +566,10 @@ func Run(ctx context.Context, cfg Config) error {
 			if p.Service.Store().DB.PingContext(c) != nil {
 				return false
 			}
-			return p.LocalNode == nil || p.LocalNode.Healthy(c)
-		}
-		if standby.Load() {
-			if err := waitForHandoff(ctx, p.Service, cfg.DataDir, probe); err != nil {
-				return err
+			if p.LocalNode != nil {
+				return p.LocalNode.Healthy(c)
 			}
-			standby.Store(false)
-			close(geoStart)
-			p.Reconciler.Notify()
+			return siteRunning == nil || siteRunning()
 		}
 		return ready.Serve(ctx, cfg.DataDir, "vynel", probe)
 	})

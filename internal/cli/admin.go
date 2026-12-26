@@ -48,11 +48,7 @@ func openService(ctx context.Context, allowCreate bool) (*service.Service, func(
 		return nil, nil, err
 	}
 	s := service.New(st)
-	paused, err := store.WritesPaused(ctx, st.DB)
-	if err == nil && !paused {
-		err = s.EnsureDefaults(ctx)
-	}
-	if err != nil {
+	if err := s.EnsureDefaults(ctx); err != nil {
 		st.Close()
 		return nil, nil, err
 	}
