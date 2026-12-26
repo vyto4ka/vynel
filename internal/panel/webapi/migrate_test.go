@@ -329,9 +329,9 @@ func TestMigratePullRollbackAndBotBarrier(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv := New(Config{Service: svc, DataDir: filepath.Join(dir, "missing")})
-	checkRollback := func(ctxPull context.Context) error {
+	checkRollback := func() error {
 		t.Helper()
-		_, _, err := srv.preparePull(ctxPull, secret)
+		_, _, err := srv.preparePull(ctx, secret)
 		if err == nil {
 			t.Fatal("unexpected archive")
 		}
@@ -340,14 +340,14 @@ func TestMigratePullRollbackAndBotBarrier(t *testing.T) {
 		}
 		return err
 	}
-	if err := checkRollback(ctx); !errors.Is(err, os.ErrNotExist) {
+	if err := checkRollback(); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
 	}
 	srv.cfg.DataDir = dir
 	if _, err := st.DB.ExecContext(ctx, "CREATE TRIGGER reject_snapshot BEFORE DELETE ON settings WHEN OLD.key='migrate.token' BEGIN SELECT RAISE(ABORT,'reject snapshot'); END"); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkRollback(ctx); !strings.Contains(err.Error(), "reject snapshot") {
+	if err := checkRollback(); !strings.Contains(err.Error(), "reject snapshot") {
 		t.Fatal(err)
 	}
 	if _, err := st.DB.ExecContext(ctx, "DROP TRIGGER reject_snapshot"); err != nil {
@@ -357,10 +357,9 @@ func TestMigratePullRollbackAndBotBarrier(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv.cfg.Bot = bot.New(bot.Config{Service: svc, API: "http://127.0.0.1:1"})
-	short, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-	defer cancel()
+	// Let the bot timeout start after SQLite has installed the write fence.
 	var he *httpError
-	if err := checkRollback(short); !errors.As(err, &he) || he.code != 503 {
+	if err := checkRollback(); !errors.As(err, &he) || he.code != 503 {
 		t.Fatalf("unresponsive bot: %v", err)
 	}
 	botCtx, stop := context.WithCancel(ctx)
