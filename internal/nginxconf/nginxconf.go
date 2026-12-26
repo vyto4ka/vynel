@@ -31,7 +31,7 @@ import (
 const (
 	KindDecoy  = "decoy"  // static decoy site (self-steal target, subscription domain root)
 	KindProxy  = "proxy"  // plain reverse proxy (subscriptions, the web panel)
-	KindStream = "stream" // streaming reverse proxy for XHTTP: no buffering, long timeouts
+	KindStream = "stream" // streaming reverse proxy for XHTTP (h2c via grpc_pass): unbuffered, 1m body window, long timeouts
 	KindRaw    = "raw"    // directives written in a profile template, placed in the location as is
 )
 
@@ -204,6 +204,7 @@ func Build(spec Spec) (string, error) {
 		w(0, "stream {")
 		w(1, "proxy_connect_timeout 5s;")
 		w(1, "proxy_timeout 1h;")
+		w(1, "proxy_buffer_size 64k;")
 		w(1, "preread_timeout 5s;")
 		for i, st := range spec.Streams {
 			if st.Default == "" {
@@ -625,14 +626,16 @@ func location(w func(int, string, ...any), r Route, dt *decoyTarget, seen map[st
 			return err
 		}
 		w(2, "location %s {", locationPath(p))
-		w(3, "proxy_pass http://%s;", r.Upstream)
-		proxyHeaders(w, 3)
-		w(3, "proxy_buffering off;")
-		w(3, "proxy_request_buffering off;")
-		w(3, "proxy_read_timeout 1h;")
-		w(3, "proxy_send_timeout 1h;")
+		w(3, "grpc_pass grpc://%s;", r.Upstream)
+		grpcHeaders(w, 3)
+		w(3, "grpc_buffer_size 64k;")
+		w(3, "grpc_read_timeout 1h;")
+		w(3, "grpc_send_timeout 1h;")
 		w(3, "send_timeout 1h;")
 		w(3, "client_max_body_size 0;")
+		// Match Go http2.Server's 1 MiB stream receive window so unbuffered XHTTP uploads
+		// are not throttled by nginx's 16 KiB default client_body_buffer_size.
+		w(3, "client_body_buffer_size 1m;")
 		w(3, "client_body_timeout 1h;")
 		w(2, "}")
 	case KindRaw:
@@ -655,6 +658,13 @@ func proxyHeaders(w func(int, string, ...any), indent int) {
 	w(indent, "proxy_set_header X-Real-IP $remote_addr;")
 	w(indent, "proxy_set_header X-Forwarded-For $remote_addr;")
 	w(indent, "proxy_set_header X-Forwarded-Proto https;")
+}
+
+func grpcHeaders(w func(int, string, ...any), indent int) {
+	w(indent, "grpc_set_header Host $http_host;")
+	w(indent, "grpc_set_header X-Real-IP $remote_addr;")
+	w(indent, "grpc_set_header X-Forwarded-For $remote_addr;")
+	w(indent, "grpc_set_header X-Forwarded-Proto https;")
 }
 
 func checkAddr(a string) error {

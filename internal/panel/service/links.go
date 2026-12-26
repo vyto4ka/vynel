@@ -201,15 +201,19 @@ func (s *Service) HostFor(ctx context.Context, ni *store.NodeInbound) (Host, err
 		}
 		extra, _ := xs["extra"].(map[string]any)
 		h.Extra = copyMap(extra)
+		extraOverridden := false
 		if full, ok := hm["xhttp_client_extra"].(map[string]any); ok {
 			// A complete client object: the server extra holds keys a client must not get.
 			h.Extra = full
+			extraOverridden = true
 		}
 		if co, ok := hm["xhttp_client_only"].(map[string]any); ok {
 			for k, v := range co {
 				h.Extra[k] = v
 			}
+			extraOverridden = true
 		}
+		syncXHTTPMode(&h, extraOverridden)
 	}
 	if h.Address == "" || h.Port == 0 {
 		return Host{}, fmt.Errorf("inbound %s: connection point has no address or port", ni.Tag)
@@ -505,8 +509,10 @@ func DeriveHostFromInbound(
 		if fm, ok := hostOverrides["finalmask"].(map[string]any); ok && len(fm) > 0 {
 			h.FinalMask = copyMap(fm)
 		}
+		extraOverridden := false
 		if full, ok := hostOverrides["xhttp_client_extra"].(map[string]any); ok {
 			h.Extra = copyMap(full)
+			extraOverridden = true
 		}
 		if co, ok := hostOverrides["xhttp_client_only"].(map[string]any); ok {
 			if h.Extra == nil {
@@ -515,13 +521,34 @@ func DeriveHostFromInbound(
 			for k, v := range co {
 				h.Extra[k] = v
 			}
+			extraOverridden = true
 		}
+		syncXHTTPMode(&h, extraOverridden)
+	} else {
+		syncXHTTPMode(&h, false)
 	}
 
 	if h.Address == "" || h.Port == 0 {
 		return Host{}, fmt.Errorf("inbound %s: connection point has no address or port", r.Tag)
 	}
 	return h, nil
+}
+
+// syncXHTTPMode keeps Host.Mode aligned with extra.mode when the server leaves mode at
+// "auto"/"" or when host overrides supply client-specific extra. Xray's SplitHTTPConfig.Build
+// overwrites extra.Mode with the outer xhttpSettings.mode (or URI ?mode=), so leaving Host.Mode
+// at "auto" would silently discard extra.mode in Xray/Happ JSON and vless:// links.
+func syncXHTTPMode(h *Host, extraOverridden bool) {
+	if h.Network != "xhttp" || len(h.Extra) == 0 {
+		return
+	}
+	em, _ := h.Extra["mode"].(string)
+	if em == "" {
+		return
+	}
+	if extraOverridden || h.Mode == "" || h.Mode == "auto" {
+		h.Mode = em
+	}
 }
 
 func certDomainFromTLS(ts map[string]any) string {

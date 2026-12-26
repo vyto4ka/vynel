@@ -60,7 +60,7 @@ variables:
     scope: profile
     source: const
     default: auto
-    options: [auto, stream-up, packet-up]
+    options: [auto, stream-up, stream-one, packet-up]
     description: auto — Xray сам выбирает stream-up/packet-up по сети; stream-up — длинный POST вверх; packet-up — отдельные POST-пакеты. Один режим на IP:443.
   - name: FINGERPRINT
     scope: profile
@@ -82,12 +82,12 @@ variables:
     validate: path
     description: Своя заглушка вместо DECOY_SITE — абсолютный путь на сервере ноды к папке с index.html или к HTML-файлу; файлы должны быть доступны веб-серверу ноды (nginx или Caddy) на чтение; пусто — встроенный сайт DECOY_SITE
 
-# Server and client share one extra: it has no server-only keys. Matches the usual community
-# config: {"mode":"auto","xPaddingBytes":"100-1342"}.
+# Server and client share one extra: it has no server-only keys.
 xhttp_extra: |
   {
     "mode": "${XHTTP_MODE}",
-    "xPaddingBytes": "100-1342"
+    "xPaddingBytes": "150-1040",
+    "noGRPCHeader": true
   }
 
 xray_inbound: |

@@ -356,7 +356,7 @@ vless://UUID@nl2.example.com:443?type=tcp&security=reality&sni=nl2.example.com&f
 
 ### 4.4 nginx на ноде
 
-Правило `nginx_tls` создаёт сайт для домена источника с потоковым прокси на локальный инбаунд Xray (`KindStream` в `internal/nginxconf`):
+Правило `nginx_tls` создаёт сайт для домена источника с потоковым h2c-прокси на локальный инбаунд Xray (`KindStream` в `internal/nginxconf`):
 
 ```nginx
 server {
@@ -365,24 +365,24 @@ server {
     ssl_certificate     <data>/web/tls/origin.example.com/fullchain.pem;
     ssl_certificate_key <data>/web/tls/origin.example.com/privkey.pem;
     location ^~ /upload {
-        proxy_pass http://127.0.0.1:8085;
-        proxy_set_header Host $http_host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $remote_addr;
-        proxy_set_header X-Forwarded-Proto https;
-        proxy_buffering off;
-        proxy_request_buffering off;
-        proxy_read_timeout 1h;
-        proxy_send_timeout 1h;
+        grpc_pass grpc://127.0.0.1:8085;
+        grpc_set_header Host $http_host;
+        grpc_set_header X-Real-IP $remote_addr;
+        grpc_set_header X-Forwarded-For $remote_addr;
+        grpc_set_header X-Forwarded-Proto https;
+        grpc_buffer_size 64k;
+        grpc_read_timeout 1h;
+        grpc_send_timeout 1h;
         send_timeout 1h;
         client_max_body_size 0;
+        client_body_buffer_size 1m;
         client_body_timeout 1h;
     }
     location / { ... }                       # сайт-заглушка
 }
 ```
 
-На уровне `http` уже выставлен буфер `large_client_header_buffers 8 256k`, достаточный для больших кук. Сайт CDN-источника помечается как `default_server` и отвечает на любое имя и соединения без SNI, а также не ограничивается L7-лимитами `limit_req`/`limit_conn`, поскольку весь трафик приходит с общих edge-адресов CDN. При необходимости нестандартные директивы вписываются в `locationSnippet` и `serverSnippet` правила `nginx_tls` с учётом списка запрещённых директив (§1.3).
+Директива `grpc_pass` проксирует трафик в локальный Xray по чистому HTTP/2 (h2c) без буферизации запросов, а `client_body_buffer_size 1m` расширяет входящее окно HTTP/2 потока nginx со стандартных 16 КиБ до 1 МиБ, чтобы не резать скорость отдачи `stream-up` на высоком RTT. На уровне `http` уже выставлен буфер `large_client_header_buffers 8 256k`, достаточный для больших кук. Сайт CDN-источника помечается как `default_server` и отвечает на любое имя и соединения без SNI, а также не ограничивается L7-лимитами `limit_req`/`limit_conn`, поскольку весь трафик приходит с общих edge-адресов CDN. При необходимости нестандартные директивы вписываются в `locationSnippet` и `serverSnippet` правила `nginx_tls` с учётом списка запрещённых директив (§1.3).
 
 ### 4.5 Точка подключения для CDN
 
@@ -455,6 +455,7 @@ TCP 80  → nginx (ACME HTTP-01 для обоих доменов, редирек
 | Компонент | Что настраивается |
 |-----------|-------------------|
 | BBR, fq и TFO | `/etc/sysctl.d/90-vynel.conf`: `net.core.default_qdisc = fq`, `net.ipv4.tcp_congestion_control = bbr`, `net.ipv4.tcp_fastopen = 3` (при отсутствии модуля ядра агент вызывает `modprobe tcp_bbr`) |
+| TCP-буферы и задержка под нагрузкой | `tcp_slow_start_after_idle = 0`, `tcp_mtu_probing = 1`, `tcp_notsent_lowat = 131072` (ограничивает локальную буферизацию в сокете и снижает задержку под нагрузкой). RAM-адаптивные минимумы `net.core.rmem_max`, `net.core.wmem_max`, `net.ipv4.tcp_rmem` и `net.ipv4.tcp_wmem`: до 32 МиБ при RAM >= 1 ГБ (порог 900 МиБ в `/proc/meminfo` с учётом резерва ядра) и до 8 МиБ на серверах меньше 1 ГБ. Более высокие значения администратора не понижаются |
 | Сетевое усиление sysctl | `tcp_syncookies = 1`, `tcp_rfc1337 = 1`, `tcp_synack_retries = 2`, `tcp_fin_timeout = 15`, loose RPF `rp_filter = 2` (безопасен для multi-IP и WARP), запрет ICMP-редиректов и source routing (IPv4/IPv6), игнорирование широковещательных и некорректных ICMP-ответов |
 | Таймауты и размеры очередей conntrack | Сжатые таймауты очистки `nf_conntrack` для `syn_recv` (20 с), `syn_sent`/`fin_wait`/`time_wait` (30 с), `close_wait` (20 с), `unacknowledged` (60 с), `icmp` (10 с) без изменения таймаутов established-соединений. RAM-адаптивный порог `nf_conntrack_max` (65536 при RAM < 1 ГиБ, 131072 при >= 1 ГиБ, 262144 при >= 2 ГиБ, 524288 при >= 4 ГиБ) и минимальные пороги `tcp_max_syn_backlog` (8192), `somaxconn` (8192), `netdev_max_backlog` (16384), причём более высокие значения администратора не понижаются |
 | Лимит файловых дескрипторов | `LimitNOFILE=1048576` в systemd-юните `vynel-node` |
@@ -626,13 +627,13 @@ nginx слушает только TCP (HTTP/1.1 и HTTP/2 без HTTP/3), поэ
 | Параметр | Значение |
 |----------|----------|
 | Вход | TCP 443, Xray Reality с fallback на локальный nginx `127.0.0.1:8443` |
-| Транспорт | XHTTP, `mode: "auto"` (Xray сам выбирает `stream-up` или `packet-up`, при желании фиксируется в `config.json`) |
+| Транспорт | XHTTP, `mode: "auto"` (на Reality Xray выбирает `stream-one`, при желании режим фиксируется в `config.json` или `extra.mode`) |
 | Flow | нет (Vision поверх XHTTP не работает) |
-| `extra` | Единый объект `{"mode": "auto", "xPaddingBytes": "100-1342"}` для сервера и клиента |
+| `extra` | Единый объект `{"mode": "auto", "xPaddingBytes": "150-1040", "noGRPCHeader": true}` для сервера и клиента |
 | `path` | `/` (можно заменить в `config.json`) |
 | Fingerprint | `firefox` |
 | `minClientVer` | `1.0.0` |
-| Клиенты | Xray JSON, Happ JSON (`happ`) и `vless://`, Mihomo 1.19+ (`xhttp-opts`, `support-x25519mlkem768: true`). Чистый sing-box без XHTTP эту точку не получает |
+| Клиенты | Xray JSON, Happ JSON (`happ`), `vless://` (`keqwrt`), Mihomo 1.19+ (`xhttp-opts`, `support-x25519mlkem768: true`), Karing 1.2.26+. Чистый sing-box без XHTTP эту точку не получает |
 
 ### 10.2 Инбаунд и правила портов пресета
 
@@ -659,7 +660,11 @@ nginx слушает только TCP (HTTP/1.1 и HTTP/2 без HTTP/3), поэ
     "xhttpSettings": {
       "path": "/",
       "mode": "auto",
-      "extra": { "mode": "auto", "xPaddingBytes": "100-1342" }
+      "extra": {
+        "mode": "auto",
+        "xPaddingBytes": "150-1040",
+        "noGRPCHeader": true
+      }
     }
   }
 }
@@ -685,7 +690,7 @@ nginx слушает только TCP (HTTP/1.1 и HTTP/2 без HTTP/3), поэ
 Ссылка подписки строится автоматически в формате:
 
 ```text
-vless://UUID@example.com:443?encryption=none&type=xhttp&path=%2F&mode=auto&extra={"mode":"auto","xPaddingBytes":"100-1342"}&security=reality&sni=example.com&fp=firefox&pbk=PUB&sid=SID#...
+vless://UUID@example.com:443?encryption=none&type=xhttp&path=%2F&mode=auto&extra={"mode":"auto","noGRPCHeader":true,"xPaddingBytes":"150-1040"}&security=reality&sni=example.com&fp=firefox&pbk=PUB&sid=SID#...
 ```
 
 ## 11. Шаблон F: VLESS XHTTP Legacy (TLS, сертификат ноды)
@@ -703,12 +708,12 @@ vless://UUID@example.com:443?encryption=none&type=xhttp&path=%2F&mode=auto&extra
 | Тег инбаунда | `vless-xhttp-tls` |
 | Протокол и транспорт | VLESS (`decryption: "none"`), `network: "xhttp"`, `security: "tls"`, ALPN `["h2", "http/1.1"]` |
 | Сертификат | `vynel:cert:$NODE_DOMAIN` и `vynel:key:$NODE_DOMAIN` (правило `cert`, выпуск по HTTP-01 на порту 80) |
-| `path` и `mode` | `path: "/api/stream"`, `mode: "auto"`, `extra: {"mode": "auto", "xPaddingBytes": "100-1342"}` |
+| `path` и `mode` | `path: "/api/stream"`, `mode: "stream-up"` (явно, так как `auto` на обычном TLS откатывается в `packet-up`), `extra: {"mode": "stream-up", "xPaddingBytes": "150-1040", "noGRPCHeader": true}` |
 | `sockopt` | `tcpFastOpen: true`, `tcpcongestion: "bbr"` |
 | Правила `PortRule` | `direct` для `vless-xhttp-tls` и `cert` для `$NODE_DOMAIN` |
-| Клиенты | Xray JSON, Happ JSON (`happ`) и `vless://`, Mihomo 1.19+ (`xhttp-opts`), Karing 1.2.26+ (sing-box-extended с транспортом XHTTP) |
+| Клиенты | Xray JSON, Happ JSON (`happ`), `vless://` (`keqwrt`), Mihomo 1.19+ (`xhttp-opts`), Karing 1.2.26+ (sing-box-extended с транспортом XHTTP) |
 
-Когда `vless-xhttp-tls` (с непустым путём вроде `/api/stream` и сертификатом `vynel:cert:$NODE_DOMAIN`) делит TCP 443 с веб-панелью или Reality на том же или отдельном домене, панель автоматически переносит терминацию TLS в nginx (`KindStream`) и переводит XHTTP-инбаунд Xray на `127.0.0.1` без TLS. Клиентская подписка при этом по-прежнему указывает внешний порт `443` и `security=tls`. Отдельный порт или IP требуется только при корневом пути `/` или стороннем сертификате на том же домене.
+Когда `vless-xhttp-tls` (с непустым путём вроде `/api/stream` и сертификатом `vynel:cert:$NODE_DOMAIN`) делит TCP 443 с веб-панелью или Reality на том же или отдельном домене, панель автоматически переносит терминацию TLS в nginx (`KindStream`, проксирование `grpc_pass` по h2c с `client_body_buffer_size 1m`) и переводит XHTTP-инбаунд Xray на `127.0.0.1` без TLS. Клиентская подписка при этом по-прежнему указывает внешний порт `443` и `security=tls`. Отдельный порт или IP требуется только при корневом пути `/` или стороннем сертификате на том же домене.
 
 ## 12. Cloudflare WARP, базы GeoIP/GeoSite и другие протоколы
 

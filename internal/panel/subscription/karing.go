@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
@@ -149,9 +148,8 @@ func applyKaringXHTTPExtra(dst, extra map[string]any) {
 		if kk, ok := karingXHTTPKeys[k]; ok {
 			asStr := kk == "x_padding_bytes" || kk == "sc_max_each_post_bytes" || kk == "sc_min_posts_interval_ms" || kk == "sc_stream_up_server_secs"
 			if asStr {
-				switch n := v.(type) {
-				case int, int64, float64:
-					dst[kk] = fmt.Sprint(n)
+				if s, ok := formatXHTTPNum(v); ok {
+					dst[kk] = s
 					continue
 				}
 			}
@@ -163,23 +161,50 @@ func applyKaringXHTTPExtra(dst, extra map[string]any) {
 		for k, v := range xm {
 			if kk, ok := karingXmuxKeys[k]; ok {
 				if kk != "h_keep_alive_period" {
-					switch n := v.(type) {
-					case int, int64, float64:
-						out[kk] = fmt.Sprint(n)
+					if s, ok := formatXHTTPNum(v); ok {
+						out[kk] = s
 						continue
 					}
 				}
 				out[kk] = v
 			}
 		}
-		// sing-box-extended forbids setting both max_concurrency and max_connections at once.
-		if _, hasConc := out["max_concurrency"]; hasConc {
-			delete(out, "max_connections")
-		}
+		// sing-box-extended and Mihomo forbid setting both max_concurrency and max_connections at once.
+		normalizeXmuxConflict(out, "max_concurrency", "max_connections")
 		if len(out) > 0 {
 			dst["xmux"] = out
 		}
 	}
+}
+
+func normalizeXmuxConflict(m map[string]any, concKey, connKey string) {
+	conc, hasConc := m[concKey]
+	conn, hasConn := m[connKey]
+	if !hasConc || !hasConn {
+		return
+	}
+	if xmuxZero(conc) && !xmuxZero(conn) {
+		delete(m, concKey)
+		return
+	}
+	delete(m, connKey)
+}
+
+func xmuxZero(v any) bool {
+	s, ok := v.(string)
+	return ok && (s == "" || s == "0" || s == "0-0")
+}
+
+func formatXHTTPNum(v any) (string, bool) {
+	switch n := v.(type) {
+	case int:
+		return strconv.Itoa(n), true
+	case int64:
+		return strconv.FormatInt(n, 10), true
+	case float64:
+		return strconv.FormatFloat(n, 'f', -1, 64), true
+	}
+	return "", false
 }
 
 func karingXHTTPDownload(ds map[string]any) map[string]any {

@@ -44,8 +44,8 @@ variables:
   - name: XHTTP_MODE
     scope: profile
     source: const
-    default: auto
-    options: [auto, stream-up, packet-up]
+    default: stream-up
+    options: [auto, stream-up, stream-one, packet-up]
     description: auto — клиент сам выбирает режим; stream-up — длинный POST вверх; packet-up — отдельные POST-пакеты.
   - name: FINGERPRINT
     scope: profile
@@ -64,7 +64,8 @@ variables:
 xhttp_extra: |
   {
     "mode": "${XHTTP_MODE}",
-    "xPaddingBytes": "100-1342"
+    "xPaddingBytes": "150-1040",
+    "noGRPCHeader": true
   }
 
 xray_inbound: |

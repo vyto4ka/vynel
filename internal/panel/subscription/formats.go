@@ -305,13 +305,7 @@ func mihomoXHTTP(h service.Host) map[string]any {
 		}
 	}
 	if xm, ok := h.Extra["xmux"].(map[string]any); ok {
-		rs := map[string]any{}
-		for k, v := range xm {
-			if mk, ok := mihomoXmuxKeys[k]; ok {
-				rs[mk] = mihomoValue(v, mk != "h-keep-alive-period")
-			}
-		}
-		if len(rs) > 0 {
+		if rs := mihomoXmux(xm); len(rs) > 0 {
 			o["reuse-settings"] = rs
 		}
 	}
@@ -389,13 +383,7 @@ func mihomoDownloadSettings(ds map[string]any, mlkem bool) map[string]any {
 				}
 			}
 			if xm, ok := extra["xmux"].(map[string]any); ok {
-				rs := map[string]any{}
-				for k, v := range xm {
-					if mk, ok := mihomoXmuxKeys[k]; ok {
-						rs[mk] = mihomoValue(v, mk != "h-keep-alive-period")
-					}
-				}
-				if len(rs) > 0 {
+				if rs := mihomoXmux(xm); len(rs) > 0 {
 					out["reuse-settings"] = rs
 				}
 			}
@@ -404,14 +392,24 @@ func mihomoDownloadSettings(ds map[string]any, mlkem bool) map[string]any {
 	return out
 }
 
-// mihomoValue renders numbers as strings for Mihomo's string range fields.
+func mihomoXmux(xm map[string]any) map[string]any {
+	rs := map[string]any{}
+	for k, v := range xm {
+		if mk, ok := mihomoXmuxKeys[k]; ok {
+			rs[mk] = mihomoValue(v, mk != "h-keep-alive-period")
+		}
+	}
+	normalizeXmuxConflict(rs, "max-concurrency", "max-connections")
+	return rs
+}
+
+// mihomoValue renders numbers as strings for Mihomo's string range fields without scientific notation.
 func mihomoValue(v any, asString bool) any {
 	if !asString {
 		return v
 	}
-	switch n := v.(type) {
-	case int, int64, float64:
-		return fmt.Sprint(n)
+	if s, ok := formatXHTTPNum(v); ok {
+		return s
 	}
 	return v
 }

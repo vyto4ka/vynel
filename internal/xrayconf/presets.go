@@ -120,7 +120,8 @@ var builtinPresets = []XrayPreset{
           "mode": "auto",
           "extra": {
             "mode": "auto",
-            "xPaddingBytes": "100-1342"
+            "xPaddingBytes": "150-1040",
+            "noGRPCHeader": true
           }
         }
       }
@@ -219,10 +220,11 @@ var builtinPresets = []XrayPreset{
         },
         "xhttpSettings": {
           "path": "/api/stream",
-          "mode": "auto",
+          "mode": "stream-up",
           "extra": {
-            "mode": "auto",
-            "xPaddingBytes": "100-1342"
+            "mode": "stream-up",
+            "xPaddingBytes": "150-1040",
+            "noGRPCHeader": true
           }
         }
       }
