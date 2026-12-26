@@ -57,6 +57,11 @@ var Harden = []struct{ Key, Value string }{
 	{"net.netfilter.nf_conntrack_tcp_timeout_close_wait", "20"},
 	{"net.netfilter.nf_conntrack_tcp_timeout_unacknowledged", "60"},
 	{"net.netfilter.nf_conntrack_icmp_timeout", "10"},
+	// TCP latency and throughput tuning: avoid cwnd collapse after idle, enable RFC 4821 MTU
+	// probing on blackholes, and cap unsent socket buffer bytes to prevent bufferbloat.
+	{"net.ipv4.tcp_slow_start_after_idle", "0"},
+	{"net.ipv4.tcp_mtu_probing", "1"},
+	{"net.ipv4.tcp_notsent_lowat", "131072"},
 }
 
 // HardenMin are minimum queue and table sizes raised to absorb SYN/packet bursts without
@@ -99,6 +104,17 @@ func conntrackTarget(memBytes uint64) int {
 	default:
 		return 65536
 	}
+}
+
+// tcpBufferTarget picks a RAM-safe socket buffer ceiling (bytes). Hosts with >= 1 GB RAM
+// (MemTotal >= 900 MiB after kernel/BIOS reservation) get 32 MiB to saturate high-BDP links;
+// smaller VPSes stay at 8 MiB.
+func tcpBufferTarget(memBytes uint64) int {
+	const oneGBFloor = 900 << 20
+	if memBytes >= oneGBFloor {
+		return 33554432 // 32 MiB
+	}
+	return 8388608 // 8 MiB
 }
 
 func parseMemTotalBytes(meminfo []byte) uint64 {
@@ -144,6 +160,37 @@ func floorAction(curRaw string, minVal int) (writeProc, writeConf bool, val stri
 	return cur < minVal, true, val
 }
 
+// tcpMemFloorAction applies a per-field floor to a 3-number sysctl ("min default max") such as
+// net.ipv4.tcp_rmem or net.ipv4.tcp_wmem without lowering values an admin already raised.
+func tcpMemFloorAction(curRaw string, wantMin, wantDef, wantMax int) (writeProc, writeConf bool, val string) {
+	fields := strings.Fields(curRaw)
+	if len(fields) != 3 || wantMin <= 0 || wantDef <= 0 || wantMax <= 0 {
+		return false, false, ""
+	}
+	want := [3]int{wantMin, wantDef, wantMax}
+	var cur [3]int
+	raised := false
+	above := false
+	for i := range 3 {
+		v, err := strconv.Atoi(fields[i])
+		if err != nil {
+			return false, false, ""
+		}
+		cur[i] = v
+		if v < want[i] {
+			cur[i] = want[i]
+			raised = true
+		} else if v > want[i] {
+			above = true
+		}
+	}
+	if !raised && above {
+		return false, false, ""
+	}
+	val = strconv.Itoa(cur[0]) + " " + strconv.Itoa(cur[1]) + " " + strconv.Itoa(cur[2])
+	return raised, true, val
+}
+
 // Tune applies the settings (needs root) and returns warnings for anything not in place.
 func Tune(apply bool) []string {
 	if apply {
@@ -159,14 +206,26 @@ func Tune(apply bool) []string {
 			conf.WriteString(s.Key + " = " + s.Value + "\n")
 			_ = os.WriteFile(procPath(s.Key), []byte(s.Value), 0o644)
 		}
+		mem := memTotalBytes()
+		bufMax := tcpBufferTarget(mem)
 		floors := append([]struct {
 			Key string
 			Min int
 		}(nil), HardenMin...)
-		floors = append(floors, struct {
-			Key string
-			Min int
-		}{"net.netfilter.nf_conntrack_max", conntrackTarget(memTotalBytes())})
+		floors = append(floors,
+			struct {
+				Key string
+				Min int
+			}{"net.core.rmem_max", bufMax},
+			struct {
+				Key string
+				Min int
+			}{"net.core.wmem_max", bufMax},
+			struct {
+				Key string
+				Min int
+			}{"net.netfilter.nf_conntrack_max", conntrackTarget(mem)},
+		)
 		for _, f := range floors {
 			writeProc, writeConf, val := floorAction(Read(f.Key), f.Min)
 			if writeConf {
@@ -174,6 +233,15 @@ func Tune(apply bool) []string {
 			}
 			if writeProc {
 				_ = os.WriteFile(procPath(f.Key), []byte(val), 0o644)
+			}
+		}
+		for _, key := range []string{"net.ipv4.tcp_rmem", "net.ipv4.tcp_wmem"} {
+			writeProc, writeConf, val := tcpMemFloorAction(Read(key), 4096, 131072, bufMax)
+			if writeConf {
+				conf.WriteString(key + " = " + val + "\n")
+			}
+			if writeProc {
+				_ = os.WriteFile(procPath(key), []byte(val), 0o644)
 			}
 		}
 		_ = os.WriteFile(ConfPath, []byte(conf.String()), 0o644)

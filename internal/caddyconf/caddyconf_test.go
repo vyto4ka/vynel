@@ -60,7 +60,7 @@ func TestBuildMergesWildcardListeners(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := string(cfg)
-	for _, want := range []string{`"listen":[":443"]`, `"host":["sub.example.com"]`, `"host":["vpn.example.com"]`, `"listen":[":80"]`} {
+	for _, want := range []string{`"listen":[":443"]`, `"host":["sub.example.com"]`, `"host":["vpn.example.com"]`, `"listen":[":80"]`, `"versions":["h2c","2"]`} {
 		if !strings.Contains(s, want) {
 			t.Errorf("missing %s in %s", want, s)
 		}

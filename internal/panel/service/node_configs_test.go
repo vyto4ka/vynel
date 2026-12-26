@@ -489,7 +489,7 @@ func TestApplyNodeConfigMergeTemplates(t *testing.T) {
 			if hy["listen"] != "0.0.0.0" || hy["port"] != float64(443) {
 				t.Fatalf("hysteria2 moved: %v:%v", hy["listen"], hy["port"])
 			}
-			contains(t, ds.Nginx, "listen 443 ssl http2;", "proxy_pass http://127.0.0.1:10443;")
+			contains(t, ds.Nginx, "listen 443 ssl http2;", "grpc_pass grpc://127.0.0.1:10443;", "client_body_buffer_size 1m;")
 
 			replaced := must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{TemplateID: hysteria}))
 			if replaced.TemplateID != hysteria || len(replaced.Inbounds) != 1 || replaced.Inbounds[0].Tag != hysteria {

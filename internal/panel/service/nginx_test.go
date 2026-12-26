@@ -649,7 +649,8 @@ func TestNginxXHTTPTLSAllInOnePanelAlive(t *testing.T) {
 		"location ^~ /s/ {",
 		"location ^~ "+webPath+" {",
 		"location ^~ /api/stream {",
-		"proxy_pass http://127.0.0.1:10443;",
+		"grpc_pass grpc://127.0.0.1:10443;",
+		"client_body_buffer_size 1m;",
 	)
 	nis := must(store.ListNodeInbounds(f.ctx, f.s.st.DB, n.ID, 0))
 	if len(nis) != 1 {
@@ -746,7 +747,7 @@ func TestNginxDuplicateHTTPRoutesKeepOtherSites(t *testing.T) {
 	conf := must(nginxconf.Build(spec))
 	contains(t, conf, "server_name sub.example.com;", "proxy_pass http://"+DefaultSubListen+";",
 		"server_name node.example.com;", "proxy_pass http://"+DefaultWebListen+";",
-		"proxy_pass http://127.0.0.1:8081;", "root @@DECOY@@/")
+		"grpc_pass grpc://127.0.0.1:8081;", "root @@DECOY@@/")
 }
 
 func TestNginxDuplicateXHTTPRouteWithSubscription(t *testing.T) {
@@ -973,7 +974,7 @@ func TestNginxXHTTPTLSAndHysteria2AllInOne(t *testing.T) {
 		"location ^~ /s/ {",
 		"location ^~ "+webPath+" {",
 		"location ^~ /api/stream {",
-		"proxy_pass http://127.0.0.1:10443;",
+		"grpc_pass grpc://127.0.0.1:10443;",
 	)
 }
 
@@ -1051,7 +1052,7 @@ func TestNginxRealityAndXHTTPTLSAllInOne(t *testing.T) {
 			"location ^~ /s/ {",
 			"location ^~ "+webPath+" {",
 			"location ^~ /api/stream {",
-			"proxy_pass http://127.0.0.1:10443;",
+			"grpc_pass grpc://127.0.0.1:10443;",
 		)
 	})
 
@@ -1125,7 +1126,7 @@ func TestNginxRealityAndXHTTPTLSAllInOne(t *testing.T) {
 			"server_name xhttp.example.com;",
 			"location ^~ "+webPath+" {",
 			"location ^~ /api/stream {",
-			"proxy_pass http://127.0.0.1:10443;",
+			"grpc_pass grpc://127.0.0.1:10443;",
 		)
 	})
 }

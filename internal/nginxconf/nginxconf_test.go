@@ -163,7 +163,7 @@ func TestStreamAndFinalize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"ssl_preread on;", "nl.example.com 127.0.0.1:10443;", "default 127.0.0.1:8443;", "proxy_protocol on;"} {
+	for _, want := range []string{"ssl_preread on;", "proxy_buffer_size 64k;", "nl.example.com 127.0.0.1:10443;", "default 127.0.0.1:8443;", "proxy_protocol on;"} {
 		if !strings.Contains(c, want) {
 			t.Fatalf("missing %q:\n%s", want, c)
 		}
@@ -273,11 +273,25 @@ func TestAntiDDoSAndStrictHTTP(t *testing.T) {
 			t.Errorf("missing %q in:\n%s", want, c)
 		}
 	}
-	// KindStream must keep 1h send_timeout and no limit_req/limit_conn so XHTTP is never throttled.
+	// KindStream must proxy via h2c (grpc_pass), keep a 1m client_body_buffer_size and 1h timeouts,
+	// and never apply limit_req/limit_conn so XHTTP is never throttled.
 	idx := strings.Index(c, "location ^~ /xhttp {")
 	end := strings.Index(c[idx:], "}")
 	streamBlock := c[idx : idx+end]
-	if !strings.Contains(streamBlock, "send_timeout 1h;") || strings.Contains(streamBlock, "limit_req") || strings.Contains(streamBlock, "limit_conn") {
+	for _, want := range []string{
+		"grpc_pass grpc://127.0.0.1:8085;",
+		"grpc_set_header Host $http_host;",
+		"grpc_buffer_size 64k;",
+		"grpc_read_timeout 1h;",
+		"grpc_send_timeout 1h;",
+		"send_timeout 1h;",
+		"client_body_buffer_size 1m;",
+	} {
+		if !strings.Contains(streamBlock, want) {
+			t.Fatalf("KindStream block missing %q:\n%s", want, streamBlock)
+		}
+	}
+	if strings.Contains(streamBlock, "limit_req") || strings.Contains(streamBlock, "limit_conn") {
 		t.Fatalf("bad KindStream block:\n%s", streamBlock)
 	}
 

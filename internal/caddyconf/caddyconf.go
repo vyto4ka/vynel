@@ -329,7 +329,7 @@ func siteRoutes(rs []Route) ([]any, caddyDecoy, error) {
 			handlers = []any{map[string]any{
 				"handler": "reverse_proxy", "upstreams": []any{map[string]any{"dial": r.Upstream}},
 				"flush_interval": -1,
-				"transport":      map[string]any{"protocol": "http", "versions": []string{"1.1"}, "read_timeout": "1h", "write_timeout": "1h"},
+				"transport":      map[string]any{"protocol": "http", "versions": []string{"h2c", "2"}, "read_timeout": "1h", "write_timeout": "1h"},
 			}}
 		default:
 			return nil, caddyDecoy{}, fmt.Errorf("unknown route kind %q", r.Kind)

@@ -124,11 +124,17 @@ func testNginxServes(t *testing.T, reject bool) {
 			c.Close()
 		}
 	}()
-	// XHTTP backend: echoes method, body and the client address nginx forwards.
-	backend := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		fmt.Fprintf(w, "%s %s body=%s xff=%s host=%s", r.Method, r.URL.Path, body, r.Header.Get("X-Forwarded-For"), r.Host)
-	})}
+	// XHTTP backend: supports both HTTP/1.1 and h2c (unencrypted HTTP/2), matching Xray's splithttp server.
+	backendProtos := new(http.Protocols)
+	backendProtos.SetHTTP1(true)
+	backendProtos.SetUnencryptedHTTP2(true)
+	backend := &http.Server{
+		Protocols: backendProtos,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			fmt.Fprintf(w, "%s %s proto=%s body=%s xff=%s host=%s", r.Method, r.URL.Path, r.Proto, body, r.Header.Get("X-Forwarded-For"), r.Host)
+		}),
+	}
 	bl, _ := net.Listen("tcp", "127.0.0.1:0")
 	go func() { _ = backend.Serve(bl) }()
 	defer func() { _ = backend.Close() }()
@@ -316,9 +322,9 @@ func testNginxServes(t *testing.T, reject bool) {
 	}
 	// The CDN case: VK forwards the client's Host (and SNI) with the CDN domain.
 	c, b, _ = get("cdn.test", "cdn.test", "GET", "/upload/abc?x=1", "payload")
-	check("CDN name, GET with body", c, b, 200, "GET /upload/abc body=payload xff=127.0.0.1 host=cdn.test")
+	check("CDN name, GET with body", c, b, 200, "GET /upload/abc proto=HTTP/2.0 body=payload xff=127.0.0.1 host=cdn.test")
 	c, b, _ = get("origin.test", "origin.test", "POST", "/upload/x", "up")
-	check("origin POST", c, b, 200, "POST /upload/x body=up")
+	check("origin POST", c, b, 200, "POST /upload/x proto=HTTP/2.0 body=up")
 
 	// Reality SNI goes to Xray with a PROXY header.
 	tc, err := tls.Dial("tcp", "127.0.0.1:"+strconv.Itoa(streamPort), &tls.Config{ServerName: "reality.test", InsecureSkipVerify: true}) //nolint:gosec // test
