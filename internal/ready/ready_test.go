@@ -15,6 +15,15 @@ import (
 
 func TestServe(t *testing.T) {
 	dir := t.TempDir()
+	path := filepath.Join(dir, "panel.ready.sock")
+	stale, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale.SetUnlinkOnClose(false)
+	if err := stale.Close(); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
@@ -22,7 +31,7 @@ func TestServe(t *testing.T) {
 	go func() { done <- Serve(ctx, dir, "panel", func(context.Context) bool { return healthy.Load() }) }()
 	tr := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		for ctx.Err() == nil {
-			if c, err := net.Dial("unix", filepath.Join(dir, "panel.ready.sock")); err == nil {
+			if c, err := net.Dial("unix", path); err == nil {
 				return c, nil
 			}
 			time.Sleep(time.Millisecond)
@@ -42,6 +51,12 @@ func TestServe(t *testing.T) {
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("unhealthy status %d", resp.StatusCode)
 	}
+	if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("readiness socket mode: %v, %v", fi, err)
+	}
+	if err := Serve(ctx, dir, "panel", nil); err == nil {
+		t.Fatal("second server accepted an active socket")
+	}
 	healthy.Store(true)
 	resp, err = tr.RoundTrip(req.Clone(ctx))
 	if err != nil {
@@ -55,5 +70,8 @@ func TestServe(t *testing.T) {
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Fatalf("socket after shutdown: %v", err)
 	}
 }

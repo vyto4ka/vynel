@@ -151,6 +151,9 @@ func (g *Server) Serve(ctx context.Context, addr string) error {
 
 // Join registers a node with a one-time install token.
 func (g *Server) Join(ctx context.Context, req *nodev1.JoinRequest) (*nodev1.JoinResponse, error) {
+	if err := store.CheckWrites(ctx, g.svc.Store().DB); err != nil {
+		return nil, status.Error(codes.Unavailable, err.Error())
+	}
 	ip := peerIP(ctx)
 	if g.joinGuard != nil && ip != "" && g.joinGuard.blocked(ip) {
 		g.log.Warn("node join rate-limited", "peer", peerAddr(ctx))
@@ -163,6 +166,9 @@ func (g *Server) Join(ctx context.Context, req *nodev1.JoinRequest) (*nodev1.Joi
 		return serial, err
 	})
 	if err != nil {
+		if errors.Is(err, store.ErrWritesPaused) {
+			return nil, status.Error(codes.Unavailable, err.Error())
+		}
 		if errors.Is(err, service.ErrInvalid) {
 			if g.joinGuard != nil && ip != "" {
 				g.joinGuard.fail(ip)
@@ -187,6 +193,9 @@ func (g *Server) Join(ctx context.Context, req *nodev1.JoinRequest) (*nodev1.Joi
 
 // Connect authenticates the node by its client certificate and hands the stream to the reconciler.
 func (g *Server) Connect(stream grpc.BidiStreamingServer[nodev1.NodeMessage, nodev1.PanelMessage]) error {
+	if _, _, phase, err := store.Handoff(stream.Context(), g.svc.Store().DB); err != nil || phase == "standby" {
+		return status.Error(codes.Unavailable, "panel awaiting migration")
+	}
 	node, err := g.authenticate(stream.Context())
 	if err != nil {
 		return err

@@ -130,7 +130,8 @@ func (r *Reconciler) Run(ctx context.Context) error {
 			}
 		case <-poll.C:
 			id, err := store.LastEventID(ctx, r.svc.Store().DB)
-			if err != nil || (id == lastEvent && !pending) {
+			rebindPending := r.svc.ProxyOnLocalNode && r.svc.ProxyRebindPending()
+			if err != nil || (id == lastEvent && !pending && !rebindPending) {
 				continue
 			}
 			// Possibly a change made by another process (the CLI): drop the cached configuration.

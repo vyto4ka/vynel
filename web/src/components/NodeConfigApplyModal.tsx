@@ -46,7 +46,7 @@ export function NodeConfigApplyModal({
   const [appendRequested, setAppend] = useState(false)
   const append = !!node.hasConfig && appendRequested
   const firstConfig = !node.hasConfig && !node.inbounds?.length
-  const [grantDefaultGroup, setGrantDefaultGroup] = useState(firstConfig)
+  const [grantDefaultGroup, setGrantDefaultGroup] = useState(false)
   const [domainDraft, setDomainDraft] = useState<string>(node.domain || '')
 
   // Paste mode state
@@ -117,6 +117,8 @@ export function NodeConfigApplyModal({
     }
   }, [rawPaste, mode])
 
+  const templateSaveIncomplete = mode === 'paste' && !append && saveAsTpl &&
+    (!tplTitle.trim() || (!!replaceTemplateID && !replaceTemplate))
   const applyPayload = useMemo(() => {
     const dom = domainDraft.trim()
     const domainPart = dom && dom !== node.domain ? { domain: dom } : {}
@@ -131,9 +133,8 @@ export function NodeConfigApplyModal({
       }
     }
     if (!analyzed) return null
-    const saveTemplate = !append && saveAsTpl
+    const saveTemplate = !append && saveAsTpl && !templateSaveIncomplete
     const title = tplTitle.trim()
-    if (saveTemplate && (!title || (replaceTemplateID && !replaceTemplate))) return null
     return {
       configJson: analyzed.configJson,
       ports: pastePorts,
@@ -146,7 +147,7 @@ export function NodeConfigApplyModal({
       ...domainPart,
       ...appendPart,
     }
-  }, [mode, selectedIds, analyzed, pastePorts, importClients, saveAsTpl, tplTitle, replaceTemplateID, replaceTemplate, domainDraft, node.domain, append, firstConfig, grantDefaultGroup])
+  }, [mode, selectedIds, analyzed, pastePorts, importClients, saveAsTpl, tplTitle, templateSaveIncomplete, replaceTemplate, domainDraft, node.domain, append, firstConfig, grantDefaultGroup])
 
   // Live preview of what will happen on the node
   useEffect(() => {
@@ -191,10 +192,11 @@ export function NodeConfigApplyModal({
   const needsDomainInput =
     !node.domain &&
     ((mode === 'template' && templates.data?.some((tpl) => selectedIds.includes(tpl.id) && tpl.needs.needsDomain)) ||
-      !!preview?.needs.needsDomain)
+      !!preview?.needs.needsDomain || (mode === 'paste' && !!analyzed?.needs.needsDomain))
 
   const hasBlockingProblem =
     !applyPayload ||
+    templateSaveIncomplete ||
     !preview?.compiledXray ||
     previewLoading ||
     !!previewErr ||
@@ -424,6 +426,7 @@ export function NodeConfigApplyModal({
                           ))}
                         </select>
                       </Field>
+                      {templateSaveIncomplete && <div className="small amber-text" role="status">{t('nodes.template_save_incomplete')}</div>}
                     </>
                   )}
 

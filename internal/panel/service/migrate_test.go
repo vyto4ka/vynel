@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -10,7 +11,7 @@ import (
 
 func TestMigrationTokenLifecycle(t *testing.T) {
 	f := newFixture(t)
-	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	now := time.Now()
 	f.s.SetClock(func() time.Time { return now })
 
 	if err := f.s.SetBotToken(f.ctx, ActorCLI, "123456789:AABBCCDDEEFFGGHHIIJJKKLL"); err != nil {
@@ -42,9 +43,9 @@ func TestMigrationTokenLifecycle(t *testing.T) {
 	if !pulled.Active || pulled.PulledAt != now.Unix() || !pulled.KeepRemoteNodes || !pulled.IncludeCerts {
 		t.Fatalf("unexpected pulled status: %+v", pulled)
 	}
-	// Retry pull before commit still works.
-	if _, err := f.s.VerifyMigrationPull(f.ctx, secret); err != nil {
-		t.Fatalf("second pull before commit failed: %v", err)
+	// A second pull cannot replace the snapshot already being restored.
+	if _, err := f.s.VerifyMigrationPull(f.ctx, secret); !errors.Is(err, ErrMigrationTokenInvalid) {
+		t.Fatalf("duplicate pull: %v", err)
 	}
 
 	// Commit consumes the token and pauses the bot.
@@ -95,7 +96,7 @@ func TestMigrationTokenLifecycle(t *testing.T) {
 
 func TestMigrationTokenExpiryAndRevoke(t *testing.T) {
 	f := newFixture(t)
-	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	now := time.Now()
 	f.s.SetClock(func() time.Time { return now })
 
 	secret, _, err := f.s.CreateMigrationToken(f.ctx, ActorCLI, MigrationTokenInput{})
@@ -121,6 +122,7 @@ func TestMigrationTokenExpiryAndRevoke(t *testing.T) {
 
 func TestMigrationFreezeRejectsRenewalAndBackgroundWritesUntilRevoke(t *testing.T) {
 	f := newFixture(t)
+	f.s.SetClock(time.Now)
 	u := must(f.s.CreateUser(f.ctx, ActorCLI, CreateUserInput{Username: "before"}))
 	secret, _, err := f.s.CreateMigrationToken(f.ctx, ActorCLI, MigrationTokenInput{})
 	must0(t, err)
@@ -137,4 +139,66 @@ func TestMigrationFreezeRejectsRenewalAndBackgroundWritesUntilRevoke(t *testing.
 	must0(t, f.s.RevokeMigrationToken(f.ctx, ActorCLI))
 	must(f.s.ExtendUser(f.ctx, ActorCLI, u.ID, 1, 0))
 	must0(t, f.s.SetSetting(f.ctx, ActorCLI, SettingSubDomain, "after.example.test"))
+}
+
+func TestMigrationFreezeOwnershipAndExpiry(t *testing.T) {
+	f := newFixture(t)
+	now := time.Now().Add(-30 * time.Second)
+	f.s.SetClock(func() time.Time { return now })
+	secret, st, err := f.s.CreateMigrationToken(f.ctx, ActorCLI, MigrationTokenInput{})
+	must0(t, err)
+	old := must(f.s.VerifyMigrationPull(f.ctx, secret))
+	var deadline int64
+	must0(t, f.s.st.DB.QueryRowContext(f.ctx, "SELECT deadline FROM migration_handoff").Scan(&deadline))
+	if deadline != st.ExpiresAt {
+		t.Fatalf("deadline %d, want %d", deadline, st.ExpiresAt)
+	}
+	must0(t, f.s.AbortMigrationPull(f.ctx, old.Snapshot))
+	if must(f.s.MigrationTokenStatus(f.ctx)).PulledAt != 0 {
+		t.Fatal("failed pull still recorded")
+	}
+	next := must(f.s.VerifyMigrationPull(f.ctx, secret))
+	must0(t, f.s.AbortMigrationPull(f.ctx, old.Snapshot))
+	got, _, phase, err := store.Handoff(f.ctx, f.s.st.DB)
+	if err != nil || phase != "frozen" || got != next.Snapshot || got == old.Snapshot {
+		t.Fatalf("losing rollback: %q %q %v", got, phase, err)
+	}
+	_, _, err = f.s.IdempotentRequest(f.ctx, 1, "mutation", func(context.Context) store.Idempotent { t.Fatal("called paused mutation"); return store.Idempotent{} })
+	if !errors.Is(err, store.ErrWritesPaused) {
+		t.Fatalf("idempotent mutation: %v", err)
+	}
+	must(f.s.st.DB.ExecContext(f.ctx, "UPDATE migration_handoff SET deadline=unixepoch()-1"))
+	must0(t, f.s.Maintenance(f.ctx, false))
+	var triggers int
+	must0(t, f.s.st.DB.QueryRowContext(f.ctx, "SELECT COUNT(*) FROM sqlite_schema WHERE name GLOB 'handoff_*'").Scan(&triggers))
+	if triggers != 0 {
+		t.Fatalf("left %d triggers", triggers)
+	}
+	must0(t, f.s.SetSetting(f.ctx, ActorCLI, SettingSubDomain, "new.example.test"))
+}
+
+func TestMigrationHWIDReadOnly(t *testing.T) {
+	f := newFixture(t)
+	f.s.SetClock(time.Now)
+	must0(t, f.s.SetSetting(f.ctx, ActorCLI, SettingHWIDEnabled, "true"))
+	must0(t, f.s.SetSetting(f.ctx, ActorCLI, SettingHWIDLimit, "1"))
+	u := must(f.s.CreateUser(f.ctx, ActorCLI, CreateUserInput{Username: "hwid"}))
+	device := DeviceInfo{HWID: "first"}
+	if !must(f.s.CheckDevice(f.ctx, u, device)).OK {
+		t.Fatal("registration failed")
+	}
+	secret, _, err := f.s.CreateMigrationToken(f.ctx, ActorCLI, MigrationTokenInput{})
+	must0(t, err)
+	st := must(f.s.VerifyMigrationPull(f.ctx, secret))
+	for _, phase := range []string{"frozen", "committed"} {
+		if phase == "committed" {
+			must(f.s.CommitMigration(f.ctx, secret, MigrationTarget{Snapshot: st.Snapshot, Recipient: "0123456789abcdef0123456789abcdef", NewIP: "203.0.113.1"}))
+		}
+		if !must(f.s.CheckDevice(f.ctx, u, device)).OK || !must(f.s.CheckDevice(f.ctx, u, DeviceInfo{HWID: "second"})).Full {
+			t.Fatalf("lost device policy during %s", phase)
+		}
+		if len(must(f.s.Devices(f.ctx, u.ID))) != 1 {
+			t.Fatal("modified devices")
+		}
+	}
 }

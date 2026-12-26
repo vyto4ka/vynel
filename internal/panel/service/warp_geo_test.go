@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -101,6 +102,34 @@ func TestGeoReplacementRollsBackWhenMetadataWriteFails(t *testing.T) {
 		t.Fatal("successful retry did not publish the new version")
 	}
 	assertAsset(svc, after, next)
+}
+
+func TestGeoMetadataIsPreparedBeforePublication(t *testing.T) {
+	ctx := t.Context()
+	f := newFixture(t)
+	must0(t, f.s.InitGeoStore(t.TempDir(), ""))
+	const name = "custom.dat"
+	old := buildMinimalGeoSite(map[string][]string{"TEST": {"before.example.test"}})
+	next := buildMinimalGeoSite(map[string][]string{"TEST": {"after.example.test"}})
+	dst := f.s.Geo.CustomPath(name)
+	must0(t, os.WriteFile(dst, old, 0o600))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(next)
+	}))
+	defer srv.Close()
+	f.s.Geo.Client = srv.Client()
+	res := must(f.s.Geo.StageDownload(ctx, srv.URL, name, geostore.KindGeoSite))
+	defer res.Discard()
+	rejected := errors.New("metadata rejected")
+	err := f.s.mutateGeo(ctx, res.Publish, change{}, func(store.DBTX) error {
+		if got := must(os.ReadFile(dst)); !bytes.Equal(got, old) {
+			t.Error("active file was swapped before metadata validation")
+		}
+		return rejected
+	})
+	if !errors.Is(err, rejected) {
+		t.Fatalf("metadata failure: %v", err)
+	}
 }
 
 func TestGeoSlowRefreshLeavesConcurrentReplacementActive(t *testing.T) {

@@ -13,6 +13,125 @@ import (
 	"github.com/pressly/goose/v3"
 )
 
+func TestSQLiteURICleansPathBeforeEscaping(t *testing.T) {
+	if got := SQLiteURI("parent/../panel#?.db"); got != "file:panel%23%3F.db" {
+		t.Fatalf("SQLite URI = %q", got)
+	}
+}
+
+func TestNodeSequenceSeedsFromHistoricalReferences(t *testing.T) {
+	files, err := fs.Sub(migrations, "migrations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		seed string
+		want int64
+	}{
+		{"inventory", `INSERT INTO settings (key, value) VALUES ('node.inventory.123', '{}')`, 124},
+		{"node access", `INSERT INTO group_access (group_id, kind, ref_id) VALUES (1, 'node', 123)`, 124},
+		{"node exclusion", `INSERT INTO group_access (group_id, kind, ref_id) VALUES (1, 'node_exclude', 123)`, 124},
+		{"user history is not scanned", `ALTER TABLE user_ips RENAME TO test_user_ips;
+		ALTER TABLE user_node_daily RENAME TO test_user_node_daily;`, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := sql.Open("sqlite", ":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			db.SetMaxOpenConns(1)
+			p, err := goose.NewProvider(goose.DialectSQLite3, db, files)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := p.UpTo(ctx, 41); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO groups (id, name, created_at) VALUES (1, 'synthetic', 0)`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(ctx, tc.seed); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := p.UpTo(ctx, 42); err != nil {
+				t.Fatal(err)
+			}
+			node := &Node{Name: "new node", Code: "new"}
+			if err := CreateNode(ctx, db, node); err != nil || node.ID != tc.want {
+				t.Fatalf("new node ID = %d, want %d, error = %v", node.ID, tc.want, err)
+			}
+		})
+	}
+}
+
+func TestOpenClearsExpiredMigrationFreeze(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "panel.db")
+	st, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Tx(ctx, func(q DBTX) error {
+		return FreezeWrites(ctx, q, "synthetic-expired", time.Now().Add(-time.Hour).Unix())
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var before int
+	const triggers = `SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name GLOB 'handoff_*'`
+	if err := st.DB.QueryRowContext(ctx, triggers).Scan(&before); err != nil || before == 0 {
+		t.Fatalf("missing freeze triggers before reopening: %d, %v", before, err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, err = Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if snapshot, _, phase, err := Handoff(ctx, st.DB); err != nil || snapshot != "" || phase != "" {
+		t.Fatalf("expired freeze survived reopening: %q, %q, %v", snapshot, phase, err)
+	}
+	var after int
+	if err := st.DB.QueryRowContext(ctx, triggers).Scan(&after); err != nil || after != 0 {
+		t.Fatalf("expired freeze triggers survived reopening: %d, %v", after, err)
+	}
+}
+
+func TestStandbyFencesNonInstallerWrites(t *testing.T) {
+	ctx := t.Context()
+	st, err := Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	source := &ExternalSub{Name: "synthetic", URL: "https://source.example.test/"}
+	if err := CreateExternalSub(ctx, st.DB, source); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Tx(ctx, func(q DBTX) error { return Standby(ctx, q, "synthetic") }); err != nil {
+		t.Fatal(err)
+	}
+	for operation, write := range map[string]func() error{
+		"create group": func() error { return CreateGroup(ctx, st.DB, &Group{Name: "blocked"}) },
+		"create webhook": func() error {
+			return CreateWebhook(ctx, st.DB, &Webhook{Name: "blocked", URL: "https://hook.example.test/"})
+		},
+		"update external": func() error { return UpdateExternalSub(ctx, st.DB, source) },
+		"delete external": func() error { return DeleteExternalSub(ctx, st.DB, source.ID) },
+	} {
+		if err := write(); !errors.Is(err, ErrWritesPaused) {
+			t.Errorf("%s returned %v, want ErrWritesPaused", operation, err)
+		}
+	}
+	if err := SetSetting(ctx, st.DB, "web.domain", "destination.example.test"); err != nil {
+		t.Fatalf("standby rejected installer setting: %v", err)
+	}
+}
+
 func TestUserSequenceIncludesHistoricalIDs(t *testing.T) {
 	files, err := fs.Sub(migrations, "migrations")
 	if err != nil {

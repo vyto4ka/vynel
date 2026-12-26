@@ -132,7 +132,7 @@ func Unmarshal(b []byte) (*ExportFile, error) {
 	if f.Meta.Format > Format {
 		return nil, errFormat("export format %d is newer than this panel knows (%d); update vynel first", f.Meta.Format, Format)
 	}
-	if len(f.Users) == 0 && (f.Meta.Source == "" || f.Meta.Users != 0) {
+	if f.Users == nil || len(f.Users) == 0 && (f.Meta.Source == "" || f.Meta.Users != 0) {
 		return nil, errFormat("invalid empty users export")
 	}
 	f.Meta.Users = len(f.Users)

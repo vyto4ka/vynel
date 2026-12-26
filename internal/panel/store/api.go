@@ -404,7 +404,7 @@ func scanDelivery(sc interface{ Scan(...any) error }) (*Delivery, error) {
 // DueDeliveries returns deliveries that should be tried now, oldest first.
 func DueDeliveries(ctx context.Context, q DBTX, limit int) ([]*Delivery, error) {
 	rows, err := q.QueryContext(ctx, `SELECT `+deliveryCols+` FROM webhook_deliveries WHERE id IN (
-		SELECT min(id) FROM webhook_deliveries WHERE state='pending' GROUP BY webhook_id
+		SELECT min(id) FROM webhook_deliveries WHERE state='pending' AND type<>'ping' GROUP BY webhook_id
 	) AND next_at <= ? ORDER BY id LIMIT ?`, unix(), limit)
 	if err != nil {
 		return nil, err
@@ -424,7 +424,7 @@ func DueDeliveries(ctx context.Context, q DBTX, limit int) ([]*Delivery, error) 
 // NextDeliveryAt is when the next waiting delivery is due (0 = none waits).
 func NextDeliveryAt(ctx context.Context, q DBTX) (int64, error) {
 	var at sql.NullInt64
-	err := q.QueryRowContext(ctx, `SELECT min(next_at) FROM webhook_deliveries WHERE state='pending'`).Scan(&at)
+	err := q.QueryRowContext(ctx, `SELECT min(next_at) FROM webhook_deliveries WHERE state='pending' AND type<>'ping'`).Scan(&at)
 	return at.Int64, err
 }
 
@@ -452,9 +452,9 @@ func ListDeliveries(ctx context.Context, q DBTX, webhookID int64, limit int) ([]
 }
 
 // BeginDelivery claims the observed revision before sending. A manual retry supersedes an older attempt.
-func BeginDelivery(ctx context.Context, q DBTX, d *Delivery, lease int64) error {
+func BeginDelivery(ctx context.Context, q DBTX, d *Delivery, lease int64, manual bool) error {
 	return mapErr(q.QueryRowContext(ctx, `UPDATE webhook_deliveries SET revision=revision+1, next_at=?
-		WHERE id=? AND revision=? RETURNING revision`, unix()+lease, d.ID, d.Revision).Scan(&d.Revision))
+		WHERE id=? AND (? OR revision=?) RETURNING revision`, unix()+lease, d.ID, manual, d.Revision).Scan(&d.Revision))
 }
 
 // SaveDelivery writes the outcome of an attempt.

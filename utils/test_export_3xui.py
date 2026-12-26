@@ -41,6 +41,27 @@ def make_sqlite(sql: str) -> str:
 
 
 class ExportSQLiteTests(unittest.TestCase):
+    def test_merge_uses_enabled_policy_and_positive_limits(self) -> None:
+        active = MOD.RawClient(email="synthetic", uuid="uuid-a", total_gb=-1, limit_hwid=-1, expiry_time=-86400000)
+        disabled = MOD.RawClient(email="synthetic", uuid="uuid-a", enable=False, total_gb=1, limit_hwid=1, expiry_time=2000000000000)
+        positive = MOD.RawClient(email="synthetic", uuid="uuid-a", total_gb=20, limit_hwid=5)
+        for pair in ((active, disabled, positive), (disabled, active, positive)):
+            payload, _ = MOD.build_export([MOD.RawClient(**c.__dict__) for c in pair])
+            user = payload["users"][0]
+            self.assertEqual(user["status"], "active")
+            self.assertEqual(user["trafficLimitBytes"], 20)
+            self.assertEqual(user["hwidLimit"], 5)
+            self.assertNotIn("expireAt", user)
+            self.assertIn("1d after first use", user["note"])
+
+    def test_double_leading_slash_uses_local_sqlite_path(self) -> None:
+        db = make_sqlite("CREATE TABLE inbounds (settings TEXT)")
+        try:
+            clients, _ = MOD.load_from_sqlite("//" + db.lstrip("/"))
+            self.assertEqual(clients, [])
+        finally:
+            os.unlink(db)
+
     def test_reads_committed_clients_from_wal(self) -> None:
         db = make_sqlite("CREATE TABLE inbounds (settings TEXT)")
         try:
@@ -185,7 +206,7 @@ class ExportSQLiteTests(unittest.TestCase):
         self.addCleanup(lambda: os.path.exists(db) and os.unlink(db))
         self.addCleanup(lambda: shutil.rmtree(out_dir, ignore_errors=True))
 
-        rc = MOD.main([db, "-o", out_path, "--group", "3x"])
+        rc = MOD.main([db, "-o", out_path, "--merge-by-subid"])
         self.assertEqual(rc, 0)
         mode = stat.S_IMODE(os.stat(out_path).st_mode)
         self.assertEqual(mode, 0o600)

@@ -726,16 +726,20 @@ func (s *Service) planWarp(ctx context.Context, q store.DBTX, nodes []*store.Nod
 		return nil, err
 	}
 	geoByName := make(map[string]*store.GeoFile, len(geoFiles))
+	available := make(map[string]bool, len(geoFiles))
 	kinds := map[string]geostore.Kind{
 		geostore.SystemGeoSite: geostore.KindGeoSite,
 		geostore.SystemGeoIP:   geostore.KindGeoIP,
 	}
+	s.geoWriteMu.RLock()
 	for _, gf := range geoFiles {
 		if gf.Enabled {
 			geoByName[gf.Name] = gf
 			kinds[gf.Name] = geostore.Kind(gf.Kind)
+			available[gf.Name] = s.Geo == nil || s.Geo.HasCustomFile(gf.Name)
 		}
 	}
+	s.geoWriteMu.RUnlock()
 
 	for _, n := range nodes {
 		if !n.Enabled {
@@ -747,7 +751,7 @@ func (s *Service) planWarp(ctx context.Context, q store.DBTX, nodes []*store.Nod
 			if !ok {
 				return false
 			}
-			if s.Geo != nil && !s.Geo.HasCustomFile(gf.Name) {
+			if !available[gf.Name] {
 				plan.problems[n.ID] = append(plan.problems[n.ID], fmt.Sprintf("geo: файл %s ещё не скачан на диск панели", gf.Name))
 				return false
 			}
@@ -762,7 +766,7 @@ func (s *Service) planWarp(ctx context.Context, q store.DBTX, nodes []*store.Nod
 		// If the admin explicitly overrode system geosite.dat or geoip.dat, nodes with CapGeo get them.
 		for _, sysName := range []string{geostore.SystemGeoSite, geostore.SystemGeoIP} {
 			if gf, ok := geoByName[sysName]; ok && gf.IsSystemOverride && n.Can(CapGeo) {
-				if s.Geo == nil || s.Geo.HasCustomFile(gf.Name) {
+				if available[gf.Name] {
 					assetSet[gf.Name] = DesiredGeoAsset{Name: gf.Name, SHA256: gf.SHA256, Size: gf.SizeBytes}
 				}
 			}

@@ -918,6 +918,9 @@ func (s *Server) selfHost(r *http.Request) (any, error) {
 
 // renewSelfCerts is POST /api/self-host/certs/renew {"domain": "..."} (empty = all panel domains).
 func (s *Server) renewSelfCerts(r *http.Request) (any, error) {
+	if err := store.CheckWrites(r.Context(), s.svc.Store().DB); err != nil {
+		return nil, err
+	}
 	var in struct {
 		Domain string `json:"domain"`
 	}
@@ -937,6 +940,9 @@ func (s *Server) renewSelfCerts(r *http.Request) (any, error) {
 
 // renewNodeCerts is POST /api/nodes/{id}/certs/renew {"domain": "..."} (empty = all node domains).
 func (s *Server) renewNodeCerts(r *http.Request) (any, error) {
+	if err := store.CheckWrites(r.Context(), s.svc.Store().DB); err != nil {
+		return nil, err
+	}
 	id, err := pathID(r, "id")
 	if err != nil {
 		return nil, err
@@ -1394,6 +1400,9 @@ func (s *Server) confirmRequirements(r *http.Request) (any, error) {
 }
 
 func (s *Server) nodeAction(r *http.Request) (any, error) {
+	if err := store.CheckWrites(r.Context(), s.svc.Store().DB); err != nil {
+		return nil, err
+	}
 	id, err := pathID(r, "id")
 	if err != nil {
 		return nil, err

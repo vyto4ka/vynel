@@ -3096,10 +3096,14 @@ do_update() (
   if [[ $units_changed -eq 1 ]]; then systemctl daemon-reload; fi
 
   restarting=1
+  local readiness=()
+  if [[ "$("$VYNEL_BIN" version --readiness-protocol 2>/dev/null || true)" == 1 ]]; then
+    readiness=(ready)
+  fi
   for u in "${units[@]}"; do
     info "starting $u"
     if [[ "$u" == vynel && $switched -eq 1 ]]; then db_maybe_changed=1; fi
-    if ! systemctl start "$u" || ! wait_active "$u" 30 ready; then
+    if ! systemctl start "$u" || ! wait_active "$u" 30 "${readiness[@]}"; then
       journalctl -u "$u" -n 15 --no-pager 2>/dev/null | sed 's/^/    /' || true
       die "$u did not start: journalctl -u $u -n 50"
     fi

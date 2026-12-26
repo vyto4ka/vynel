@@ -732,6 +732,7 @@ export function ExternalList({ onChanged }: { onChanged?: () => void } = {}) {
   const grants = useLoad(() => get<GrantRow[]>('grants'), [], 0, { cacheKey: 'grants', staleTimeMs: 20000 })
   const [edit, setEdit] = useState<ExternalSub | 'new' | null>(null)
   const act = useAction()
+  const toast = useToast()
   const confirm = useConfirm()
   const reloadSubs = () => {
     invalidateCache(['subscription', 'grants'])
@@ -793,7 +794,11 @@ export function ExternalList({ onChanged }: { onChanged?: () => void } = {}) {
                       </td>
                       <td className="small muted nowrap">{x.fetchedAt ? t('extras.updated', { v: ago(x.fetchedAt) }) : t('extras.not_downloaded_yet')}</td>
                       <td className="nowrap" style={{ width: 120 }}>
-                        <button className="btn ghost icon sm" title={t('extras.download_now')} onClick={() => act(() => post(`externals/${x.id}/refresh`), t('common.updated')).then(reloadSubs)}><Icon name="refresh" /></button>
+                        <button className="btn ghost icon sm" title={t('extras.download_now')} onClick={async () => {
+                          const result = await act(() => post<ExternalSub>(`externals/${x.id}/refresh`))
+                          if (result && !result.error) toast(t('common.updated'))
+                          reloadSubs()
+                        }}><Icon name="refresh" /></button>
                         <button className="btn ghost icon sm" title={t('common.edit')} onClick={() => setEdit(x)}><Icon name="edit" /></button>
                         <button className="btn ghost icon sm" title={t('common.delete')} onClick={async () => {
                           if (await confirm(<><Trans k="extras.delete_the_subscription_its" v={{ name: x.name }} /></>, t('common.delete')))

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -166,5 +167,34 @@ func TestManualWebhookRetrySurvivesOlderFailure(t *testing.T) {
 	}
 	if current.State != "ok" {
 		t.Errorf("manual retry HTTP %d succeeded, older attempt changed delivery to %s HTTP %d", retry.Status, current.State, current.Status)
+	}
+}
+
+func TestWebhookPingIsNotQueuedAndRequiresOwnership(t *testing.T) {
+	f := newFixture(t)
+	w := must(f.s.CreateWebhook(f.ctx, ActorCLI, WebhookInput{Name: "off", URL: "https://example.test/hook"}))
+	ping := &store.Delivery{WebhookID: w.ID, Type: "ping", Body: "{}"}
+	real := &store.Delivery{WebhookID: w.ID, Type: "user.created", Body: "{}"}
+	for _, d := range []*store.Delivery{ping, real} {
+		must0(t, store.AddDelivery(f.ctx, f.s.st.DB, d))
+	}
+	if due := must(store.DueDeliveries(f.ctx, f.s.st.DB, 10)); len(due) != 1 || due[0].ID != real.ID {
+		t.Fatalf("ping blocked real event: %+v", due)
+	}
+	stale := *real
+	must0(t, store.BeginDelivery(f.ctx, f.s.st.DB, real, 40, false))
+	if err := store.BeginDelivery(f.ctx, f.s.st.DB, &stale, 40, false); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("second automatic claim: %v", err)
+	}
+	must0(t, store.BeginDelivery(f.ctx, f.s.st.DB, &stale, 40, true))
+	if stale.Revision <= real.Revision {
+		t.Fatal("manual claim did not supersede automatic claim")
+	}
+	must0(t, f.s.st.Tx(f.ctx, func(q store.DBTX) error { return store.Standby(f.ctx, q, "snapshot") }))
+	if _, err := f.s.TestWebhook(f.ctx, ActorCLI, w.ID); !errors.Is(err, store.ErrWritesPaused) {
+		t.Fatalf("standby ping: %v", err)
+	}
+	if got := must(store.ListDeliveries(f.ctx, f.s.st.DB, w.ID, 10)); len(got) != 2 {
+		t.Fatal("standby left a pending ping")
 	}
 }

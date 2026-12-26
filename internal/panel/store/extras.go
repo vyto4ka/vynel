@@ -96,21 +96,24 @@ type ExternalSub struct {
 	FetchIdentity
 	Links         string // the last good copy: one link per line
 	FetchedAt     *int64
+	AttemptedAt   *int64
 	Error         string // the last fetch error ("" = fine)
 	CreatedAt     int64
 	SourceVersion int64
+	FetchRevision int64
 }
 
-const externalCols = `id, name, url, enabled, links, fetched_at, error, created_at, user_agent, hwid, device_os, os_version, device_model, source_version`
+const externalCols = `id, name, url, enabled, links, fetched_at, attempted_at, error, created_at, user_agent, hwid, device_os, os_version, device_model, source_version, fetch_revision`
 
 func scanExternal(sc interface{ Scan(...any) error }) (*ExternalSub, error) {
 	e := &ExternalSub{}
-	var at sql.NullInt64
-	if err := sc.Scan(&e.ID, &e.Name, &e.URL, &e.Enabled, &e.Links, &at, &e.Error, &e.CreatedAt,
-		&e.UserAgent, &e.HWID, &e.DeviceOS, &e.OSVersion, &e.DeviceModel, &e.SourceVersion); err != nil {
+	var at, attempt sql.NullInt64
+	if err := sc.Scan(&e.ID, &e.Name, &e.URL, &e.Enabled, &e.Links, &at, &attempt, &e.Error, &e.CreatedAt,
+		&e.UserAgent, &e.HWID, &e.DeviceOS, &e.OSVersion, &e.DeviceModel, &e.SourceVersion, &e.FetchRevision); err != nil {
 		return nil, mapErr(err)
 	}
 	e.FetchedAt = ptrInt(at)
+	e.AttemptedAt = ptrInt(attempt)
 	return e, nil
 }
 
@@ -132,15 +135,21 @@ func UpdateExternalSub(ctx context.Context, q DBTX, e *ExternalSub) error {
 	return execOne(ctx, q, `WITH next(url, user_agent, hwid, device_os, os_version, device_model) AS (VALUES (?, ?, ?, ?, ?, ?))
 		UPDATE external_subs SET name=?, enabled=?,
 			(url, user_agent, hwid, device_os, os_version, device_model)=(SELECT * FROM next),
-			(links, fetched_at, error, source_version)=(
-				SELECT '', NULL, '', source_version+1
+			(links, fetched_at, attempted_at, error, source_version)=(
+				SELECT '', NULL, NULL, '', source_version+1
 				WHERE (url, user_agent, hwid, device_os, os_version, device_model) != (SELECT * FROM next)
 				UNION ALL
-				SELECT links, fetched_at, error, source_version
+				SELECT links, fetched_at, attempted_at, error, source_version
 				WHERE (url, user_agent, hwid, device_os, os_version, device_model) = (SELECT * FROM next)
 			)
 		WHERE id=?`,
 		e.URL, e.UserAgent, e.HWID, e.DeviceOS, e.OSVersion, e.DeviceModel, e.Name, e.Enabled, e.ID)
+}
+
+// BeginExternalFetch identifies the latest attempt before performing network I/O.
+func BeginExternalFetch(ctx context.Context, q DBTX, id int64) (*ExternalSub, error) {
+	return scanExternal(q.QueryRowContext(ctx, `UPDATE external_subs SET attempted_at=?, fetch_revision=fetch_revision+1 WHERE id=? RETURNING `+externalCols,
+		unix(), id))
 }
 
 // SetExternalFetch records a fetch: new links (when err is "") or the error, keeping the last
@@ -149,11 +158,11 @@ func SetExternalFetch(ctx context.Context, q DBTX, source *ExternalSub, links, f
 	var res sql.Result
 	var err error
 	if fetchErr != "" {
-		res, err = q.ExecContext(ctx, `UPDATE external_subs SET error=? WHERE id=? AND source_version=?`,
-			fetchErr, source.ID, source.SourceVersion)
+		res, err = q.ExecContext(ctx, `UPDATE external_subs SET error=? WHERE id=? AND source_version=? AND fetch_revision=?`,
+			fetchErr, source.ID, source.SourceVersion, source.FetchRevision)
 	} else {
-		res, err = q.ExecContext(ctx, `UPDATE external_subs SET links=?, fetched_at=?, error='' WHERE id=? AND source_version=?`,
-			links, unix(), source.ID, source.SourceVersion)
+		res, err = q.ExecContext(ctx, `UPDATE external_subs SET links=?, fetched_at=?, error='' WHERE id=? AND source_version=? AND fetch_revision=?`,
+			links, unix(), source.ID, source.SourceVersion, source.FetchRevision)
 	}
 	if err != nil {
 		return false, err

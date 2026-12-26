@@ -36,7 +36,7 @@ func TestEdgeInstallerRetriesWholeSignedDownload(t *testing.T) {
 		attempts int32
 	}{
 		{"settled", nextManifest, nil, 2},
-		{"persistent mismatch", oldManifest, errInstallerChecksum, 3},
+		{"persistent mismatch", oldManifest, errInstallerChecksum, 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var manifests, installers atomic.Int32
@@ -53,7 +53,7 @@ func TestEdgeInstallerRetriesWholeSignedDownload(t *testing.T) {
 				_, _ = w.Write([]byte(next))
 			}))
 			defer srv.Close()
-			got, _, err := signedInstaller(t.Context(), Source{Release: "edge-main", ReleaseURL: srv.URL}, pub)
+			got, _, err := signedInstallerWithBackoff(t.Context(), Source{Release: "edge-main", ReleaseURL: srv.URL}, pub, 0)
 			if !errors.Is(err, tc.wantErr) || manifests.Load() != tc.attempts || installers.Load() != tc.attempts {
 				t.Fatalf("result %v, downloaded %d manifests and %d installers", err, manifests.Load(), installers.Load())
 			}

@@ -162,28 +162,33 @@ def merge_clients(dst: RawClient, src: RawClient) -> None:
     dst.down += max(src.down, 0)
     if not dst.sub_id and src.sub_id:
         dst.sub_id = src.sub_id
-    if dst.total_gb == 0 or (src.total_gb > 0 and src.total_gb < dst.total_gb):
-        dst.total_gb = src.total_gb
-    if (
-        dst.expiry_time == 0
-        or (src.expiry_time > 0 and (dst.expiry_time < 0 or src.expiry_time < dst.expiry_time))
-        or (src.expiry_time < 0 and dst.expiry_time < src.expiry_time)
-    ):
+    if src.enable and not dst.enable:
+        dst.total_gb, dst.limit_ip, dst.limit_hwid = src.total_gb, src.limit_ip, src.limit_hwid
         dst.expiry_time = src.expiry_time
-    if src.limit_ip > 0 and (dst.limit_ip <= 0 or src.limit_ip < dst.limit_ip):
-        dst.limit_ip = src.limit_ip
-    if src.limit_hwid > 0 and (dst.limit_hwid == 0 or src.limit_hwid < dst.limit_hwid):
-        dst.limit_hwid = src.limit_hwid
+        dst.reset, dst.traffic_reset = src.reset, src.traffic_reset
+    elif dst.enable == src.enable:
+        if src.total_gb > 0 and (dst.total_gb <= 0 or src.total_gb < dst.total_gb):
+            dst.total_gb = src.total_gb
+        if (
+            dst.expiry_time == 0
+            or (src.expiry_time > 0 and (dst.expiry_time < 0 or src.expiry_time < dst.expiry_time))
+            or (src.expiry_time < 0 and dst.expiry_time < src.expiry_time)
+        ):
+            dst.expiry_time = src.expiry_time
+        if src.limit_ip > 0 and (dst.limit_ip <= 0 or src.limit_ip < dst.limit_ip):
+            dst.limit_ip = src.limit_ip
+        if src.limit_hwid > 0 and (dst.limit_hwid <= 0 or src.limit_hwid < dst.limit_hwid):
+            dst.limit_hwid = src.limit_hwid
+        if not dst.traffic_reset and src.traffic_reset:
+            dst.traffic_reset = src.traffic_reset
+        if not dst.reset and src.reset:
+            dst.reset = src.reset
     if not dst.tg_id and src.tg_id:
         dst.tg_id = src.tg_id
     if not dst.comment and src.comment:
         dst.comment = src.comment
     if not dst.group_name and src.group_name:
         dst.group_name = src.group_name
-    if not dst.traffic_reset and src.traffic_reset:
-        dst.traffic_reset = src.traffic_reset
-    if not dst.reset and src.reset:
-        dst.reset = src.reset
     dst.enable = dst.enable or src.enable
 
 
@@ -328,7 +333,7 @@ def build_export(
 def _open_sqlite_readonly(path: str) -> sqlite3.Connection:
     if not os.path.isfile(path):
         raise FileNotFoundError(f"Файл базы 3x-ui не найден: {path}")
-    encoded = urllib.parse.quote(os.path.abspath(path))
+    encoded = urllib.parse.quote("/" + os.path.abspath(path).lstrip("/"))
     mem = sqlite3.connect(":memory:")
     try:
         src = sqlite3.connect(f"file:{encoded}?mode=ro", uri=True, timeout=5.0)

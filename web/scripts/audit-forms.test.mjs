@@ -30,7 +30,7 @@ function load(path, modules, named = []) {
   return exports
 }
 
-function harness({ api = {}, useLoad = () => ({}), extra = {} } = {}) {
+function harness({ api = {}, useLoad = () => ({}), extra = {}, confirm = noop, toast = noop, layoutEffect = noop, effect = noop } = {}) {
   const state = []
   let index = 0
   const next = (initial) => {
@@ -44,8 +44,8 @@ function harness({ api = {}, useLoad = () => ({}), extra = {} } = {}) {
       return [state[slot], (value) => { state[slot] = typeof value === 'function' ? value(state[slot]) : value }]
     },
     useRef(initial) { return state[next(() => ({ current: initial }))] },
-    useEffect: noop,
-    useLayoutEffect: noop,
+    useEffect: effect,
+    useLayoutEffect: layoutEffect,
     useMemo: (fn) => fn(),
   }
   const ui = new Proxy({
@@ -53,8 +53,8 @@ function harness({ api = {}, useLoad = () => ({}), extra = {} } = {}) {
     useAction: () => async (fn) => {
       try { return await fn() } catch { return undefined }
     },
-    useConfirm: () => noop,
-    useToast: () => noop,
+    useConfirm: () => confirm,
+    useToast: () => toast,
     useEscape: noop,
   }, { get: (target, key) => target[key] || key })
   const i18n = { t: (key, vars) => vars?.title ? key + ' ' + vars.title : key, Trans: 'Trans', lang: () => 'en' }
@@ -62,8 +62,9 @@ function harness({ api = {}, useLoad = () => ({}), extra = {} } = {}) {
   const modules = {
     react, './api': api, '../api': api, './cache': cache, '../cache': cache, './i18n': i18n, '../i18n': i18n,
     './ui': ui, '../ui': ui, 'react/jsx-runtime': jsxRuntime, './format': format, '../format': format,
-    '../mode': { useDemo: () => ({ demo: false }) }, ...extra,
+    '../mode': { useDemo: () => ({ demo: false }) },
     '../unsaved': { useUnsavedChanges: noop, confirmPageLeave: () => true },
+    ...extra,
   }
   return {
     state, format,
@@ -212,6 +213,125 @@ test('switching nodes changes the identity of the Xray editor', () => {
   assert.equal(configTab(1).key, '1')
   assert.equal(configTab(2).key, '2')
   assert.equal(configTab(2).props.node.id, 2)
+})
+
+test('a manual node does not remain on the unavailable certificates tab', () => {
+  let effects = []
+  const { load, render } = harness({ effect: (fn, deps) => effects.push({ fn, deps }) })
+  const { NodeInspector } = load('pages/NodeInspector.tsx')
+  const view = (manual) => {
+    effects = []
+    return render(NodeInspector, {
+      node: { id: 1, name: 'Node', state: 'offline', metrics: {}, enabled: true, addresses: [], problems: [], inbounds: [], manual },
+      initialTab: 'certs',
+      onReload: noop,
+    })
+  }
+  const tabs = (result) => find(result, (n) => n.type === 'Tabs')[0].props.value
+  assert.equal(tabs(view(false)), 'certs')
+  view(true)
+  effects.find(({ deps }) => deps?.length === 1 && deps[0] === true).fn()
+  assert.equal(tabs(view(true)), 'settings')
+})
+
+test('the node Xray shortcut does not save under a modal', async (t) => {
+  let keydown
+  let overlay = null
+  let saves = 0
+  const previousWindow = globalThis.window
+  const previousDocument = globalThis.document
+  globalThis.window = { addEventListener: (_type, fn) => { keydown = fn }, removeEventListener: noop }
+  globalThis.document = { querySelector: () => overlay }
+  t.after(() => { globalThis.window = previousWindow; globalThis.document = previousDocument })
+  const { load, render } = harness({
+    api: { post: async () => { saves++; return {} } },
+    useLoad: () => ({ data: { inbounds: [] }, reload: noop }),
+    layoutEffect: (fn) => fn(),
+    extra: {
+      '../code': { CodeEditor: 'CodeEditor' },
+      '../components/PortRulesEditor': { extractInboundTagsFromJson: () => [] },
+    },
+  })
+  const { NodeXrayConfigTab } = load('pages/NodeInspector.tsx', ['NodeXrayConfigTab'])
+  const tree = () => render(NodeXrayConfigTab, { node: { id: 1 }, onReload: noop })
+  const shortcut = () => keydown({ key: 's', ctrlKey: true, preventDefault: noop })
+  find(tree(), (n) => n.type === 'CodeEditor')[0].props.onChange('{"inbounds":[]}')
+  tree()
+  overlay = {}
+  shortcut()
+  assert.equal(saves, 0)
+  overlay = null
+  find(tree(), (n) => n.type === 'button' && n.props.children?.includes?.('nodes.paste_config_btn'))[0].props.onClick()
+  tree()
+  shortcut()
+  assert.equal(saves, 0)
+})
+
+test('deleting the inspected node closes its route after success without a draft prompt', async (t) => {
+  let reject = true
+  let asks = 0
+  const routes = []
+  const previousHistory = globalThis.history
+  const previousLocation = globalThis.location
+  globalThis.history = { replaceState: (_state, _unused, url) => { routes.push(url) } }
+  globalThis.location = { hash: '#/nodes/7' }
+  t.after(() => { globalThis.history = previousHistory; globalThis.location = previousLocation })
+  const node = { id: 7, name: 'Node', inbounds: [], state: 'offline' }
+  const { load, render } = harness({
+    api: { del: async () => { if (reject) throw new Error('failed'); return {} } },
+    useLoad: (_fn, _deps, _period, key) => ({ data: key === 'nodes' ? [node] : [], reload: noop }),
+    confirm: () => true,
+    extra: {
+      '../updates': { useUpdates: () => ({}), useCheckUpdates: () => noop, useRunUpdate: () => ({}) },
+      '../unsaved': { confirmPageLeave: () => { asks++; return false } },
+      './NodeInspector': { NodeInspector: 'NodeInspector' },
+    },
+  })
+  const { Nodes } = load('pages/Nodes.tsx')
+  const inspector = find(render(Nodes, { route: '7' }), (n) => n.type === 'NodeInspector')[0]
+  const remove = inspector.props.actionsMenu.find((item) => item?.label === 'nodes.delete_the_node')
+  await remove.onClick()
+  assert.deepEqual(routes, [])
+  reject = false
+  await remove.onClick()
+  assert.deepEqual(routes, ['#/nodes'])
+  assert.equal(asks, 0)
+})
+
+test('the node wizard grants initial access only if explicitly checked', async () => {
+  const payloads = []
+  const { load, render } = harness({ api: { post: async (_path, payload) => { payloads.push(payload); return {} } } })
+  const { NodeWizardModal } = load('pages/Nodes.tsx', ['NodeWizardModal'])
+  const props = { node: { id: 1, inbounds: [], domain: 'example.test' }, templates: [{ id: 'template', needs: {} }] }
+  const screen = () => render(NodeWizardModal, props)
+  const access = () => find(screen(), (n) => n.type === 'label' && n.props.children?.includes?.('nodes.grant_default_group'))[0].props.children[0].props
+  assert.equal(access().checked, false)
+  const button = () => find(screen(), (n) => n.type === 'button' && n.props.onClick?.name === 'applyTplStep')[0].props
+  access().onChange({ target: { checked: true } })
+  await button().onClick()
+  assert.equal(payloads[0].grantDefaultGroup, true)
+})
+
+test('external refresh reports success only if the response has no fetch error', async () => {
+  let error = 'no such host'
+  let reloads = 0
+  const toasts = []
+  const { load, render } = harness({
+    api: { post: async () => ({ error }) },
+    useLoad: (_fn, _deps, _period, opts) => ({
+      data: opts?.cacheKey === 'externals' ? [{ id: 1, servers: [], enabled: true }] : [],
+      reload: () => { reloads++ },
+    }),
+    toast: (text) => toasts.push(text),
+  })
+  const { ExternalList } = load('extras.tsx')
+  const refresh = find(render(ExternalList), (n) => n.props.title === 'extras.download_now')[0].props.onClick
+  await refresh()
+  assert.deepEqual(toasts, [])
+  error = ''
+  await refresh()
+  assert.deepEqual(toasts, ['common.updated'])
+  assert.equal(reloads, 2)
 })
 
 for (const fails of [false, true]) {

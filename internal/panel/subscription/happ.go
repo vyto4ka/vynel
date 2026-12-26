@@ -3,6 +3,7 @@ package subscription
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/url"
 	"strconv"
@@ -485,7 +486,11 @@ func xrayRawOutbound(raw, tag string) (map[string]any, string, bool) {
 		return nil, "", false
 	}
 	q, err := url.ParseQuery(u.RawQuery)
-	if err != nil || q.Get("pinSHA256") != "" || q.Get("ech") != "" || q.Get("serverName") != "" {
+	if err != nil || q.Get("pinSHA256") != "" || q.Get("ech") != "" || q.Get("serverName") != "" ||
+		!xrayVerifiedTLS(q.Get("allowInsecure"), q.Get("insecure")) {
+		return nil, "", false
+	}
+	if hasUnsupportedTLSAlias(q) || q.Get("allow_insecure") != "" {
 		return nil, "", false
 	}
 	for _, values := range q {
@@ -516,9 +521,6 @@ func xrayRawOutbound(raw, tag string) (map[string]any, string, bool) {
 		if _, hasPass := u.User.Password(); hasPass || q.Get("fm") != "" || q.Get("ports") != "" || q.Get("mport") != "" || q.Get("peer") != "" {
 			return nil, "", false
 		}
-		if q.Get("insecure") == "1" || strings.EqualFold(q.Get("insecure"), "true") || q.Get("allowInsecure") == "1" || strings.EqualFold(q.Get("allowInsecure"), "true") {
-			return nil, "", false // Xray v26 removed allowInsecure; use pcs/pinSHA256 pinning instead
-		}
 		if obfs := q.Get("obfs"); obfs != "" && (obfs != "salamander" || q.Get("obfs-password") == "") {
 			return nil, "", false
 		}
@@ -545,7 +547,7 @@ func xrayRawOutbound(raw, tag string) (map[string]any, string, bool) {
 			"hysteriaSettings": map[string]any{"version": 2, "auth": userStr},
 		}
 		if q.Get("obfs") == "salamander" {
-			ss["udpmasks"] = []any{map[string]any{"type": "salamander", "settings": map[string]any{"password": q.Get("obfs-password")}}}
+			ss["finalmask"] = map[string]any{"udp": []any{map[string]any{"type": "salamander", "settings": map[string]any{"password": q.Get("obfs-password")}}}}
 		}
 		return map[string]any{
 			"tag":            tag,
@@ -557,9 +559,6 @@ func xrayRawOutbound(raw, tag string) (map[string]any, string, bool) {
 	case "vless", "trojan":
 		if _, hasPass := u.User.Password(); hasPass {
 			return nil, "", false
-		}
-		if q.Get("allowInsecure") == "1" || strings.EqualFold(q.Get("allowInsecure"), "true") || q.Get("insecure") == "1" || strings.EqualFold(q.Get("insecure"), "true") || q.Get("ech") != "" {
-			return nil, "", false // Xray v26 removed allowInsecure
 		}
 		if scheme == "vless" {
 			if enc := q.Get("encryption"); enc != "" && enc != "none" {
@@ -586,6 +585,9 @@ func xrayRawOutbound(raw, tag string) (map[string]any, string, bool) {
 			}
 		}
 		if sec != "none" && sec != "tls" && sec != "reality" {
+			return nil, "", false
+		}
+		if sec != "tls" && (q.Get("pcs") != "" || q.Get("vcn") != "") {
 			return nil, "", false
 		}
 		sni := q.Get("sni")
@@ -639,7 +641,7 @@ func xrayRawOutbound(raw, tag string) (map[string]any, string, bool) {
 		return ob, remark, true
 
 	case "ss":
-		if q.Get("plugin") != "" {
+		if q.Get("plugin") != "" || q.Get("fm") != "" || q.Get("pcs") != "" || q.Get("vcn") != "" {
 			return nil, "", false
 		}
 		method, secret := userStr, ""
@@ -666,6 +668,9 @@ func xrayRawOutbound(raw, tag string) (map[string]any, string, bool) {
 		}, remark, true
 
 	case "socks", "socks5", "socks5h":
+		if q.Get("fm") != "" || q.Get("pcs") != "" || q.Get("vcn") != "" {
+			return nil, "", false
+		}
 		settings := map[string]any{"address": u.Hostname(), "port": port}
 		if u.User != nil && (userStr != "" || func() bool { _, ok := u.User.Password(); return ok }()) {
 			pass, hasPass := u.User.Password()
@@ -702,9 +707,14 @@ func xrayVMessOutbound(encoded, tag string) (map[string]any, string, bool) {
 		case string:
 			return strings.TrimSpace(v)
 		case float64:
-			return strconv.Itoa(int(v))
+			return strconv.FormatFloat(v, 'f', -1, 64)
+		case bool:
+			return strconv.FormatBool(v)
+		case nil:
+			return ""
+		default:
+			return fmt.Sprint(v)
 		}
-		return ""
 	}
 	addr, id := str("add"), str("id")
 	port, err := strconv.Atoi(str("port"))
@@ -722,9 +732,21 @@ func xrayVMessOutbound(encoded, tag string) (map[string]any, string, bool) {
 	default:
 		return nil, "", false
 	}
-	sec := "none"
-	if strings.EqualFold(str("tls"), "tls") {
-		sec = "tls"
+	if !xrayVerifiedTLS(str("allowInsecure"), str("insecure")) {
+		return nil, "", false
+	}
+	for _, key := range []string{"pcs", "pinSHA256", "vcn", "ech", "fm"} {
+		if str(key) != "" {
+			return nil, "", false
+		}
+	}
+	sec := strings.ToLower(str("tls"))
+	switch sec {
+	case "":
+		sec = "none"
+	case "none", "tls":
+	default:
+		return nil, "", false
 	}
 	remark := str("ps")
 	if remark == "" {
@@ -753,8 +775,16 @@ func xrayVMessOutbound(encoded, tag string) (map[string]any, string, bool) {
 	if settings, ok := ob["settings"].(map[string]any); ok {
 		settings["security"] = scy
 	}
-	if sec == "tls" && (str("allowInsecure") == "1" || strings.EqualFold(str("allowInsecure"), "true")) {
-		return nil, "", false // Xray v26 removed allowInsecure
-	}
 	return ob, remark, true
+}
+
+func xrayVerifiedTLS(values ...string) bool {
+	for _, v := range values {
+		switch v {
+		case "", "0", "false":
+		default:
+			return false
+		}
+	}
+	return true
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -14,6 +15,10 @@ import (
 func TestFetchXUIRejectsPendingWAL(t *testing.T) {
 	ctx := t.Context()
 	path := xuiDB(t, "CREATE TABLE inbounds (settings TEXT)")
+	alias := filepath.Join(t.TempDir(), "alias.db")
+	if err := os.Symlink(path, alias); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
 	writer, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
@@ -26,7 +31,7 @@ func TestFetchXUIRejectsPendingWAL(t *testing.T) {
 		INSERT INTO inbounds VALUES ('{"clients":[{"email":"alice","id":"uuid-a"}]}');`); err != nil {
 		t.Fatal(err)
 	}
-	if f, err := FetchXUI(ctx, path); err == nil || !strings.Contains(err.Error(), ".backup") || f != nil {
+	if f, err := FetchXUI(ctx, alias); err == nil || !strings.Contains(err.Error(), ".backup") || f != nil {
 		t.Fatalf("fetch with uncheckpointed WAL = %v, %v", f, err)
 	}
 	if _, err := writer.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
@@ -35,8 +40,28 @@ func TestFetchXUIRejectsPendingWAL(t *testing.T) {
 	if err := writer.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if f, err := FetchXUI(ctx, path); err != nil || len(f.Users) != 1 {
+	if f, err := FetchXUI(ctx, alias); err != nil || len(f.Users) != 1 {
 		t.Fatalf("fetch after checkpoint = %v, %v", f, err)
+	}
+	if err := os.WriteFile(alias+"-shm", []byte("synthetic"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := FetchXUI(ctx, alias); err == nil || !strings.Contains(err.Error(), "-shm") {
+		t.Fatalf("fetch with alias sidecar: %v", err)
+	}
+}
+
+func TestMergeXUIUsesEnabledPolicyAndMergesPositiveLimits(t *testing.T) {
+	active := xuiClient{Enable: true, ExpiryTime: -86_400_000, TotalGB: -5, LimitIP: 5, Reset: 1}
+	disabled := xuiClient{ExpiryTime: 2_000_000_000_000, TotalGB: 1, LimitIP: 1, Reset: 7}
+	for _, pair := range [][2]xuiClient{{active, disabled}, {disabled, active}} {
+		mergeXUI(&pair[0], &pair[1])
+		mergeXUI(&pair[0], &xuiClient{Enable: true, TotalGB: 20, LimitIP: 6})
+		u := xuiToTransfer(&pair[0])
+		if u.Status != store.StatusActive || u.ExpireAt != nil || !strings.Contains(u.Note, "+86400s") ||
+			deref(u.TrafficLimitBytes) != 20 || deref(u.IPLimit) != 5 || u.ResetStrategy != "day" {
+			t.Fatalf("disabled entry affected the active policy: %+v", pair)
+		}
 	}
 }
 

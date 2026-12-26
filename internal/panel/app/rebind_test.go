@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -172,6 +173,13 @@ func TestProxyPublicationUsesLiveUpstreamsAfterCLIChanges(t *testing.T) {
 	sub := newRebindableHTTP("subscriptions", h, live.EffectiveSubListen, nil)
 	web := newRebindableHTTP("web", h, live.EffectiveWebListen, nil)
 	live.SyncListeners = func(ctx context.Context) error { return syncHTTPPair(ctx, sub, web) }
+	live.ProxyOnLocalNode = true
+	live.BoundListenerAddr = func(key string) string {
+		if key == service.SettingSubListen {
+			return sub.Addr()
+		}
+		return web.Addr()
+	}
 	live.ReserveListener = func(key, addr string) (func(), error) {
 		if key == service.SettingSubListen {
 			return sub.Reserve(addr)
@@ -255,6 +263,78 @@ func TestProxyPublicationUsesLiveUpstreamsAfterCLIChanges(t *testing.T) {
 		t.Fatal("AIO proxy did not use the relocated upstream")
 	}
 	assertServes(relocated, newWeb)
+	publicPort, err := strconv.Atoi(port)
+	must(err)
+	live.PortProbe = func(_ context.Context, host string, port int) service.PortProbeResult {
+		if port == publicPort {
+			return service.PortProbeResult{Owners: []service.PortOwner{{Host: host, Proc: "nginx", PID: 123}}}
+		}
+		return service.PortProbeResult{Free: true}
+	}
+	check := live.CheckPublicPort(ctx, service.SettingSubPort, "443", "")
+	if !check.Available {
+		t.Fatalf("check rejected the old proxy owning its port: %+v", check)
+	}
+	must(live.SetSetting(ctx, service.ActorCLI, service.SettingSubPort, "443"))
+	changed, err := live.PanelNginxConfig(ctx)
+	must(err)
+	if !strings.Contains(changed, relocated) || !live.ProxyRebindPending() {
+		t.Fatal("proxy did not first retarget its public port using the working upstream")
+	}
+	states, err = live.LiveDesiredStates(ctx)
+	must(err)
+	if got := states[local.ID].Nginx + string(states[local.ID].Caddy); !strings.Contains(got, relocated) {
+		t.Fatal("AIO lost its serving upstream while the former public port remained open")
+	}
+	must(public.Close())
+	changed, err = live.PanelNginxConfig(ctx)
+	must(err)
+	if !strings.Contains(changed, newSub) || live.ProxyRebindPending() {
+		t.Fatal("proxy did not move to the intended upstream after its previous public port closed")
+	}
+	assertServes(newSub, newWeb)
+
+	for _, change := range []struct {
+		portKey, resetKey, resetValue, upstream string
+		listener                                *rebindableHTTP
+	}{
+		{service.SettingSubPort, service.SettingSubAddress, "127.0.0.2", newSub, sub},
+		{service.SettingWebPort, service.SettingWebPort, "443", newWeb, web},
+	} {
+		_, port, err := net.SplitHostPort(change.upstream)
+		must(err)
+		must(live.SetSetting(ctx, service.ActorCLI, change.portKey, port))
+		oldUpstream := change.listener.Addr()
+		if oldUpstream == change.upstream {
+			t.Fatal("proxy did not relocate the upstream")
+		}
+		socket, err := net.Listen("tcp4", "0.0.0.0:"+port)
+		must(err)
+		t.Cleanup(func() { _ = socket.Close() })
+		live.PortProbe = func(_ context.Context, host string, candidate int) service.PortProbeResult {
+			if strconv.Itoa(candidate) == port {
+				return service.PortProbeResult{Owners: []service.PortOwner{{Host: host, Proc: "nginx", PID: 123}}}
+			}
+			return service.PortProbeResult{Free: true}
+		}
+		must(live.SetSetting(ctx, service.ActorCLI, change.resetKey, change.resetValue))
+		conf, err := live.PanelCaddyConfig(ctx)
+		must(err)
+		if !strings.Contains(string(conf), oldUpstream) || !live.ProxyRebindPending() {
+			t.Fatal("Caddy did not use the active upstream while the former public socket remained open")
+		}
+		must(socket.Close())
+		conf, err = live.PanelCaddyConfig(ctx)
+		must(err)
+		if !strings.Contains(string(conf), change.upstream) || live.ProxyRebindPending() {
+			t.Fatal("Caddy did not switch to the intended upstream after the port was released")
+		}
+		assertServes(change.upstream)
+		if change.resetKey == service.SettingSubAddress {
+			must(live.SetSetting(ctx, service.ActorCLI, service.SettingSubPort, "443"))
+			must(live.SetSetting(ctx, service.ActorCLI, service.SettingSubAddress, ""))
+		}
+	}
 }
 
 func TestPanelFirewallRestoresOnlyAppliedProxyPorts(t *testing.T) {
@@ -281,7 +361,12 @@ func TestPanelFirewallRestoresOnlyAppliedProxyPorts(t *testing.T) {
 			t.Fatal("firewall did not apply current ports")
 		}
 	}
-	expect(9443)
+	p.update(nil)
+	select {
+	case got := <-results:
+		t.Fatalf("firewall touched before a proxy config was applied: %v", got)
+	case <-time.After(20 * time.Millisecond):
+	}
 	p.update([]firewall.Port{{Port: 443, Proto: "tcp"}})
 	expect(443, 9443)
 	// A periodic refresh still uses the installed config after a failed proxy publication.

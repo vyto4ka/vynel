@@ -59,8 +59,11 @@ func TestUserTransferCLI(t *testing.T) {
 	}
 	run("import-3xui", "--mode=upsert", "--reissue-tokens", xuiPath)
 	reissued, err := store.GetUserByUsername(ctx, panel.DB, "alice")
-	if err != nil || reissued.SubToken == "" || reissued.SubToken == alice.SubToken {
-		t.Fatalf("explicit upsert did not reissue the token: %v", err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reissued.SubToken == "" || reissued.SubToken == alice.SubToken {
+		t.Fatal("explicit upsert did not reissue the token")
 	}
 	run("import-3xui", "--mode=upsert", xuiPath)
 
@@ -87,7 +90,7 @@ func TestUserTransferCLI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(f.Users) != 1 || alice.SubToken == "" || f.Users[0].SubToken != alice.SubToken {
-		t.Error("upsert with token reissue disabled changed the subscription link")
+	if len(f.Users) != 1 || f.Users[0].SubToken != alice.SubToken {
+		t.Error("default upsert did not restore the subId from 3x-ui")
 	}
 }

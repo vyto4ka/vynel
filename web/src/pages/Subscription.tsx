@@ -75,14 +75,14 @@ export function Subscription({ initialTab, onSubChange }: { initialTab?: string;
   const prevInitial = useRef(initialTab)
   useEffect(() => {
     if (!initialTab && tab !== 'basics') {
-      history.replaceState(null, '', `#/subscription/${tab}`)
+      history.replaceState(history.state, '', `#/subscription/${tab}`)
       onSubChange?.(tab)
     }
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
   const setTab = (next: string) => {
     setUIState('sub.tab', next)
     const sub = next === 'basics' ? undefined : next
-    history.replaceState(null, '', sub ? `#/subscription/${sub}` : '#/subscription')
+    history.replaceState(history.state, '', sub ? `#/subscription/${sub}` : '#/subscription')
     onSubChange?.(sub)
     setTabState(next)
   }

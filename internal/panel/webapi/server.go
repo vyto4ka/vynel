@@ -25,6 +25,7 @@ import (
 	"github.com/vyto4ka/vynel/internal/i18n"
 	"github.com/vyto4ka/vynel/internal/panel/bot"
 	"github.com/vyto4ka/vynel/internal/panel/service"
+	"github.com/vyto4ka/vynel/internal/panel/store"
 	nodev1 "github.com/vyto4ka/vynel/internal/proto/vynel/node/v1"
 	"github.com/vyto4ka/vynel/internal/update"
 	"github.com/vyto4ka/vynel/web"
@@ -401,6 +402,8 @@ func (s *Server) respond(w http.ResponseWriter, r *http.Request, fn apiFunc) {
 		var he *httpError
 		if !errors.As(err, &he) {
 			switch {
+			case errors.Is(err, store.ErrWritesPaused):
+				he = &httpError{http.StatusServiceUnavailable, store.ErrWritesPaused.Error()}
 			case errors.Is(err, service.ErrNotFound):
 				he = &httpError{http.StatusNotFound, "не найдено"}
 			case errors.Is(err, service.ErrNodeConfigChanged):

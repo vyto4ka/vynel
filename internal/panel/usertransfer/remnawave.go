@@ -122,7 +122,7 @@ func FetchRemnawave(ctx context.Context, p RemnawavePanel) (*ExportFile, error) 
 	if p.AllowPrivate {
 		client = remnawavePrivateClient
 	}
-	var users []TransferUser
+	users := make([]TransferUser, 0)
 	total := -1
 	for pageIdx := 0; total < 0 || len(users) < total; pageIdx++ {
 		if pageIdx >= rnMaxPages {

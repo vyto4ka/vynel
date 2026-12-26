@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/vyto4ka/vynel/internal/panel/store"
 )
@@ -282,6 +284,114 @@ func TestDryRunMatchesImportWithRepeatedAndRejectedRows(t *testing.T) {
 	}
 }
 
+func TestPreviewDoesNotHoldPanelWriterAndRejectsFrozenPanel(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "panel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	f := &ExportFile{Users: []TransferUser{{Username: "preview", UUID: "uuid-preview"}}}
+	im := NewImporter(st, ImportOptions{DryRun: true})
+	im.NewTokenFn = func() (string, error) {
+		err := store.CreateUser(ctx, st.DB, &store.User{
+			Username: "concurrent", UUID: "uuid-concurrent", SubToken: "token-concurrent", Status: store.StatusActive, ResetStrategy: "no",
+		})
+		return "token-preview", err
+	}
+	rep, err := im.Import(ctx, f)
+	if err != nil || rep.Created != 1 || rep.Failed != 0 {
+		t.Fatalf("preview blocked writes to the panel: %+v, %v", rep, err)
+	}
+	mustUser(t, st, "concurrent")
+	if _, err := store.GetUserByUsername(ctx, st.DB, "preview"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("preview reached the main database: %v", err)
+	}
+	if err := store.Standby(ctx, st.DB, "synthetic"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := im.Import(ctx, f); !errors.Is(err, store.ErrWritesPaused) {
+		t.Fatalf("expected migration fence before preview, got %v", err)
+	}
+}
+
+func TestImportStopsOnCancellation(t *testing.T) {
+	st := testStore(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	im := NewImporter(st, ImportOptions{})
+	calls := 0
+	im.NewTokenFn = func() (string, error) {
+		calls++
+		cancel()
+		return "token-interrupted", nil
+	}
+	f := &ExportFile{Users: []TransferUser{
+		{Username: "first", UUID: "uuid-first"},
+		{Username: "second", UUID: "uuid-second"},
+	}}
+	if _, err := im.Import(ctx, f); !errors.Is(err, context.Canceled) || calls != 1 {
+		t.Fatalf("canceled import returned %v after %d attempts", err, calls)
+	}
+}
+
+func TestCanceledPreviewRowRollsBackItsSavepoint(t *testing.T) {
+	st := testStore(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	im := NewImporter(st, ImportOptions{DryRun: true})
+	if err := st.Tx(t.Context(), func(q store.DBTX) error {
+		im.preview = q
+		err := im.rowTx(ctx, func(q store.DBTX) error {
+			if err := store.CreateUser(ctx, q, &store.User{
+				Username: "preview", UUID: "uuid-preview", SubToken: "token-preview", Status: store.StatusActive, ResetStrategy: "no",
+			}); err != nil {
+				return err
+			}
+			cancel()
+			return ctx.Err()
+		})
+		if !errors.Is(err, context.Canceled) {
+			return fmt.Errorf("wanted cancellation, got %w", err)
+		}
+		_, err = store.GetUserByUsername(t.Context(), q, "preview")
+		if !errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("canceled savepoint still has the user: %w", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConcurrentImportsResolveDuplicateToken(t *testing.T) {
+	st := testStore(t)
+	const count = 12
+	start, done := make(chan struct{}), make(chan error, count)
+	for i := range count {
+		go func() {
+			<-start
+			suffix := fmt.Sprintf("user-%d", i)
+			im := NewImporter(st, ImportOptions{})
+			im.NewTokenFn = func() (string, error) { return "new-token-" + suffix, nil }
+			rep, err := im.Import(t.Context(), &ExportFile{Users: []TransferUser{{
+				Username: suffix, UUID: "uuid-" + suffix, SubToken: "synthetic-shared",
+			}}})
+			if err == nil && (rep.Created != 1 || rep.Failed != 0) {
+				err = fmt.Errorf("token collision was not resolved: %+v", rep)
+			}
+			done <- err
+		}()
+	}
+	close(start)
+	for range count {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+}
+
 func TestUpsertPreservesResolvedDuplicateToken(t *testing.T) {
 	st := testStore(t)
 	f := &ExportFile{Users: []TransferUser{
@@ -440,6 +550,17 @@ func TestMarshalUnmarshal(t *testing.T) {
 	}
 	if _, err := Unmarshal([]byte(`{"meta":{"format":1},"users":[]}`)); err == nil {
 		t.Error("empty export accepted")
+	}
+	for _, body := range []string{
+		`{"meta":{"format":1,"source":"vynel","users":0}}`,
+		`{"meta":{"format":1,"source":"vynel","users":0},"users":null}`,
+	} {
+		if _, err := Unmarshal([]byte(body)); err == nil {
+			t.Errorf("missing users array accepted: %s", body)
+		}
+	}
+	if _, err := Unmarshal([]byte(`{"meta":{"format":1,"source":"vynel","users":0},"users":[]}`)); err != nil {
+		t.Errorf("empty users array rejected: %v", err)
 	}
 	if _, err := Unmarshal([]byte(`not json`)); err == nil {
 		t.Error("junk accepted")

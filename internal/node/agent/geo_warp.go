@@ -115,14 +115,14 @@ func (a *Agent) ensureGeoDir(dir string) error {
 	return nil
 }
 
-// stageGeoAssetsLocked leaves the saved generation intact while Xray validates a new one.
-func (a *Agent) stageGeoAssetsLocked(ctx context.Context, next *state.State) (bool, error) {
-	active := a.geoDir(a.cur)
-	if a.cur != nil {
-		next.GeoDir = a.cur.GeoDir
+// stageGeoAssets leaves the saved generation intact while Xray validates a new one.
+func (a *Agent) stageGeoAssets(ctx context.Context, current, next *state.State) (bool, error) {
+	active := a.geoDir(current)
+	if current != nil {
+		next.GeoDir = current.GeoDir
 	}
-	changed := a.cur == nil && len(next.GeoAssets) > 0 ||
-		a.cur != nil && !slices.Equal(a.cur.GeoAssets, next.GeoAssets)
+	changed := current == nil && len(next.GeoAssets) > 0 ||
+		current != nil && !slices.Equal(current.GeoAssets, next.GeoAssets)
 	ready := make(map[string]bool, len(next.GeoAssets))
 	for i := range next.GeoAssets {
 		asset := &next.GeoAssets[i]

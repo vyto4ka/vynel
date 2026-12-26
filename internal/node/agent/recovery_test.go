@@ -221,7 +221,13 @@ exec "$TEST_XRAY_BINARY" "$@"
 	defer cancel()
 	for wait.Err() == nil {
 		if latest, err := os.ReadFile(pidFile); err == nil && len(latest) > 0 && string(latest) != string(raw) {
-			users, err := a.api.InboundUsers(wait, "in")
+			a.mu.Lock()
+			api := a.api
+			a.mu.Unlock()
+			if api == nil {
+				t.Fatal("no API for restarted Xray")
+			}
+			users, err := api.InboundUsers(wait, "in")
 			if err == nil {
 				if !slices.Equal(users, []string{added.Email}) {
 					t.Fatalf("users after Xray restarted: %v, want [%s]", users, added.Email)

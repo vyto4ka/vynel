@@ -56,7 +56,8 @@ func (db *Database) conn(ctx context.Context) DBTX {
 }
 
 func (db *Database) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
-	return db.conn(ctx).ExecContext(ctx, query, args...)
+	res, err := db.conn(ctx).ExecContext(ctx, query, args...)
+	return res, writeErr(err)
 }
 
 func (db *Database) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
@@ -69,7 +70,7 @@ func (db *Database) QueryRowContext(ctx context.Context, query string, args ...a
 
 // SQLiteURI keeps filename characters such as #, % and ? out of URI syntax.
 func SQLiteURI(path string) string {
-	return "file:" + (&url.URL{Path: filepath.ToSlash(path)}).EscapedPath()
+	return "file:" + (&url.URL{Path: filepath.ToSlash(filepath.Clean(path))}).EscapedPath()
 }
 
 // Open opens (creating if needed) the SQLite database and applies migrations.
@@ -122,7 +123,12 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
-	return &Store{DB: &Database{db}}, nil
+	st := &Store{DB: &Database{db}}
+	if err := st.ClearExpiredHandoff(ctx); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return st, nil
 }
 
 // Close closes the database.
@@ -146,9 +152,16 @@ func (s *Store) Tx(ctx context.Context, fn func(q DBTX) error) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 	if err := fn(tx); err != nil {
-		return err
+		return writeErr(err)
 	}
 	return tx.Commit()
+}
+
+func writeErr(err error) error {
+	if err != nil && strings.Contains(err.Error(), ErrWritesPaused.Error()) {
+		return ErrWritesPaused
+	}
+	return err
 }
 
 // mapErr converts driver errors into package errors.
@@ -161,7 +174,7 @@ func mapErr(err error) error {
 	case strings.Contains(err.Error(), "UNIQUE constraint failed"):
 		return fmt.Errorf("%w: %w", ErrConflict, err)
 	}
-	return err
+	return writeErr(err)
 }
 
 // Now is the clock used for created_at/updated_at; tests may replace it.

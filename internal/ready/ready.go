@@ -20,10 +20,10 @@ func Serve(ctx context.Context, dataDir, unit string, probe func(context.Context
 		if c, err := net.DialTimeout("unix", path, time.Second); err == nil {
 			c.Close()
 			return fmt.Errorf("readiness socket already active: %s", path)
-		} else if !errors.Is(err, syscall.ECONNREFUSED) {
+		} else if !errors.Is(err, syscall.ECONNREFUSED) && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		if err := os.Remove(path); err != nil {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
@@ -32,6 +32,9 @@ func Serve(ctx context.Context, dataDir, unit string, probe func(context.Context
 		return err
 	}
 	defer ln.Close()
+	if err := os.Chmod(path, 0o600); err != nil {
+		return err
+	}
 	srv := &http.Server{ReadHeaderTimeout: 2 * time.Second, WriteTimeout: 2 * time.Second, IdleTimeout: 2 * time.Second,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			check, cancel := context.WithTimeout(r.Context(), 750*time.Millisecond)

@@ -120,6 +120,7 @@ type Agent struct {
 	startedAt  time.Time
 	ready      sync.Once
 
+	snapshotMu   sync.Mutex
 	mu           sync.Mutex
 	cur          *state.State
 	api          *xray.API
@@ -265,6 +266,8 @@ func New(cfg Config) (*Agent, error) {
 
 // Close stops Xray and closes the state.
 func (a *Agent) Close() {
+	a.snapshotMu.Lock()
+	defer a.snapshotMu.Unlock()
 	if a.vycheck != nil {
 		a.vycheck.Cancel("")
 	}
@@ -890,7 +893,7 @@ func (a *Agent) command(ctx context.Context, c *nodev1.Command) (res *nodev1.Com
 		if a.cur == nil {
 			err = errors.New("no config applied yet")
 		} else {
-			err = a.restartLocked(ctx, a.cur)
+			err = a.restartXrayLocked(ctx, a.cur, true)
 		}
 		a.mu.Unlock()
 	case nodev1.Command_ACTION_RESTART_CADDY: // the web server: nginx, or Caddy for an old panel
@@ -992,17 +995,22 @@ func (a *Agent) ApplySnapshot(ctx context.Context, s *nodev1.Snapshot) (retErr e
 		}
 		next.Inbounds = append(next.Inbounds, si)
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	a.snapshotMu.Lock()
+	defer a.snapshotMu.Unlock()
 	if a.cfg.Manual {
 		// A manual node applies only the Xray part; the panel sends no web config for it, and
 		// anything that slips through (a mixed-version panel) is ignored rather than applied.
 		next.Caddy, next.Nginx = nil, ""
 	}
-	geoChanged, err := a.stageGeoAssetsLocked(ctx, next)
+	a.mu.Lock()
+	current := a.cur
+	a.mu.Unlock()
+	geoChanged, err := a.stageGeoAssets(ctx, current, next)
 	if err != nil {
 		return err
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	prev := a.cur
 	oldStarts := a.xrayStarts
 	changed := false
@@ -1045,8 +1053,8 @@ func (a *Agent) ApplySnapshot(ctx context.Context, s *nodev1.Snapshot) (retErr e
 		a.markReady()
 		return nil
 	}
-	restart := func() error {
-		return a.startXrayLocked(ctx, next, full, apiAddr, domains)
+	restart := func(force bool) error {
+		return a.startXrayLocked(ctx, next, full, apiAddr, domains, force)
 	}
 	// Handover: when the web server is taking over a TCP port that Xray currently holds (for
 	// example adding a second Reality profile on an all-in-one node moves :443 from Xray to
@@ -1055,7 +1063,7 @@ func (a *Agent) ApplySnapshot(ctx context.Context, s *nodev1.Snapshot) (retErr e
 	// :443 with no listener at all.
 	changed = true
 	if prev != nil && a.proc.Running() && webTakesXrayPort(prev.Config, next.Config, next.Caddy, next.Nginx) {
-		if err := restart(); err != nil {
+		if err := restart(false); err != nil {
 			return err
 		}
 		if err := a.applyWebLocked(ctx, next.Caddy, next.Nginx); err != nil {
@@ -1064,26 +1072,21 @@ func (a *Agent) ApplySnapshot(ctx context.Context, s *nodev1.Snapshot) (retErr e
 		return commit()
 	}
 	// Normally the web server goes first: the Reality target must exist before clients arrive.
-	webErr := a.applyWebLocked(ctx, next.Caddy, next.Nginx)
+	if err := a.applyWebLocked(ctx, next.Caddy, next.Nginx); err != nil {
+		return err
+	}
+	force := false
 	if prev != nil && !geoChanged && bytes.Equal(prev.Config, next.Config) && a.proc.Running() && a.api != nil {
-		if webErr != nil {
-			return webErr
-		}
 		hotUsers = next
 		err := a.syncUsersLocked(ctx, prev, next)
 		if err == nil {
 			return commit()
 		}
 		a.log.Warn("hot user sync failed, restarting xray with the full config", "err", err)
+		force = true
 	}
-	if err := restart(); err != nil {
-		return errors.Join(err, webErr)
-	}
-	if webErr != nil {
-		// Xray just restarted and may have released a port the web server needed.
-		if err := a.applyWebLocked(ctx, next.Caddy, next.Nginx); err != nil {
-			return err
-		}
+	if err := restart(force); err != nil {
+		return err
 	}
 	return commit()
 }
@@ -1445,6 +1448,10 @@ func (a *Agent) resolvedXrayConfig(st *state.State) (full []byte, apiAddr string
 
 // restartLocked writes the full config (structure + clients) and restarts Xray.
 func (a *Agent) restartLocked(ctx context.Context, st *state.State) error {
+	return a.restartXrayLocked(ctx, st, false)
+}
+
+func (a *Agent) restartXrayLocked(ctx context.Context, st *state.State, force bool) error {
 	full, apiAddr, domains, err := a.resolvedXrayConfig(st)
 	if err != nil {
 		return err
@@ -1454,15 +1461,26 @@ func (a *Agent) restartLocked(ctx context.Context, st *state.State) error {
 	if err := bin.Test(ctx, full); err != nil {
 		return err
 	}
-	return a.startXrayLocked(ctx, st, full, apiAddr, domains)
+	return a.startXrayLocked(ctx, st, full, apiAddr, domains, force)
 }
 
-func (a *Agent) startXrayLocked(ctx context.Context, st *state.State, full []byte, apiAddr string, domains []string) error {
+func (a *Agent) startXrayLocked(ctx context.Context, st *state.State, full []byte, apiAddr string, domains []string, force bool) error {
 	if a.api != nil && a.proc.Running() {
 		// Xray counters live in memory: collect them before the restart drops them.
 		if err := a.collectLocked(ctx); err != nil {
-			return fmt.Errorf("flush Xray stats before restart: %w", err)
+			if !force && status.Code(err) != codes.ResourceExhausted {
+				probe, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
+				healthy := a.api.WaitReady(probe) == nil
+				cancel()
+				if healthy || ctx.Err() != nil {
+					return fmt.Errorf("flush Xray stats before restart: %w", err)
+				}
+			}
+			a.log.Warn("restarting Xray without flushing stats", "err", err)
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	a.routesMu.Lock()
 	defer a.routesMu.Unlock()
@@ -1475,17 +1493,15 @@ func (a *Agent) startXrayLocked(ctx context.Context, st *state.State, full []byt
 	a.traffic = nil
 	a.xrayStarts++
 	a.routeState, a.appliedBlocks, a.routesDirty = nil, nil, false
-	if a.api == nil || a.apiAddr != apiAddr {
-		if a.api != nil {
-			a.api.Close()
-		}
-		api, err := xray.DialAPI(apiAddr)
-		if err != nil {
-			a.api, a.apiAddr = nil, ""
-			return err
-		}
-		a.api, a.apiAddr = api, apiAddr
+	if a.api != nil {
+		a.api.Close()
 	}
+	api, err := xray.DialAPI(apiAddr)
+	if err != nil {
+		a.api, a.apiAddr = nil, ""
+		return err
+	}
+	a.api, a.apiAddr = api, apiAddr
 	wctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	if err := a.api.WaitReady(wctx); err != nil {

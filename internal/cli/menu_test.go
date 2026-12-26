@@ -71,6 +71,16 @@ func TestRootKeepsNoninteractiveCLI(t *testing.T) {
 	}
 }
 
+func TestVersionReadinessProtocol(t *testing.T) {
+	root := newRootCommand()
+	var out bytes.Buffer
+	root.SetOut(&out)
+	root.SetArgs([]string{"version", "--readiness-protocol"})
+	if err := root.ExecuteContext(t.Context()); err != nil || out.String() != "1\n" {
+		t.Fatalf("readiness protocol = %q, err = %v", out.String(), err)
+	}
+}
+
 func TestMenuFlagValuesRoundTripThroughCobra(t *testing.T) {
 	tests := []struct {
 		path, flag, value string

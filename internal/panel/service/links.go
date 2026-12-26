@@ -201,11 +201,12 @@ func (s *Service) HostFor(ctx context.Context, ni *store.NodeInbound) (Host, err
 		}
 		extra, _ := xs["extra"].(map[string]any)
 		h.Extra = copyMap(extra)
-		extraOverridden := false
+		nodeExtra, _ := ni.Host["xhttp_client_extra"].(map[string]any)
+		mode, _ := nodeExtra["mode"].(string)
+		extraOverridden := mode != ""
 		if full, ok := hm["xhttp_client_extra"].(map[string]any); ok {
 			// A complete client object: the server extra holds keys a client must not get.
 			h.Extra = full
-			extraOverridden = true
 		}
 		if co, ok := hm["xhttp_client_only"].(map[string]any); ok {
 			if h.Extra == nil {
@@ -214,7 +215,9 @@ func (s *Service) HostFor(ctx context.Context, ni *store.NodeInbound) (Host, err
 			for k, v := range co {
 				h.Extra[k] = v
 			}
-			extraOverridden = extraOverridden || str(co["mode"]) != ""
+			nodeOnly, _ := ni.Host["xhttp_client_only"].(map[string]any)
+			mode, _ := nodeOnly["mode"].(string)
+			extraOverridden = extraOverridden || mode != ""
 		}
 		syncXHTTPMode(&h, extraOverridden)
 	}
@@ -515,7 +518,8 @@ func DeriveHostFromInbound(
 		extraOverridden := false
 		if full, ok := hostOverrides["xhttp_client_extra"].(map[string]any); ok {
 			h.Extra = copyMap(full)
-			extraOverridden = true
+			mode, _ := full["mode"].(string)
+			extraOverridden = mode != ""
 		}
 		if co, ok := hostOverrides["xhttp_client_only"].(map[string]any); ok {
 			if h.Extra == nil {
@@ -524,7 +528,8 @@ func DeriveHostFromInbound(
 			for k, v := range co {
 				h.Extra[k] = v
 			}
-			extraOverridden = extraOverridden || str(co["mode"]) != ""
+			mode, _ := co["mode"].(string)
+			extraOverridden = extraOverridden || mode != ""
 		}
 		syncXHTTPMode(&h, extraOverridden)
 	} else {
@@ -542,7 +547,8 @@ func DeriveHostFromInbound(
 // overwrites extra.Mode with the outer xhttpSettings.mode (or URI ?mode=), so leaving Host.Mode
 // at "auto" would silently discard extra.mode in Xray/Happ JSON and vless:// links.
 func syncXHTTPMode(h *Host, extraOverridden bool) {
-	if mode := str(h.Extra["mode"]); h.Network == "xhttp" && extraOverridden && mode != "" {
+	mode, _ := h.Extra["mode"].(string)
+	if h.Network == "xhttp" && extraOverridden && mode != "" {
 		h.Mode = mode
 	} else if h.Network == "xhttp" {
 		h.Mode = h.XHTTPMode()
@@ -551,7 +557,7 @@ func syncXHTTPMode(h *Host, extraOverridden bool) {
 
 // XHTTPMode gives the outer mode precedence, with extra.mode as the fallback for auto.
 func (h Host) XHTTPMode() string {
-	if mode := str(h.Extra["mode"]); mode != "" && (h.Mode == "" || h.Mode == "auto") {
+	if mode, _ := h.Extra["mode"].(string); mode != "" && (h.Mode == "" || h.Mode == "auto") {
 		return mode
 	}
 	return h.Mode
@@ -743,6 +749,11 @@ func (s *Service) PreviewDevice(ctx context.Context, u *store.User, d DeviceInfo
 
 // CheckDevice applies the HWID policy (docs/ARCHITECTURE.md §8.2) and registers new devices.
 func (s *Service) CheckDevice(ctx context.Context, u *store.User, d DeviceInfo) (DeviceVerdict, error) {
+	if paused, err := store.WritesPaused(ctx, s.st.DB); err != nil {
+		return DeviceVerdict{}, err
+	} else if paused {
+		return s.PreviewDevice(ctx, u, d)
+	}
 	v, done := s.devicePolicy(ctx, u, d)
 	if done {
 		return v, nil
@@ -776,6 +787,9 @@ func (s *Service) CheckDevice(ctx context.Context, u *store.User, d DeviceInfo) 
 		v.OK, v.Count = true, v.Count+1
 		return store.AddEvent(ctx, q, "device.added", u.ID, map[string]string{"hwid": d.HWID, "model": d.Model})
 	})
+	if errors.Is(err, store.ErrWritesPaused) {
+		return s.PreviewDevice(ctx, u, d)
+	}
 	if err == nil && v.OK {
 		s.rememberDevice(u.ID, d.HWID, v.Count)
 	}

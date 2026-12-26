@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/vyto4ka/vynel/internal/i18n"
 	"github.com/vyto4ka/vynel/internal/panel/store"
 	nodev1 "github.com/vyto4ka/vynel/internal/proto/vynel/node/v1"
 	"github.com/vyto4ka/vynel/internal/vycheck"
@@ -96,13 +98,32 @@ func TestOccupiedUpstream(t *testing.T) {
 	defer l.Close()
 	must0(t, f.s.SetSetting(f.ctx, ActorCLI, SettingSubDomain, "sub.example.com"))
 	res := f.s.CheckPublicPort(f.ctx, SettingSubPort, "2096", "")
-	if res.Available || res.Reason == "" {
+	if res.Available || !strings.HasPrefix(i18n.T("en", res.Reason), "could not bind internal address 127.0.0.1:12096") {
 		t.Fatalf("occupied upstream: %+v", res)
+	}
+	// Another nginx socket is not the public port being released.
+	f.s.PortProbe = func(context.Context, string, int) PortProbeResult {
+		return PortProbeResult{Owners: []PortOwner{{Proc: "nginx", PID: 123}}}
 	}
 	if err := f.s.SetSetting(f.ctx, ActorCLI, SettingSubPort, "2096"); err == nil {
 		t.Fatal("saved an occupied upstream")
 	}
 	if got := f.s.EffectiveSubListen(f.ctx); got != DefaultSubListen {
 		t.Fatalf("listener moved to %s", got)
+	}
+}
+
+func TestLateBucketAtMaintenanceBoundary(t *testing.T) {
+	f := newFixture(t)
+	n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: "FI", Country: "fi"}))
+	f.now = f.now.Add(299 * time.Second)
+	bucket := f.now.Unix()/300*300 - 3600
+	b := &nodev1.StatsBatch{Epoch: "a", Seq: 1, Ts: bucket + 10, Metrics: &nodev1.Metrics{Cpu: 42}}
+	must0(t, f.s.IngestStats(f.ctx, n.ID, b))
+	f.now = f.now.Add(time.Minute)
+	must0(t, f.s.Maintenance(f.ctx, false))
+	points := must(store.LoadSeries(f.ctx, f.s.st.DB, bucket, bucket+300, 300))
+	if len(points) != 1 || points[0].CPU != 42 {
+		t.Fatalf("hour boundary: %+v", points)
 	}
 }

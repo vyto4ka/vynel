@@ -343,11 +343,25 @@ func (r *DownloadResult) Discard() {
 // Publish replaces the active file, restoring it if committing the associated metadata fails.
 // The caller serializes publication, metadata writes and asset opens.
 func (r *DownloadResult) Publish(commit func() error) error {
+	if r.tempPath == "" {
+		return errors.New("no staged geo download to publish")
+	}
 	dst := r.store.CustomPath(r.Name)
 	backup := r.tempPath + ".previous"
-	saved := false
-	if err := os.Link(dst, backup); err == nil {
-		saved = true
+	fi, err := os.Lstat(dst)
+	saved := err == nil
+	if saved {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			target, err := os.Readlink(dst)
+			if err != nil {
+				return err
+			}
+			if err := os.Symlink(target, backup); err != nil {
+				return err
+			}
+		} else if err := os.Link(dst, backup); err != nil {
+			return err
+		}
 	} else if !os.IsNotExist(err) {
 		return err
 	}
@@ -361,6 +375,7 @@ func (r *DownloadResult) Publish(commit func() error) error {
 	r.store.Invalidate(r.Name)
 	if commit != nil {
 		if err := commit(); err != nil {
+			defer r.store.Invalidate(r.Name)
 			if saved {
 				return errors.Join(err, os.Rename(backup, dst))
 			}

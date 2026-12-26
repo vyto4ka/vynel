@@ -456,6 +456,9 @@ func normalizeBranchRef(raw string) string {
 // setUpdateChannel is POST /api/updates/channel {"channel": "stable" | "dev", "ref": "..."}:
 // switches the release channel this panel (and its nodes on update) follows.
 func (s *Server) setUpdateChannel(r *http.Request) (any, error) {
+	if err := store.CheckWrites(r.Context(), s.svc.Store().DB); err != nil {
+		return nil, err
+	}
 	var in struct {
 		Channel string `json:"channel"`
 		Ref     string `json:"ref"`
@@ -558,6 +561,9 @@ func (s *Server) updateLog(r *http.Request) (any, error) {
 // outdated remote node (or every online remote node when force is true) at once and then the
 // panel, so the servers are down together for a minute instead of one after another.
 func (s *Server) runUpdates(r *http.Request) (any, error) {
+	if err := store.CheckWrites(r.Context(), s.svc.Store().DB); err != nil {
+		return nil, err
+	}
 	var in struct {
 		Target string `json:"target"`
 		ID     int64  `json:"id"`

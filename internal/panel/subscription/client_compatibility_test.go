@@ -1,6 +1,7 @@
 package subscription
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"net/url"
 	"strings"
@@ -10,6 +11,138 @@ import (
 	"github.com/vyto4ka/vynel/internal/panel/store"
 	"github.com/vyto4ka/vynel/internal/xrayconf"
 )
+
+func TestVMessConversionsProtectTLSOptions(t *testing.T) {
+	payload := func(fields map[string]any) string {
+		t.Helper()
+		fields["id"], fields["add"], fields["port"] = StubUUID, "source.example.test", 443
+		data, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return base64.StdEncoding.EncodeToString(data)
+	}
+	for _, field := range []string{"allowInsecure", "insecure"} {
+		raw := payload(map[string]any{"tls": "TLS", field: true})
+		if _, _, ok := xrayVMessOutbound(raw, "proxy"); ok {
+			t.Errorf("Xray accepted %s=true", field)
+		}
+		got, ok := singBoxVMess(raw)
+		if !ok || got["tls"].(map[string]any)["insecure"] != true {
+			t.Errorf("sing-box silently changed %s=true", field)
+		}
+	}
+	for _, field := range []string{"pcs", "pinSHA256", "vcn", "ech", "fm"} {
+		raw := payload(map[string]any{"tls": "tls", field: "synthetic"})
+		if _, _, ok := xrayVMessOutbound(raw, "proxy"); ok {
+			t.Errorf("Xray silently discarded %s", field)
+		}
+		if _, ok := singBoxVMess(raw); ok {
+			t.Errorf("sing-box silently discarded %s", field)
+		}
+	}
+	for _, fields := range []map[string]any{
+		{"tls": "unknown"},
+		{"tls": "tls", "allowInsecure": false, "insecure": true},
+		{"tls": "tls", "allowInsecure": "unknown"},
+	} {
+		raw := payload(fields)
+		if _, _, ok := xrayVMessOutbound(raw, "proxy"); ok {
+			t.Error("Xray accepted inconsistent TLS options")
+		}
+		if _, ok := singBoxVMess(raw); ok {
+			t.Error("sing-box accepted inconsistent TLS options")
+		}
+	}
+	if _, ok := singBoxVMess(payload(map[string]any{"tls": "tls", "pqv": "synthetic"})); ok {
+		t.Error("sing-box silently discarded pqv")
+	}
+	if _, _, ok := xrayVMessOutbound(payload(map[string]any{"tls": "TLS", "insecure": false}), "proxy"); !ok {
+		t.Error("Xray rejected verified TLS")
+	}
+}
+
+func TestRawClientTLSVerificationAndCredentials(t *testing.T) {
+	for _, raw := range []string{
+		"vless://synthetic:extra@source.example.test:443?security=tls",
+		"trojan://synthetic:extra@source.example.test:443",
+		"anytls://synthetic:extra@source.example.test:443",
+		"tuic://synthetic:password@source.example.test:443?disable_sni=1",
+		"tuic://synthetic:password@source.example.test:443?allowInsecure=false&allow_insecure=true",
+		"trojan://synthetic@source.example.test:443?allowInsecure=false&insecure=true",
+		"trojan://synthetic@source.example.test:443?insecure=unknown",
+	} {
+		if _, ok := singBoxLink(raw); ok {
+			t.Errorf("sing-box accepted unsupported URI: %s", raw)
+		}
+	}
+	if got, ok := singBoxLink("tuic://synthetic:password@source.example.test:443?allow_insecure=1"); !ok || got["tls"].(map[string]any)["insecure"] != true {
+		t.Error("sing-box lost the TUIC verification flag")
+	}
+	for _, raw := range []string{
+		"ss://method:synthetic@source.example.test:443?fm=%7B%7D",
+		"socks5://source.example.test:443?fm=%7B%7D",
+		"vless://synthetic@source.example.test:443?security=none&pcs=pinned",
+		"vless://synthetic@source.example.test:443?security=reality&pbk=synthetic&vcn=pinned",
+		"vless://synthetic@source.example.test:443?security=tls&fm=null",
+		"trojan://synthetic@source.example.test:443?insecure=unknown",
+	} {
+		if _, _, ok := xrayRawOutbound(raw, "proxy"); ok {
+			t.Errorf("Xray accepted unsupported URI: %s", raw)
+		}
+	}
+	got, _, ok := xrayRawOutbound("hy2://synthetic@source.example.test:443?obfs=salamander&obfs-password=synthetic", "proxy")
+	if !ok {
+		t.Fatal("Xray rejected Hysteria2 salamander")
+	}
+	stream := got["streamSettings"].(map[string]any)
+	mask, ok := stream["finalmask"].(map[string]any)
+	if !ok || !strings.Contains(mustJSON(t, mask["udp"]), "salamander") || stream["udpmasks"] != nil {
+		t.Fatal("Hysteria2 obfuscation was not written as finalmask.udp")
+	}
+}
+
+func mustJSON(t *testing.T, data any) string {
+	t.Helper()
+	b, err := json.Marshal(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestClientTemplatesRejectMalformedShapeAndFallBack(t *testing.T) {
+	for _, body := range []string{
+		`{"log":[]}`, `{"dns":false}`, `{"inbounds":[null]}`, `{"inbounds":{}}`,
+		`{"outbounds":[0]}`, `{"routing":{"rules":{}}}`, `{"routing":{"balancers":[null]}}`,
+	} {
+		if _, err := service.ParseClientConfig(body); err == nil {
+			t.Errorf("accepted malformed client config %s", body)
+		}
+	}
+	if _, err := service.ParseClientConfig(`{"log":null,"dns":null,"inbounds":null,"outbounds":[{}],"routing":{"rules":null,"balancers":[{}]}}`); err != nil {
+		t.Fatal(err)
+	}
+	for _, tpl := range []string{"null", ""} {
+		if _, err := MihomoFromTemplate(nil, StubUUID, tpl); err == nil {
+			t.Errorf("Mihomo accepted template %q", tpl)
+		}
+		if _, err := SingBoxFromTemplate(nil, StubUUID, tpl); err == nil {
+			t.Errorf("sing-box accepted template %q", tpl)
+		}
+	}
+	e := newEnv(t)
+	for format, marker := range map[string]string{"mihomo": "proxies:", "sing-box": `"outbounds"`} {
+		rules := []service.SubRule{{Enabled: true, Pattern: "^Synthetic", Format: format, Template: "null"}}
+		if err := e.svc.SetSetting(e.ctx, actor, service.SettingSubRules, mustJSON(t, rules)); err != nil {
+			t.Fatal(err)
+		}
+		resp := e.get(e.path(), "Synthetic", "device")
+		if resp.Code != 200 || !strings.Contains(resp.Body.String(), marker) {
+			t.Fatalf("%s legacy template broke live delivery: %d %s", format, resp.Code, resp.Body)
+		}
+	}
+}
 
 func TestXHTTPModeAgreesAcrossFormats(t *testing.T) {
 	for _, tc := range []struct {

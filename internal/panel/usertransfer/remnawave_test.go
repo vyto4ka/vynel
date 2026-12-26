@@ -14,6 +14,25 @@ import (
 	"github.com/vyto4ka/vynel/internal/panel/store"
 )
 
+func TestEmptyRemnawaveExportHasUsersArray(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"response":{"users":[],"total":0}}`))
+	}))
+	defer srv.Close()
+	f, err := FetchRemnawave(t.Context(), RemnawavePanel{BaseURL: srv.URL, Token: "synthetic", AllowPrivate: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := f.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	back, err := Unmarshal(data)
+	if err != nil || back.Users == nil || len(back.Users) != 0 {
+		t.Fatalf("empty Remnawave export did not round-trip: %v", err)
+	}
+}
+
 func TestRemnawaveUpsertReplacesExplicitGroups(t *testing.T) {
 	st := seedPanel(t, testStore(t))
 	for _, tc := range []struct {

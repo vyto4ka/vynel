@@ -13,6 +13,8 @@ import (
 	rpc "github.com/xtls/xray-core/app/stats/command"
 	bolterrors "go.etcd.io/bbolt/errors"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/vyto4ka/vynel/internal/node/state"
 	nodev1 "github.com/vyto4ka/vynel/internal/proto/vynel/node/v1"
@@ -198,4 +200,71 @@ func TestXrayRestartFlushesUnqueuedTraffic(t *testing.T) {
 	if err != nil || len(tail) != 1 || tail[0].NodeDown != last-afterRestart {
 		t.Fatalf("shutdown flush: %v, %v", tail, err)
 	}
+}
+
+func TestForcedRestartWithUnavailableAPIAndFullQueue(t *testing.T) {
+	a, err := New(Config{DataDir: t.TempDir(), Manual: true, Xray: xraytest.Binary(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	ctx := t.Context()
+	snap := userSnapshot(t)
+	if err := a.ApplySnapshot(ctx, snap); err != nil {
+		t.Fatal(err)
+	}
+	for range state.MaxQueuedBatches {
+		if err := a.st.Enqueue(&nodev1.StatsBatch{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.restartLocked(ctx, a.cur); !errors.Is(err, state.ErrStatsQueueFull) || a.xrayStarts != 1 {
+		t.Fatalf("planned restart with full queue: starts=%d, err=%v", a.xrayStarts, err)
+	}
+	res, _ := a.command(ctx, &nodev1.Command{Action: nodev1.Command_ACTION_RESTART_XRAY})
+	if res.Error != "" || a.xrayStarts != 2 || !a.Healthy(ctx) || a.st.QueueLen() != state.MaxQueuedBatches {
+		t.Fatalf("forced restart: starts=%d, queued=%d, result=%+v", a.xrayStarts, a.st.QueueLen(), res)
+	}
+	if err := a.api.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.restartLocked(ctx, a.cur); err != nil || a.xrayStarts != 3 || !a.Healthy(ctx) {
+		t.Fatalf("liveness recovery: starts=%d, err=%v", a.xrayStarts, err)
+	}
+	if err := a.api.Close(); err != nil {
+		t.Fatal(err)
+	}
+	snap.Hash, snap.Revision = "new", 2
+	snap.Inbounds[0].Users[0].Email = "replacement"
+	if err := a.ApplySnapshot(ctx, snap); err != nil || a.xrayStarts != 4 || !a.Healthy(ctx) || a.AppliedHash() != snap.Hash {
+		t.Fatalf("hot user sync recovery: starts=%d, err=%v", a.xrayStarts, err)
+	}
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := grpc.NewServer()
+	rpc.RegisterStatsServiceServer(srv, exhaustedStats{})
+	go func() { _ = srv.Serve(l) }()
+	defer srv.Stop()
+	a.api.Close()
+	a.api, err = xray.DialAPI(l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.restartLocked(ctx, a.cur); err != nil || a.xrayStarts != 5 || !a.Healthy(ctx) {
+		t.Fatalf("oversized stats recovery: starts=%d, err=%v", a.xrayStarts, err)
+	}
+}
+
+type exhaustedStats struct {
+	rpc.UnimplementedStatsServiceServer
+}
+
+func (exhaustedStats) GetSysStats(context.Context, *rpc.SysStatsRequest) (*rpc.SysStatsResponse, error) {
+	return &rpc.SysStatsResponse{}, nil
+}
+
+func (exhaustedStats) QueryStats(context.Context, *rpc.QueryStatsRequest) (*rpc.QueryStatsResponse, error) {
+	return nil, status.Error(codes.ResourceExhausted, "synthetic message size limit")
 }

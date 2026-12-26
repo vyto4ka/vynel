@@ -635,6 +635,15 @@ func prepareRestoreDB(path string) error {
 	if err != nil {
 		return err
 	}
+	_, _, phase, err := store.Handoff(ctx, st.DB)
+	if err != nil {
+		st.Close()
+		return err
+	}
+	if phase == "frozen" || phase == "committed" {
+		st.Close()
+		return fmt.Errorf("cannot restore a %s migration source, use a completed backup or pull archive", phase)
+	}
 	// Restoring the same archive twice must not authorize both destinations.
 	if _, err := st.DB.ExecContext(ctx, `UPDATE migration_handoff SET recipient=lower(hex(randomblob(16))) WHERE phase='standby'`); err != nil {
 		st.Close()

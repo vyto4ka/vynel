@@ -9,6 +9,7 @@ import (
 	"net"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1414,8 +1415,11 @@ func (s *Service) ApplyNodeConfig(ctx context.Context, actor Actor, nodeID int64
 		tplVer := resolved.templateVersion
 		sources := resolved.inboundSources
 		appliedHash := ""
-		if in.SaveAsTemplate != nil && strings.TrimSpace(in.SaveAsTemplate.Title) != "" {
+		if in.SaveAsTemplate != nil {
 			title := strings.TrimSpace(in.SaveAsTemplate.Title)
+			if title == "" {
+				return InField("title", invalid("template title is required"))
+			}
 			slug := strings.TrimSpace(in.SaveAsTemplate.ID)
 			if in.SaveAsTemplate.Replace && slug == "" {
 				return InField("id", invalid("choose a template to replace"))
@@ -1506,7 +1510,11 @@ func (s *Service) ApplyNodeConfig(ctx context.Context, actor Actor, nodeID int64
 		}
 
 		if grantDefaultGroup {
-			if err := ensureDefaultGroupCoversNodeTx(ctx, q, node.ID, tplID); err != nil {
+			ids := resolved.templateIDs
+			if len(ids) == 0 || in.SaveAsTemplate != nil {
+				ids = []string{tplID}
+			}
+			if err := ensureDefaultGroupCoversNodeTx(ctx, q, node.ID, ids); err != nil {
 				return err
 			}
 		}
@@ -1604,7 +1612,7 @@ func syncNodeInboundsTx(ctx context.Context, q store.DBTX, nodeID int64, doc map
 	return nil
 }
 
-func ensureDefaultGroupCoversNodeTx(ctx context.Context, q store.DBTX, nodeID int64, tplID string) error {
+func ensureDefaultGroupCoversNodeTx(ctx context.Context, q store.DBTX, nodeID int64, tplIDs []string) error {
 	g, err := store.GetGroupByName(ctx, q, "Основная")
 	if errors.Is(err, store.ErrNotFound) {
 		return nil
@@ -1623,9 +1631,16 @@ func ensureDefaultGroupCoversNodeTx(ctx context.Context, q store.DBTX, nodeID in
 		if (r.Kind == store.AccessNode || r.Kind == store.AccessNodeExclude) && r.RefID == nodeID {
 			return nil
 		}
-		if tplID != "" && r.Kind == store.AccessXrayTemplate && r.RefKey == tplID {
-			return nil
+	}
+	covered := len(tplIDs) > 0
+	for _, id := range tplIDs {
+		if id == "" || !slices.ContainsFunc(rules, func(r *store.AccessRule) bool { return r.Kind == store.AccessXrayTemplate && r.RefKey == id }) {
+			covered = false
+			break
 		}
+	}
+	if covered {
+		return nil
 	}
 	return store.AddAccessRule(ctx, q, &store.AccessRule{
 		GroupID: g.ID,

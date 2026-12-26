@@ -138,8 +138,6 @@ func (s *Service) InitGeoStore(dir, systemDir string) error {
 
 // OpenGeoAsset opens a panel-managed custom/overridden .dat file for streaming to a node.
 func (s *Service) OpenGeoAsset(ctx context.Context, name, wantSHA string) (io.ReadCloser, int64, error) {
-	s.geoWriteMu.RLock()
-	defer s.geoWriteMu.RUnlock()
 	if s.Geo == nil {
 		return nil, 0, ErrNotFound
 	}
@@ -157,6 +155,8 @@ func (s *Service) OpenGeoAsset(ctx context.Context, name, wantSHA string) (io.Re
 	if gf.SHA256 == "" || (wantSHA != "" && gf.SHA256 != wantSHA) {
 		return nil, 0, fmt.Errorf("geo asset %q hash mismatch", clean)
 	}
+	s.geoWriteMu.RLock()
+	defer s.geoWriteMu.RUnlock()
 	if !s.Geo.HasCustomFile(clean) {
 		return nil, 0, ErrNotFound
 	}
@@ -183,13 +183,13 @@ func (s *Service) OpenGeoAsset(ctx context.Context, name, wantSHA string) (io.Re
 
 // ListGeoFiles returns all built-in system files and panel-managed geo_files with node usage.
 func (s *Service) ListGeoFiles(ctx context.Context) ([]GeoFileView, error) {
-	s.geoWriteMu.RLock()
-	defer s.geoWriteMu.RUnlock()
 	rows, err := store.ListGeoFiles(ctx, s.st.DB)
 	if err != nil {
 		return nil, err
 	}
 	usage := s.geoUsageByNodes(ctx)
+	s.geoWriteMu.RLock()
+	defer s.geoWriteMu.RUnlock()
 	byName := map[string]*store.GeoFile{}
 	for _, r := range rows {
 		byName[r.Name] = r
@@ -326,64 +326,60 @@ func (s *Service) AddGeoFile(ctx context.Context, actor Actor, in GeoFileAddInpu
 	}
 
 	var saved *store.GeoFile
-	s.geoWriteMu.Lock()
-	defer s.geoWriteMu.Unlock()
-	err = res.Publish(func() error {
-		return s.mutate(ctx, change{
-			actor: actor, action: "geo.add", entity: "geo_file",
-			entityID: func() int64 {
-				if saved != nil {
-					return saved.ID
-				}
-				return 0
-			},
-			event: EvSettingChanged,
-			diff:  map[string]any{"name": cleanName, "kind": res.Kind, "url": rawURL},
-		}, func(q store.DBTX) error {
-			existing, err := store.GetGeoFileByName(ctx, q, cleanName)
-			if err != nil && !errors.Is(err, store.ErrNotFound) {
-				return err
+	err = s.mutateGeo(ctx, res.Publish, change{
+		actor: actor, action: "geo.add", entity: "geo_file",
+		entityID: func() int64 {
+			if saved != nil {
+				return saved.ID
 			}
-			if existing != nil && !in.ReplaceSystem {
-				return invalid("файл %s уже добавлен", cleanName)
-			}
-			now := s.now().Unix()
-			if existing != nil {
-				existing.Title = title
-				existing.Kind = string(res.Kind)
-				existing.IsSystemOverride = isSysName
-				existing.SourceURL = rawURL
-				existing.AutoUpdate = in.AutoUpdate
-				existing.SHA256 = res.SHA256
-				existing.SizeBytes = res.SizeBytes
-				existing.CategoriesCount = res.CategoriesCount
-				existing.EntriesCount = res.EntriesCount
-				existing.FetchedAt = now
-				existing.LastError = ""
-				existing.Enabled = true
-				saved = existing
-				return store.UpdateGeoFile(ctx, q, existing)
-			}
-			g := &store.GeoFile{
-				Name:             cleanName,
-				Title:            title,
-				Kind:             string(res.Kind),
-				IsSystemOverride: isSysName,
-				SourceURL:        rawURL,
-				AutoUpdate:       in.AutoUpdate,
-				SHA256:           res.SHA256,
-				SizeBytes:        res.SizeBytes,
-				CategoriesCount:  res.CategoriesCount,
-				EntriesCount:     res.EntriesCount,
-				FetchedAt:        now,
-				Enabled:          true,
-			}
-			if err := store.CreateGeoFile(ctx, q, g); err != nil {
-				return err
-			}
-			saved = g
-			return nil
-		})
+			return 0
+		},
+		event: EvSettingChanged,
+		diff:  map[string]any{"name": cleanName, "kind": res.Kind, "url": rawURL},
+	}, func(q store.DBTX) error {
+		existing, err := store.GetGeoFileByName(ctx, q, cleanName)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		if existing != nil && !in.ReplaceSystem {
+			return invalid("файл %s уже добавлен", cleanName)
+		}
+		now := s.now().Unix()
+		if existing != nil {
+			existing.Title = title
+			existing.Kind = string(res.Kind)
+			existing.IsSystemOverride = isSysName
+			existing.SourceURL = rawURL
+			existing.AutoUpdate = in.AutoUpdate
+			existing.SHA256 = res.SHA256
+			existing.SizeBytes = res.SizeBytes
+			existing.CategoriesCount = res.CategoriesCount
+			existing.EntriesCount = res.EntriesCount
+			existing.FetchedAt = now
+			existing.LastError = ""
+			existing.Enabled = true
+			saved = existing
+			return store.UpdateGeoFile(ctx, q, existing)
+		}
+		g := &store.GeoFile{
+			Name:             cleanName,
+			Title:            title,
+			Kind:             string(res.Kind),
+			IsSystemOverride: isSysName,
+			SourceURL:        rawURL,
+			AutoUpdate:       in.AutoUpdate,
+			SHA256:           res.SHA256,
+			SizeBytes:        res.SizeBytes,
+			CategoriesCount:  res.CategoriesCount,
+			EntriesCount:     res.EntriesCount,
+			FetchedAt:        now,
+			Enabled:          true,
+		}
+		if err := store.CreateGeoFile(ctx, q, g); err != nil {
+			return err
+		}
+		saved = g
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -494,45 +490,41 @@ func (s *Service) RefreshGeoFile(ctx context.Context, actor Actor, id int64) (*G
 	}
 	var saved *store.GeoFile
 	var categoriesErr error
-	s.geoWriteMu.Lock()
-	defer s.geoWriteMu.Unlock()
-	err = res.Publish(func() error {
-		return s.mutate(ctx, change{
-			actor: actor, action: "geo.refresh", entity: "geo_file",
-			entityID: func() int64 { return id },
-			event:    ev,
-			diff:     map[string]any{"name": g.Name, "changed": changed, "sha256": res.SHA256},
-		}, func(q store.DBTX) error {
-			cur, err := store.GetGeoFile(ctx, q, id)
-			if err != nil {
-				return err
+	err = s.mutateGeo(ctx, res.Publish, change{
+		actor: actor, action: "geo.refresh", entity: "geo_file",
+		entityID: func() int64 { return id },
+		event:    ev,
+		diff:     map[string]any{"name": g.Name, "changed": changed, "sha256": res.SHA256},
+	}, func(q store.DBTX) error {
+		cur, err := store.GetGeoFile(ctx, q, id)
+		if err != nil {
+			return err
+		}
+		if cur.SourceURL != g.SourceURL || cur.SHA256 != g.SHA256 || cur.Kind != g.Kind {
+			return invalid("настройки или версия %s изменились во время скачивания", g.Name)
+		}
+		requiredCats, err := s.usedCategoriesForFile(ctx, q, cur)
+		if err != nil {
+			return err
+		}
+		var missing []string
+		for _, cat := range requiredCats {
+			if _, ok := res.Index.ByCode[cat]; !ok {
+				missing = append(missing, cat)
 			}
-			if cur.SourceURL != g.SourceURL || cur.SHA256 != g.SHA256 || cur.Kind != g.Kind {
-				return invalid("настройки или версия %s изменились во время скачивания", g.Name)
-			}
-			requiredCats, err := s.usedCategoriesForFile(ctx, q, cur)
-			if err != nil {
-				return err
-			}
-			var missing []string
-			for _, cat := range requiredCats {
-				if _, ok := res.Index.ByCode[cat]; !ok {
-					missing = append(missing, cat)
-				}
-			}
-			if len(missing) > 0 {
-				categoriesErr = invalid("новая версия %s потеряла используемые категории: %s", g.Name, strings.Join(missing, ", "))
-				return categoriesErr
-			}
-			cur.SHA256 = res.SHA256
-			cur.SizeBytes = res.SizeBytes
-			cur.CategoriesCount = res.CategoriesCount
-			cur.EntriesCount = res.EntriesCount
-			cur.FetchedAt = s.now().Unix()
-			cur.LastError = ""
-			saved = cur
-			return store.UpdateGeoFile(ctx, q, cur)
-		})
+		}
+		if len(missing) > 0 {
+			categoriesErr = invalid("новая версия %s потеряла используемые категории: %s", g.Name, strings.Join(missing, ", "))
+			return categoriesErr
+		}
+		cur.SHA256 = res.SHA256
+		cur.SizeBytes = res.SizeBytes
+		cur.CategoriesCount = res.CategoriesCount
+		cur.EntriesCount = res.EntriesCount
+		cur.FetchedAt = s.now().Unix()
+		cur.LastError = ""
+		saved = cur
+		return store.UpdateGeoFile(ctx, q, cur)
 	})
 	if err != nil {
 		if categoriesErr != nil {
@@ -543,6 +535,31 @@ func (s *Service) RefreshGeoFile(ctx context.Context, actor Actor, id int64) (*G
 	usage := s.geoUsageByNodes(ctx)
 	v := s.geoFileToView(saved, usage[saved.Name])
 	return &v, nil
+}
+
+// mutateGeo takes the DB connection before the file lock, as config planning
+// can already hold that connection when it checks file availability.
+func (s *Service) mutateGeo(ctx context.Context, finish func(func() error) error, c change, fn func(store.DBTX) error) error {
+	if err := s.syncTemplates(ctx); err != nil {
+		return err
+	}
+	tx, err := s.st.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	s.geoWriteMu.Lock()
+	if err := writeChange(ctx, tx, c, fn); err != nil {
+		s.geoWriteMu.Unlock()
+		return err
+	}
+	err = finish(tx.Commit)
+	s.geoWriteMu.Unlock()
+	if err != nil {
+		return err
+	}
+	s.changed()
+	return nil
 }
 
 func (s *Service) recordGeoRefreshError(ctx context.Context, before *store.GeoFile, failure error) {
@@ -561,11 +578,18 @@ func (s *Service) recordGeoRefreshError(ctx context.Context, before *store.GeoFi
 
 // DeleteGeoFile removes a custom geo_file (or removes a system override, falling back to /usr/local/share/xray).
 func (s *Service) DeleteGeoFile(ctx context.Context, actor Actor, id int64) error {
-	s.geoWriteMu.Lock()
-	defer s.geoWriteMu.Unlock()
 	var g *store.GeoFile
 	diff := map[string]string{}
-	err := s.mutate(ctx, change{
+	finish := func(commit func() error) error {
+		if err := commit(); err != nil {
+			return err
+		}
+		if s.Geo != nil {
+			_ = s.Geo.Remove(g.Name)
+		}
+		return nil
+	}
+	return s.mutateGeo(ctx, finish, change{
 		actor: actor, action: "geo.delete", entity: "geo_file",
 		entityID: func() int64 { return id },
 		event:    EvSettingChanged,
@@ -597,23 +621,16 @@ func (s *Service) DeleteGeoFile(ctx context.Context, actor Actor, id int64) erro
 		}
 		return store.DeleteGeoFile(ctx, q, id)
 	})
-	if err != nil {
-		return err
-	}
-	if s.Geo != nil {
-		_ = s.Geo.Remove(g.Name)
-	}
-	return nil
 }
 
 // SearchGeo searches categories across active geo files by name or by content (domain/IP).
 func (s *Service) SearchGeo(ctx context.Context, query, kind, fileFilter, mode string, limit int) ([]geostore.SearchHit, error) {
-	s.geoWriteMu.RLock()
-	defer s.geoWriteMu.RUnlock()
 	if s.Geo == nil {
 		return []geostore.SearchHit{}, nil
 	}
 	files := s.activeGeoFileNames(ctx, fileFilter)
+	s.geoWriteMu.RLock()
+	defer s.geoWriteMu.RUnlock()
 	var k geostore.Kind
 	switch strings.ToLower(strings.TrimSpace(kind)) {
 	case "geosite":
@@ -675,12 +692,15 @@ func (s *Service) EnsureGeoFiles(ctx context.Context) {
 		if !g.Enabled || g.SourceURL == "" {
 			continue
 		}
+		s.geoWriteMu.RLock()
 		if s.Geo.HasCustomFile(g.Name) {
 			hash, _, err := geostore.HashFile(s.Geo.CustomPath(g.Name))
 			if err == nil && hash == g.SHA256 {
+				s.geoWriteMu.RUnlock()
 				continue
 			}
 		}
+		s.geoWriteMu.RUnlock()
 		_, _ = s.RefreshGeoFile(ctx, ActorSystem, g.ID)
 	}
 }
@@ -698,6 +718,7 @@ func (s *Service) refreshDueGeoFiles(ctx context.Context) {
 	}
 	now := s.now().Unix()
 	var due []int64
+	s.geoWriteMu.RLock()
 	for _, g := range rows {
 		if !g.Enabled || g.SourceURL == "" {
 			continue
@@ -709,6 +730,7 @@ func (s *Service) refreshDueGeoFiles(ctx context.Context) {
 		}
 		due = append(due, g.ID)
 	}
+	s.geoWriteMu.RUnlock()
 	if len(due) == 0 {
 		s.geoRefreshBusy.Unlock()
 		return

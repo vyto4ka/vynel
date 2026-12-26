@@ -65,6 +65,9 @@ rc=0; VYNEL_RELEASE_URL=http://insecure.example/r bash scripts/install.sh >/dev/
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
+edge_uploads="$(awk '/gh release upload/ {print $5}' .github/workflows/edge.yml)"
+expect "edge binaries precede installer and signed manifest" $'bin/vynel-linux-*\nbin/install.sh\nbin/SHA256SUMS\nbin/SHA256SUMS.signed\nbin/VERSION' "$edge_uploads"
+
 # The same branch must resolve to the tag used by the edge workflow.
 edge_names="$(sed -n '/      - name: Names/,/      - uses: actions\/setup-go/p' .github/workflows/edge.yml | sed -n '/^          branch=/,/^          echo "TAG=/s/^          //p')"
 for branch in feature-ui feature/ui; do
@@ -518,11 +521,18 @@ TEST
   cat >"$CASE_DIR/next" <<'TEST'
 #!/usr/bin/env bash
 case "$1" in
-  version) echo "vynel next" ;;
+  version)
+    if [[ "${2:-}" == --readiness-protocol ]]; then
+      [[ "$FAIL" != legacy ]] || exit 1
+      echo 1
+    else
+      echo "vynel next"
+    fi ;;
   admin) [[ "$(cat "$3/panel.db")" == old-data ]] && printf schema-check >"$3/panel.db" ;;
 esac
 TEST
   chmod 755 "$CASE_DIR/vynel" "$CASE_DIR/next"
+  cp -p "$CASE_DIR/vynel" "$CASE_DIR/old"
   {
     sed -n '/^install_vynel_binary()/,/^)/p; /^backup_before_update()/,/^}/p; /^update_unit_cgroup()/,/^}/p; /^has_ancestor_pid()/,/^}/p; /^do_update()/,/^)/p' scripts/install.sh
     cat <<'TEST'
@@ -544,7 +554,10 @@ systemctl() {
   if [[ "$1" == is-active && "${!#}" == vynel-update ]]; then return 1; fi
   if [[ "$1" == start ]] && vynel version | grep -qx 'vynel next'; then printf migrated >"$DATA/panel.db"; fi
 }
-wait_active() { [[ "$FAIL" == setting && "${3:-}" == ready ]] || vynel version | grep -qx 'vynel old'; }
+wait_active() {
+  case "$FAIL:${3:-}" in setting:ready|legacy:) return 0 ;; esac
+  vynel version | grep -qx 'vynel old'
+}
 save_install_env() { printf changed-source >"$INSTALL_ENV"; }
 script_command() { echo installer; }
 admin() { return 1; }
@@ -566,10 +579,16 @@ TEST
       grep -qx 'After=network-online.target' "$CASE_DIR/vynel.service" || exit 1
     fi
   done
-  FAIL=setting bash "$CASE_DIR/run.sh" &&
-    [[ "$("$CASE_DIR/vynel" version)" == "vynel next" &&
+  for scenario in setting legacy; do
+    cp -p "$CASE_DIR/old" "$CASE_DIR/vynel"
+    printf old-data >"$CASE_DIR/data/panel.db"
+    printf old-xray >"$CASE_DIR/xray/xray"
+    printf old-source >"$CASE_DIR/install.env"
+    FAIL="$scenario" bash "$CASE_DIR/run.sh" &&
+      [[ "$("$CASE_DIR/vynel" version)" == "vynel next" &&
        "$(cat "$CASE_DIR/data/panel.db")" == migrated &&
-       "$(cat "$CASE_DIR/install.env")" == changed-source ]]
+       "$(cat "$CASE_DIR/install.env")" == changed-source ]] || exit 1
+  done
 ) || bad "failed update changed the previous installation"
 
 if command -v jq >/dev/null; then

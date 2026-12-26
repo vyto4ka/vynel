@@ -464,6 +464,8 @@ func (s *Server) v1Error(r *http.Request, c *v1Ctx, err error) *apiError {
 	switch {
 	case errors.As(err, &ae):
 		return ae
+	case errors.Is(err, store.ErrWritesPaused):
+		return apiErr(http.StatusServiceUnavailable, "writes_paused", store.ErrWritesPaused.Error())
 	case errors.As(err, &taken):
 		return &apiError{status: http.StatusConflict, code: taken.Field + "_taken", msg: taken.Field + " already belongs to another user", field: taken.Field}
 	case errors.Is(err, service.ErrNotFound):

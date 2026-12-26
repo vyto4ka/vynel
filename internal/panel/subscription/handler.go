@@ -280,8 +280,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	body, contentType, _, err := RenderBody(format, hosts, "", uuid, r.UserAgent(), subURL, rule, routing)
-	if err != nil && (format == FormatXray || format == FormatHapp) && templateFor(format, rule) != "" {
-		h.log.Warn("invalid stored subscription template", "format", format)
+	if err != nil && templateFor(format, rule) != "" {
+		h.log.Warn("invalid stored subscription template", "format", format, "err", err)
 		body, contentType, _, err = RenderBody(format, hosts, "", uuid, r.UserAgent(), subURL, nil, routing)
 	}
 	if err != nil {

@@ -97,12 +97,18 @@ func (s *Service) WebPort(ctx context.Context) (int, error) {
 // sub.port = 2096 with default sub.listen = 127.0.0.1:2096), the internal listener automatically
 // relocates to a free loopback port so nginx/Caddy can bind the public port.
 func (s *Service) EffectiveSubListen(ctx context.Context) string {
+	if override, ok := ctx.Value(boundUpstreams{}).(map[string]string); ok {
+		return override[SettingSubListen]
+	}
 	return s.effectiveInternalListen(ctx, SettingSubListen, DefaultSubListen, SettingWebListen, DefaultWebListen, 0)
 }
 
 // EffectiveWebListen returns the internal loopback listen address of the panel web UI HTTP server,
 // relocating automatically when a public port collides with it (for example web.port = 2097).
 func (s *Service) EffectiveWebListen(ctx context.Context) string {
+	if override, ok := ctx.Value(boundUpstreams{}).(map[string]string); ok {
+		return override[SettingWebListen]
+	}
 	subAddr := s.EffectiveSubListen(ctx)
 	_, subPort := splitListenPort(subAddr)
 	return s.effectiveInternalListen(ctx, SettingWebListen, DefaultWebListen, SettingSubListen, DefaultSubListen, subPort)
@@ -236,12 +242,12 @@ func setRealityLocalTargetPort(in map[string]any, port int) {
 
 // validatePublicPortSetting enforces valid port bounds and prevents colliding with fixed internal
 // panel/node ports across CLI, API, and web transports.
-func (s *Service) validatePublicPortSetting(ctx context.Context, key, raw string) error {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil
+func (s *Service) validatePublicPortSetting(ctx context.Context, key string) error {
+	getPort := s.SubPort
+	if key == SettingWebPort {
+		getPort = s.WebPort
 	}
-	p, err := parsePortSetting(raw, 443)
+	p, err := getPort(ctx)
 	if err != nil {
 		return err
 	}
@@ -282,6 +288,25 @@ func (s *Service) reservedPortReason(ctx context.Context, bind string, port int)
 
 type listenerSettings struct{}
 type proxySettings struct{}
+type boundUpstreams struct{}
+
+func (s *Service) portProbe(ctx context.Context, host string, port int) PortProbeResult {
+	if s.PortProbe != nil {
+		return s.PortProbe(ctx, host, port)
+	}
+	return defaultPortProbe(ctx, host, port)
+}
+
+// proxyOwnsUpstream only defers bind conflicts that nginx or Caddy can resolve by
+// applying the new public layout. Unknown and mixed ownership fail closed.
+func (s *Service) proxyOwnsUpstream(ctx context.Context, addr string) bool {
+	host, port := splitListenPort(addr)
+	if port == 0 || !xrayconf.IsLoopbackHost(host) || s.loopbackConflictPorts(ctx, host)[port] {
+		return false
+	}
+	probe := s.portProbe(ctx, host, port)
+	return !probe.Free && len(probe.Owners) > 0 && !slices.ContainsFunc(probe.Owners, func(o PortOwner) bool { return o.Proc != "nginx" && o.Proc != "caddy" })
+}
 
 func (s *Service) proxySettingsContext(ctx context.Context) (context.Context, error) {
 	settings, err := store.AllSettings(ctx, s.st.DB)
@@ -296,10 +321,40 @@ func (s *Service) syncProxySettings(ctx context.Context) (context.Context, error
 	if err != nil {
 		return nil, err
 	}
+	return s.syncUpstreams(next)
+}
+
+func (s *Service) syncUpstreams(next context.Context) (context.Context, error) {
 	if err := s.SyncListeners(next); err != nil {
-		return nil, invalid("не удалось открыть внутренний адрес: %v", err)
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			return nil, invalid("не удалось открыть внутренний адрес: %v", err)
+		}
+		pair := map[string]string{SettingSubListen: s.EffectiveSubListen(next), SettingWebListen: s.EffectiveWebListen(next)}
+		deferred := false
+		for key, addr := range pair {
+			if s.BoundListenerAddr != nil && s.proxyOwnsUpstream(next, addr) {
+				if current := s.BoundListenerAddr(key); current != "" && current != addr {
+					pair[key] = current
+					deferred = true
+				}
+			}
+		}
+		if !deferred {
+			return nil, invalid("не удалось открыть внутренний адрес: %v", err)
+		}
+		next = context.WithValue(next, boundUpstreams{}, pair)
+		if err := s.SyncListeners(next); err != nil {
+			return nil, invalid("не удалось открыть внутренний адрес: %v", err)
+		}
+		s.proxyRebindPending.Store(true)
+		return next, nil
 	}
+	s.proxyRebindPending.Store(false)
 	return next, nil
+}
+
+func (s *Service) ProxyRebindPending() bool {
+	return s.proxyRebindPending.Load()
 }
 
 // liveProxyContext pins the configuration to the same settings snapshot as its upstreams.
@@ -343,6 +398,10 @@ func (s *Service) reserveUpstreams(ctx context.Context, values map[string]string
 			}
 		}
 		if err != nil {
+			host, port := splitListenPort(item.addr)
+			if errors.Is(err, syscall.EADDRINUSE) && s.loopbackConflictPorts(ctx, host)[port] && s.proxyOwnsUpstream(next, item.addr) {
+				continue
+			}
 			release()
 			return nil, invalid("не удалось открыть внутренний адрес %s: %v", item.addr, err)
 		}
@@ -420,7 +479,7 @@ func (s *Service) CheckPublicPort(ctx context.Context, key, rawPort, bindOverrid
 	}
 	release, err := s.reserveUpstreams(ctx, values, false)
 	if err != nil {
-		res.Reason = err.Error()
+		res.Reason = strings.TrimPrefix(err.Error(), ErrInvalid.Error()+": ")
 		return res
 	}
 	release()
@@ -453,23 +512,21 @@ func (s *Service) CheckPublicPort(ctx context.Context, key, rawPort, bindOverrid
 
 	// Check whether port hits one of vynel's own internal loopback ports that auto-relocate.
 	isOwnInternalLoopback := false
-	if xrayconf.ListenAddressesOverlap(bind, "127.0.0.1") {
-		_, effSub := splitListenPort(s.EffectiveSubListen(ctx))
-		_, effWeb := splitListenPort(s.EffectiveWebListen(ctx))
-		cfgSubRaw, _ := s.Setting(ctx, SettingSubListen, DefaultSubListen)
-		cfgWebRaw, _ := s.Setting(ctx, SettingWebListen, DefaultWebListen)
-		_, cfgSub := splitListenPort(cfgSubRaw)
-		_, cfgWeb := splitListenPort(cfgWebRaw)
-		if port == effSub || port == effWeb || port == cfgSub || port == cfgWeb || localLoopbackPorts[port] {
+	cfgSubRaw, _ := s.Setting(ctx, SettingSubListen, DefaultSubListen)
+	cfgWebRaw, _ := s.Setting(ctx, SettingWebListen, DefaultWebListen)
+	listeners := []string{s.EffectiveSubListen(ctx), s.EffectiveWebListen(ctx), cfgSubRaw, cfgWebRaw}
+	if s.BoundListenerAddr != nil {
+		listeners = append(listeners, s.BoundListenerAddr(SettingSubListen), s.BoundListenerAddr(SettingWebListen))
+	}
+	for _, listen := range listeners {
+		host, p := splitListenPort(listen)
+		if p == port && xrayconf.IsLoopbackHost(host) && xrayconf.ListenAddressesOverlap(bind, host) {
 			isOwnInternalLoopback = true
 		}
 	}
+	isOwnInternalLoopback = isOwnInternalLoopback || localLoopbackPorts[port] && xrayconf.ListenAddressesOverlap(bind, "127.0.0.1")
 
-	probe := s.PortProbe
-	if probe == nil {
-		probe = defaultPortProbe
-	}
-	pr := probe(ctx, bind, port)
+	pr := s.portProbe(ctx, bind, port)
 
 	if sharedWithOtherPanelRole || localInboundShared {
 		if !pr.Free && hasForeignOwner(pr.Owners, false) {
@@ -625,11 +682,11 @@ func hasForeignOwner(owners []PortOwner, loopbackOnly bool) bool {
 		if o.PID > 0 && o.PID == selfPID {
 			continue
 		}
-		if o.Proc != "" && !isOwnProcessName(o.Proc) {
+		if !isOwnProcessName(o.Proc) {
 			return true
 		}
 	}
-	return false
+	return len(owners) == 0
 }
 
 func hasIPv6Loopback() bool {
@@ -675,10 +732,10 @@ func defaultPortProbe(ctx context.Context, bind string, port int) PortProbeResul
 		return PortProbeResult{Free: true}
 	}
 
-	owners := matchingSSOwners(ctx, bind, port)
+	owners, inspected := matchingSSOwners(ctx, bind, port)
 	if listenErr == nil && permDenied {
 		// Unprivileged process probing a port < 1024: trust ss listening sockets.
-		if len(owners) == 0 {
+		if inspected && len(owners) == 0 {
 			return PortProbeResult{Free: true}
 		}
 		return PortProbeResult{Free: false, Owner: summarizePortOwners(owners), Owners: owners}
@@ -688,7 +745,7 @@ func defaultPortProbe(ctx context.Context, bind string, port int) PortProbeResul
 
 var ssPortUserRe = regexp.MustCompile(`"([^"]+)",pid=(\d+)`)
 
-func matchingSSOwners(ctx context.Context, bind string, port int) []PortOwner {
+func matchingSSOwners(ctx context.Context, bind string, port int) ([]PortOwner, bool) {
 	tctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(tctx, "ss", "-Hltnp").Output()
@@ -696,7 +753,7 @@ func matchingSSOwners(ctx context.Context, bind string, port int) []PortOwner {
 		// Retry without -p in restricted environments where process info lookup fails.
 		out, err = exec.CommandContext(tctx, "ss", "-Hltn").Output()
 		if err != nil {
-			return nil
+			return nil, false
 		}
 	}
 	all := parseSSPortOwners(string(out))[port]
@@ -706,7 +763,7 @@ func matchingSSOwners(ctx context.Context, bind string, port int) []PortOwner {
 			matched = append(matched, o)
 		}
 	}
-	return matched
+	return matched, true
 }
 
 func parseSSPortOwners(out string) map[int][]PortOwner {

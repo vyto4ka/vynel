@@ -52,7 +52,7 @@ func (r *rebindableHTTP) Reserve(want string) (func(), error) {
 	if r.closed {
 		return nil, net.ErrClosed
 	}
-	if r.addr == want && r.ln != nil {
+	if r.listensAt(want) {
 		return func() {}, nil
 	}
 	if r.reserved != nil {
@@ -110,7 +110,7 @@ func syncHTTPPair(ctx context.Context, sub, web *rebindableHTTP) error {
 func (r *rebindableHTTP) syncTo(want string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.closed || (r.ln != nil && r.addr == want) {
+	if r.closed || r.listensAt(want) {
 		return nil
 	}
 	var ln net.Listener
@@ -161,6 +161,12 @@ func (r *rebindableHTTP) syncTo(want string) error {
 	}
 	r.log.Info(r.name+" listening", "addr", ln.Addr().String())
 	return nil
+}
+
+// listensAt recognizes the configured spelling and the address reported by the socket.
+// The caller holds r.mu.
+func (r *rebindableHTTP) listensAt(want string) bool {
+	return r.ln != nil && (r.addr == want || r.ln.Addr().String() == want)
 }
 
 // Addr returns the currently bound network address (used in tests).

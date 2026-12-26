@@ -85,13 +85,20 @@ func Open(ctx context.Context, cfg Config) (*Panel, func(), error) {
 		return nil, nil, err
 	}
 	svc := service.New(st)
-	if err := svc.EnsureDefaults(ctx); err != nil {
+	paused, err := store.WritesPaused(ctx, st.DB)
+	if err != nil {
 		st.Close()
 		return nil, nil, err
 	}
-	if err := svc.EnsureWebDefaults(ctx); err != nil {
-		st.Close()
-		return nil, nil, err
+	if !paused {
+		if err := svc.EnsureDefaults(ctx); err != nil {
+			st.Close()
+			return nil, nil, err
+		}
+		if err := svc.EnsureWebDefaults(ctx); err != nil {
+			st.Close()
+			return nil, nil, err
+		}
 	}
 	authority, err := ca.LoadOrCreate(filepath.Join(cfg.DataDir, "ca"))
 	if err != nil {
@@ -103,7 +110,7 @@ func Open(ctx context.Context, cfg Config) (*Panel, func(), error) {
 		st.Close()
 		return nil, nil, err
 	}
-	if sni == "" {
+	if sni == "" && !paused {
 		b := make([]byte, 3)
 		_, _ = rand.Read(b)
 		sni = "gw-" + hex.EncodeToString(b) + ".internal"
@@ -114,7 +121,7 @@ func Open(ctx context.Context, cfg Config) (*Panel, func(), error) {
 	}
 	for _, setting := range [][2]string{{service.SettingGatewayAddr, cfg.GatewayAddr}, {service.SettingGatewayListen, cfg.GatewayListen}} {
 		key, value := setting[0], setting[1]
-		if value != "" {
+		if value != "" && !paused {
 			cur, _ := svc.Setting(ctx, key, "")
 			if cur != value {
 				if err := svc.SetSetting(ctx, service.ActorSystem, key, value); err != nil {
@@ -328,7 +335,9 @@ func switchRemoteNodes(svc *service.Service, command func(context.Context, int64
 					Payload: payload,
 				})
 				if err == nil && res != nil && res.Error == "" {
-					err = svc.MarkNodeSwitched(ctx, id)
+					saveCtx, finish := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+					err = svc.MarkNodeSwitched(saveCtx, id)
+					finish()
 				}
 				mu.Lock()
 				defer mu.Unlock()
@@ -410,7 +419,7 @@ func waitForHandoff(ctx context.Context, svc *service.Service, dataDir string, p
 			if err != nil {
 				return err
 			}
-			if phase == "active" {
+			if phase != "standby" {
 				svc.Invalidate()
 				return nil
 			}
@@ -471,7 +480,22 @@ func Run(ctx context.Context, cfg Config) error {
 	p.Service.SyncListeners = func(settings context.Context) error {
 		return syncHTTPPair(settings, subHTTP, webHTTP)
 	}
+	p.Service.BoundListenerAddr = func(key string) string {
+		if key == service.SettingSubListen {
+			return subHTTP.Addr()
+		}
+		return webHTTP.Addr()
+	}
+	p.Service.ProxyOnLocalNode = cfg.WithNode
 	panelWebKick := make(chan struct{}, 1)
+	rebindAfterProxyApply := func() {
+		if p.Service.ProxyRebindPending() {
+			select {
+			case panelWebKick <- struct{}{}:
+			default:
+			}
+		}
+	}
 	prevOnChange := p.Service.OnChange
 	p.Service.OnChange = func() {
 		if prevOnChange != nil {
@@ -553,6 +577,7 @@ func Run(ctx context.Context, cfg Config) error {
 					updateProxyPorts(firewall.NginxPorts(conf))
 				}
 				siteStarted()
+				rebindAfterProxyApply()
 			}, cfg.Log)
 		})
 	} else {
@@ -565,12 +590,27 @@ func Run(ctx context.Context, cfg Config) error {
 					updateProxyPorts(firewall.CaddyPorts(conf))
 				}
 				siteStarted()
+				rebindAfterProxyApply()
 			}, cfg.Log)
 		})
 	}
 	// Requests can read the certificate callbacks as soon as the listeners start.
 	// Initialize the local node or web server above before exposing the service.
-	run("geo files", func() error { p.Service.EnsureGeoFiles(ctx); return nil })
+	geoStart := make(chan struct{})
+	if !standby.Load() {
+		close(geoStart)
+	}
+	run("geo files", func() error {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-geoStart:
+		}
+		if err := store.CheckWrites(ctx, p.Service.Store().DB); err == nil {
+			p.Service.EnsureGeoFiles(ctx)
+		}
+		return nil
+	})
 	run("reconciler", func() error { return p.Reconciler.Run(ctx) })
 	run("webhooks", func() error { return p.Service.RunWebhooks(ctx) })
 	run("gateway", func() error { return p.Gateway.Serve(ctx, cfg.GatewayListen) })
@@ -600,6 +640,7 @@ func Run(ctx context.Context, cfg Config) error {
 				return err
 			}
 			standby.Store(false)
+			close(geoStart)
 			p.Reconciler.Notify()
 		}
 		return ready.Serve(ctx, cfg.DataDir, "vynel", probe)
@@ -655,6 +696,9 @@ type panelFirewallPorts struct {
 }
 
 func (p *panelFirewallPorts) update(ports []firewall.Port) {
+	if len(ports) == 0 && p.applied.Load() == nil {
+		return
+	}
 	p.applied.Store(&ports)
 	select {
 	case p.changed <- struct{}{}:
@@ -666,11 +710,9 @@ func (p *panelFirewallPorts) run(ctx context.Context, gateway func() []firewall.
 	tick := time.NewTicker(15 * time.Second)
 	defer tick.Stop()
 	for {
-		ports := gateway()
 		if applied := p.applied.Load(); applied != nil {
-			ports = append(slices.Clone(*applied), ports...)
+			syncPorts(append(slices.Clone(*applied), gateway()...))
 		}
-		syncPorts(ports)
 		select {
 		case <-ctx.Done():
 			return

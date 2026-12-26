@@ -147,6 +147,9 @@ export function NodeInspector({
     setTab(normalizeTab(initialTab))
   }, [initialTab])
   useEffect(() => {
+    setTab((cur) => normalizeTab(cur))
+  }, [node.manual])
+  useEffect(() => {
     setAccessCount(undefined)
   }, [node.id])
 
@@ -1012,6 +1015,7 @@ function NodeXrayConfigTab({
   useLayoutEffect(() => {
     const h = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        if (applyModal || pickerOpen || document.querySelector('.modal-back')) return
         e.preventDefault()
         if (dirty && !syntaxErr && !saving) void saveConfig()
       }
@@ -1019,7 +1023,7 @@ function NodeXrayConfigTab({
     window.addEventListener('keydown', h)
     return () => window.removeEventListener('keydown', h)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [node.id, demo, detail.data, dirty, syntaxErr, saving, configText, ports, pickedTemplates])
+  }, [node.id, demo, detail.data, dirty, syntaxErr, saving, configText, ports, pickedTemplates, applyModal, pickerOpen])
 
   const detectRules = async () => {
     setDetecting(true)

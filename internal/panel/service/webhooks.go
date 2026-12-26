@@ -218,6 +218,11 @@ func (s *Service) WebhookDeliveries(ctx context.Context, id int64, limit int) ([
 
 // TestWebhook sends a ping now and says how it went.
 func (s *Service) TestWebhook(ctx context.Context, actor Actor, id int64) (*store.Delivery, error) {
+	s.deliveryMu.RLock()
+	defer s.deliveryMu.RUnlock()
+	if err := store.CheckWrites(ctx, s.st.DB); err != nil {
+		return nil, err
+	}
 	w, err := store.GetWebhook(ctx, s.st.DB, id)
 	if err != nil {
 		return nil, err
@@ -227,7 +232,7 @@ func (s *Service) TestWebhook(ctx context.Context, actor Actor, id int64) (*stor
 	if err := store.AddDelivery(ctx, s.st.DB, d); err != nil {
 		return nil, err
 	}
-	if err := s.deliver(ctx, w, d, false); err != nil {
+	if err := s.deliverLocked(ctx, w, d, false); err != nil {
 		return nil, err
 	}
 	return store.GetDelivery(ctx, s.st.DB, d.ID)
@@ -257,7 +262,11 @@ func (s *Service) RetryDelivery(ctx context.Context, webhookID, deliveryID int64
 func (s *Service) deliver(ctx context.Context, w *store.Webhook, d *store.Delivery, retry bool) error {
 	s.deliveryMu.RLock()
 	defer s.deliveryMu.RUnlock()
-	if err := store.BeginDelivery(ctx, s.st.DB, d, int64(webhookTimeout/time.Second)+1); err != nil {
+	return s.deliverLocked(ctx, w, d, retry)
+}
+
+func (s *Service) deliverLocked(ctx context.Context, w *store.Webhook, d *store.Delivery, retry bool) error {
+	if err := store.BeginDelivery(ctx, s.st.DB, d, int64(webhookTimeout/time.Second)+30, !retry); err != nil {
 		return err
 	}
 	start := time.Now()

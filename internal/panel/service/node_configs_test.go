@@ -101,6 +101,9 @@ func TestSaveAsTemplateRequiresExplicitReplacement(t *testing.T) {
 		return must(store.GetXrayTemplate(f.ctx, f.s.Store().DB, slug))
 	}
 	before := get()
+	if _, err := f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{ConfigJSON: replacement, SaveAsTemplate: &SaveAsTemplateSpec{Title: "   "}}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("blank template title: %v", err)
+	}
 	in := NodeConfigApplyInput{
 		ConfigJSON: replacement, SaveAsTemplate: &SaveAsTemplateSpec{Title: "shared-template"},
 	}

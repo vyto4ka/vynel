@@ -72,6 +72,9 @@ func (s *Service) DesiredStates(ctx context.Context) (map[int64]*DesiredState, e
 
 // LiveDesiredStates opens the upstreams needed by the local node's proxy before publishing it.
 func (s *Service) LiveDesiredStates(ctx context.Context) (map[int64]*DesiredState, error) {
+	if !s.ProxyOnLocalNode {
+		return s.DesiredStates(ctx)
+	}
 	ctx, err := s.liveProxyContext(ctx)
 	if err != nil {
 		return nil, err

@@ -12,12 +12,15 @@ const { outputText } = ts.transpileModule(source, {
 })
 const loadModal = new Function('require', 'exports', outputText)
 
-function renderModal({ tab = 'summary', preview = null, paste = false, append = false, node = {}, templates = [], initialTemplateId = 'new' } = {}) {
+function renderModal({ tab = 'summary', preview = null, paste = false, append = false, node = {}, templates = [], initialTemplateId = 'new', saveAsTemplate = false, title = '', replace = '', needsDomain = false, onPreviewPayload } = {}) {
   // Seed the modal between requests so all preview tabs can be rendered without a browser.
   const states = {
     2: append,
-    6: paste ? { configJson: '{"inbounds":[]}', needs: {} } : null,
+    6: paste ? { configJson: '{"inbounds":[]}', needs: { needsDomain } } : null,
     8: [{ kind: 'open_port', port: 8080 }, { kind: 'open_port', port: 70000 }],
+    10: saveAsTemplate,
+    11: title,
+    12: replace,
     13: tab,
     14: preview,
   }
@@ -29,7 +32,9 @@ function renderModal({ tab = 'summary', preview = null, paste = false, append = 
         const index = stateIndex++
         return [Object.hasOwn(states, index) ? states[index] : initial, () => {}]
       },
-      useEffect: () => {},
+      useEffect: (_fn, deps) => {
+        if (typeof deps?.[1] === 'string' && deps[1].startsWith('{')) onPreviewPayload?.(JSON.parse(deps[1]))
+      },
       useMemo: (compute) => compute(),
       useRef: () => ({ current: null }),
     },
@@ -76,6 +81,24 @@ test('append preview highlights the pasted row and explains errors in retained p
   assert.match(html, /nodes\.existing_port_rule_problem invalid retained port/)
   assert.doesNotMatch(html, /row 0: invalid retained port/)
   assert.match(html, /class="btn primary" disabled=""/)
+})
+
+test('an unfinished template save keeps the preview and domain field active, but blocks Apply', () => {
+  for (const draft of [{}, { title: 'Template', replace: 'missing' }]) {
+    let payload
+    const html = renderModal({
+      paste: true, saveAsTemplate: true, ...draft, needsDomain: true,
+      node: { domain: '', hasConfig: false },
+      preview: { needs: { needsDomain: true }, inbounds: [], compiledXray: '{}' },
+      onPreviewPayload: value => { payload = value },
+    })
+    assert.equal(payload.configJson, '{"inbounds":[]}')
+    assert.equal(payload.saveAsTemplate, undefined)
+    assert.equal(payload.grantDefaultGroup, false)
+    assert.match(html, /nodes\.template_save_incomplete/)
+    assert.match(html, /preview-pane[\s\S]+placeholder=/)
+    assert.match(html, /class="btn primary" disabled=""/)
+  }
 })
 
 test('blocking preview messages appear on all tabs and replace the ready hint', () => {

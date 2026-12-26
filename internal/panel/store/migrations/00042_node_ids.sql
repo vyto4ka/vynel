@@ -7,8 +7,8 @@ INSERT INTO node_sequence SELECT max(
     coalesce((SELECT max(node_id) FROM node_metrics), 0),
     coalesce((SELECT max(node_id) FROM node_traffic_hourly), 0),
     coalesce((SELECT max(node_id) FROM node_iface_hourly), 0),
-    coalesce((SELECT max(node_id) FROM user_node_daily), 0),
-    coalesce((SELECT max(node_id) FROM user_ips), 0),
+    coalesce((SELECT max(ref_id) FROM group_access WHERE kind IN ('node','node_exclude')), 0),
+    coalesce((SELECT max(CAST(substr(key, 16) AS INTEGER)) FROM settings WHERE key GLOB 'node.inventory.[0-9]*'), 0),
     coalesce((SELECT max(node_id) FROM update_runs), 0),
     coalesce((SELECT max(CAST(substr(key, 16) AS INTEGER)) FROM settings WHERE key GLOB 'vycheck.report.[0-9]*'), 0)
 );

@@ -5,6 +5,7 @@ import (
 
 	"github.com/vyto4ka/vynel/internal/i18n"
 	"github.com/vyto4ka/vynel/internal/panel/service"
+	"github.com/vyto4ka/vynel/internal/panel/store"
 )
 
 func (s *Server) nodesVycheck(r *http.Request) (any, error) {
@@ -12,6 +13,9 @@ func (s *Server) nodesVycheck(r *http.Request) (any, error) {
 }
 
 func (s *Server) startNodesVycheck(r *http.Request) (any, error) {
+	if err := store.CheckWrites(r.Context(), s.svc.Store().DB); err != nil {
+		return nil, err
+	}
 	var in service.VycheckStartInput
 	if r.Body != nil && r.ContentLength != 0 {
 		if err := decode(r, &in); err != nil {

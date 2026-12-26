@@ -1,6 +1,10 @@
 package webapi
 
 import (
+	"errors"
+	"strings"
+	"time"
+
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -18,6 +22,7 @@ import (
 
 	"github.com/vyto4ka/vynel/internal/migratetoken"
 	"github.com/vyto4ka/vynel/internal/panel/backup"
+	"github.com/vyto4ka/vynel/internal/panel/bot"
 	"github.com/vyto4ka/vynel/internal/panel/ca"
 	"github.com/vyto4ka/vynel/internal/panel/service"
 	"github.com/vyto4ka/vynel/internal/panel/store"
@@ -303,6 +308,102 @@ func TestValidRemoteGatewayAddr(t *testing.T) {
 	for _, tc := range cases {
 		if got := validRemoteGatewayAddr(tc.in); got != tc.want {
 			t.Errorf("validRemoteGatewayAddr(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestMigratePullRollbackAndBotBarrier(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dir, "panel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	svc := service.New(st)
+	if err := svc.EnsureDefaults(ctx); err != nil {
+		t.Fatal(err)
+	}
+	secret, _, err := svc.CreateMigrationToken(ctx, service.ActorCLI, service.MigrationTokenInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := New(Config{Service: svc, DataDir: filepath.Join(dir, "missing")})
+	checkRollback := func(ctxPull context.Context) error {
+		t.Helper()
+		_, _, err := srv.preparePull(ctxPull, secret)
+		if err == nil {
+			t.Fatal("unexpected archive")
+		}
+		if e := store.CheckWrites(ctx, st.DB); e != nil {
+			t.Fatalf("source frozen after %v: %v", err, e)
+		}
+		return err
+	}
+	if err := checkRollback(ctx); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	srv.cfg.DataDir = dir
+	if _, err := st.DB.ExecContext(ctx, "CREATE TRIGGER reject_snapshot BEFORE DELETE ON settings WHEN OLD.key='migrate.token' BEGIN SELECT RAISE(ABORT,'reject snapshot'); END"); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkRollback(ctx); !strings.Contains(err.Error(), "reject snapshot") {
+		t.Fatal(err)
+	}
+	if _, err := st.DB.ExecContext(ctx, "DROP TRIGGER reject_snapshot"); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SetBotToken(ctx, service.ActorCLI, "123456789:AABBCCDDEEFFGGHHIIJJKKLL"); err != nil {
+		t.Fatal(err)
+	}
+	srv.cfg.Bot = bot.New(bot.Config{Service: svc, API: "http://127.0.0.1:1"})
+	short, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	var he *httpError
+	if err := checkRollback(short); !errors.As(err, &he) || he.code != 503 {
+		t.Fatalf("unresponsive bot: %v", err)
+	}
+	botCtx, stop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { defer close(done); _ = srv.cfg.Bot.Run(botCtx) }()
+	defer func() { stop(); <-done }()
+	tmp, _, err := srv.preparePull(ctx, secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tmp.Close()
+	if !srv.cfg.Bot.Status().Paused {
+		t.Fatal("snapshot before bot stopped")
+	}
+	if _, _, err := srv.preparePull(ctx, secret); !errors.Is(err, service.ErrMigrationTokenInvalid) {
+		t.Fatalf("duplicate pull: %v", err)
+	}
+}
+
+func TestMigrationRejectsMutationsWith503(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	srv := New(Config{Service: service.New(st)})
+	if err := st.Tx(ctx, func(q store.DBTX) error { return store.FreezeWrites(ctx, q, "snapshot", time.Now().Unix()+60) }); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/", nil)
+	triggerErr := store.SetSetting(ctx, st.DB, "test.key", "blocked")
+	if !errors.Is(triggerErr, store.ErrWritesPaused) {
+		t.Fatal(triggerErr)
+	}
+	if e := srv.v1Error(req, &v1Ctx{}, triggerErr); e.status != 503 || e.code != "writes_paused" {
+		t.Fatal(e)
+	}
+	for i, fn := range []apiFunc{srv.nodeAction, srv.renewNodeCerts, srv.renewSelfCerts, srv.startNodesVycheck, srv.setUpdateChannel, srv.runUpdates, func(*http.Request) (any, error) { return nil, triggerErr }} {
+		w := httptest.NewRecorder()
+		srv.respond(w, req, fn)
+		if w.Code != 503 {
+			t.Errorf("mutation %d: %d %s", i, w.Code, w.Body.String())
 		}
 	}
 }

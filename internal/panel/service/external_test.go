@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -61,6 +63,8 @@ func TestExternalLinkRoundTripPreservesTransportOptions(t *testing.T) {
 		"hysteria2://synthetic@source.example.test:443?insecure=true#Explicit",
 		"hy2://synthetic@source.example.test:443?insecure=TRUE#Explicit",
 		"vless://synthetic@source.example.test:443?security=tls&pcs=cert&vcn=verify.example.test#Pinned",
+		"vless://synthetic@source.example.test:443?security=tls&type=tcp&path=%2Fignored#TCP",
+		"vless://synthetic@source.example.test:443?security=tls&pbk=ignored#TLS",
 	} {
 		h := ParseLinks(raw)[0]
 		if got := HostLink(h, h.UUID); got != raw {
@@ -70,9 +74,93 @@ func TestExternalLinkRoundTripPreservesTransportOptions(t *testing.T) {
 			t.Errorf("unsupported typed options were not kept as a raw link: %s", raw)
 		}
 	}
+	for _, field := range []string{"allow_insecure", "allowinsecure", "skip-cert-verify", "pinnedPeerCertSha256", "echConfigList", "finalmask"} {
+		raw := "vless://synthetic@source.example.test:443?security=tls&" + field + "=test"
+		if got := ParseLinks(raw)[0]; got.Raw != raw {
+			t.Errorf("unsupported %s was lost", field)
+		}
+	}
+	for _, extra := range []string{
+		`{"downloadSettings":{"tlsSettings":{"pinnedPeerCertSha256":"test"}}}`,
+		`{"downloadSettings":{"realitySettings":{"mldsa65Verify":"test"}}}`,
+		`{"downloadSettings":{"finalmask":{"udp":[]}}}`,
+	} {
+		raw := "vless://synthetic@source.example.test:443?type=xhttp&security=tls&extra=" + url.QueryEscape(extra)
+		if got := ParseLinks(raw)[0]; got.Raw != raw {
+			t.Errorf("unsupported XHTTP download options were lost: %s", extra)
+		}
+	}
 	h := ParseLinks("hy2://a%40b@source.example.test:443?insecure=false#Verified")[0]
 	link := must(url.Parse(HostLink(h, h.UUID)))
 	if h.Raw != "" || link.User.Username() != "a@b" || link.Query().Get("insecure") != "0" {
 		t.Fatalf("verified link changed semantics: %s", link)
 	}
+}
+
+func TestExternalManualFetchSupersedesRunningBackgroundAttempt(t *testing.T) {
+	f := newFixture(t)
+	db := f.s.Store().DB
+	source := &store.ExternalSub{Name: "source", Enabled: true, URL: "https://source.example.test/sub"}
+	must0(t, store.CreateExternalSub(f.ctx, db, source))
+	const old = "vless://synthetic@old.example.test:443#Old"
+	const next = "vless://synthetic@next.example.test:443#Next"
+	started, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	var once sync.Once
+	finish := func() { once.Do(func() { close(release) }) }
+	defer finish()
+	client := externalClient
+	t.Cleanup(func() { externalClient = client })
+	externalClient = &http.Client{Transport: externalTestTransport(func(*http.Request) (*http.Response, error) {
+		link := next
+		if calls.Add(1) == 1 {
+			close(started)
+			<-release
+			link = old
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(link))}, nil
+	})}
+	done := make(chan error, 1)
+	go func() { done <- f.s.refreshExternal(f.ctx, source.ID, 2) }()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("background fetch did not start")
+	}
+	must0(t, f.s.RefreshExternalSub(f.ctx, source.ID))
+	finish()
+	must0(t, <-done)
+	got := must(store.GetExternalSub(f.ctx, db, source.ID))
+	if got.Links != next || got.Error != "" {
+		t.Fatal("late fetch overwrote the latest successful fetch")
+	}
+}
+
+func TestExternalRetryAfterFailedSourceChangeUsesAttemptTime(t *testing.T) {
+	f := newFixture(t)
+	db := f.s.Store().DB
+	source := &store.ExternalSub{Name: "source", Enabled: true, URL: "https://old.example.test/sub"}
+	must0(t, store.CreateExternalSub(f.ctx, db, source))
+	f.now = f.now.Add(time.Hour)
+	source.URL = "https://new.example.test/sub"
+	must0(t, store.UpdateExternalSub(f.ctx, db, source))
+	client := externalClient
+	t.Cleanup(func() { externalClient = client })
+	externalClient = &http.Client{Transport: externalTestTransport(func(*http.Request) (*http.Response, error) {
+		return nil, &net.DNSError{Err: "synthetic failure"}
+	})}
+	if err := f.s.RefreshExternalSub(f.ctx, source.ID); err == nil {
+		t.Fatal("expected fetch failure")
+	}
+	got := must(store.GetExternalSub(f.ctx, db, source.ID))
+	for _, interval := range []time.Duration{ExternalRefreshEvery, externalOnRequest} {
+		if due := externalFetchDue(got, interval); !due.Equal(f.now.Add(externalRetry)) {
+			t.Fatalf("retry due at %v, want %v", due, f.now.Add(externalRetry))
+		}
+	}
+	f.s.refreshDueExternals(f.ctx)
+	if !f.s.externalBusy.TryLock() {
+		t.Fatal("failed source was immediately retried")
+	}
+	f.s.externalBusy.Unlock()
 }

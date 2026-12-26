@@ -41,6 +41,7 @@ type MigrationTokenInput struct {
 
 // MigrationStatus describes the state of the active or most recently committed migration token.
 type MigrationStatus struct {
+	Snapshot        string `json:"-"`
 	Active          bool   `json:"active"`
 	ExpiresAt       int64  `json:"expiresAt,omitempty"`
 	KeepRemoteNodes bool   `json:"keepRemoteNodes,omitempty"`
@@ -200,7 +201,11 @@ func (s *Service) VerifyMigrationPull(ctx context.Context, secret string) (Migra
 		if _, err := rand.Read(id[:]); err != nil {
 			return err
 		}
-		if err := store.FreezeWrites(ctx, tx, hex.EncodeToString(id[:]), rec.ExpiresAt-rec.PulledAt); err != nil {
+		snapshot := hex.EncodeToString(id[:])
+		if err := store.FreezeWrites(ctx, tx, snapshot, rec.ExpiresAt); err != nil {
+			if errors.Is(err, store.ErrWritesPaused) {
+				return ErrMigrationTokenInvalid
+			}
 			return err
 		}
 		encoded, err := json.Marshal(rec)
@@ -211,9 +216,26 @@ func (s *Service) VerifyMigrationPull(ctx context.Context, secret string) (Migra
 			return err
 		}
 		out = s.migrationStatusFrom(rec)
+		out.Snapshot = snapshot
 		return nil
 	})
 	return out, err
+}
+
+// AbortMigrationPull releases only this failed preparation, leaving the token reusable.
+func (s *Service) AbortMigrationPull(ctx context.Context, snapshot string) error {
+	return s.st.Tx(ctx, func(q store.DBTX) error {
+		ok, err := store.AbortFreeze(ctx, q, snapshot)
+		if err != nil || !ok {
+			return err
+		}
+		rec, err := s.loadMigrationRecord(ctx, q)
+		if err != nil || rec == nil {
+			return err
+		}
+		rec.PulledAt = 0
+		return saveMigration(ctx, q, rec)
+	})
 }
 
 // CommitMigrationOutcome summarizes what CommitMigration did on the source panel.

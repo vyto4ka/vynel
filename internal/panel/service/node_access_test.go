@@ -362,7 +362,7 @@ func TestSetNodeGroupAccessTemplateRuleAndAutoAccessRespectExclude(t *testing.T)
 
 	// ensureDefaultGroupCoversNodeTx must not add a direct/template rule when node_exclude is present.
 	if err := f.s.st.Tx(f.ctx, func(q store.DBTX) error {
-		return ensureDefaultGroupCoversNodeTx(f.ctx, q, nl.ID, "vless-reality-selfsteal")
+		return ensureDefaultGroupCoversNodeTx(f.ctx, q, nl.ID, []string{"vless-reality-selfsteal"})
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -378,5 +378,21 @@ func TestSetNodeGroupAccessTemplateRuleAndAutoAccessRespectExclude(t *testing.T)
 	view = must(f.s.NodeAccess(f.ctx, nl.ID, "", 50, 0))
 	if len(view.Groups) != 1 || !view.Groups[0].ViaAll || !view.Groups[0].Excluded || view.Groups[0].HasAccess {
 		t.Fatalf("expected AccessEverything group to be excluded on nl, got %+v", view.Groups)
+	}
+}
+
+func TestApplyNodeConfigGrantsAllSelectedTemplates(t *testing.T) {
+	f := newFixture(t)
+	g := must(f.s.GroupByName(f.ctx, "Основная"))
+	must0(t, f.s.RevokeAccess(f.ctx, ActorCLI, g.ID, store.AccessAll, 0))
+	ids := []string{"vless-reality-selfsteal", "hysteria2"}
+	for i, id := range ids {
+		must0(t, store.AddAccessRule(f.ctx, f.s.st.DB, &store.AccessRule{GroupID: g.ID, Kind: store.AccessXrayTemplate, RefKey: id}))
+		n, _ := must2(f.s.CreateNode(f.ctx, ActorCLI, NodeInput{Name: id, Domain: "host.example.test"}))
+		must(f.s.ApplyNodeConfig(f.ctx, ActorCLI, n.ID, NodeConfigApplyInput{TemplateIDs: ids, GrantDefaultGroup: true}))
+		direct := slices.ContainsFunc(must(f.s.AccessRules(f.ctx, g.ID)), func(r *store.AccessRule) bool { return r.Kind == store.AccessNode && r.RefID == n.ID })
+		if direct != (i == 0) {
+			t.Fatalf("covered templates %d, direct rule %v", i+1, direct)
+		}
 	}
 }

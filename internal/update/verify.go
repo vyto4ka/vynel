@@ -99,7 +99,11 @@ func verifySums(signed []byte, key ed25519.PublicKey) (map[string]string, error)
 // signature and its checksum match. A release from before installers were published has no
 // install.sh in its checksums: the installer built into this binary is used then.
 func signedInstaller(ctx context.Context, s Source, key ed25519.PublicKey) (script []byte, note string, err error) {
-	const attempts = 3
+	return signedInstallerWithBackoff(ctx, s, key, 2*time.Second)
+}
+
+func signedInstallerWithBackoff(ctx context.Context, s Source, key ed25519.PublicKey, retryStep time.Duration) (script []byte, note string, err error) {
+	const attempts = 5
 	for attempt := 1; attempt <= attempts; attempt++ {
 		script, note, err = fetchSignedInstaller(ctx, s, key)
 		var httpErr *downloadStatusError
@@ -111,7 +115,7 @@ func signedInstaller(ctx context.Context, s Source, key ed25519.PublicKey) (scri
 		select {
 		case <-ctx.Done():
 			return nil, "", ctx.Err()
-		case <-time.After(time.Second):
+		case <-time.After(time.Duration(attempt) * retryStep):
 		}
 	}
 	return script, note, err

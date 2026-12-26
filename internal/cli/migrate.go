@@ -139,7 +139,34 @@ func adminMigrateCmd() *cobra.Command {
 		}),
 	}
 
-	c.AddCommand(start, statusCmd, revoke)
+	var sourceStopped bool
+	activate := &cobra.Command{
+		Use: "activate", Short: "Recover a standby panel only after permanently stopping its source", Args: cobra.NoArgs,
+		RunE: withService(func(ctx context.Context, s *service.Service, cmd *cobra.Command, _ []string) error {
+			if !sourceStopped {
+				return fmt.Errorf("permanently stop the old panel first, then confirm with --source-stopped")
+			}
+			if err := s.Store().Tx(ctx, func(q store.DBTX) error {
+				_, _, phase, err := store.Handoff(ctx, q)
+				if err != nil {
+					return err
+				}
+				if phase != "standby" {
+					return fmt.Errorf("only a restored standby panel can be activated")
+				}
+				if err := store.ClearHandoff(ctx, q); err != nil {
+					return err
+				}
+				return store.AddAudit(ctx, q, store.AuditEntry{Actor: service.ActorCLI.Kind, Action: "migrate.activate", Entity: "setting", Diff: "{}"})
+			}); err != nil {
+				return err
+			}
+			fmt.Fprintln(cmd.OutOrStdout(), "standby activated, check the panel before running vynel admin bot resume")
+			return nil
+		}),
+	}
+	activate.Flags().BoolVar(&sourceStopped, "source-stopped", false, "confirm the old panel is permanently stopped")
+	c.AddCommand(start, statusCmd, revoke, activate)
 	return c
 }
 

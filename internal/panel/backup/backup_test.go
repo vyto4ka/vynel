@@ -18,6 +18,34 @@ import (
 	"github.com/vyto4ka/vynel/internal/panel/store"
 )
 
+func TestPrepareRestoreDBRejectsMigrationSource(t *testing.T) {
+	for _, phase := range []string{"frozen", "committed"} {
+		t.Run(phase, func(t *testing.T) {
+			ctx := t.Context()
+			path := filepath.Join(t.TempDir(), "panel.db")
+			st, err := store.Open(ctx, path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Tx(ctx, func(q store.DBTX) error {
+				if err := store.FreezeWrites(ctx, q, "synthetic", time.Now().Add(time.Hour).Unix()); err != nil || phase == "frozen" {
+					return err
+				}
+				_, err := q.ExecContext(ctx, `UPDATE migration_handoff SET phase='committed'`)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := prepareRestoreDB(path); err == nil || !strings.Contains(err.Error(), "cannot restore a "+phase+" migration source") {
+				t.Fatalf("restore of %s snapshot returned %v", phase, err)
+			}
+		})
+	}
+}
+
 func TestBackupRestore(t *testing.T) {
 	ctx := context.Background()
 	src := t.TempDir()

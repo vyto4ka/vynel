@@ -279,6 +279,9 @@ func (s *Service) IdempotentRequest(ctx context.Context, tokenID int64, key stri
 	var reply *store.Idempotent
 	var replay bool
 	err := s.st.TxContext(ctx, func(ctx context.Context, q store.DBTX) error {
+		if err := store.CheckWrites(ctx, q); err != nil {
+			return err
+		}
 		prev, err := store.GetIdempotent(ctx, q, tokenID, key)
 		if err == nil {
 			reply, replay = prev, true

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/vyto4ka/vynel/internal/certs"
@@ -149,10 +150,13 @@ type Service struct {
 	// LocalVycheck runs vycheck directly for a local node when no in-process agent session is connected.
 	LocalVycheck *vycheck.Runner
 	// PortProbe checks whether a host TCP port is free to bind; nil uses live net.Listen + ss.
-	PortProbe       PortProbe
-	portMu          sync.Mutex
-	ReserveListener func(key, addr string) (release func(), err error)
-	SyncListeners   func(context.Context) error
+	PortProbe          PortProbe
+	portMu             sync.Mutex
+	ReserveListener    func(key, addr string) (release func(), err error)
+	SyncListeners      func(context.Context) error
+	BoundListenerAddr  func(string) string
+	ProxyOnLocalNode   bool
+	proxyRebindPending atomic.Bool
 
 	vycheck vycheckState
 }
@@ -189,32 +193,7 @@ type change struct {
 }
 
 func (s *Service) mutate(ctx context.Context, c change, fn func(q store.DBTX) error) error {
-	write := func(q store.DBTX) error {
-		if err := fn(q); err != nil {
-			return err
-		}
-		var id int64
-		if c.entityID != nil {
-			id = c.entityID()
-		}
-		diff := "{}"
-		if c.diff != nil {
-			b, err := json.Marshal(c.diff)
-			if err != nil {
-				return err
-			}
-			diff = string(b)
-		}
-		if err := store.AddAudit(ctx, q, store.AuditEntry{
-			Actor: c.actor.Kind, ActorID: c.actor.ID, Action: c.action, Entity: c.entity, EntityID: id, Diff: diff,
-		}); err != nil {
-			return err
-		}
-		if c.event != "" {
-			return store.AddEvent(ctx, q, c.event, id, nil)
-		}
-		return nil
-	}
+	write := func(q store.DBTX) error { return writeChange(ctx, q, c, fn) }
 	if q, ok := s.st.DB.Transaction(ctx); ok {
 		return write(q)
 	}
@@ -225,6 +204,33 @@ func (s *Service) mutate(ctx context.Context, c change, fn func(q store.DBTX) er
 		return err
 	}
 	s.changed()
+	return nil
+}
+
+func writeChange(ctx context.Context, q store.DBTX, c change, fn func(q store.DBTX) error) error {
+	if err := fn(q); err != nil {
+		return err
+	}
+	var id int64
+	if c.entityID != nil {
+		id = c.entityID()
+	}
+	diff := "{}"
+	if c.diff != nil {
+		b, err := json.Marshal(c.diff)
+		if err != nil {
+			return err
+		}
+		diff = string(b)
+	}
+	if err := store.AddAudit(ctx, q, store.AuditEntry{
+		Actor: c.actor.Kind, ActorID: c.actor.ID, Action: c.action, Entity: c.entity, EntityID: id, Diff: diff,
+	}); err != nil {
+		return err
+	}
+	if c.event != "" {
+		return store.AddEvent(ctx, q, c.event, id, nil)
+	}
 	return nil
 }
 
@@ -323,8 +329,15 @@ func (s *Service) SetSetting(ctx context.Context, actor Actor, key, value string
 				return err
 			}
 			current := context.WithValue(ctx, proxySettings{}, settings)
-			if key == SettingSubPort || key == SettingWebPort {
-				if err := s.validatePublicPortSetting(current, key, value); err != nil {
+			values := map[string]string{key: value}
+			next := context.WithValue(current, listenerSettings{}, values)
+			if key == SettingSubPort || key == SettingSubAddress {
+				if err := s.validatePublicPortSetting(next, SettingSubPort); err != nil {
+					return err
+				}
+			}
+			if key == SettingWebPort || key == SettingWebAddress || key == SettingSubPort || key == SettingSubAddress {
+				if err := s.validatePublicPortSetting(next, SettingWebPort); err != nil {
 					return err
 				}
 			}
@@ -333,13 +346,12 @@ func (s *Service) SetSetting(ctx context.Context, actor Actor, key, value string
 					return invalid("ожидается внутренний адрес с числовым портом от 1 до 65535")
 				}
 			}
-			values := map[string]string{key: value}
 			release, err = s.reserveUpstreams(current, values, true)
 			if err != nil {
 				return err
 			}
 			if _, inTx := s.st.DB.Transaction(ctx); s.SyncListeners != nil && !inTx {
-				nextListeners = context.WithValue(current, listenerSettings{}, values)
+				nextListeners = next
 			}
 		}
 		return store.SetSetting(ctx, q, key, value)
@@ -347,8 +359,6 @@ func (s *Service) SetSetting(ctx context.Context, actor Actor, key, value string
 	if err != nil || nextListeners == nil {
 		return err
 	}
-	if err := s.SyncListeners(nextListeners); err != nil {
-		return invalid("не удалось открыть внутренний адрес: %v", err)
-	}
-	return nil
+	_, err = s.syncUpstreams(nextListeners)
+	return err
 }

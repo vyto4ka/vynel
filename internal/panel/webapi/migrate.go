@@ -115,6 +115,69 @@ func bearerSecret(r *http.Request) string {
 	return strings.TrimSpace(auth[7:])
 }
 
+func (s *Server) pauseMigrationBot(ctx context.Context) error {
+	if s.cfg.Bot == nil || s.svc.BotToken(ctx) == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	s.cfg.Bot.SyncNow()
+	for !s.cfg.Bot.Status().Paused {
+		select {
+		case <-ctx.Done():
+			return &httpError{http.StatusServiceUnavailable, "source bot has not stopped"}
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	return nil
+}
+
+func (s *Server) preparePull(ctx context.Context, secret string) (*os.File, *backup.Meta, error) {
+	s.migrateMu.Lock()
+	defer s.migrateMu.Unlock()
+	st, err := s.svc.VerifyMigrationPull(ctx, secret)
+	if err != nil {
+		return nil, nil, err
+	}
+	var tmp *os.File
+	ready := false
+	defer func() {
+		if ready {
+			return
+		}
+		if tmp != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmp.Name())
+		}
+		rollback, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		if err := s.svc.AbortMigrationPull(rollback, st.Snapshot); err != nil {
+			s.log.Error("cannot roll back migration pull", "err", err)
+		}
+		if s.cfg.Bot != nil {
+			s.cfg.Bot.SyncNow()
+		}
+	}()
+	if err := s.pauseMigrationBot(ctx); err != nil {
+		return nil, nil, err
+	}
+	tmp, err = os.CreateTemp(s.cfg.DataDir, ".vynel-migrate-pull-*")
+	if err != nil {
+		return nil, nil, err
+	}
+	meta, err := backup.CreateWithOptions(ctx, s.svc.Store(), s.cfg.DataDir, s.cfg.Version, tmp, backup.CreateOptions{
+		Migration: true, KeepRemoteNodes: st.KeepRemoteNodes, IncludeCerts: st.IncludeCerts, PauseBot: true,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		return nil, nil, err
+	}
+	ready = true
+	return tmp, meta, nil
+}
+
 func (s *Server) migratePull(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(backup.MigrateHeader, backup.HandoffVersion)
 	if r.Header.Get(backup.MigrateHeader) != backup.HandoffVersion {
@@ -128,7 +191,7 @@ func (s *Server) migratePull(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	secret := bearerSecret(r)
-	st, err := s.svc.VerifyMigrationPull(r.Context(), secret)
+	tmp, meta, err := s.preparePull(r.Context(), secret)
 	if err != nil {
 		done(false)
 		if errors.Is(err, service.ErrMigrationTokenInvalid) {
@@ -137,46 +200,20 @@ func (s *Server) migratePull(w http.ResponseWriter, r *http.Request) {
 			writeError(w, r, &httpError{http.StatusUnauthorized, "токен переезда недействителен, просрочен или уже использован"})
 			return
 		}
-		writeError(w, r, &httpError{http.StatusInternalServerError, err.Error()})
+		var he *httpError
+		if !errors.As(err, &he) {
+			he = &httpError{http.StatusInternalServerError, err.Error()}
+		}
+		writeError(w, r, he)
 		return
 	}
 	done(true)
-
-	tmpDir := s.cfg.DataDir
-	if tmpDir == "" {
-		tmpDir = os.TempDir()
-	}
-	tmp, err := os.CreateTemp(tmpDir, ".vynel-migrate-pull-*")
-	if err != nil {
-		writeError(w, r, &httpError{http.StatusInternalServerError, err.Error()})
-		return
-	}
-	tmpName := tmp.Name()
-	defer func() { _ = os.Remove(tmpName) }()
-
-	meta, err := backup.CreateWithOptions(r.Context(), s.svc.Store(), s.cfg.DataDir, s.cfg.Version, tmp, backup.CreateOptions{
-		Migration:       true,
-		KeepRemoteNodes: st.KeepRemoteNodes,
-		IncludeCerts:    st.IncludeCerts,
-		PauseBot:        true,
-	})
-	if err != nil {
-		tmp.Close()
-		writeError(w, r, &httpError{http.StatusInternalServerError, err.Error()})
-		return
-	}
+	defer func() { _ = tmp.Close(); _ = os.Remove(tmp.Name()) }()
 	fi, err := tmp.Stat()
 	if err != nil {
-		tmp.Close()
 		writeError(w, r, &httpError{http.StatusInternalServerError, err.Error()})
 		return
 	}
-	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-		tmp.Close()
-		writeError(w, r, &httpError{http.StatusInternalServerError, err.Error()})
-		return
-	}
-	defer tmp.Close()
 
 	// Lift the default 60s WriteTimeout for potentially large backup archives.
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(10 * time.Minute))
@@ -190,7 +227,7 @@ func (s *Server) migratePull(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.log.Info("panel migration snapshot pulled", "ip", clientIP(r), "bytes", fi.Size(),
-		"keep_remote_nodes", st.KeepRemoteNodes, "has_certs", meta.HasCerts)
+		"keep_remote_nodes", meta.KeepRemoteNodes, "has_certs", meta.HasCerts)
 }
 
 func (s *Server) migrateCommit(w http.ResponseWriter, r *http.Request) {
@@ -220,9 +257,9 @@ func (s *Server) migrateCommit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.migrateMu.Lock()
-	defer s.migrateMu.Unlock()
 	outcome, err := s.svc.CommitMigration(r.Context(), secret, in)
 	if err != nil {
+		s.migrateMu.Unlock()
 		done(false)
 		if errors.Is(err, service.ErrMigrationTokenInvalid) {
 			time.Sleep(loginFailDelay)
@@ -233,25 +270,22 @@ func (s *Server) migrateCommit(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, &httpError{http.StatusInternalServerError, err.Error()})
 		return
 	}
+	defer s.migrateMu.Unlock()
 	done(true)
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
-	defer cancel()
-	if outcome.BotPaused && s.cfg.Bot != nil {
-		s.cfg.Bot.SyncNow()
-		for !s.cfg.Bot.Status().Paused {
-			select {
-			case <-ctx.Done():
-				writeError(w, r, &httpError{http.StatusServiceUnavailable, "source bot has not stopped, retry commit"})
-				return
-			case <-time.After(50 * time.Millisecond):
-			}
+	ctx := context.WithoutCancel(r.Context())
+	if outcome.BotPaused {
+		if err := s.pauseMigrationBot(ctx); err != nil {
+			writeError(w, r, &httpError{http.StatusServiceUnavailable, "source bot has not stopped, retry commit"})
+			return
 		}
 	}
 	var nodesSwitched int
 	var nodesFailed []string
 	gwAddr := validRemoteGatewayAddr(in.GatewayAddr)
 	if outcome.KeepRemoteNodes && gwAddr != "" && s.cfg.SwitchNodes != nil {
-		nodesSwitched, nodesFailed = s.cfg.SwitchNodes(ctx, gwAddr)
+		switchCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		nodesSwitched, nodesFailed = s.cfg.SwitchNodes(switchCtx, gwAddr)
 	}
 	s.log.Info("panel migration committed", "ip", clientIP(r), "new_ip", in.NewIP, "gateway_addr", gwAddr,
 		"bot_paused", outcome.BotPaused, "nodes_switched", nodesSwitched, "nodes_failed", len(nodesFailed))

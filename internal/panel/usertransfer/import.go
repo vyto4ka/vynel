@@ -2,9 +2,12 @@ package usertransfer
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -85,25 +88,32 @@ func (im *Importer) Import(ctx context.Context, f *ExportFile) (*Report, error) 
 	if im.opt.Mode != ModeSkip && im.opt.Mode != ModeUpsert && im.opt.Mode != ModeRename {
 		return nil, errFormat("unknown import mode %q", im.opt.Mode)
 	}
+	if err := store.CheckWrites(ctx, im.st.DB); err != nil {
+		return nil, err
+	}
 	rep := newReport()
 	im.report = rep
 	if im.opt.DryRun {
-		rollback := errors.New("rollback import preview")
-		err := im.st.Tx(ctx, func(q store.DBTX) error {
+		preview, cleanup, err := im.previewStore(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer cleanup()
+		err = preview.Tx(ctx, func(q store.DBTX) error {
 			im.preview = q
 			defer func() { im.preview = nil }()
 			im.importRows(ctx, q, f, rep)
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			return rollback
+			return ctx.Err()
 		})
-		if !errors.Is(err, rollback) {
+		if err != nil {
 			return nil, err
 		}
 		return rep, nil
 	}
 	im.importRows(ctx, im.st.DB, f, rep)
+	if err := ctx.Err(); err != nil {
+		return rep, err
+	}
 	if rep.Created > 0 || rep.Updated > 0 {
 		diff, _ := json.Marshal(map[string]int{"created": rep.Created, "updated": rep.Updated, "skipped": rep.Skipped, "failed": rep.Failed})
 		if err := im.st.Tx(ctx, func(q store.DBTX) error {
@@ -117,11 +127,52 @@ func (im *Importer) Import(ctx context.Context, f *ExportFile) (*Report, error) 
 			rep.Problems = append(rep.Problems, fmt.Sprintf("audit/outbox: %v", err))
 		}
 	}
-	return rep, nil
+	return rep, ctx.Err()
+}
+
+func (im *Importer) previewStore(ctx context.Context) (*store.Store, func(), error) {
+	var filename string
+	if err := im.st.DB.QueryRowContext(ctx, `SELECT file FROM pragma_database_list WHERE name='main'`).Scan(&filename); err != nil {
+		return nil, nil, err
+	}
+	dir, err := os.MkdirTemp("", "vynel-import-preview-*")
+	if err != nil {
+		return nil, nil, err
+	}
+	path := filepath.Join(dir, "snapshot.db")
+	var preview *store.Store
+	defer func() {
+		if preview == nil {
+			_ = os.RemoveAll(dir)
+		}
+	}()
+	var source store.DBTX = im.st.DB
+	if filename != "" {
+		reader, err := sql.Open("sqlite", store.SQLiteURI(filename)+"?mode=ro&_pragma=busy_timeout(10000)")
+		if err != nil {
+			return nil, nil, err
+		}
+		defer reader.Close()
+		source = reader
+	}
+	if _, err := source.ExecContext(ctx, `VACUUM main INTO ?`, store.SQLiteURI(path)); err != nil {
+		return nil, nil, err
+	}
+	preview, err = store.Open(ctx, path)
+	if err != nil {
+		return nil, nil, err
+	}
+	return preview, func() {
+		_ = preview.Close()
+		_ = os.RemoveAll(dir)
+	}, nil
 }
 
 func (im *Importer) importRows(ctx context.Context, q store.DBTX, f *ExportFile, rep *Report) {
 	for _, t := range f.Users {
+		if ctx.Err() != nil {
+			break
+		}
 		if err := im.one(ctx, q, t, rep); err != nil {
 			rep.Failed++
 			rep.Problems = append(rep.Problems, fmt.Sprintf("%s: %v", t.Username, err))
@@ -138,13 +189,14 @@ func (im *Importer) rowTx(ctx context.Context, fn func(store.DBTX) error) error 
 		return err
 	}
 	err := fn(q)
+	cleanup := context.WithoutCancel(ctx)
 	if err != nil {
-		_, rollbackErr := q.ExecContext(ctx, "ROLLBACK TO import_row")
+		_, rollbackErr := q.ExecContext(cleanup, "ROLLBACK TO import_row")
 		if rollbackErr != nil {
 			return errors.Join(err, rollbackErr)
 		}
 	}
-	_, releaseErr := q.ExecContext(ctx, "RELEASE import_row")
+	_, releaseErr := q.ExecContext(cleanup, "RELEASE import_row")
 	return errors.Join(err, releaseErr)
 }
 
@@ -212,25 +264,6 @@ func (im *Importer) create(ctx context.Context, t TransferUser, rep *Report) err
 	u.Status = normalizeImportStatus(u.Status, store.StatusActive)
 	u.Disabled = u.Status == store.StatusDisabled
 	u.ResetStrategy = normalizeImportReset(u.ResetStrategy)
-	var q store.DBTX = im.st.DB
-	if im.preview != nil {
-		q = im.preview
-	}
-	mint := im.opt.ReissueTokens || !safeImportSubTokenRe.MatchString(u.SubToken)
-	if !mint {
-		_, err := store.GetUserBySubToken(ctx, q, u.SubToken)
-		if err != nil && !isNotFound(err) {
-			return err
-		}
-		mint = err == nil
-	}
-	if mint {
-		tok, err := im.newToken()
-		if err != nil {
-			return err
-		}
-		u.SubToken = tok
-	}
 	if !im.opt.WithTraffic {
 		u.TrafficUsedBytes = 0
 		u.LifetimeUsedBytes = 0
@@ -239,6 +272,21 @@ func (im *Importer) create(ctx context.Context, t TransferUser, rep *Report) err
 	}
 	u.CreatedBy = im.opt.Actor
 	err := im.rowTx(ctx, func(q store.DBTX) error {
+		mint := im.opt.ReissueTokens || !safeImportSubTokenRe.MatchString(u.SubToken)
+		if !mint {
+			_, err := store.GetUserBySubToken(ctx, q, u.SubToken)
+			if err != nil && !isNotFound(err) {
+				return err
+			}
+			mint = err == nil
+		}
+		if mint {
+			tok, err := im.newToken()
+			if err != nil {
+				return err
+			}
+			u.SubToken = tok
+		}
 		if err := im.resolveUniqueCollisions(ctx, q, u); err != nil {
 			return err
 		}

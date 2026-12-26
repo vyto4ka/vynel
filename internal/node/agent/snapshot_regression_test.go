@@ -211,20 +211,17 @@ func TestRejectedSnapshotKeepsNginxListening(t *testing.T) {
 		}
 		assertRunning(1)
 	}
-	// A snapshot that needs an Xray restart must preserve the old process when
-	// either reading its counters or durably queueing them fails.
-	valid := &nodev1.Snapshot{Revision: 2, Hash: "retry", XrayConfig: fmt.Appendf(nil, " %s", old.XrayConfig)}
-	if err := a.api.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := a.ApplySnapshot(t.Context(), valid); err == nil || !strings.Contains(err.Error(), "read Xray") {
-		t.Fatalf("snapshot did not report the failed read: %v", err)
-	}
-	a.api, err = xray.DialAPI(a.apiAddr)
-	if err != nil {
-		t.Fatal(err)
+	// A syntax error in nginx must leave the existing Xray process alone.
+	badNginx := &nodev1.Snapshot{Revision: 2, Hash: "bad-nginx", XrayConfig: fmt.Appendf(nil, " %s", old.XrayConfig),
+		NginxConfig: web + "\nunknown_directive;\n"}
+	if err := a.ApplySnapshot(t.Context(), badNginx); err == nil || !strings.Contains(err.Error(), "unknown_directive") {
+		t.Fatalf("snapshot did not report nginx validation failure: %v", err)
 	}
 	assertRunning(1)
+
+	// An ordinary snapshot must keep the running process when the API is healthy
+	// and durably queueing its counters fails.
+	valid := &nodev1.Snapshot{Revision: 2, Hash: "retry", XrayConfig: fmt.Appendf(nil, " %s", old.XrayConfig)}
 	if err := a.st.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -254,6 +251,46 @@ func TestRejectedSnapshotKeepsNginxListening(t *testing.T) {
 		t.Fatal("snapshot with an occupied Xray port was accepted")
 	}
 	assertRunning(3)
+}
+
+func TestHealthyDuringGeoDownload(t *testing.T) {
+	bin := xraytest.Binary(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	started := make(chan struct{})
+	a, err := New(Config{DataDir: t.TempDir(), Xray: bin, Manual: true,
+		FetchGeo: func(ctx context.Context, _, _ string) (io.ReadCloser, error) {
+			close(started)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}})
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	defer a.Close()
+	defer cancel()
+	old := userSnapshot(t)
+	if err := a.ApplySnapshot(ctx, old); err != nil {
+		t.Fatal(err)
+	}
+	next := userSnapshot(t)
+	next.GeoAssets = []*nodev1.GeoAsset{{Name: "custom.dat", Size: 96 << 20}}
+	done := make(chan error, 1)
+	go func() { done <- a.ApplySnapshot(ctx, next) }()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Geo download did not start")
+	}
+	probe, stopProbe := context.WithTimeout(ctx, 750*time.Millisecond)
+	defer stopProbe()
+	if !a.Healthy(probe) {
+		t.Fatal("working Xray reported unhealthy during the Geo download")
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled download: %v", err)
+	}
 }
 
 func TestMatchesActiveWireGuardWithAddressList(t *testing.T) {

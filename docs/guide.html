@@ -1033,8 +1033,10 @@ vynel admin bot code           <span class="c"># код привязки на 15
   <div class="code"><div class="code-bar"><span class="code-name">на новом сервере</span><button class="copy" type="button">Копировать</button></div>
 <pre><code>bash &lt;(curl -fsSL https://github.com/vyto4ka/vynel/releases/latest/download/install.sh) \
   --migrate-from 'vynm1.…'</code></pre></div>
-  <p>Новый сервер сам скачает снимок, запустится, автоматически переключит Telegram-бота со старой панели на себя и попросит старую панель отправить подключённым внешним нодам новый адрес (<code>ACTION_SET_PANEL</code>). Ручная команда <code>vynel node set-panel НОВЫЙ_IP:9443 &amp;&amp; systemctl restart vynel-node</code> понадобится только для внешних нод, которые были офлайн в момент переезда (а если изменился IP самой ноды, откройте шлюз командой <code>vynel firewall gateway open</code>).</p>
-  <p><strong>Через файл архива:</strong> скачайте снимок во вкладке «Скачать архив» или снимите в терминале и разверните на новом сервере через <code>--restore</code>:</p>
+  <p>Для переезда по протоколу 2 обновите обе панели. Старая панель завершит текущие доставки вебхуков, приостановит запись и бота, затем создаст снимок. Новый сервер запустится в режиме ожидания. После проверки готовности установщик подтвердит переезд, активирует новую панель и включит бота. Старая панель останется доступна для чтения и передаст подключённым внешним нодам новый адрес.</p>
+  <p>Если скачивание оборвалось, отзовите токен через <code>vynel admin migrate revoke</code> и начните заново. Без подтверждения запись возобновится через 15 минут с выдачи токена. Если потерялся ответ на подтверждение, повторите <code>vynel migrate commit</code> на том же получателе с теми же параметрами. Проверьте адрес шлюза на нодах, которые были вне сети.</p>
+  <p>Если источник утрачен, исключите его повторный запуск. Только после этого на восстановленном из pull-архива сервере в режиме ожидания выполните <code>vynel admin migrate activate --source-stopped</code>. Проверьте данные и включите бота командой <code>vynel admin bot resume</code>.</p>
+  <p><strong>Через файл архива:</strong> остановите старую панель командой <code>systemctl stop vynel</code>, создайте окончательный архив в терминале и разверните его на новом сервере через <code>--restore</code>:</p>
   <div class="code"><div class="code-bar"><span class="code-name">на сервере</span><button class="copy" type="button">Копировать</button></div>
 <pre><code>vynel admin backup -o /root/vynel-backup.tar.gz                    <span class="c"># обычный бэкап</span>
 vynel admin backup --migration --keep-nodes --certs -o /root/m.tar.gz <span class="c"># архив с нодами и TLS</span>
@@ -1042,7 +1044,7 @@ ls /var/lib/vynel/backups/                                         <span class="
   <div class="code"><div class="code-bar"><span class="code-name">на новом сервере</span><button class="copy" type="button">Копировать</button></div>
 <pre><code>bash &lt;(curl -fsSL https://github.com/vyto4ka/vynel/releases/latest/download/install.sh) \
   --restore /root/m.tar.gz</code></pre></div>
-  <p>При файловом переезде остановите старую панель (или поставьте бота на паузу через <code>vynel admin bot pause</code>), переведите A-записи DNS и для внешних нод выполните <code>vynel node set-panel НОВЫЙ_IP:9443 &amp;&amp; systemctl restart vynel-node</code>.</p>
+  <p>При файловом переезде оставьте старую панель выключенной, переведите A-записи DNS и для внешних нод выполните <code>vynel node set-panel НОВЫЙ_IP:9443 &amp;&amp; systemctl restart vynel-node</code>.</p>
 </section>
 
 <section id="u-fw">

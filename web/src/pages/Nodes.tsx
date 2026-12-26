@@ -41,11 +41,13 @@ export function Nodes({ route, onRouteChange }: { route?: string; onRouteChange?
   const upd = useRunUpdate(updates.data, () => { updates.reload(); reload() }, (targets) => setUpdLog(targets))
   const updOf = (n: Node) => n.local ? updates.data?.panel : updates.data?.nodes.find((x) => x.id === n.id)
 
-  const openNode = (id: number | null, tab: NodeDetailTab = 'system') => {
-    if (!confirmPageLeave()) return
+  const replaceNode = (id: number | null, tab: NodeDetailTab = 'system') => {
     setInspectTab(tab)
     onRouteChange?.(id != null ? String(id) : undefined)
-    history.replaceState(null, '', id != null ? `#/nodes/${id}` : '#/nodes')
+    history.replaceState(history.state, '', id != null ? `#/nodes/${id}` : '#/nodes')
+  }
+  const openNode = (id: number | null, tab: NodeDetailTab = 'system') => {
+    if (confirmPageLeave()) replaceNode(id, tab)
   }
 
   useEffect(() => {
@@ -107,8 +109,9 @@ export function Nodes({ route, onRouteChange }: { route?: string; onRouteChange?
         } },
         { label: t('nodes.delete_the_node'), icon: 'trash', danger: true, onClick: async () => {
           if (await confirm(<><Trans k="nodes.delete_the_node_its_inbounds" v={{ name: n.name }} /></>, t('common.delete'))) {
-            await act(() => del(`nodes/${n.id}`), t('nodes.node_deleted'))
-            if (inspectId === n.id) openNode(null)
+            const result = await act(() => del(`nodes/${n.id}`), t('nodes.node_deleted'))
+            if (result === undefined) return
+            if (location.hash === `#/nodes/${n.id}`) replaceNode(null)
             reload()
           }
         } }] : []),
@@ -793,6 +796,7 @@ function NodeWizardModal({
   const nodes = useLoad(() => get<Node[]>('nodes'), [initial.id], 6000)
   const [selection, setSelection] = useState<string[] | null>(null)
   const [domainDraft, setDomainDraft] = useState(initial.domain || '')
+  const [grantDefaultGroup, setGrantDefaultGroup] = useState(false)
   const [busy, setBusy] = useState(false)
   const act = useAction()
 
@@ -812,7 +816,7 @@ function NodeWizardModal({
       () =>
         post(`nodes/${cur.id}/xray-config/apply`, {
           templateIds: selectedIds,
-          grantDefaultGroup: true,
+          grantDefaultGroup,
           ...(domainDraft.trim() && domainDraft.trim() !== cur.domain ? { domain: domainDraft.trim() } : {}),
         }),
       t('nodes.config_applied_ok'),
@@ -881,6 +885,10 @@ function NodeWizardModal({
               <input className="input mono" value={domainDraft} onChange={(e) => setDomainDraft(e.target.value)} placeholder="nl.example.com" />
             </Field>
           )}
+          <label className="check">
+            <input type="checkbox" checked={grantDefaultGroup} onChange={(e) => setGrantDefaultGroup(e.target.checked)} />
+            {t('nodes.grant_default_group')}
+          </label>
           <div className="row" style={{ marginTop: 14, gap: 8 }}>
             <button
               type="button"
