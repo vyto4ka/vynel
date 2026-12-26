@@ -47,24 +47,25 @@ func NewProcess(bin Binary, configPath string, log *slog.Logger) *Process {
 // Apply validates cfg, writes it atomically and (re)starts Xray. On validation failure the
 // running process and the old config are left untouched.
 func (p *Process) Apply(ctx context.Context, cfg []byte) error {
-	return p.apply(ctx, cfg, nil)
-}
-
-// ApplyWithAssets selects the asset directory for validation and for the new process.
-func (p *Process) ApplyWithAssets(ctx context.Context, cfg []byte, dir string) error {
-	return p.apply(ctx, cfg, &dir)
-}
-
-func (p *Process) apply(ctx context.Context, cfg []byte, assetDir *string) error {
 	p.mu.Lock()
 	bin := p.Bin
 	p.mu.Unlock()
-	if assetDir != nil {
-		bin.AssetDir = *assetDir
-	}
 	if err := bin.Test(ctx, cfg); err != nil {
 		return err
 	}
+	return p.applyValidated(cfg, bin)
+}
+
+// ApplyValidatedWithAssets starts a config already checked with Binary.Test and the same assets.
+func (p *Process) ApplyValidatedWithAssets(cfg []byte, dir string) error {
+	p.mu.Lock()
+	bin := p.Bin
+	p.mu.Unlock()
+	bin.AssetDir = dir
+	return p.applyValidated(cfg, bin)
+}
+
+func (p *Process) applyValidated(cfg []byte, bin Binary) error {
 	if err := os.MkdirAll(filepath.Dir(p.ConfigPath), 0o700); err != nil {
 		return err
 	}
@@ -92,14 +93,12 @@ func (p *Process) Running() bool {
 	return p.cmd != nil
 }
 
-// StopUsingAssets stops the child and cancels recovery if it was started with dir.
-func (p *Process) StopUsingAssets(dir string) {
+// Stop stops the child and cancels recovery without closing the supervisor.
+func (p *Process) Stop() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.Bin.AssetDir == dir {
-		p.cancelRecoveryLocked()
-		p.stopLocked()
-	}
+	p.cancelRecoveryLocked()
+	p.stopLocked()
 }
 
 // AbortStartup terminates an unready child so its supervisor can try another start.

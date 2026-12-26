@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,8 +16,11 @@ import (
 	"testing"
 	"time"
 
+	bolterrors "go.etcd.io/bbolt/errors"
+
 	"github.com/vyto4ka/vynel/internal/caddyconf"
 	"github.com/vyto4ka/vynel/internal/geostore"
+	"github.com/vyto4ka/vynel/internal/nginxconf"
 	"github.com/vyto4ka/vynel/internal/node/state"
 	nodev1 "github.com/vyto4ka/vynel/internal/proto/vynel/node/v1"
 	"github.com/vyto4ka/vynel/internal/warp"
@@ -93,7 +97,7 @@ func TestRestoreSnapshotReleasesRejectedXrayPortFirst(t *testing.T) {
 	if err := a.restartLocked(ctx, st); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.restoreSnapshotLocked(ctx, prev, a.geoDir(st)); err != nil {
+	if err := a.restoreSnapshotLocked(ctx, prev, nil, true); err != nil {
 		t.Fatal(err)
 	}
 	if !a.proc.Running() || a.routeState != prev || !bytes.Equal(a.caddyCfg, web) {
@@ -138,30 +142,118 @@ func TestRejectedGeoSnapshotPreservesSavedAssets(t *testing.T) {
 	}
 }
 
-func TestSnapshotSavesWebConfigRestoredAfterFailedSwitch(t *testing.T) {
+func TestRejectedSnapshotKeepsNginxListening(t *testing.T) {
+	bin := xraytest.Binary(t)
+	nginxBin := os.Getenv("NGINX_BIN")
+	if nginxBin == "" {
+		nginxBin = "/usr/sbin/nginx"
+	}
+	if _, err := os.Stat(nginxBin); err != nil {
+		t.Skip("requires nginx")
+	}
 	dir := t.TempDir()
-	path := filepath.Join(dir, "state.db")
-	st, err := state.Open(path)
+	user := ""
+	if os.Getuid() == 0 {
+		user = "root"
+	}
+	asset := []byte("test geo asset")
+	sum := sha256.Sum256(asset)
+	ready := 0
+	a, err := New(Config{DataDir: dir, NginxBin: nginxBin, NginxUser: user, Xray: bin,
+		Ready: func() { ready++ },
+		FetchGeo: func(context.Context, string, string) (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(asset)), nil
+		}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := &Agent{st: st, caddyCfg: []byte(`{"apps":{}}`)}
-	next := &state.State{Hash: "new", Config: []byte(`{"inbounds":[]}`), Nginx: "rejected"}
-	err = a.saveSnapshotLocked(next, errors.New("nginx start failed"))
-	closeErr := st.Close()
-	if err != nil || closeErr != nil {
-		t.Fatalf("save: %v, close: %v", err, closeErr)
-	}
-	st, err = state.Open(path)
+	defer a.Close()
+	port := xraytest.FreePort(t)
+	web, err := nginxconf.Build(nginxconf.Spec{
+		Issuer: "internal", HTTPPort: port, HTTPBinds: []string{"127.0.0.1"},
+		Sites: []nginxconf.Site{{Domain: "node.example.test", Bind: "127.0.0.1", Port: xraytest.FreePort(t),
+			Routes: []nginxconf.Route{{Kind: nginxconf.KindDecoy, Decoy: "cloud"}}}},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
-	saved, err := st.Load()
-	if err != nil || saved == nil || saved.Hash != "" || saved.Nginx != "" ||
-		!bytes.Equal(saved.Caddy, a.caddyCfg) || !bytes.Equal(saved.Config, next.Config) {
-		t.Fatalf("reopened snapshot: %+v, %v", saved, err)
+	old := userSnapshot(t)
+	old.NginxConfig, old.OpenPorts = web, []string{"12345/tcp"}
+	if err := a.ApplySnapshot(t.Context(), old); err != nil {
+		t.Fatal(err)
 	}
+	if ready != 1 {
+		t.Fatalf("first applied snapshot announced readiness %d times", ready)
+	}
+	assertRunning := func(starts uint64) {
+		t.Helper()
+		if a.xrayStarts != starts || !a.proc.Running() || a.nginxCfg != web || a.AppliedHash() != old.Hash {
+			t.Fatalf("old snapshot was not kept: starts=%d, nginx=%t, hash=%q", a.xrayStarts, a.nginxCfg == web, a.AppliedHash())
+		}
+		saved, err := a.st.Load()
+		if err != nil || saved == nil || saved.Hash != old.Hash || saved.Nginx != web || len(saved.OpenPorts) != 1 {
+			t.Fatalf("saved snapshot = %+v, %v", saved, err)
+		}
+		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.Close()
+	}
+	assertRunning(1)
+	bad := &nodev1.Snapshot{Revision: 2, Hash: "invalid", XrayConfig: []byte("{")}
+	for _, withGeo := range []bool{false, true} {
+		if withGeo {
+			bad.GeoAssets = []*nodev1.GeoAsset{{Name: "custom.dat", Size: int64(len(asset)), Sha256: hex.EncodeToString(sum[:])}}
+		}
+		if err := a.ApplySnapshot(t.Context(), bad); err == nil {
+			t.Fatal("snapshot with broken Xray config was accepted")
+		}
+		assertRunning(1)
+	}
+	// A snapshot that needs an Xray restart must preserve the old process when
+	// either reading its counters or durably queueing them fails.
+	valid := &nodev1.Snapshot{Revision: 2, Hash: "retry", XrayConfig: fmt.Appendf(nil, " %s", old.XrayConfig)}
+	if err := a.api.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.ApplySnapshot(t.Context(), valid); err == nil || !strings.Contains(err.Error(), "read Xray") {
+		t.Fatalf("snapshot did not report the failed read: %v", err)
+	}
+	a.api, err = xray.DialAPI(a.apiAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertRunning(1)
+	if err := a.st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.ApplySnapshot(t.Context(), valid); !errors.Is(err, bolterrors.ErrDatabaseNotOpen) {
+		t.Fatalf("snapshot did not report the failed queue write: %v", err)
+	}
+	st, err := state.Open(filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.st = st
+	assertRunning(1)
+
+	// This candidate passes Xray's syntax test but cannot bind a live port.
+	busy, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+	next := &nodev1.Snapshot{Revision: 2, Hash: "busy", XrayConfig: fmt.Appendf(nil,
+		`{"inbounds":[{"listen":"127.0.0.1","port":%d,"tag":"proxy","protocol":"socks"}],
+		"outbounds":[%s],"stats":{},"api":{"tag":"api","listen":"127.0.0.1:%d","services":["StatsService"]}}`,
+		busy.Addr().(*net.TCPAddr).Port, xraytest.DirectJSON, xraytest.FreePort(t))}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := a.ApplySnapshot(ctx, next); err == nil {
+		t.Fatal("snapshot with an occupied Xray port was accepted")
+	}
+	assertRunning(3)
 }
 
 func TestMatchesActiveWireGuardWithAddressList(t *testing.T) {

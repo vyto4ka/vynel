@@ -70,6 +70,15 @@ func (s *Service) DesiredStates(ctx context.Context) (map[int64]*DesiredState, e
 	return s.desiredStates(ctx, nil)
 }
 
+// LiveDesiredStates opens the upstreams needed by the local node's proxy before publishing it.
+func (s *Service) LiveDesiredStates(ctx context.Context) (map[int64]*DesiredState, error) {
+	ctx, err := s.liveProxyContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.DesiredStates(ctx)
+}
+
 // desiredStates is DesiredStates with the base config replaced by baseJSON for every node (nil =
 // the stored ones): what nodes would get if the edited base config were saved.
 func (s *Service) desiredStates(ctx context.Context, baseJSON *string) (map[int64]*DesiredState, error) {

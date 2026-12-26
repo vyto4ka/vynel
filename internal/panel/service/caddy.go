@@ -510,6 +510,10 @@ func withPanelSites[S any](sites []S, panel []caddyconf.Site, conv func([]caddyc
 
 // PanelCaddyConfig is the Caddy config for a panel server without a local node.
 func (s *Service) PanelCaddyConfig(ctx context.Context) ([]byte, error) {
+	ctx, err := s.liveProxyContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	spec, _, err := s.caddySpec(ctx, &store.Node{Code: "PANEL", Local: true}, nil)
 	if err != nil {
 		return nil, err

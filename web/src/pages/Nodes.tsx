@@ -7,24 +7,20 @@ import { NodeNeedsSummary } from '../components/PortRulesEditor'
 import { ago, bps, bytes, fmtVersion, nodeStateInfo, uptime } from '../format'
 import { t, Trans } from '../i18n'
 import { scrubDemoText, useAdvanced, useDemo } from '../mode'
+import { confirmPageLeave } from '../unsaved'
 import { Badge, Bar, CopyField, copyText, Empty, Field, Icon, Loading, Menu, MenuItem, Modal, Select, Switch, useAction, useConfirm, useLoad, useToast } from '../ui'
 import { LogTarget, UpdateChip, UpdateLog, useCheckUpdates, useRunUpdate, useUpdates } from '../updates'
 import { ProviderIcon } from './Billing'
 import { CertsList, NodeDetailTab, NodeInspector, summarizeCerts } from './NodeInspector'
 
-function openNodeIdFromHash(): number | null {
-  const m = location.hash.match(/^#\/nodes\/(\d+)/)
-  return m ? Number(m[1]) : null
-}
-
-export function Nodes() {
+export function Nodes({ route, onRouteChange }: { route?: string; onRouteChange?: (route?: string) => void }) {
   const { demo } = useDemo()
   const toast = useToast()
   const nodes = useLoad(() => get<Node[]>('nodes'), [], 10000, 'nodes')
   const selfHost = useLoad(() => get<SelfHost>('self-host'), [], 30000, 'self-host')
   const templates = useLoad(() => get<XrayTemplateInfo[]>('xray/templates'), [], 0, 'xray/templates')
-  const [adding, setAdding] = useState(() => location.hash.startsWith('#/nodes/new'))
-  const [inspectId, setInspectId] = useState<number | null>(openNodeIdFromHash)
+  const [adding, setAdding] = useState(route === 'new')
+  const inspectId = route && /^\d+$/.test(route) ? Number(route) : null
   const [inspectTab, setInspectTab] = useState<NodeDetailTab>('system')
   const [join, setJoin] = useState<JoinInfo | null>(null)
   const [checkOf, setCheckOf] = useState<Node | null>(null)
@@ -46,31 +42,22 @@ export function Nodes() {
   const updOf = (n: Node) => n.local ? updates.data?.panel : updates.data?.nodes.find((x) => x.id === n.id)
 
   const openNode = (id: number | null, tab: NodeDetailTab = 'system') => {
+    if (!confirmPageLeave()) return
     setInspectTab(tab)
-    setInspectId(id)
+    onRouteChange?.(id != null ? String(id) : undefined)
     history.replaceState(null, '', id != null ? `#/nodes/${id}` : '#/nodes')
   }
 
   useEffect(() => {
-    const onHash = () => {
-      if (location.hash.startsWith('#/nodes/new')) {
-        setAdding(true)
-        return
-      }
-      const id = openNodeIdFromHash()
-      if (id !== null) setInspectId(id)
-      else if (location.hash === '#/nodes') setInspectId(null)
-    }
-    window.addEventListener('hashchange', onHash)
-    return () => window.removeEventListener('hashchange', onHash)
-  }, [])
+    if (route === 'new') setAdding(true)
+  }, [route])
 
   useEffect(() => {
-    if (location.hash !== '#/nodes/edit-local' || !nodes.data) return
+    if (route !== 'edit-local' || !nodes.data) return
     const local = nodes.data.find((x) => x.local)
     if (local) openNode(local.id, 'settings')
-    else history.replaceState(null, '', '#/nodes')
-  }, [nodes.data])
+    else openNode(null)
+  }, [route, nodes.data])
 
   const nodeAction = async (n: Node, action: string, done: string, warn?: React.ReactNode, ok?: string) => {
     if (warn && !(await confirm(warn, ok || t('common.yes')))) return
@@ -135,11 +122,11 @@ export function Nodes() {
           templates={templates.data || []}
           onClose={() => {
             setAdding(false)
-            if (location.hash.startsWith('#/nodes/new')) history.replaceState(null, '', '#/nodes')
+            if (route === 'new') openNode(null)
           }}
           onAdded={(j) => {
             setAdding(false)
-            if (location.hash.startsWith('#/nodes/new')) history.replaceState(null, '', '#/nodes')
+            if (route === 'new') openNode(null)
             setJoin(j)
             reload()
           }}

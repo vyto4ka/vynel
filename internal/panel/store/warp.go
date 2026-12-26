@@ -174,6 +174,11 @@ func UpsertNodeWarp(ctx context.Context, q DBTX, w *NodeWarp) error {
 	return mapErr(err)
 }
 
+// UpdateNodeWarpEndpoint changes the transport and endpoint for an existing configuration.
+func UpdateNodeWarpEndpoint(ctx context.Context, q DBTX, nodeID int64, transport, endpoint string) error {
+	return execOne(ctx, q, `UPDATE node_warp SET transport = ?, endpoint = ? WHERE node_id = ?`, transport, endpoint, nodeID)
+}
+
 // UpdateNodeWarpCheck updates only the last live-check fields of node_warp.
 func UpdateNodeWarpCheck(ctx context.Context, q DBTX, nodeID int64, ok bool, ip, colo string, rttMs int64, checkErr string) error {
 	now := unix()

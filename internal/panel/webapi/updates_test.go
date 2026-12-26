@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -17,6 +18,60 @@ import (
 	"github.com/vyto4ka/vynel/internal/panel/store"
 	"github.com/vyto4ka/vynel/internal/update"
 )
+
+type updateTestTransport func(*http.Request) (*http.Response, error)
+
+func (f updateTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestUpdateCheckDiscardsPreviousSourceResponse(t *testing.T) {
+	prevEnv, prevTransport := update.EnvFile, http.DefaultTransport
+	t.Cleanup(func() { update.EnvFile, http.DefaultTransport = prevEnv, prevTransport })
+	update.EnvFile = filepath.Join(t.TempDir(), "install.env")
+	setSource := func(release string) {
+		t.Helper()
+		if err := os.WriteFile(update.EnvFile, []byte("VYNEL_RELEASE="+release+"\nVYNEL_RELEASE_URL=https://loopback.test/"+release+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	started, finish, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	http.DefaultTransport = updateTestTransport(func(r *http.Request) (*http.Response, error) {
+		version := "v2.0.0"
+		if r.URL.Path == "/latest/VERSION" {
+			close(started)
+			<-finish
+			version = "v1.0.0"
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(version))}, nil
+	})
+	setSource("latest")
+	var u updates
+	go func() {
+		u.check(t.Context(), true)
+		close(done)
+	}()
+	defer func() {
+		close(finish)
+		<-done
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("old source check never started")
+	}
+	setSource("edge-main")
+	u.reset()
+	u.check(t.Context(), false)
+	newCheckedAt := u.checkedAt
+	if u.latest != "v2.0.0" || newCheckedAt.IsZero() {
+		t.Fatalf("new check returned %q", u.latest)
+	}
+	// Release the old response before asserting every field stays as the new check left it.
+	t.Cleanup(func() {
+		if u.latest != "v2.0.0" || u.checkedAt != newCheckedAt || u.checking || u.checkErr != "" {
+			t.Errorf("stale response changed the update state: %q, %v, %v, %q", u.latest, u.checkedAt, u.checking, u.checkErr)
+		}
+	})
+}
 
 func TestUpdateStates(t *testing.T) {
 	now := time.Now()
@@ -159,6 +214,7 @@ func TestRunUpdatesAndLogsAcrossPanelRestart(t *testing.T) {
 				return "the update is running", nil
 			},
 		})
+		srv.upd.source = update.LoadSource()
 		srv.upd.latest = "v0.3.0"
 		srv.upd.checkedAt = time.Now()
 		c := &client{t: t, srv: srv, base: strings.TrimSuffix(base, "/")}
@@ -255,6 +311,7 @@ func TestUpdateLogLocalNodeIDAndDismissReset(t *testing.T) {
 			return "the update is running", nil
 		},
 	})
+	srv.upd.source = update.LoadSource()
 	srv.upd.latest = "v0.3.1"
 	srv.upd.checkedAt = time.Now()
 	c := &client{t: t, srv: srv, base: strings.TrimSuffix(base, "/")}
@@ -419,6 +476,7 @@ func TestSetUpdateChannelAndCommitInfo(t *testing.T) {
 			"Чикенбурбе.png": {Data: []byte("\x89PNG\r\n\x1a\nburger")},
 		},
 	})
+	srv.upd.source = update.LoadSource()
 	srv.upd.latest = "v0.3.0"
 	srv.upd.checkedAt = time.Now()
 	c := &client{t: t, srv: srv, base: strings.TrimSuffix(base, "/")}

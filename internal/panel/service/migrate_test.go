@@ -4,6 +4,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/vyto4ka/vynel/internal/panel/store"
 )
 
 func TestMigrationTokenLifecycle(t *testing.T) {
@@ -47,7 +49,12 @@ func TestMigrationTokenLifecycle(t *testing.T) {
 
 	// Commit consumes the token and pauses the bot.
 	now = now.Add(time.Minute)
-	outcome, err := f.s.CommitMigration(f.ctx, secret, "203.0.113.50")
+	snapshot, _, _, err := store.Handoff(f.ctx, f.s.st.DB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := MigrationTarget{Snapshot: snapshot, Recipient: "0123456789abcdef0123456789abcdef", NewIP: "203.0.113.50"}
+	outcome, err := f.s.CommitMigration(f.ctx, secret, target)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +69,11 @@ func TestMigrationTokenLifecycle(t *testing.T) {
 	if _, err := f.s.VerifyMigrationPull(f.ctx, secret); !errors.Is(err, ErrMigrationTokenInvalid) {
 		t.Fatalf("pull after commit returned %v", err)
 	}
-	if _, err := f.s.CommitMigration(f.ctx, secret, "203.0.113.50"); !errors.Is(err, ErrMigrationTokenInvalid) {
+	if _, err := f.s.CommitMigration(f.ctx, secret, target); err != nil {
+		t.Fatal(err)
+	}
+	target.NewIP = "203.0.113.51"
+	if _, err := f.s.CommitMigration(f.ctx, secret, target); !errors.Is(err, ErrMigrationTokenInvalid) {
 		t.Fatalf("second commit returned %v", err)
 	}
 
@@ -74,12 +85,11 @@ func TestMigrationTokenLifecycle(t *testing.T) {
 		t.Fatalf("unexpected status after commit: %+v", after)
 	}
 
-	// Resume clears bot.paused.
-	if err := f.s.SetBotPaused(f.ctx, ActorCLI, false); err != nil {
-		t.Fatal(err)
+	if err := f.s.SetBotPaused(f.ctx, ActorCLI, false); err == nil || !f.s.BotPaused(f.ctx) {
+		t.Fatal("retired bot resumed")
 	}
-	if f.s.BotPaused(f.ctx) {
-		t.Fatal("BotPaused stayed true after resume")
+	if err := f.s.RevokeMigrationToken(f.ctx, ActorCLI); err == nil {
+		t.Fatal("reopened retired panel")
 	}
 }
 
@@ -107,4 +117,24 @@ func TestMigrationTokenExpiryAndRevoke(t *testing.T) {
 	if _, err := f.s.VerifyMigrationPull(f.ctx, secret2); !errors.Is(err, ErrMigrationTokenInvalid) {
 		t.Fatalf("revoked token returned %v", err)
 	}
+}
+
+func TestMigrationFreezeRejectsRenewalAndBackgroundWritesUntilRevoke(t *testing.T) {
+	f := newFixture(t)
+	u := must(f.s.CreateUser(f.ctx, ActorCLI, CreateUserInput{Username: "before"}))
+	secret, _, err := f.s.CreateMigrationToken(f.ctx, ActorCLI, MigrationTokenInput{})
+	must0(t, err)
+	must(f.s.VerifyMigrationPull(f.ctx, secret))
+	if err := f.s.SetSetting(f.ctx, ActorCLI, SettingSubDomain, "after.example.test"); err == nil {
+		t.Fatal("accepted a change after pull")
+	}
+	if _, err := f.s.ExtendUser(f.ctx, ActorCLI, u.ID, 1, 0); err == nil {
+		t.Fatal("renewal escaped snapshot")
+	}
+	if _, err := f.s.st.DB.ExecContext(f.ctx, "UPDATE users SET traffic_used_bytes=10 WHERE id=?", u.ID); err == nil {
+		t.Fatal("background write escaped snapshot")
+	}
+	must0(t, f.s.RevokeMigrationToken(f.ctx, ActorCLI))
+	must(f.s.ExtendUser(f.ctx, ActorCLI, u.ID, 1, 0))
+	must0(t, f.s.SetSetting(f.ctx, ActorCLI, SettingSubDomain, "after.example.test"))
 }

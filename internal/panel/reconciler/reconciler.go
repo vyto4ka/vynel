@@ -99,7 +99,9 @@ func (r *Reconciler) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	pending := false
 	if err := r.recompute(ctx); err != nil {
+		pending = true
 		r.log.Error("initial recompute failed", "err", err)
 	}
 	close(r.ready)
@@ -128,14 +130,14 @@ func (r *Reconciler) Run(ctx context.Context) error {
 			}
 		case <-poll.C:
 			id, err := store.LastEventID(ctx, r.svc.Store().DB)
-			if err != nil || id == lastEvent {
+			if err != nil || (id == lastEvent && !pending) {
 				continue
 			}
 			// Possibly a change made by another process (the CLI): drop the cached configuration.
 			r.svc.Invalidate()
 		case <-ipTick.C:
-			if blocks, changed := r.svc.IPs().Evaluate(); changed {
-				r.setBlocks(blocks)
+			if _, changed := r.svc.IPs().Evaluate(); changed {
+				r.setBlocks()
 			}
 			continue
 		case <-statuses.C:
@@ -151,7 +153,9 @@ func (r *Reconciler) Run(ctx context.Context) error {
 		if id, err := store.LastEventID(ctx, r.svc.Store().DB); err == nil {
 			lastEvent = id
 		}
-		if err := r.recompute(ctx); err != nil {
+		err := r.recompute(ctx)
+		pending = err != nil
+		if err != nil {
 			r.log.Error("recompute failed", "err", err)
 		}
 	}
@@ -166,14 +170,14 @@ func (r *Reconciler) recompute(ctx context.Context) (err error) {
 	}()
 	r.recomputeMu.Lock()
 	defer r.recomputeMu.Unlock()
-	states, err := r.svc.DesiredStates(ctx)
+	states, err := r.svc.LiveDesiredStates(ctx)
 	if err != nil {
 		return err
 	}
 	if err := r.svc.RefreshIPLimits(ctx); err != nil {
 		r.log.Warn("ip limits", "err", err)
-	} else if blocks, changed := r.svc.IPs().Evaluate(); changed {
-		r.setBlocks(blocks)
+	} else if _, changed := r.svc.IPs().Evaluate(); changed {
+		r.setBlocks()
 	}
 	nodes, err := r.svc.Nodes(ctx)
 	if err != nil {
@@ -224,7 +228,10 @@ func (r *Reconciler) recompute(ctx context.Context) (err error) {
 const CapIPLimit = "iplimit"
 
 // setBlocks publishes new blocks; every session sends them to its node.
-func (r *Reconciler) setBlocks(blocks map[int64][]string) {
+func (r *Reconciler) setBlocks() {
+	// OnBlock can delay an evaluation past the next one. Read current blocks under the publication lock.
+	r.mu.Lock()
+	blocks := r.svc.IPs().Blocks()
 	msg := &nodev1.IPBlocks{}
 	ids := make([]int64, 0, len(blocks))
 	for u := range blocks {
@@ -234,7 +241,6 @@ func (r *Reconciler) setBlocks(blocks map[int64][]string) {
 	for _, u := range ids {
 		msg.Blocks = append(msg.Blocks, &nodev1.IPBlock{UserId: u, Ips: blocks[u]})
 	}
-	r.mu.Lock()
 	r.blocks = msg
 	r.blocksVer++
 	sessions := make([]*session, 0, len(r.sessions))
@@ -260,13 +266,15 @@ func (r *Reconciler) Connected(nodeID int64) bool {
 
 // session is one live connection of a node.
 type session struct {
-	r      *Reconciler
-	nodeID int64
-	stream Stream
-	wakeCh chan struct{}
-	out    chan *nodev1.PanelMessage // replies (stats acks) sent by the push loop
-	done   chan struct{}             // closed when Serve exits
-	cancel context.CancelFunc
+	r           *Reconciler
+	nodeID      int64
+	stream      Stream
+	wakeCh      chan struct{}
+	out         chan *nodev1.PanelMessage // replies (stats acks) sent by the push loop
+	done        chan struct{}             // closed when Serve exits
+	cancel      context.CancelFunc
+	statsPaused bool // read loop only
+	local       bool // protected by mu, set with Hello
 
 	mu        sync.Mutex
 	applied   *service.DesiredState // what the node runs, when known exactly
@@ -322,8 +330,8 @@ func (r *Reconciler) Serve(nodeID int64, stream Stream) (err error) {
 		if current {
 			// Its users are no longer online there.
 			r.svc.IPs().Forget(nodeID)
-			if blocks, changed := r.svc.IPs().Evaluate(); changed {
-				r.setBlocks(blocks)
+			if _, changed := r.svc.IPs().Evaluate(); changed {
+				r.setBlocks()
 			}
 			if !r.stopping.Load() {
 				if derr := r.svc.RecordNodeDisconnect(context.WithoutCancel(ctx), nodeID); derr != nil {
@@ -441,6 +449,7 @@ func (s *session) handle(ctx context.Context, msg *nodev1.NodeMessage) error {
 			}
 		}
 		s.mu.Lock()
+		s.local = prev.Local
 		if !refresh || capsChanged {
 			s.hello, s.appliedH, s.applied, s.pending = h, h.AppliedHash, nil, nil
 			if ds := s.r.desiredFor(s.nodeID); ds != nil && ds.Hash == h.AppliedHash {
@@ -464,8 +473,8 @@ func (s *session) handle(ctx context.Context, msg *nodev1.NodeMessage) error {
 		for _, u := range m.OnlineIps.Users {
 			online[u.Email] = u.IpList
 		}
-		if blocks, changed := svc.IPs().Report(s.nodeID, online); changed {
-			s.r.setBlocks(blocks)
+		if _, changed := svc.IPs().Report(s.nodeID, online); changed {
+			s.r.setBlocks()
 		}
 		if err := svc.RecordIPs(ctx, s.nodeID, online); err != nil {
 			s.r.log.Warn("record addresses", "node", s.nodeID, "err", err)
@@ -513,6 +522,14 @@ func (s *session) handle(ctx context.Context, msg *nodev1.NodeMessage) error {
 		}
 		return nil
 	case *nodev1.NodeMessage_Stats:
+		// Keep the command channel live for set-panel. Without an ACK the agent retains its queue.
+		if paused, err := store.WritesPaused(ctx, svc.Store().DB); err != nil || paused {
+			s.statsPaused = paused
+			return err
+		}
+		if s.statsPaused {
+			return errors.New("migration canceled: reconnect to replay held statistics")
+		}
 		b := m.Stats
 		if err := svc.IngestStats(ctx, s.nodeID, b); err != nil {
 			return err // no ack: the node resends the batch
@@ -683,7 +700,8 @@ func (s *session) pushLoop(ctx context.Context) {
 		case <-s.wakeCh:
 		case <-tick.C:
 		}
-		for _, msg := range append(s.next(), s.nextBlocks()...) {
+		mayPush := sync.OnceValue(func() bool { return s.mayPushConfig(ctx) })
+		for _, msg := range append(s.next(mayPush), s.nextBlocks(mayPush)...) {
 			if err := s.stream.Send(msg); err != nil {
 				s.r.log.Warn("send to node failed", "node", s.nodeID, "err", err)
 				return
@@ -692,9 +710,23 @@ func (s *session) pushLoop(ctx context.Context) {
 	}
 }
 
+// mayPushConfig runs under the session lock, only when there is a config or
+// block update to send. Commands and the local node's bootstrap bypass it.
+func (s *session) mayPushConfig(ctx context.Context) bool {
+	if s.local {
+		return true
+	}
+	_, _, phase, err := store.Handoff(ctx, s.r.svc.Store().DB)
+	if err != nil {
+		s.r.log.Warn("cannot check migration phase before pushing config", "node", s.nodeID, "err", err)
+		return false
+	}
+	return phase != "standby" && phase != "committed"
+}
+
 // nextBlocks returns the IP blocks when the node does not have the latest ones yet. A fresh
 // session always gets them, empty or not: the node may still apply blocks from before.
-func (s *session) nextBlocks() []*nodev1.PanelMessage {
+func (s *session) nextBlocks(mayPush func() bool) []*nodev1.PanelMessage {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.hello == nil || !slices.Contains(s.hello.Capabilities, CapIPLimit) {
@@ -703,7 +735,7 @@ func (s *session) nextBlocks() []*nodev1.PanelMessage {
 	s.r.mu.Lock()
 	blocks, ver := s.r.blocks, s.r.blocksVer
 	s.r.mu.Unlock()
-	if ver == s.blocksVer {
+	if ver == s.blocksVer || !mayPush() {
 		return nil
 	}
 	s.blocksVer = ver
@@ -714,7 +746,7 @@ func (s *session) nextBlocks() []*nodev1.PanelMessage {
 }
 
 // next decides what to send, if anything.
-func (s *session) next() []*nodev1.PanelMessage {
+func (s *session) next(mayPush func() bool) []*nodev1.PanelMessage {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.hello == nil {
@@ -736,7 +768,7 @@ func (s *session) next() []*nodev1.PanelMessage {
 	s.r.mu.Lock()
 	ds, rev := s.r.desired[s.nodeID], s.r.revision[s.nodeID]
 	s.r.mu.Unlock()
-	if ds == nil || ds.Hash == s.appliedH {
+	if ds == nil || ds.Hash == s.appliedH || !mayPush() {
 		return nil
 	}
 	s.pending, s.pendingAt = ds, now

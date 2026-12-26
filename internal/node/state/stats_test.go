@@ -2,6 +2,7 @@ package state
 
 import (
 	"encoding/binary"
+	"errors"
 	"path/filepath"
 	"testing"
 
@@ -11,7 +12,7 @@ import (
 	nodev1 "github.com/vyto4ka/vynel/internal/proto/vynel/node/v1"
 )
 
-func TestFullStatsQueueRetainsNewestBatches(t *testing.T) {
+func TestFullStatsQueueRetainsPendingBatches(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "state.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -40,18 +41,21 @@ func TestFullStatsQueueRetainsNewestBatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	latest := &nodev1.StatsBatch{}
-	if err := s.Enqueue(latest); err != nil {
-		t.Fatal(err)
+	if err := s.Enqueue(latest); !errors.Is(err, ErrStatsQueueFull) {
+		t.Fatalf("overflow: %v", err)
 	}
 	if n := s.QueueLen(); n != MaxQueuedBatches {
 		t.Fatalf("overflow left %d batches, want %d", n, MaxQueuedBatches)
 	}
 	pending, err := s.Pending(0, 1)
-	if err != nil || len(pending) != 1 || pending[0].Seq != 2 {
+	if err != nil || len(pending) != 1 || pending[0].Seq != 1 {
 		t.Fatalf("oldest pending batch: %v, %v", pending, err)
 	}
-	if err := s.AckStats(latest.Epoch, MaxQueuedBatches); err != nil {
+	if err := s.AckStats(pending[0].Epoch, MaxQueuedBatches); err != nil {
 		t.Fatal(err)
+	}
+	if err := s.Enqueue(latest); err != nil || latest.Seq != MaxQueuedBatches+1 {
+		t.Fatalf("enqueue after ack: %v, %v", latest, err)
 	}
 	pending, err = s.Pending(0, 2)
 	if err != nil || len(pending) != 1 || !proto.Equal(pending[0], latest) {

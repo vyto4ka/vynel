@@ -45,6 +45,7 @@ function harness({ api = {}, useLoad = () => ({}), extra = {} } = {}) {
     },
     useRef(initial) { return state[next(() => ({ current: initial }))] },
     useEffect: noop,
+    useLayoutEffect: noop,
     useMemo: (fn) => fn(),
   }
   const ui = new Proxy({
@@ -62,6 +63,7 @@ function harness({ api = {}, useLoad = () => ({}), extra = {} } = {}) {
     react, './api': api, '../api': api, './cache': cache, '../cache': cache, './i18n': i18n, '../i18n': i18n,
     './ui': ui, '../ui': ui, 'react/jsx-runtime': jsxRuntime, './format': format, '../format': format,
     '../mode': { useDemo: () => ({ demo: false }) }, ...extra,
+    '../unsaved': { useUnsavedChanges: noop, confirmPageLeave: () => true },
   }
   return {
     state, format,
@@ -195,9 +197,69 @@ test('ordinary node config editing omits the node-wide client profile from the a
   await save.props.onClick()
   assert.deepEqual(writes, [{
     path: 'nodes/1/xray-config/apply',
-    body: { configJson: edited, ports: [], grantDefaultGroup: true },
+    body: { configJson: edited, ports: [] },
   }])
 })
+
+test('switching nodes changes the identity of the Xray editor', () => {
+  const { load, render } = harness()
+  const { NodeInspector, NodeXrayConfigTab } = load('pages/NodeInspector.tsx', ['NodeXrayConfigTab'])
+  const configTab = (id) => find(render(NodeInspector, {
+    node: { id, name: 'Node', state: 'offline', metrics: {}, enabled: true, addresses: [], problems: [], inbounds: [] },
+    initialTab: 'xray',
+    onReload: noop,
+  }), (n) => n.type === NodeXrayConfigTab)[0]
+  assert.equal(configTab(1).key, '1')
+  assert.equal(configTab(2).key, '2')
+  assert.equal(configTab(2).props.node.id, 2)
+})
+
+for (const fails of [false, true]) {
+  test(`node config edits made during a ${fails ? 'failed' : 'successful'} save remain pending`, async () => {
+    let finish
+    const writes = []
+    const submitted = '{"inbounds":[]}'
+    const draft = '{"inbounds":[{"tag":"public"}]}'
+    const ports = [{ kind: 'open_port', port: 8443 }]
+    const { load, render } = harness({
+      api: { post: (_path, payload) => {
+        writes.push(payload)
+        if (writes.length > 1) return Promise.resolve({})
+        return new Promise((resolve, reject) => {
+          finish = () => fails ? reject(new Error('temporary error')) : resolve({})
+        })
+      } },
+      useLoad: () => ({ data: { inbounds: [] }, reload: noop }),
+      extra: {
+        '../code': { CodeEditor: 'CodeEditor' },
+        '../components/PortRulesEditor': { PortRulesEditor: 'PortRulesEditor', extractInboundTagsFromJson: () => ['public'] },
+        '../components/NodeConfigApplyModal': {
+          InboundPickerModal: 'InboundPickerModal',
+          mergeInboundIntoConfig: () => ({ configJson: draft, ports, tag: 'public' }),
+        },
+      },
+    })
+    const { NodeXrayConfigTab } = load('pages/NodeInspector.tsx', ['NodeXrayConfigTab'])
+    const tree = () => render(NodeXrayConfigTab, { node: { id: 1 }, onReload: noop })
+    const component = (type) => find(tree(), (n) => n.type === type)[0].props
+    const button = (label) => find(tree(), (n) => n.type === 'button' && n.props.children?.includes?.(label))[0].props
+    component('CodeEditor').onChange(submitted)
+    const saving = button('common.save').onClick()
+    button('profiles.add_inbound_from_template').onClick()
+    const source = { templateId: 'new', templateTag: 'original' }
+    component('InboundPickerModal').onPick({}, ports, source)
+    finish()
+    await saving
+    assert.equal(component('CodeEditor').value, draft)
+    assert.deepEqual(component('PortRulesEditor').rules, ports)
+    await button('common.save').onClick()
+    assert.deepEqual(writes, [
+      { configJson: submitted, ports: [] },
+      { configJson: draft, ports, inboundTemplates: { public: source } },
+    ])
+    assert.equal(button('common.save').disabled, true)
+  })
+}
 
 test('a blank part of the user term inherits the template and explicit zero overrides it', async () => {
   let body

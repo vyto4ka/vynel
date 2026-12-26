@@ -148,7 +148,13 @@ type Stat struct {
 
 // QueryStats returns counters matching pattern; with reset they are zeroed atomically.
 func (a *API) QueryStats(ctx context.Context, pattern string, reset bool) ([]Stat, error) {
-	resp, err := a.stats.QueryStats(ctx, &stats.QueryStatsRequest{Pattern: pattern, Reset_: reset})
+	// Xray's substring filter has no pagination. Allow the same bounded message
+	// size as the agent-panel protocol for large read-only queries.
+	var opts []grpc.CallOption
+	if !reset {
+		opts = append(opts, grpc.MaxCallRecvMsgSize(64<<20))
+	}
+	resp, err := a.stats.QueryStats(ctx, &stats.QueryStatsRequest{Pattern: pattern, Reset_: reset}, opts...)
 	if err != nil {
 		return nil, err
 	}

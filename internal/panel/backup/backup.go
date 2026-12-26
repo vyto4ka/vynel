@@ -246,6 +246,21 @@ func prepareSnapshot(ctx context.Context, snap string, opts CreateOptions) error
 	if err != nil {
 		return err
 	}
+	defer tx.Rollback()
+	snapshot, _, phase, err := store.Handoff(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if !opts.Migration || !opts.PauseBot {
+		if paused, err := store.WritesPaused(ctx, tx); err != nil {
+			return err
+		} else if paused {
+			return fmt.Errorf("cannot back up a panel during migration or after handoff")
+		}
+	}
+	if err := store.ClearHandoff(ctx, tx); err != nil {
+		return err
+	}
 	// Never leak an active one-time migration token into any backup archive.
 	stmts := []string{
 		`DELETE FROM settings WHERE key = 'migrate.token'`,
@@ -311,6 +326,14 @@ func prepareSnapshot(ctx context.Context, snap string, opts CreateOptions) error
 					}
 				}
 			}
+		}
+	}
+	if opts.Migration && opts.PauseBot {
+		if phase != "frozen" {
+			return errors.New("migration requires an active pull")
+		}
+		if err := store.Standby(ctx, tx, snapshot); err != nil {
+			return err
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -610,6 +633,11 @@ func prepareRestoreDB(path string) error {
 	}
 	st, err := store.Open(ctx, path)
 	if err != nil {
+		return err
+	}
+	// Restoring the same archive twice must not authorize both destinations.
+	if _, err := st.DB.ExecContext(ctx, `UPDATE migration_handoff SET recipient=lower(hex(randomblob(16))) WHERE phase='standby'`); err != nil {
+		st.Close()
 		return err
 	}
 	return st.Close()

@@ -90,6 +90,8 @@ type DownloadResult struct {
 	NotModified     bool
 	ETag            string
 	LastModified    string
+	store           *Store
+	tempPath        string
 }
 
 // Store manages .dat files on disk (<Dir>) plus read-only fallback to system Xray assets (<SystemDir>)
@@ -276,6 +278,24 @@ func HashFile(path string) (string, int64, error) {
 // Download fetches rawURL into a temporary file, validates its protobuf structure, and atomically
 // installs it as <Dir>/<name> if checkBeforeInstall (optional) returns nil.
 func (s *Store) Download(ctx context.Context, rawURL, name string, expectedKind Kind, checkBeforeInstall func(*FileIndex) error) (*DownloadResult, error) {
+	res, err := s.StageDownload(ctx, rawURL, name, expectedKind)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Discard()
+	if checkBeforeInstall != nil {
+		if err := checkBeforeInstall(res.Index); err != nil {
+			return nil, err
+		}
+	}
+	if err := res.Publish(nil); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+// StageDownload downloads and indexes an asset without replacing the active file.
+func (s *Store) StageDownload(ctx context.Context, rawURL, name string, expectedKind Kind) (*DownloadResult, error) {
 	name, err := ValidateFileName(name)
 	if err != nil {
 		return nil, err
@@ -292,36 +312,10 @@ func (s *Store) Download(ctx context.Context, rawURL, name string, expectedKind 
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		if tmpPath != "" {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
 	idx, err := IndexFile(tmpPath, expectedKind)
 	if err != nil {
+		_ = os.Remove(tmpPath)
 		return nil, err
-	}
-	if checkBeforeInstall != nil {
-		if err := checkBeforeInstall(idx); err != nil {
-			return nil, err
-		}
-	}
-
-	dst := s.CustomPath(name)
-	// Remove an existing symlink (e.g. tester symlink to SystemDir) before atomic rename.
-	if fi, err := os.Lstat(dst); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-		_ = os.Remove(dst)
-	}
-	if err := os.Rename(tmpPath, dst); err != nil {
-		return nil, err
-	}
-	tmpPath = "" // moved
-
-	if st, err := os.Stat(dst); err == nil {
-		s.mu.Lock()
-		s.cache[dst] = cachedIndex{modTime: st.ModTime().UnixNano(), size: st.Size(), index: idx}
-		s.mu.Unlock()
 	}
 
 	return &DownloadResult{
@@ -334,7 +328,49 @@ func (s *Store) Download(ctx context.Context, rawURL, name string, expectedKind 
 		Index:           idx,
 		ETag:            etag,
 		LastModified:    lastMod,
+		store:           s,
+		tempPath:        tmpPath,
 	}, nil
+}
+
+// Discard cleans up a staged download that was never published.
+func (r *DownloadResult) Discard() {
+	if r.tempPath != "" {
+		_ = os.Remove(r.tempPath)
+	}
+}
+
+// Publish replaces the active file, restoring it if committing the associated metadata fails.
+// The caller serializes publication, metadata writes and asset opens.
+func (r *DownloadResult) Publish(commit func() error) error {
+	dst := r.store.CustomPath(r.Name)
+	backup := r.tempPath + ".previous"
+	saved := false
+	if err := os.Link(dst, backup); err == nil {
+		saved = true
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.Rename(r.tempPath, dst); err != nil {
+		if saved {
+			_ = os.Remove(backup)
+		}
+		return err
+	}
+	r.tempPath = ""
+	r.store.Invalidate(r.Name)
+	if commit != nil {
+		if err := commit(); err != nil {
+			if saved {
+				return errors.Join(err, os.Rename(backup, dst))
+			}
+			return errors.Join(err, os.Remove(dst))
+		}
+	}
+	if saved {
+		_ = os.Remove(backup)
+	}
+	return nil
 }
 
 func (s *Store) fetchToTemp(ctx context.Context, rawURL string) (tmpPath, hashHex string, size int64, etag, lastMod string, err error) {
@@ -403,6 +439,9 @@ func (s *Store) doFetch(ctx context.Context, client *http.Client, rawURL string)
 	}
 	if n == 0 {
 		return "", "", 0, "", "", errors.New("сервер вернул пустой файл")
+	}
+	if err := f.Sync(); err != nil {
+		return "", "", 0, "", "", err
 	}
 	if err := f.Close(); err != nil {
 		return "", "", 0, "", "", err

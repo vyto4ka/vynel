@@ -251,6 +251,7 @@ function NodesHub({ initialTab, onSubChange }: { initialTab?: string; onSubChang
   useSyncSavedTab('nodes', initialTab, tab, 'servers', onSubChange)
   const prevInitial = useRef(initialTab)
   const pick = (next: string) => {
+    if (next === tab || !confirmPageLeave()) return
     setUIState('hub.nodes', next)
     const sub = next === 'servers' ? undefined : next
     location.replace(sub ? `#/nodes/${sub}` : '#/nodes')
@@ -284,7 +285,7 @@ function NodesHub({ initialTab, onSubChange }: { initialTab?: string; onSubChang
           { id: 'billing', label: t('main.billing') },
         ]}
       />
-      {tab === 'servers' && <Nodes />}
+      {tab === 'servers' && <Nodes route={initialTab} onRouteChange={onSubChange} />}
       {tab === 'vycheck' && <NodesVycheck />}
       {tab === 'billing' && <Billing />}
     </>
@@ -504,7 +505,7 @@ function Shell({ login, version, onLogout, inTelegram }: { login: string; versio
     const h = (event: HashChangeEvent) => {
       const next = parseRoute()
       if (next.page === route.page && next.sub === route.sub) return
-      const leavingEditor = next.page !== route.page || (next.page === 'protocols' && next.sub !== 'xray')
+      const leavingEditor = next.page !== route.page || next.page === 'nodes' || (next.page === 'protocols' && next.sub !== 'xray')
       if (leavingEditor && !confirmPageLeave()) {
         history.replaceState(null, '', event.oldURL)
         return

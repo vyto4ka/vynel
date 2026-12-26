@@ -224,6 +224,9 @@ func convertRemnawaveUsers(raw []rnUser) []TransferUser {
 				t.ExpireAt = &v
 			}
 		}
+		if ru.ActiveInternalSquad != nil {
+			t.Groups = make([]string, 0, len(ru.ActiveInternalSquad))
+		}
 		for _, s := range ru.ActiveInternalSquad {
 			if s.Name != "" {
 				t.Groups = append(t.Groups, s.Name)

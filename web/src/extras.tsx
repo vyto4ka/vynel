@@ -793,7 +793,7 @@ export function ExternalList({ onChanged }: { onChanged?: () => void } = {}) {
                       </td>
                       <td className="small muted nowrap">{x.fetchedAt ? t('extras.updated', { v: ago(x.fetchedAt) }) : t('extras.not_downloaded_yet')}</td>
                       <td className="nowrap" style={{ width: 120 }}>
-                        <button className="btn ghost icon sm" title={t('extras.download_now')} onClick={() => act(() => post(`externals/${x.id}/refresh`), t('common.updated')).then((r) => { if (r !== undefined) reloadSubs() })}><Icon name="refresh" /></button>
+                        <button className="btn ghost icon sm" title={t('extras.download_now')} onClick={() => act(() => post(`externals/${x.id}/refresh`), t('common.updated')).then(reloadSubs)}><Icon name="refresh" /></button>
                         <button className="btn ghost icon sm" title={t('common.edit')} onClick={() => setEdit(x)}><Icon name="edit" /></button>
                         <button className="btn ghost icon sm" title={t('common.delete')} onClick={async () => {
                           if (await confirm(<><Trans k="extras.delete_the_subscription_its" v={{ name: x.name }} /></>, t('common.delete')))

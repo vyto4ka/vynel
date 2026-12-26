@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 	"github.com/vyto4ka/vynel/internal/migratetoken"
 	"github.com/vyto4ka/vynel/internal/panel/backup"
 	"github.com/vyto4ka/vynel/internal/panel/service"
+	"github.com/vyto4ka/vynel/internal/panel/store"
 )
 
 func adminMigrateCmd() *cobra.Command {
@@ -183,7 +186,7 @@ func migrateCmd() *cobra.Command {
 	pull.Flags().StringVar(&sourceIP, "source-ip", "", "connect to this source IP directly (keeps TLS SNI and Host)")
 	pull.Flags().StringVar(&overrideURL, "url", "", "override source panel URL from the token")
 
-	var newIP, gatewayAddr, commitSourceIP, commitURL string
+	var newIP, gatewayAddr, commitSourceIP, commitURL, dataDir string
 	commit := &cobra.Command{
 		Use:   "commit TOKEN",
 		Short: "Confirm migration completion on the source panel, pause its Telegram bot, and switch external nodes",
@@ -193,7 +196,17 @@ func migrateCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			dbPath := filepath.Join(dataDir, "panel.db")
+			if _, err := os.Stat(dbPath); err != nil {
+				return err
+			}
+			dst, err := store.Open(cmd.Context(), dbPath)
+			if err != nil {
+				return err
+			}
+			defer dst.Close()
 			res, err := backup.CommitMigration(cmd.Context(), tok, backup.CommitOptions{
+				Destination: dst,
 				NewIP:       newIP,
 				GatewayAddr: gatewayAddr,
 				SourceIP:    commitSourceIP,
@@ -212,12 +225,13 @@ func migrateCmd() *cobra.Command {
 				fmt.Fprintf(w, "; nodes switched: %d", res.NodesSwitched)
 			}
 			if len(res.NodesFailed) > 0 {
-				fmt.Fprintf(w, "; manual set-panel needed: %s", strings.Join(res.NodesFailed, ", "))
+				fmt.Fprintf(w, "; unconfirmed switches: %s", strings.Join(res.NodesFailed, ", "))
 			}
 			fmt.Fprintln(w)
 			return nil
 		},
 	}
+	commit.Flags().StringVar(&dataDir, "data-dir", DefaultPanelDataDir, "restored panel data directory")
 	commit.Flags().StringVar(&newIP, "new-ip", "", "public IP of this new server (recorded in source audit log)")
 	commit.Flags().StringVar(&gatewayAddr, "gateway-addr", "", "public host:port of this server's node gateway (auto-switches external nodes)")
 	commit.Flags().StringVar(&commitSourceIP, "source-ip", "", "connect to this source IP directly")

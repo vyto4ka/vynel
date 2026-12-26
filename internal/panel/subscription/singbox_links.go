@@ -56,9 +56,14 @@ func singBoxLinkWith(raw string, allowXHTTP bool) (map[string]any, bool) {
 	if u.User == nil && !noAuth || u.Hostname() == "" {
 		return nil, false
 	}
-	q := u.Query()
-	if q.Get("pinSHA256") != "" || q.Get("ech") != "" || q.Get("pqv") != "" {
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil || q.Get("pinSHA256") != "" || q.Get("pcs") != "" || q.Get("vcn") != "" || q.Get("ech") != "" || q.Get("pqv") != "" || q.Get("fm") != "" {
 		return nil, false // do not discard certificate constraints, ECH, or ML-DSA-65 verification
+	}
+	for _, values := range q {
+		if len(values) != 1 {
+			return nil, false
+		}
 	}
 	port, err := strconv.Atoi(u.Port())
 	if u.Port() == "" && (u.Scheme == "hy2" || u.Scheme == "hysteria2" || u.Scheme == "trojan" || u.Scheme == "anytls") {
@@ -168,7 +173,7 @@ func singBoxLinkWith(raw string, allowXHTTP bool) (map[string]any, bool) {
 		if alpn := q.Get("alpn"); alpn != "" {
 			tls["alpn"] = strings.Split(alpn, ",")
 		}
-		if v := first("allowInsecure", "insecure"); v == "1" || v == "true" {
+		if v := first("allowInsecure", "insecure"); v == "1" || strings.EqualFold(v, "true") {
 			tls["insecure"] = true
 		}
 		if security == "reality" {

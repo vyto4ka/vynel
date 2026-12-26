@@ -95,13 +95,25 @@ printf 'VYNEL_GH_PROXY=https://proxy.example/' >>"$tmp/install.env"
 ) || bad "update did not keep saved source and mirror"
 
 printf amd >"$tmp/vynel-linux-amd64"; printf arm >"$tmp/vynel-linux-arm64"
-scripts/release-assets.sh "$tmp" v9.9.9 latest main >/dev/null || bad "release-assets.sh failed"
+# Use a temporary signing pair so the test never needs CI secrets.
+openssl genpkey -algorithm Ed25519 -out "$tmp/test-release.pem"
+test_pub="$(openssl pkey -in "$tmp/test-release.pem" -pubout -outform DER | base64 -w0)"
+sed -e 's|^RELEASE_PUBKEY=.*|RELEASE_PUBKEY="${VYNEL_RELEASE_PUBKEY:-'"$test_pub"'}"|' \
+  scripts/install.sh >"$tmp/test-release-install.sh"
+if env -u RELEASE_SIGNING_KEY VYNEL_INSTALL_SRC="$tmp/test-release-install.sh" \
+  scripts/release-assets.sh "$tmp" v9.9.9 latest main >"$tmp/unsigned.log" 2>&1; then
+  bad "asset preparation accepted a missing release key"
+fi
+grep -q "::error::.*RELEASE_SIGNING_KEY" "$tmp/unsigned.log" && [[ ! -e "$tmp/VERSION" ]] || bad "missing release key did not stop asset preparation"
+VYNEL_INSTALL_SRC="$tmp/test-release-install.sh" RELEASE_SIGNING_KEY="$(cat "$tmp/test-release.pem")" \
+  scripts/release-assets.sh "$tmp" v9.9.9 latest main >/dev/null || bad "release-assets.sh failed"
+[[ -s "$tmp/SHA256SUMS.signed" ]] || bad "SHA256SUMS.signed missing"
 grep -q '^BUILT_RELEASE="latest"$' "$tmp/install.sh" || bad "BUILT_RELEASE not baked"
 [[ "$(cat "$tmp/VERSION")" == v9.9.9 ]] || bad "VERSION"
 (cd "$tmp" && sha256sum -c --quiet SHA256SUMS) || bad "SHA256SUMS does not match the files"
 grep -Eq ' [*]?install\.sh[[:space:]]*$' "$tmp/SHA256SUMS" || bad "install.sh is not in SHA256SUMS"
 # The baked copy differs from the tree only in the two lines.
-n="$(diff scripts/install.sh "$tmp/install.sh" | grep -c '^[<>]' || true)"
+n="$(diff "$tmp/test-release-install.sh" "$tmp/install.sh" | grep -c '^[<>]' || true)"
 [[ "$n" == 4 ]] || bad "baked installer differs in $n lines, want 4"
 scripts/release-assets.sh "$tmp" 'x;y' latest >/dev/null 2>&1 && bad "a bad version was accepted"
 # Signing with an empty public key placeholder must fail loudly instead of publishing an unverifiable signature.
@@ -435,6 +447,58 @@ TEST
   if update_unit_cgroup "$tmp/no-such-cgroup"; then exit 1; fi
 ) || bad "update_unit_cgroup matched wrong cgroup entries"
 
+(
+  eval "$(sed -n '/^commit_migration_handoff()/,/^}/p; /^wait_active()/,/^}/p' scripts/install.sh)"
+  DATA="$tmp/panel" NODE_DATA="$tmp/node" MIGRATE_FROM=fixture
+  PUBLIC_IP="" BACKUP_REMOTE_NODES=0 MIGRATE_SOURCE_IP="" MIGRATE_URL=""
+  red() { :; }; green() { :; }; info() { :; }; sleep() { :; }
+  systemctl() { if [[ $1 == is-active ]]; then echo active; else echo 42; fi; }
+  curl() {
+    [[ "$*" == *"--unix-socket $want "* ]] || return 1
+    if [[ -e "$tmp/slow" ]]; then rm "$tmp/slow"; return 1; fi
+    echo "$pid_reply"
+  }
+  want="$NODE_DATA/vynel-node.ready.sock" pid_reply=41
+  if wait_active vynel-node 7 ready; then exit 1; fi
+  pid_reply=42
+  touch "$tmp/slow"
+  wait_active vynel-node 7 ready || exit 1
+  want="$DATA/vynel.ready.sock"
+  wait_active vynel 6 ready || exit 1
+  want="$DATA/vynel-standby.ready.sock"
+  admin() { echo "$*" >>"$tmp/resumes"; [[ $mode != resume-fails ]]; }
+  vynel() {
+    [[ "$*" == "migrate commit fixture --data-dir $DATA" ]] || return 1
+    [[ $mode != rejected ]] || return 1
+    if [[ -f "$tmp/lost" ]]; then rm "$tmp/lost"; return 1; fi
+    echo "handoff committed"
+  }
+  mode=rejected
+  commit_migration_handoff
+  [[ $MIGRATE_HANDOFF == warn && ! -e "$tmp/resumes" ]] || exit 1
+  mode=lost
+  touch "$tmp/lost"
+  commit_migration_handoff
+  [[ $MIGRATE_HANDOFF == ok && "$(cat "$tmp/resumes")" == "bot resume" ]] || exit 1
+  mode=resume-fails
+  commit_migration_handoff
+  [[ $MIGRATE_HANDOFF == resume_failed ]]
+) || bad "migration handoff or application readiness"
+
+(
+  touch "$tmp/own-archive"
+  for reason in normal error signal; do
+    touch "$tmp/snapshot"
+    bash -c '
+      eval "$(sed -n "/^cleanup_migrate_tmp()/,/^}/p; /^cleanup_setup_dir()/,/^}/p; /^trap cleanup_setup_dir EXIT/p" scripts/install.sh)"
+      MIGRATE_TMP="$1/snapshot" RESTORE="$1/own-archive" SETUP_DIR=""
+      drop_temp_swap() { :; }
+      case "$2" in error) exit 1 ;; signal) kill -TERM "$$" ;; esac
+    ' _ "$tmp" "$reason" || [[ "$reason" != normal ]] || exit 1
+    [[ ! -e "$tmp/snapshot" && -e "$tmp/own-archive" ]] || exit 1
+  done
+) || bad "migration snapshot cleanup"
+
 # A dependency failure leaves the live binary intact. A failing candidate restores the
 # previously working binary, data, Xray and service after its attempted startup.
 (
@@ -480,7 +544,7 @@ systemctl() {
   if [[ "$1" == is-active && "${!#}" == vynel-update ]]; then return 1; fi
   if [[ "$1" == start ]] && vynel version | grep -qx 'vynel next'; then printf migrated >"$DATA/panel.db"; fi
 }
-wait_active() { [[ "$FAIL" == setting ]] || vynel version | grep -qx 'vynel old'; }
+wait_active() { [[ "$FAIL" == setting && "${3:-}" == ready ]] || vynel version | grep -qx 'vynel old'; }
 save_install_env() { printf changed-source >"$INSTALL_ENV"; }
 script_command() { echo installer; }
 admin() { return 1; }

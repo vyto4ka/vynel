@@ -1,6 +1,7 @@
 package webapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -115,7 +116,11 @@ func bearerSecret(r *http.Request) string {
 }
 
 func (s *Server) migratePull(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set(backup.MigrateHeader, "1")
+	w.Header().Set(backup.MigrateHeader, backup.HandoffVersion)
+	if r.Header.Get(backup.MigrateHeader) != backup.HandoffVersion {
+		writeError(w, r, &httpError{http.StatusUpgradeRequired, "update the receiving panel before migration"})
+		return
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	done, err := s.guard.beginFast(clientIP(r))
 	if err != nil {
@@ -189,17 +194,18 @@ func (s *Server) migratePull(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) migrateCommit(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set(backup.MigrateHeader, "1")
+	w.Header().Set(backup.MigrateHeader, backup.HandoffVersion)
+	if r.Header.Get(backup.MigrateHeader) != backup.HandoffVersion {
+		writeError(w, r, &httpError{http.StatusUpgradeRequired, "update the receiving panel before migration"})
+		return
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	done, err := s.guard.beginFast(clientIP(r))
 	if err != nil {
 		writeLoginError(w, r, err)
 		return
 	}
-	var in struct {
-		NewIP       string `json:"newIp"`
-		GatewayAddr string `json:"gatewayAddr"`
-	}
+	var in service.MigrationTarget
 	if r.ContentLength != 0 {
 		if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&in); err != nil {
 			done(false)
@@ -208,7 +214,14 @@ func (s *Server) migrateCommit(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	secret := bearerSecret(r)
-	outcome, err := s.svc.CommitMigration(r.Context(), secret, in.NewIP)
+	if in.GatewayAddr != "" && validRemoteGatewayAddr(in.GatewayAddr) == "" {
+		done(false)
+		writeError(w, r, &httpError{http.StatusBadRequest, "invalid gateway address"})
+		return
+	}
+	s.migrateMu.Lock()
+	defer s.migrateMu.Unlock()
+	outcome, err := s.svc.CommitMigration(r.Context(), secret, in)
 	if err != nil {
 		done(false)
 		if errors.Is(err, service.ErrMigrationTokenInvalid) {
@@ -221,20 +234,32 @@ func (s *Server) migrateCommit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	done(true)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+	defer cancel()
 	if outcome.BotPaused && s.cfg.Bot != nil {
 		s.cfg.Bot.SyncNow()
+		for !s.cfg.Bot.Status().Paused {
+			select {
+			case <-ctx.Done():
+				writeError(w, r, &httpError{http.StatusServiceUnavailable, "source bot has not stopped, retry commit"})
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
 	}
 	var nodesSwitched int
 	var nodesFailed []string
 	gwAddr := validRemoteGatewayAddr(in.GatewayAddr)
 	if outcome.KeepRemoteNodes && gwAddr != "" && s.cfg.SwitchNodes != nil {
-		nodesSwitched, nodesFailed = s.cfg.SwitchNodes(r.Context(), gwAddr)
+		nodesSwitched, nodesFailed = s.cfg.SwitchNodes(ctx, gwAddr)
 	}
 	s.log.Info("panel migration committed", "ip", clientIP(r), "new_ip", in.NewIP, "gateway_addr", gwAddr,
 		"bot_paused", outcome.BotPaused, "nodes_switched", nodesSwitched, "nodes_failed", len(nodesFailed))
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"ok":            true,
+		"recipient":     in.Recipient,
+		"snapshot":      in.Snapshot,
 		"botPaused":     outcome.BotPaused,
 		"nodesSwitched": nodesSwitched,
 		"nodesFailed":   nodesFailed,

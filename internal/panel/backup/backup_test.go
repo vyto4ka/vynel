@@ -620,6 +620,13 @@ func TestBackupMigrationKeepRemoteNodesCertsAndPauseBot(t *testing.T) {
 	writeCert("node/web/tls/vpn.example.com/fullchain.pem", "AIO-CHAIN")
 	writeCert("node/web/tls/vpn.example.com/privkey.pem", "AIO-KEY")
 
+	secret, _, err := svc.CreateMigrationToken(ctx, service.ActorCLI, service.MigrationTokenInput{KeepRemoteNodes: true, IncludeCerts: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.VerifyMigrationPull(ctx, secret); err != nil {
+		t.Fatal(err)
+	}
 	var buf bytes.Buffer
 	meta, err := CreateWithOptions(ctx, st, src, "v1.2.3", &buf, CreateOptions{
 		Migration:       true,

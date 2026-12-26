@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/vyto4ka/vynel/internal/panel/store"
@@ -234,6 +235,70 @@ func TestDryRunAndReissue(t *testing.T) {
 	}
 	if rep.Links != nil {
 		t.Errorf("links without LinkFn: %v", rep.Links)
+	}
+}
+
+func TestDryRunMatchesImportWithRepeatedAndRejectedRows(t *testing.T) {
+	for _, mode := range []string{ModeSkip, ModeUpsert, ModeRename} {
+		t.Run(mode, func(t *testing.T) {
+			st := testStore(t)
+			ctx := t.Context()
+			_, err := st.DB.ExecContext(ctx, `
+				CREATE TRIGGER reject_test_group BEFORE INSERT ON user_groups
+				WHEN NEW.group_id IN (SELECT id FROM groups WHERE name = 'rejected')
+				BEGIN SELECT RAISE(ABORT, 'rejected test group'); END;`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			first := TransferUser{Username: "test-user", UUID: "uuid-first", SubToken: "token-first", Groups: []string{"accepted"}}
+			rejected := first
+			rejected.Groups = []string{"rejected"}
+			rename := TransferUser{Username: first.Username, UUID: "uuid-second", SubToken: "token-second"}
+			f := &ExportFile{Users: []TransferUser{rejected, first, first, rename}}
+			preview := importTo(t, st, f, ImportOptions{Mode: mode, DryRun: true, CreateGroups: true})
+			users, err := store.ListUsers(ctx, st.DB, store.UserFilter{})
+			if err != nil || len(users) != 0 {
+				t.Fatalf("preview persisted users: %d, %v", len(users), err)
+			}
+			groups, err := store.ListGroups(ctx, st.DB)
+			if err != nil || len(groups) != 0 {
+				t.Fatalf("preview persisted groups: %d, %v", len(groups), err)
+			}
+			actual := importTo(t, st, f, ImportOptions{Mode: mode, CreateGroups: true})
+			if !reflect.DeepEqual(preview, actual) || actual.Failed != 1 || !reflect.DeepEqual(actual.CreatedGroups(), []string{"accepted"}) {
+				t.Fatalf("preview = %+v, actual = %+v", preview, actual)
+			}
+			wantCreated, wantUpdated, wantSkipped, wantRenamed := 1, 0, 2, 0
+			switch mode {
+			case ModeUpsert:
+				wantUpdated, wantSkipped = 2, 0
+			case ModeRename:
+				wantCreated, wantSkipped, wantRenamed = 2, 1, 1
+			}
+			if actual.Created != wantCreated || actual.Updated != wantUpdated || actual.Skipped != wantSkipped || actual.Renamed != wantRenamed {
+				t.Fatalf("unexpected report: %+v", actual)
+			}
+		})
+	}
+}
+
+func TestUpsertPreservesResolvedDuplicateToken(t *testing.T) {
+	st := testStore(t)
+	f := &ExportFile{Users: []TransferUser{
+		{Username: "first", UUID: "uuid-first", SubToken: "token-shared"},
+		{Username: "second", UUID: "uuid-second", SubToken: "token-shared"},
+	}}
+	rep := importTo(t, st, f, ImportOptions{Mode: ModeUpsert})
+	if rep.Created != 2 || rep.Failed != 0 {
+		t.Fatalf("initial import: %+v", rep)
+	}
+	second := mustUser(t, st, "second").SubToken
+	for i := 0; i < 2; i++ {
+		rep = importTo(t, st, f, ImportOptions{Mode: ModeUpsert})
+		if rep.Updated != 2 || rep.Failed != 0 ||
+			mustUser(t, st, "first").SubToken != "token-shared" || mustUser(t, st, "second").SubToken != second {
+			t.Fatalf("repeated import changed token ownership: %+v", rep)
+		}
 	}
 }
 

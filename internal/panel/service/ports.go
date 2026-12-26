@@ -280,6 +280,77 @@ func (s *Service) reservedPortReason(ctx context.Context, bind string, port int)
 	return ""
 }
 
+type listenerSettings struct{}
+type proxySettings struct{}
+
+func (s *Service) proxySettingsContext(ctx context.Context) (context.Context, error) {
+	settings, err := store.AllSettings(ctx, s.st.DB)
+	if err != nil {
+		return nil, err
+	}
+	return context.WithValue(ctx, proxySettings{}, settings), nil
+}
+
+func (s *Service) syncProxySettings(ctx context.Context) (context.Context, error) {
+	next, err := s.proxySettingsContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.SyncListeners(next); err != nil {
+		return nil, invalid("не удалось открыть внутренний адрес: %v", err)
+	}
+	return next, nil
+}
+
+// liveProxyContext pins the configuration to the same settings snapshot as its upstreams.
+func (s *Service) liveProxyContext(ctx context.Context) (context.Context, error) {
+	if s.SyncListeners == nil {
+		return ctx, nil
+	}
+	if _, inTx := s.st.DB.Transaction(ctx); inTx {
+		return ctx, nil
+	}
+	s.portMu.Lock()
+	defer s.portMu.Unlock()
+	return s.syncProxySettings(ctx)
+}
+
+// Compute both targets with the proposed settings, including web.port inheriting sub.port.
+func (s *Service) reserveUpstreams(ctx context.Context, values map[string]string, apply bool) (func(), error) {
+	next := context.WithValue(ctx, listenerSettings{}, values)
+	var releases []func()
+	release := func() {
+		for _, closeListener := range releases {
+			closeListener()
+		}
+	}
+	for _, item := range []struct{ key, old, addr string }{
+		{SettingSubListen, s.EffectiveSubListen(ctx), s.EffectiveSubListen(next)},
+		{SettingWebListen, s.EffectiveWebListen(ctx), s.EffectiveWebListen(next)},
+	} {
+		if item.old == item.addr && (!apply || s.ReserveListener == nil) {
+			continue
+		}
+		var closeListener func()
+		var err error
+		if apply && s.ReserveListener != nil {
+			closeListener, err = s.ReserveListener(item.key, item.addr)
+		} else {
+			var ln net.Listener
+			ln, err = net.Listen("tcp", item.addr)
+			if err == nil {
+				closeListener = func() { _ = ln.Close() }
+			}
+		}
+		if err != nil {
+			release()
+			return nil, invalid("не удалось открыть внутренний адрес %s: %v", item.addr, err)
+		}
+		releases = append(releases, closeListener)
+	}
+	return release, nil
+}
+
 // CheckPublicPort verifies whether port is valid and free in the host OS and inside vynel's
 // own layout for SettingSubPort or SettingWebPort.
 func (s *Service) CheckPublicPort(ctx context.Context, key, rawPort, bindOverride string) PortCheckResult {
@@ -338,6 +409,21 @@ func (s *Service) CheckPublicPort(ctx context.Context, key, rawPort, bindOverrid
 		res.Reason = "текущий порт"
 		return res
 	}
+
+	values := map[string]string{key: rawPort}
+	if bindOverride != "" {
+		if key == SettingWebPort {
+			values[SettingWebAddress] = bind
+		} else {
+			values[SettingSubAddress] = bind
+		}
+	}
+	release, err := s.reserveUpstreams(ctx, values, false)
+	if err != nil {
+		res.Reason = err.Error()
+		return res
+	}
+	release()
 
 	// Check local node TCP inbounds (AIO mode): plain TCP or external-target Reality blocks the port;
 	// local-target Reality (self-steal) can share the port cleanly via nginx/Caddy.

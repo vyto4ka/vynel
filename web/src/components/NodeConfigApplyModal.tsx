@@ -45,6 +45,8 @@ export function NodeConfigApplyModal({
   const [selection, setSelection] = useState<string[] | null>(null)
   const [appendRequested, setAppend] = useState(false)
   const append = !!node.hasConfig && appendRequested
+  const firstConfig = !node.hasConfig && !node.inbounds?.length
+  const [grantDefaultGroup, setGrantDefaultGroup] = useState(firstConfig)
   const [domainDraft, setDomainDraft] = useState<string>(node.domain || '')
 
   // Paste mode state
@@ -55,6 +57,8 @@ export function NodeConfigApplyModal({
   const [importClients, setImportClients] = useState(true)
   const [saveAsTpl, setSaveAsTpl] = useState(false)
   const [tplTitle, setTplTitle] = useState('')
+  const [replaceTemplateID, setReplaceTemplateID] = useState('')
+  const replaceTemplate = templates.data?.find((tpl) => !tpl.builtin && tpl.id === replaceTemplateID)
   const fileRef = useRef<HTMLInputElement>(null)
 
   // Preview state
@@ -121,24 +125,28 @@ export function NodeConfigApplyModal({
       if (selectedIds.length === 0) return null
       return {
         ...(selectedIds.length === 1 ? { templateId: selectedIds[0] } : { templateIds: selectedIds }),
-        grantDefaultGroup: true,
+        grantDefaultGroup: firstConfig && grantDefaultGroup,
         ...domainPart,
         ...appendPart,
       }
     }
     if (!analyzed) return null
     const saveTemplate = !append && saveAsTpl
+    const title = tplTitle.trim()
+    if (saveTemplate && (!title || (replaceTemplateID && !replaceTemplate))) return null
     return {
       configJson: analyzed.configJson,
       ports: pastePorts,
       importClients: importClients && (analyzed.clients?.length || 0) > 0,
-      grantDefaultGroup: true,
+      grantDefaultGroup: firstConfig && grantDefaultGroup,
       detachTemplate: !saveTemplate,
-      ...(saveTemplate && tplTitle.trim() ? { saveAsTemplate: { id: '', title: tplTitle.trim(), summary: '' } } : {}),
+      ...(saveTemplate ? { saveAsTemplate: {
+        id: replaceTemplate?.id ?? '', title, summary: replaceTemplate?.summary ?? '', replace: !!replaceTemplate,
+      } } : {}),
       ...domainPart,
       ...appendPart,
     }
-  }, [mode, selectedIds, analyzed, pastePorts, importClients, saveAsTpl, tplTitle, domainDraft, node.domain, append])
+  }, [mode, selectedIds, analyzed, pastePorts, importClients, saveAsTpl, tplTitle, replaceTemplateID, replaceTemplate, domainDraft, node.domain, append, firstConfig, grantDefaultGroup])
 
   // Live preview of what will happen on the node
   useEffect(() => {
@@ -276,6 +284,12 @@ export function NodeConfigApplyModal({
             {t('nodes.append_to_current_config')}
           </label>
         )}
+        {firstConfig && (
+          <label className="check">
+            <input type="checkbox" checked={grantDefaultGroup} onChange={(e) => setGrantDefaultGroup(e.target.checked)} />
+            {t('nodes.grant_default_group')}
+          </label>
+        )}
         {mode === 'paste' && (
           <div>
             <input ref={fileRef} type="file" accept=".json,application/json,text/plain" hidden onChange={onPickFile} />
@@ -389,14 +403,28 @@ export function NodeConfigApplyModal({
                     </label>
                   )}
                   {!append && saveAsTpl && (
-                    <Field label={t('profiles.template_title')}>
-                      <input
-                        className="input sm"
-                        value={tplTitle}
-                        placeholder={ `${node.name} Xray` }
-                        onChange={(e) => setTplTitle(e.target.value)}
-                      />
-                    </Field>
+                    <>
+                      <Field label={t('profiles.template_title')}>
+                        <input
+                          className="input sm"
+                          value={tplTitle}
+                          placeholder={`${node.name} Xray`}
+                          onChange={(e) => setTplTitle(e.target.value)}
+                        />
+                      </Field>
+                      <Field label={t('nodes.template_save_target')}>
+                        <select className="input sm" value={replaceTemplateID} onChange={(e) => {
+                          const existing = templates.data?.find((tpl) => tpl.id === e.target.value)
+                          setReplaceTemplateID(e.target.value)
+                          if (existing) setTplTitle(existing.title)
+                        }}>
+                          <option value="">{t('nodes.template_save_new')}</option>
+                          {templates.data?.filter((tpl) => !tpl.builtin).map((tpl) => (
+                            <option key={tpl.id} value={tpl.id}>{t('nodes.template_save_replace', { title: tpl.title })}</option>
+                          ))}
+                        </select>
+                      </Field>
+                    </>
                   )}
 
                   <PortRulesEditor

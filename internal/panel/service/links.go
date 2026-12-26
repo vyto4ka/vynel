@@ -208,10 +208,13 @@ func (s *Service) HostFor(ctx context.Context, ni *store.NodeInbound) (Host, err
 			extraOverridden = true
 		}
 		if co, ok := hm["xhttp_client_only"].(map[string]any); ok {
+			if h.Extra == nil {
+				h.Extra = map[string]any{}
+			}
 			for k, v := range co {
 				h.Extra[k] = v
 			}
-			extraOverridden = true
+			extraOverridden = extraOverridden || str(co["mode"]) != ""
 		}
 		syncXHTTPMode(&h, extraOverridden)
 	}
@@ -521,7 +524,7 @@ func DeriveHostFromInbound(
 			for k, v := range co {
 				h.Extra[k] = v
 			}
-			extraOverridden = true
+			extraOverridden = extraOverridden || str(co["mode"]) != ""
 		}
 		syncXHTTPMode(&h, extraOverridden)
 	} else {
@@ -539,16 +542,19 @@ func DeriveHostFromInbound(
 // overwrites extra.Mode with the outer xhttpSettings.mode (or URI ?mode=), so leaving Host.Mode
 // at "auto" would silently discard extra.mode in Xray/Happ JSON and vless:// links.
 func syncXHTTPMode(h *Host, extraOverridden bool) {
-	if h.Network != "xhttp" || len(h.Extra) == 0 {
-		return
+	if mode := str(h.Extra["mode"]); h.Network == "xhttp" && extraOverridden && mode != "" {
+		h.Mode = mode
+	} else if h.Network == "xhttp" {
+		h.Mode = h.XHTTPMode()
 	}
-	em, _ := h.Extra["mode"].(string)
-	if em == "" {
-		return
+}
+
+// XHTTPMode gives the outer mode precedence, with extra.mode as the fallback for auto.
+func (h Host) XHTTPMode() string {
+	if mode := str(h.Extra["mode"]); mode != "" && (h.Mode == "" || h.Mode == "auto") {
+		return mode
 	}
-	if extraOverridden || h.Mode == "" || h.Mode == "auto" {
-		h.Mode = em
-	}
+	return h.Mode
 }
 
 func certDomainFromTLS(ts map[string]any) string {

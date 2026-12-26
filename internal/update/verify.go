@@ -10,8 +10,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/http"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/vyto4ka/vynel/scripts"
 )
@@ -97,6 +99,27 @@ func verifySums(signed []byte, key ed25519.PublicKey) (map[string]string, error)
 // signature and its checksum match. A release from before installers were published has no
 // install.sh in its checksums: the installer built into this binary is used then.
 func signedInstaller(ctx context.Context, s Source, key ed25519.PublicKey) (script []byte, note string, err error) {
+	const attempts = 3
+	for attempt := 1; attempt <= attempts; attempt++ {
+		script, note, err = fetchSignedInstaller(ctx, s, key)
+		var httpErr *downloadStatusError
+		transient := errors.Is(err, errInstallerChecksum) ||
+			(errors.As(err, &httpErr) && httpErr.code == http.StatusNotFound)
+		if s.Channel() != ChannelDev || !transient || attempt == attempts {
+			return script, note, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, "", ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+	return script, note, err
+}
+
+var errInstallerChecksum = errors.New("the installer does not match the signed checksums: the download was changed on the way")
+
+func fetchSignedInstaller(ctx context.Context, s Source, key ed25519.PublicKey) (script []byte, note string, err error) {
 	signed, err := get(ctx, s.releaseURL()+"/SHA256SUMS.signed", 1<<20)
 	if err != nil {
 		return nil, "", fmt.Errorf("cannot download the release signature (SHA256SUMS.signed): %w", err)
@@ -114,7 +137,7 @@ func signedInstaller(ctx context.Context, s Source, key ed25519.PublicKey) (scri
 		return nil, "", fmt.Errorf("cannot download the installer: %w", err)
 	}
 	if got := sha256.Sum256(script); hex.EncodeToString(got[:]) != want {
-		return nil, "", errors.New("the installer does not match the signed checksums: the download was changed on the way")
+		return nil, "", errInstallerChecksum
 	}
 	return script, "installer verified (release signature and checksum)", nil
 }

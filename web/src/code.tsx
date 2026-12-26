@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Decoration, DecorationSet, EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection } from '@codemirror/view'
-import { EditorState, Compartment, StateEffect, StateField } from '@codemirror/state'
+import { Annotation, EditorState, Compartment, StateEffect, StateField, Transaction } from '@codemirror/state'
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
 import { HighlightStyle, syntaxHighlighting, bracketMatching, indentOnInput, foldGutter, indentUnit, ensureSyntaxTree } from '@codemirror/language'
 import type { SyntaxNode } from '@lezer/common'
@@ -125,6 +125,7 @@ function lintSource(lang: CodeLang) {
 
 // ---- lines linked to a form field: JSON paths ("streamSettings.realitySettings.serverNames") ----
 
+const externalValue = Annotation.define<boolean>()
 const linkEffect = StateEffect.define<string[]>()
 const linked = Decoration.line({ class: 'cm-linked' })
 
@@ -316,7 +317,9 @@ export function CodeEditor({ value, onChange, lang, height = 360, readOnly, onVa
           },
         }),
         EditorView.updateListener.of((u) => {
-          if (u.docChanged) onChangeRef.current?.(u.state.doc.toString())
+          if (u.transactions.some((tr) => tr.docChanged && !tr.annotation(externalValue))) {
+            onChangeRef.current?.(u.state.doc.toString())
+          }
           if (u.docChanged || u.selectionSet) refresh(u.view)
         }),
         EditorView.theme({ '&': { height: typeof height === 'number' ? `${height}px` : height } }),
@@ -332,7 +335,10 @@ export function CodeEditor({ value, onChange, lang, height = 360, readOnly, onVa
   useEffect(() => {
     const v = view.current
     if (v && v.state.doc.toString() !== value) {
-      v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: value } })
+      v.dispatch({
+        changes: { from: 0, to: v.state.doc.length, insert: value },
+        annotations: [externalValue.of(true), Transaction.addToHistory.of(false)],
+      })
     }
   }, [value])
 

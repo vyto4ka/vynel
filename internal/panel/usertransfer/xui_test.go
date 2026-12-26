@@ -2,12 +2,55 @@ package usertransfer
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/vyto4ka/vynel/internal/panel/store"
 )
+
+func TestFetchXUIRejectsPendingWAL(t *testing.T) {
+	ctx := t.Context()
+	path := xuiDB(t, "CREATE TABLE inbounds (settings TEXT)")
+	writer, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	writer.SetMaxOpenConns(1)
+	if _, err := writer.ExecContext(ctx, `
+		PRAGMA journal_mode=WAL;
+		PRAGMA wal_autocheckpoint=0;
+		INSERT INTO inbounds VALUES ('{"clients":[{"email":"alice","id":"uuid-a"}]}');`); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := FetchXUI(ctx, path); err == nil || !strings.Contains(err.Error(), ".backup") || f != nil {
+		t.Fatalf("fetch with uncheckpointed WAL = %v, %v", f, err)
+	}
+	if _, err := writer.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := FetchXUI(ctx, path); err != nil || len(f.Users) != 1 {
+		t.Fatalf("fetch after checkpoint = %v, %v", f, err)
+	}
+}
+
+func TestMergeXUIPrefersAbsoluteExpiryAndMinimumIPLimit(t *testing.T) {
+	absolute := xuiClient{ExpiryTime: 2_000_000_000_000, LimitIP: 1}
+	pending := xuiClient{ExpiryTime: -86_400_000, LimitIP: 5}
+	for _, pair := range [][2]xuiClient{{absolute, pending}, {pending, absolute}} {
+		mergeXUI(&pair[0], &pair[1])
+		u := xuiToTransfer(&pair[0])
+		if deref(u.ExpireAt) != 2_000_000_000 || deref(u.IPLimit) != 1 {
+			t.Errorf("merge lost absolute expiry or minimum IP limit: %+v", pair)
+		}
+	}
+}
 
 // A classic-layout 3x-ui database: clients in inbounds.settings JSON, traffic in
 // client_traffics. The same person on two inbounds becomes one user.

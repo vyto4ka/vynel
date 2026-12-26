@@ -124,6 +124,8 @@ type Service struct {
 	freshenOn      map[int64]chan struct{} // external id -> done, while a fetch runs
 	externalBusy   sync.Mutex
 	geoRefreshBusy sync.Mutex
+	geoWriteMu     sync.RWMutex
+	deliveryMu     sync.RWMutex
 	api            apiState // public API: token touches, webhook dispatcher
 	// NodeConnected says whether a node has a live session; the API tells when that changes.
 	NodeConnected func(int64) bool
@@ -147,7 +149,10 @@ type Service struct {
 	// LocalVycheck runs vycheck directly for a local node when no in-process agent session is connected.
 	LocalVycheck *vycheck.Runner
 	// PortProbe checks whether a host TCP port is free to bind; nil uses live net.Listen + ss.
-	PortProbe PortProbe
+	PortProbe       PortProbe
+	portMu          sync.Mutex
+	ReserveListener func(key, addr string) (release func(), err error)
+	SyncListeners   func(context.Context) error
 
 	vycheck vycheckState
 }
@@ -242,6 +247,17 @@ const (
 
 // Setting returns a setting or its default.
 func (s *Service) Setting(ctx context.Context, key, def string) (string, error) {
+	if overrides, ok := ctx.Value(listenerSettings{}).(map[string]string); ok {
+		if v, ok := overrides[key]; ok {
+			return v, nil
+		}
+	}
+	if settings, ok := ctx.Value(proxySettings{}).(map[string]string); ok {
+		if v, ok := settings[key]; ok {
+			return v, nil
+		}
+		return def, nil
+	}
 	// CLI changes must reach both cookie creation and verification immediately.
 	if key == SettingWebLogin || key == settingWebPassword || key == settingWebSessionKy {
 		return s.settingFresh(ctx, key, def)
@@ -271,16 +287,68 @@ func (s *Service) settingFresh(ctx context.Context, key, def string) (string, er
 
 // SetSetting stores a setting, redacting secret keys in the audit log.
 func (s *Service) SetSetting(ctx context.Context, actor Actor, key, value string) error {
+	listenerChange := false
+	switch key {
+	case SettingSubPort, SettingWebPort, SettingSubAddress, SettingWebAddress, SettingSubListen, SettingWebListen:
+		listenerChange = true
+		s.portMu.Lock()
+		defer s.portMu.Unlock()
+	}
 	if key == SettingSubPort || key == SettingWebPort {
 		value = strings.TrimSpace(value)
-		if err := s.validatePublicPortSetting(ctx, key, value); err != nil {
-			return err
-		}
 	}
 	shown := value
 	if IsSecretSetting(key) && value != "" {
 		shown = "***"
 	}
-	return s.mutate(ctx, change{actor: actor, action: "setting.set", entity: "setting", event: EvSettingChanged, diff: map[string]string{key: shown}},
-		func(q store.DBTX) error { return store.SetSetting(ctx, q, key, value) })
+	var nextListeners context.Context
+	var release func()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
+	err := s.mutate(ctx, change{actor: actor, action: "setting.set", entity: "setting", event: EvSettingChanged, diff: map[string]string{key: shown}}, func(q store.DBTX) error {
+		if key == settingMigrateToken {
+			if paused, err := store.WritesPaused(ctx, q); err != nil {
+				return err
+			} else if paused {
+				return invalid("переезд уже начат")
+			}
+		}
+		if listenerChange {
+			// Check and persist against one SQLite write transaction, including other CLI writers.
+			settings, err := store.AllSettings(ctx, q)
+			if err != nil {
+				return err
+			}
+			current := context.WithValue(ctx, proxySettings{}, settings)
+			if key == SettingSubPort || key == SettingWebPort {
+				if err := s.validatePublicPortSetting(current, key, value); err != nil {
+					return err
+				}
+			}
+			if (key == SettingSubListen || key == SettingWebListen) && strings.TrimSpace(value) != "" {
+				if _, port := splitListenPort(value); port == 0 {
+					return invalid("ожидается внутренний адрес с числовым портом от 1 до 65535")
+				}
+			}
+			values := map[string]string{key: value}
+			release, err = s.reserveUpstreams(current, values, true)
+			if err != nil {
+				return err
+			}
+			if _, inTx := s.st.DB.Transaction(ctx); s.SyncListeners != nil && !inTx {
+				nextListeners = context.WithValue(current, listenerSettings{}, values)
+			}
+		}
+		return store.SetSetting(ctx, q, key, value)
+	})
+	if err != nil || nextListeners == nil {
+		return err
+	}
+	if err := s.SyncListeners(nextListeners); err != nil {
+		return invalid("не удалось открыть внутренний адрес: %v", err)
+	}
+	return nil
 }

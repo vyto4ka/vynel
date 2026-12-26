@@ -367,6 +367,33 @@ func ParseClientConfig(src string) (map[string]any, error) {
 	return m, nil
 }
 
+// ParseHappClientConfig checks Happ-specific fields before a template is stored or rendered.
+func ParseHappClientConfig(src string) (map[string]any, error) {
+	cfg, err := ParseClientConfig(src)
+	if err != nil {
+		return nil, err
+	}
+	for _, field := range []string{"meta", "dns"} {
+		if _, ok := cfg[field].(map[string]any); !ok && cfg[field] != nil {
+			return nil, invalid("%s должен быть объектом", field)
+		}
+	}
+	inbounds, ok := cfg["inbounds"].([]any)
+	if !ok && cfg["inbounds"] != nil {
+		return nil, invalid("inbounds должен быть списком")
+	}
+	for _, item := range inbounds {
+		inbound, ok := item.(map[string]any)
+		if !ok {
+			return nil, invalid("inbounds должен содержать объекты")
+		}
+		if proto, _ := inbound["protocol"].(string); strings.EqualFold(proto, "mixed") {
+			return nil, invalid("в Happ JSON локальный inbound mixed не работает на iOS — используйте отдельные socks и http")
+		}
+	}
+	return cfg, nil
+}
+
 // CheckFinalMask checks a connection point's own finalmask as Xray reads it: tcp and udp lists of
 // masks with a type, and quicParams.
 func CheckFinalMask(v any) error {

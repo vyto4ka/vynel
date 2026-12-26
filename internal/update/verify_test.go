@@ -9,14 +9,60 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/pem"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
+
+func TestEdgeInstallerRetriesWholeSignedDownload(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const old, next = "#!/bin/sh\n# old\n", "#!/bin/sh\n# new\n"
+	oldSum, nextSum := sha256.Sum256([]byte(old)), sha256.Sum256([]byte(next))
+	oldManifest := signLikeCI(t, priv, hex.EncodeToString(oldSum[:])+"  install.sh\n")
+	nextManifest := signLikeCI(t, priv, hex.EncodeToString(nextSum[:])+"  install.sh\n")
+	for _, tc := range []struct {
+		name     string
+		manifest string
+		wantErr  error
+		attempts int32
+	}{
+		{"settled", nextManifest, nil, 2},
+		{"persistent mismatch", oldManifest, errInstallerChecksum, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var manifests, installers atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/SHA256SUMS.signed" {
+					if manifests.Add(1) == 1 {
+						_, _ = w.Write([]byte(oldManifest))
+						return
+					}
+					_, _ = w.Write([]byte(tc.manifest))
+					return
+				}
+				installers.Add(1)
+				_, _ = w.Write([]byte(next))
+			}))
+			defer srv.Close()
+			got, _, err := signedInstaller(t.Context(), Source{Release: "edge-main", ReleaseURL: srv.URL}, pub)
+			if !errors.Is(err, tc.wantErr) || manifests.Load() != tc.attempts || installers.Load() != tc.attempts {
+				t.Fatalf("result %v, downloaded %d manifests and %d installers", err, manifests.Load(), installers.Load())
+			}
+			if (err == nil && string(got) != next) || (err != nil && got != nil) {
+				t.Fatalf("unexpected installer %q (%v)", got, err)
+			}
+		})
+	}
+}
 
 // signLikeCI signs the checksums the way .github/workflows/edge.yml does: openssl pkeyutl
 // -sign -rawin (pure Ed25519), appended as "# ed25519 <base64>".

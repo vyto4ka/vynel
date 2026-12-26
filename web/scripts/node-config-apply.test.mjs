@@ -16,10 +16,10 @@ function renderModal({ tab = 'summary', preview = null, paste = false, append = 
   // Seed the modal between requests so all preview tabs can be rendered without a browser.
   const states = {
     2: append,
-    5: paste ? { configJson: '{"inbounds":[]}', needs: {} } : null,
-    7: [{ kind: 'open_port', port: 8080 }, { kind: 'open_port', port: 70000 }],
-    11: tab,
-    12: preview,
+    6: paste ? { configJson: '{"inbounds":[]}', needs: {} } : null,
+    8: [{ kind: 'open_port', port: 8080 }, { kind: 'open_port', port: 70000 }],
+    13: tab,
+    14: preview,
   }
   let stateIndex = 0
   const modules = {

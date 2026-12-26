@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useMemo, useState } from 'react'
+import { FormEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { AnalyzedConfig, AvailabilityReport, Billing as BillingT, CertInfo, del, get, Inbound, Node, NodeInventoryView, NodeNetInterface, NodeXrayConfigDetail, patch, PortRule, post } from '../api'
 import { fmtUptime, uptimeColor } from '../availability'
 import { CodeEditor, parseObject, pretty } from '../code'
@@ -12,6 +12,7 @@ import { scrubDemoText, useDemo } from '../mode'
 import { fmtPeriodShort, money, NodeBillingEditor, PaidLeft, ProviderIcon } from './Billing'
 import { LoadT, NodeLoadCharts } from './ServerLoad'
 import { Badge, Bar, CopyField, copyText, Field, Icon, Loading, Menu, MenuItem, Select, Switch, Tabs, useAction, useConfirm, useEscape, useLoad, useToast } from '../ui'
+import { confirmPageLeave, useUnsavedChanges } from '../unsaved'
 
 export type NodeDetailTab = 'system' | 'access' | 'interfaces' | 'warp' | 'settings' | 'certs' | 'xray' | 'inbounds' | 'base' | 'compiled'
 
@@ -144,9 +145,10 @@ export function NodeInspector({
   const [accessCount, setAccessCount] = useState<number | undefined>(undefined)
   useEffect(() => {
     setTab(normalizeTab(initialTab))
+  }, [initialTab])
+  useEffect(() => {
     setAccessCount(undefined)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialTab, node.id])
+  }, [node.id])
 
   useEscape(true, onBack)
 
@@ -331,7 +333,7 @@ export function NodeInspector({
 
       <Tabs
         value={tab}
-        onChange={(v) => setTab(v as NodeDetailTab)}
+        onChange={(v) => { if (v !== tab && confirmPageLeave()) setTab(v as NodeDetailTab) }}
         items={[
           { id: 'xray', label: t('nodes.tab_xray_config'), count: node.inbounds.length || undefined },
           { id: 'system', label: t('nodes.tab_system') },
@@ -925,7 +927,7 @@ export function NodeInspector({
       )}
 
       {tab === 'xray' && (
-        <NodeXrayConfigTab node={node} onEditHost={onEditHost} onReload={onReload} />
+        <NodeXrayConfigTab key={node.id} node={node} onEditHost={onEditHost} onReload={onReload} />
       )}
     </div>
   )
@@ -943,7 +945,7 @@ function NodeXrayConfigTab({
   const { demo } = useDemo()
   const [showSecrets, setShowSecrets] = useState(false)
   const detail = useLoad<NodeXrayConfigDetail>(
-    () => get<NodeXrayConfigDetail>(`nodes/${node.id}/xray-config?secrets=${!demo && showSecrets ? 1 : 0}`),
+    (signal) => get<NodeXrayConfigDetail>(`nodes/${node.id}/xray-config?secrets=${!demo && showSecrets ? 1 : 0}`, signal),
     [node.id, showSecrets, demo],
     0,
   )
@@ -959,21 +961,28 @@ function NodeXrayConfigTab({
   const [pickedTemplates, setPickedTemplates] = useState<Record<string, { templateId: string; templateTag: string }>>({})
   const act = useAction()
   const confirm = useConfirm()
-
-  useEffect(() => {
-    setPickedTemplates({})
-  }, [node.id])
+  const revision = useRef(0)
+  const savePending = useRef(false)
+  useUnsavedChanges(dirty)
+  const markEdited = () => {
+    revision.current++
+    setDirty(true)
+  }
 
   useEffect(() => {
     if (!detail.data || dirty) return
     setConfigText(detail.data.configJson || '{\n  "inbounds": []\n}')
     setPorts(detail.data.ports || [])
-  }, [detail.data, dirty])
+    // Apply each loaded version once, so clearing dirty after a save cannot load the old version.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [detail.data])
 
   const inboundTags = useMemo(() => extractInboundTagsFromJson(configText), [configText])
 
   const saveConfig = async () => {
-    if (syntaxErr || saving) return
+    if (demo || !detail.data || !dirty || syntaxErr || savePending.current) return
+    const savedRevision = revision.current
+    savePending.current = true
     setSaving(true)
     const activeTags = new Set(inboundTags)
     const inboundTemplates = Object.fromEntries(
@@ -984,21 +993,23 @@ function NodeXrayConfigTab({
         post(`nodes/${node.id}/xray-config/apply`, {
           configJson: configText,
           ports,
-          grantDefaultGroup: true,
           ...(Object.keys(inboundTemplates).length > 0 ? { inboundTemplates } : {}),
         }),
       t('nodes.config_applied_ok'),
     )
+    savePending.current = false
     setSaving(false)
     if (res !== undefined) {
-      setPickedTemplates({})
-      setDirty(false)
+      if (savedRevision === revision.current) {
+        setPickedTemplates({})
+        setDirty(false)
+      }
       detail.reload()
       onReload()
     }
   }
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const h = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault()
@@ -1008,7 +1019,7 @@ function NodeXrayConfigTab({
     window.addEventListener('keydown', h)
     return () => window.removeEventListener('keydown', h)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dirty, syntaxErr, saving, configText, ports, pickedTemplates])
+  }, [node.id, demo, detail.data, dirty, syntaxErr, saving, configText, ports, pickedTemplates])
 
   const detectRules = async () => {
     setDetecting(true)
@@ -1016,7 +1027,7 @@ function NodeXrayConfigTab({
     setDetecting(false)
     if (res) {
       setPorts(res.ports || [])
-      setDirty(true)
+      markEdited()
     }
   }
 
@@ -1024,7 +1035,7 @@ function NodeXrayConfigTab({
     const p = parseObject(configText)
     if (!('error' in p) && p.value) {
       setConfigText(pretty(p.value))
-      setDirty(true)
+      markEdited()
     }
   }
 
@@ -1082,6 +1093,7 @@ function NodeXrayConfigTab({
               <button
                 type="button"
                 className="btn sm ghost"
+                disabled={saving || detail.loading}
                 onClick={() => {
                   setConfigText(d.configJson || '{\n  "inbounds": []\n}')
                   setPorts(d.ports || [])
@@ -1162,7 +1174,7 @@ function NodeXrayConfigTab({
                     value={configText}
                     onChange={(v) => {
                       setConfigText(v)
-                      setDirty(true)
+                      markEdited()
                     }}
                     onValidity={setSyntaxErr}
                     height="max(440px, calc(100vh - 340px))"
@@ -1196,7 +1208,7 @@ function NodeXrayConfigTab({
               rules={ports}
               onChange={(next) => {
                 setPorts(next)
-                setDirty(true)
+                markEdited()
               }}
               inboundTags={inboundTags}
               needs={d.needs}
@@ -1394,7 +1406,7 @@ function NodeXrayConfigTab({
             if (source) {
               setPickedTemplates((prev) => ({ ...prev, [merged.tag]: source }))
             }
-            setDirty(true)
+            markEdited()
             setView('edit')
           }}
         />

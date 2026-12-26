@@ -20,11 +20,15 @@ import (
 	"time"
 
 	"github.com/vyto4ka/vynel/internal/migratetoken"
+	"github.com/vyto4ka/vynel/internal/panel/store"
 )
 
 // MigrateHeader marks responses produced by vynel's migration endpoints so the client can tell
 // a genuine rejection (401/403 from the source panel) apart from a wrong host after DNS cutover.
 const MigrateHeader = "X-Vynel-Migrate"
+
+// HandoffVersion requires a receiver that stays idle until its own confirmation.
+const HandoffVersion = "2"
 
 // HasRealCerts reports whether dataDir holds at least one real (non-placeholder) TLS certificate.
 func HasRealCerts(dataDir string) bool {
@@ -53,6 +57,7 @@ type PullResult struct {
 
 // CommitOptions configures CommitMigration.
 type CommitOptions struct {
+	Destination *store.Store
 	NewIP       string       // public IP of the target server (recorded in source audit log)
 	GatewayAddr string       // public host:port of the target panel gateway (auto-switches external nodes)
 	URL         string       // optional override of token.URL
@@ -62,6 +67,8 @@ type CommitOptions struct {
 
 // CommitResult is returned by the source panel when handoff completes.
 type CommitResult struct {
+	Snapshot      string   `json:"snapshot"`
+	Recipient     string   `json:"recipient"`
 	OK            bool     `json:"ok"`
 	BotPaused     bool     `json:"botPaused"`
 	NodesSwitched int      `json:"nodesSwitched,omitempty"`
@@ -115,7 +122,17 @@ func CommitMigration(ctx context.Context, tok migratetoken.Token, opts CommitOpt
 		return nil, fmt.Errorf("invalid migration URL %q", baseURL)
 	}
 
-	reqBody := map[string]string{"newIp": strings.TrimSpace(opts.NewIP)}
+	if opts.Destination == nil {
+		return nil, errors.New("restored migration database required")
+	}
+	snapshot, recipient, phase, err := store.Handoff(ctx, opts.Destination.DB)
+	if err != nil {
+		return nil, err
+	}
+	if (phase != "standby" && phase != "active") || recipient == "" {
+		return nil, errors.New("no migration to confirm in this data directory")
+	}
+	reqBody := map[string]string{"newIp": strings.TrimSpace(opts.NewIP), "snapshot": snapshot, "recipient": recipient}
 	if gw := strings.TrimSpace(opts.GatewayAddr); gw != "" {
 		reqBody["gatewayAddr"] = gw
 	}
@@ -125,6 +142,28 @@ func CommitMigration(ctx context.Context, tok migratetoken.Token, opts CommitOpt
 	for i, dialIP := range attempts {
 		res, retryable, err := commitOnce(ctx, u, tok, opts.HTTPClient, body, dialIP)
 		if err == nil {
+			if !res.OK || res.Snapshot != snapshot || res.Recipient != recipient {
+				return nil, errors.New("source did not confirm this migration")
+			}
+			if err := opts.Destination.Tx(ctx, func(q store.DBTX) error {
+				id, dest, current, err := store.Handoff(ctx, q)
+				if err != nil {
+					return err
+				}
+				if id != snapshot || dest != recipient || (current != "standby" && current != "active") {
+					return errors.New("restored database changed during migration")
+				}
+				if current == "active" {
+					return nil
+				}
+				if err := store.ClearHandoff(ctx, q); err != nil {
+					return err
+				}
+				_, err = q.ExecContext(ctx, `INSERT INTO migration_handoff(id,snapshot,recipient,phase) VALUES(1,?,?,'active')`, snapshot, recipient)
+				return err
+			}); err != nil {
+				return nil, err
+			}
 			return res, nil
 		}
 		lastErr = err
@@ -224,13 +263,14 @@ func pullOnce(ctx context.Context, u *url.URL, tok migratetoken.Token, opts Pull
 		return nil, false, err
 	}
 	req.Header.Set("Authorization", "Bearer "+tok.Secret)
+	req.Header.Set(MigrateHeader, HandoffVersion)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, true, fmt.Errorf("connect to source panel: %w", err)
 	}
 	defer resp.Body.Close()
 
-	fromVynel := resp.Header.Get(MigrateHeader) == "1"
+	fromVynel := resp.Header.Get(MigrateHeader) == HandoffVersion
 	if resp.StatusCode != http.StatusOK {
 		msg := readErrorSnippet(resp.Body)
 		err := fmt.Errorf("source panel returned HTTP %d%s", resp.StatusCode, msg)
@@ -239,6 +279,9 @@ func pullOnce(ctx context.Context, u *url.URL, tok migratetoken.Token, opts Pull
 		return nil, !fromVynel, err
 	}
 
+	if !fromVynel {
+		return nil, false, errors.New("source panel does not support coordinated migration, update it first")
+	}
 	dir := filepath.Dir(opts.OutPath)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, false, err
@@ -291,6 +334,7 @@ func commitOnce(ctx context.Context, u *url.URL, tok migratetoken.Token, customC
 		return nil, false, err
 	}
 	req.Header.Set("Authorization", "Bearer "+tok.Secret)
+	req.Header.Set(MigrateHeader, HandoffVersion)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
@@ -298,10 +342,13 @@ func commitOnce(ctx context.Context, u *url.URL, tok migratetoken.Token, customC
 	}
 	defer resp.Body.Close()
 
-	fromVynel := resp.Header.Get(MigrateHeader) == "1"
+	fromVynel := resp.Header.Get(MigrateHeader) == HandoffVersion
 	if resp.StatusCode != http.StatusOK {
 		msg := readErrorSnippet(resp.Body)
 		return nil, !fromVynel, fmt.Errorf("source panel commit returned HTTP %d%s", resp.StatusCode, msg)
+	}
+	if !fromVynel {
+		return nil, false, errors.New("source panel does not support coordinated migration")
 	}
 	var out CommitResult
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&out); err != nil {

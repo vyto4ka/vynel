@@ -720,6 +720,10 @@ func nginxSites(in []caddyconf.Site) []nginxconf.Site {
 
 // PanelNginxConfig is the nginx config for a panel server without a local node.
 func (s *Service) PanelNginxConfig(ctx context.Context) (string, error) {
+	ctx, err := s.liveProxyContext(ctx)
+	if err != nil {
+		return "", err
+	}
 	spec, _, err := s.nginxSpec(ctx, &store.Node{Code: "PANEL", Local: true}, nil)
 	if err != nil {
 		return "", err

@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -20,12 +21,15 @@ type rebindableHTTP struct {
 	addrFn  func(context.Context) string
 	log     *slog.Logger
 
-	mu     sync.Mutex
-	addr   string
-	ln     net.Listener
-	srv    *http.Server
-	closed bool
-	errC   chan error
+	syncMu       sync.Mutex
+	mu           sync.Mutex
+	reserved     net.Listener
+	reservedAddr string
+	addr         string
+	ln           net.Listener
+	srv          *http.Server
+	closed       bool
+	errC         chan error
 }
 
 func newRebindableHTTP(name string, handler http.Handler, addrFn func(context.Context) string, log *slog.Logger) *rebindableHTTP {
@@ -41,19 +45,83 @@ func newRebindableHTTP(name string, handler http.Handler, addrFn func(context.Co
 	}
 }
 
-// Sync binds the listener to addrFn(ctx) if it has not started yet or if the target address changed.
-func (r *rebindableHTTP) Sync(ctx context.Context) error {
-	want := r.addrFn(ctx)
+// Reserve keeps the new upstream bound until the setting commits and Sync takes it over.
+func (r *rebindableHTTP) Reserve(want string) (func(), error) {
 	r.mu.Lock()
-	if r.closed || (r.ln != nil && r.addr == want) {
-		r.mu.Unlock()
-		return nil
+	defer r.mu.Unlock()
+	if r.closed {
+		return nil, net.ErrClosed
 	}
-	r.mu.Unlock()
-
+	if r.addr == want && r.ln != nil {
+		return func() {}, nil
+	}
+	if r.reserved != nil {
+		if r.reservedAddr == want {
+			return func() {}, nil
+		}
+		return nil, fmt.Errorf("%s is already reserving %s", r.name, r.reservedAddr)
+	}
 	ln, err := net.Listen("tcp", want)
 	if err != nil {
+		return nil, err
+	}
+	r.reserved, r.reservedAddr = ln, want
+	return func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.reserved == ln {
+			r.reserved = nil
+			_ = ln.Close()
+		}
+	}, nil
+}
+
+// Sync serializes the settings read with binding and retiring the previous listener.
+func (r *rebindableHTTP) Sync(ctx context.Context) error {
+	r.syncMu.Lock()
+	defer r.syncMu.Unlock()
+	return r.syncTo(r.addrFn(ctx))
+}
+
+// syncHTTPPair tests both addresses before retiring either working upstream.
+func syncHTTPPair(ctx context.Context, sub, web *rebindableHTTP) error {
+	sub.syncMu.Lock()
+	defer sub.syncMu.Unlock()
+	web.syncMu.Lock()
+	defer web.syncMu.Unlock()
+
+	subAddr, webAddr := sub.addrFn(ctx), web.addrFn(ctx)
+	releaseSub, err := sub.Reserve(subAddr)
+	if err != nil {
+		return fmt.Errorf("%s: %w", subAddr, err)
+	}
+	defer releaseSub()
+	releaseWeb, err := web.Reserve(webAddr)
+	if err != nil {
+		return fmt.Errorf("%s: %w", webAddr, err)
+	}
+	defer releaseWeb()
+	if err := sub.syncTo(subAddr); err != nil {
 		return err
+	}
+	return web.syncTo(webAddr)
+}
+
+func (r *rebindableHTTP) syncTo(want string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || (r.ln != nil && r.addr == want) {
+		return nil
+	}
+	var ln net.Listener
+	if r.reserved != nil && r.reservedAddr == want {
+		ln, r.reserved = r.reserved, nil
+	} else {
+		var err error
+		ln, err = net.Listen("tcp", want)
+		if err != nil {
+			return err
+		}
 	}
 	srv := &http.Server{
 		Handler:           r.handler,
@@ -64,15 +132,8 @@ func (r *rebindableHTTP) Sync(ctx context.Context) error {
 		MaxHeaderBytes:    1 << 20,
 	}
 
-	r.mu.Lock()
-	if r.closed || (r.ln != nil && r.addr == want) {
-		r.mu.Unlock()
-		_ = ln.Close()
-		return nil
-	}
 	oldLn, oldSrv := r.ln, r.srv
 	r.addr, r.ln, r.srv = want, ln, srv
-	r.mu.Unlock()
 
 	go func(s *http.Server, l net.Listener) {
 		if err := s.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
@@ -123,11 +184,17 @@ func (r *rebindableHTTP) Run(ctx context.Context) error {
 	case retErr = <-r.errC:
 	}
 
+	r.syncMu.Lock()
 	r.mu.Lock()
 	r.closed = true
+	if r.reserved != nil {
+		_ = r.reserved.Close()
+		r.reserved = nil
+	}
 	ln, srv := r.ln, r.srv
 	r.ln, r.srv = nil, nil
 	r.mu.Unlock()
+	r.syncMu.Unlock()
 
 	if ln != nil {
 		_ = ln.Close()

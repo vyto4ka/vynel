@@ -5,11 +5,37 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/vyto4ka/vynel/internal/panel/store"
 )
+
+func TestRemnawaveUpsertReplacesExplicitGroups(t *testing.T) {
+	st := seedPanel(t, testStore(t))
+	for _, tc := range []struct {
+		field string
+		want  []string
+	}{
+		{"", []string{"friends"}},
+		{`,"activeInternalSquads":[{"name":"team"}]`, []string{"team"}},
+		{`,"activeInternalSquads":[]`, []string{}},
+		{`,"activeInternalSquads":[]`, []string{}},
+	} {
+		f, err := Unmarshal([]byte(`[{"username":"alice","vlessUuid":"uuid-alice","shortUuid":"token-alice"` + tc.field + `}]`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rep := importTo(t, st, f, ImportOptions{Mode: ModeUpsert, CreateGroups: true})
+		exported, err := Export(t.Context(), st, ExportOptions{Filter: store.UserFilter{Search: "alice"}})
+		if err != nil || rep.Updated != 1 || len(exported.Users) != 1 || !slices.Equal(exported.Users[0].Groups, tc.want) {
+			t.Fatalf("upsert with %q: %+v, %+v, %v", tc.field, rep, exported, err)
+		}
+	}
+}
 
 // A Remnawave panel answers pages of users; the fetch walks them into the transfer format.
 func TestFetchRemnawave(t *testing.T) {

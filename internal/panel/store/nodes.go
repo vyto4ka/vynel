@@ -79,8 +79,8 @@ func CreateNode(ctx context.Context, q DBTX, n *Node) error {
 	if n.Tags == nil {
 		n.Tags = []string{}
 	}
-	res, err := q.ExecContext(ctx, `INSERT INTO nodes (name, code, country, domain, decoy_path, base_config_id, tags, local, enabled, manual, sort, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	res, err := q.ExecContext(ctx, `INSERT INTO nodes (id, name, code, country, domain, decoy_path, base_config_id, tags, local, enabled, manual, sort, created_at, updated_at)
+		VALUES ((SELECT last_id + 1 FROM node_sequence), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		n.Name, n.Code, n.Country, n.Domain, n.DecoyPath, nullInt(n.BaseConfigID), toJSON(n.Tags), n.Local, n.Enabled, n.Manual, n.Sort, now, now)
 	if err != nil {
 		return mapErr(err)

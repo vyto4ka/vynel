@@ -179,13 +179,17 @@ func TestWebhookDelivery(t *testing.T) {
 
 	// A failing receiver: the delivery waits for the next try.
 	fail.Store(true)
-	f.s.deliver(f.ctx, w, due[0], true)
+	if err := f.s.deliver(f.ctx, w, due[0], true); err != nil {
+		t.Fatal(err)
+	}
 	got := must(store.GetDelivery(f.ctx, f.s.st.DB, due[0].ID))
 	if got.State != "pending" || got.Attempts != 1 || got.Status != 500 || got.NextAt <= f.now.Unix() {
 		t.Fatalf("retry planned: %+v", got)
 	}
 	fail.Store(false)
-	f.s.deliver(f.ctx, w, got, true)
+	if err := f.s.deliver(f.ctx, w, got, true); err != nil {
+		t.Fatal(err)
+	}
 	if got = must(store.GetDelivery(f.ctx, f.s.st.DB, due[0].ID)); got.State != "ok" || got.Attempts != 2 {
 		t.Fatalf("delivered on the second try: %+v", got)
 	}
@@ -204,7 +208,9 @@ func TestWebhookSwitchesOff(t *testing.T) {
 		must(d, store.AddDelivery(f.ctx, f.s.st.DB, d))
 		d.Attempts = webhookMaxTries - 1 // the last try
 		cur := must(f.s.Webhook(f.ctx, w.ID))
-		f.s.deliver(f.ctx, cur, d, true)
+		if err := f.s.deliver(f.ctx, cur, d, true); err != nil {
+			t.Fatal(err)
+		}
 	}
 	got := must(f.s.Webhook(f.ctx, w.ID))
 	if got.Enabled || got.OffReason == "" {

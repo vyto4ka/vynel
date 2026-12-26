@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -64,6 +65,10 @@ func clientsOf(ds *service.DesiredState, tag string) []string {
 // knows that secret and sends its traffic to the exit node, which knows the entry node.
 func TestCascade(t *testing.T) {
 	e, c := cascadeEnv(t)
+	mask := service.DefaultClientFragment().FinalMask()
+	if err := e.svc.SetHostOverride(e.ctx, actor, c.ExitInboundID, map[string]any{"finalmask": mask}); err != nil {
+		t.Fatal(err)
+	}
 	links0 := links(t, e.get(e.path(), "v2rayNG/1.9", "hw-1"))
 
 	if _, err := e.svc.PutGrant(e.ctx, actor, service.GrantInput{UserID: e.user.ID, Kind: store.GrantCascade, RefID: c.ID}); err != nil {
@@ -112,6 +117,10 @@ func TestCascade(t *testing.T) {
 			raw, _ := json.Marshal(o)
 			if !strings.Contains(string(raw), `"address":"de.example.com"`) || !strings.Contains(string(raw), c.ServiceUUID) {
 				t.Fatalf("cascade outbound %s", raw)
+			}
+			stream, _ := o["streamSettings"].(map[string]any)
+			if got, want := stream["finalmask"], mask; !reflect.DeepEqual(got, want) {
+				t.Fatalf("cascade exit's client mask = %v, want %v", got, want)
 			}
 		}
 	}

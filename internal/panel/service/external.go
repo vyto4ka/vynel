@@ -85,7 +85,8 @@ func (s *Service) refreshExternal(ctx context.Context, id int64, depth int) erro
 	if ferr != nil {
 		msg = ferr.Error()
 	}
-	if err := store.SetExternalFetch(ctx, s.st.DB, id, links, msg); err != nil {
+	applied, err := store.SetExternalFetch(ctx, s.st.DB, e, links, msg)
+	if err != nil || !applied {
 		return err
 	}
 	s.Invalidate()
@@ -338,22 +339,41 @@ func parseLink(l string) (Host, bool) {
 		return Host{}, false
 	}
 	port, err := strconv.Atoi(u.Port())
-	if err != nil || port <= 0 {
+	if err != nil || port <= 0 || port > 65535 {
 		return Host{}, false
 	}
-	remark, _ := url.PathUnescape(u.Fragment)
-	q := u.Query()
-	h := Host{Remark: remark, Address: u.Hostname(), Port: port, UUID: u.User.Username(), SNI: q.Get("sni")}
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return Host{}, false
+	}
+	for _, values := range q {
+		if len(values) != 1 {
+			return Host{}, false
+		}
+	}
+	for _, key := range []string{"allowInsecure", "insecure"} {
+		switch q.Get(key) {
+		case "", "0", "false":
+		default:
+			return Host{}, false // keep a verification override only in the original link
+		}
+	}
+	for _, key := range []string{"fm", "pinSHA256", "pcs", "vcn", "ech", "peer", "serverName"} {
+		if q.Get(key) != "" {
+			return Host{}, false // the typed host cannot faithfully convert these options
+		}
+	}
+	if _, ok := u.User.Password(); ok {
+		return Host{}, false
+	}
+	h := Host{Remark: u.Fragment, Address: u.Hostname(), Port: port, UUID: u.User.Username(), SNI: q.Get("sni")}
 	if a := q.Get("alpn"); a != "" {
 		h.ALPN = strings.Split(a, ",")
 	}
 	switch u.Scheme {
 	case "hysteria2", "hy2":
-		if q.Get("obfs") != "" || q.Get("insecure") == "1" || q.Get("pinSHA256") != "" {
-			return Host{}, false // options our formats do not carry
-		}
-		if _, ok := u.User.Password(); ok {
-			return Host{}, false // user:pass auth
+		if q.Get("obfs") != "" || q.Get("obfs-password") != "" || q.Get("mport") != "" || q.Get("ports") != "" {
+			return Host{}, false // options our typed hosts do not carry
 		}
 		h.Protocol, h.Network, h.Security = "hysteria", "hysteria", "tls"
 		if h.SNI == "" && net.ParseIP(h.Address) == nil {
@@ -361,9 +381,6 @@ func parseLink(l string) (Host, bool) {
 		}
 		return h, true
 	case "vless":
-		if q.Get("allowInsecure") == "1" || q.Get("allowInsecure") == "true" || q.Get("insecure") == "1" || q.Get("insecure") == "true" || q.Get("pinSHA256") != "" || q.Get("ech") != "" {
-			return Host{}, false // preserve TLS verification options in the original link
-		}
 		h.Protocol, h.Security, h.Flow, h.Fingerprint = "vless", q.Get("security"), q.Get("flow"), q.Get("fp")
 		if h.Security == "" {
 			h.Security = "none"
@@ -384,6 +401,7 @@ func parseLink(l string) (Host, bool) {
 					return Host{}, false
 				}
 			}
+			syncXHTTPMode(&h, false)
 			h.Mihomo = true
 		default:
 			return Host{}, false // ws, grpc…: passed on as links

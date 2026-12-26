@@ -14,7 +14,7 @@ import (
 // SourceXUI names 3x-ui in ExportMeta.Source.
 const SourceXUI = "3x-ui"
 
-// FetchXUI reads a 3x-ui database (x-ui.db, copied from the old server) into the transfer
+// FetchXUI reads a standalone snapshot of a 3x-ui database into the transfer
 // format. Both layouts are understood: clients embedded in each inbound's settings JSON (the
 // classic layout) and the normalized clients/client_traffics tables (3x-ui v3).
 //
@@ -26,7 +26,16 @@ func FetchXUI(ctx context.Context, path string) (*ExportFile, error) {
 	if _, err := os.Stat(path); err != nil {
 		return nil, fmt.Errorf("cannot open %s: %w", path, err)
 	}
-	dsn := store.SQLiteURI(path) + "?mode=ro&immutable=1" // never writes the admin's copy
+	for _, suffix := range []string{"-wal", "-journal"} {
+		info, err := os.Stat(path + suffix)
+		if err == nil && info.Size() > 0 {
+			return nil, fmt.Errorf("3x-ui database has a SQLite %s file; create a standalone copy with sqlite3 .backup and import that copy", suffix)
+		}
+		if err != nil && !os.IsNotExist(err) {
+			return nil, fmt.Errorf("inspect 3x-ui database %s file: %w", suffix, err)
+		}
+	}
+	dsn := store.SQLiteURI(path) + "?mode=ro&immutable=1" // only a standalone copy is supported
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", path, err)
@@ -91,13 +100,15 @@ func mergeXUI(a, b *xuiClient) {
 	if a.TotalGB == 0 || (b.TotalGB != 0 && b.TotalGB < a.TotalGB) {
 		a.TotalGB = b.TotalGB
 	}
-	if a.ExpiryTime == 0 || (b.ExpiryTime != 0 && b.ExpiryTime < a.ExpiryTime) {
+	if a.ExpiryTime == 0 ||
+		(b.ExpiryTime > 0 && (a.ExpiryTime < 0 || b.ExpiryTime < a.ExpiryTime)) ||
+		(b.ExpiryTime < 0 && a.ExpiryTime < b.ExpiryTime) {
 		a.ExpiryTime = b.ExpiryTime
 	}
 	if a.SubID == "" && b.SubID != "" {
 		a.SubID = b.SubID
 	}
-	if b.LimitIP != 0 {
+	if b.LimitIP > 0 && (a.LimitIP <= 0 || b.LimitIP < a.LimitIP) {
 		a.LimitIP = b.LimitIP
 	}
 	if b.TgID != 0 {

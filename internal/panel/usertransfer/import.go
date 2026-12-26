@@ -54,10 +54,9 @@ type Importer struct {
 	// records them too.
 	OnUnknownGroup func(name string)
 
-	unknowns map[string]bool
-	report   *Report
-
-	opt ImportOptions
+	report  *Report
+	preview store.DBTX
+	opt     ImportOptions
 }
 
 // NewImporter binds an importer to a store.
@@ -88,14 +87,24 @@ func (im *Importer) Import(ctx context.Context, f *ExportFile) (*Report, error) 
 	}
 	rep := newReport()
 	im.report = rep
-	im.unknowns = map[string]bool{}
-	for _, t := range f.Users {
-		if err := im.one(ctx, t, rep); err != nil {
-			rep.Failed++
-			rep.Problems = append(rep.Problems, fmt.Sprintf("%s: %v", t.Username, err))
+	if im.opt.DryRun {
+		rollback := errors.New("rollback import preview")
+		err := im.st.Tx(ctx, func(q store.DBTX) error {
+			im.preview = q
+			defer func() { im.preview = nil }()
+			im.importRows(ctx, q, f, rep)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return rollback
+		})
+		if !errors.Is(err, rollback) {
+			return nil, err
 		}
+		return rep, nil
 	}
-	if !im.opt.DryRun && (rep.Created > 0 || rep.Updated > 0) {
+	im.importRows(ctx, im.st.DB, f, rep)
+	if rep.Created > 0 || rep.Updated > 0 {
 		diff, _ := json.Marshal(map[string]int{"created": rep.Created, "updated": rep.Updated, "skipped": rep.Skipped, "failed": rep.Failed})
 		if err := im.st.Tx(ctx, func(q store.DBTX) error {
 			if err := store.AddAudit(ctx, q, store.AuditEntry{
@@ -111,7 +120,35 @@ func (im *Importer) Import(ctx context.Context, f *ExportFile) (*Report, error) 
 	return rep, nil
 }
 
-func (im *Importer) one(ctx context.Context, t TransferUser, rep *Report) error {
+func (im *Importer) importRows(ctx context.Context, q store.DBTX, f *ExportFile, rep *Report) {
+	for _, t := range f.Users {
+		if err := im.one(ctx, q, t, rep); err != nil {
+			rep.Failed++
+			rep.Problems = append(rep.Problems, fmt.Sprintf("%s: %v", t.Username, err))
+		}
+	}
+}
+
+func (im *Importer) rowTx(ctx context.Context, fn func(store.DBTX) error) error {
+	if im.preview == nil {
+		return im.st.Tx(ctx, fn)
+	}
+	q := im.preview
+	if _, err := q.ExecContext(ctx, "SAVEPOINT import_row"); err != nil {
+		return err
+	}
+	err := fn(q)
+	if err != nil {
+		_, rollbackErr := q.ExecContext(ctx, "ROLLBACK TO import_row")
+		if rollbackErr != nil {
+			return errors.Join(err, rollbackErr)
+		}
+	}
+	_, releaseErr := q.ExecContext(ctx, "RELEASE import_row")
+	return errors.Join(err, releaseErr)
+}
+
+func (im *Importer) one(ctx context.Context, q store.DBTX, t TransferUser, rep *Report) error {
 	if t.Username = strings.TrimSpace(t.Username); t.Username == "" {
 		return errFormat("empty username")
 	}
@@ -119,14 +156,14 @@ func (im *Importer) one(ctx context.Context, t TransferUser, rep *Report) error 
 	if !validImportUUID(t.UUID) {
 		return errFormat("bad uuid")
 	}
-	existing, exErr := store.GetUserByUsername(ctx, im.st.DB, t.Username)
+	existing, exErr := store.GetUserByUsername(ctx, q, t.Username)
 	if exErr != nil && !isNotFound(exErr) {
 		return exErr
 	}
 	// A username may exist with another uuid: the same person on another server. For skip we
 	// still skip (the name is taken); for upsert the export wins.
 	if existing == nil || im.opt.Mode == ModeRename {
-		if byUUID, err := store.GetUserByUUID(ctx, im.st.DB, t.UUID); err != nil && !isNotFound(err) {
+		if byUUID, err := store.GetUserByUUID(ctx, q, t.UUID); err != nil && !isNotFound(err) {
 			return err
 		} else if byUUID != nil {
 			// Same uuid, different name: same person renamed on this panel. Upsert updates them.
@@ -147,7 +184,7 @@ func (im *Importer) one(ctx context.Context, t TransferUser, rep *Report) error 
 	case ModeUpsert:
 		return im.upsert(ctx, existing.ID, t, rep)
 	default: // rename
-		if err := im.create(ctx, im.renamed(ctx, t), rep); err != nil {
+		if err := im.create(ctx, im.renamed(ctx, q, t), rep); err != nil {
 			return err
 		}
 		rep.Renamed++
@@ -157,11 +194,11 @@ func (im *Importer) one(ctx context.Context, t TransferUser, rep *Report) error 
 
 func isNotFound(err error) bool { return errors.Is(err, store.ErrNotFound) }
 
-func (im *Importer) renamed(ctx context.Context, t TransferUser) TransferUser {
+func (im *Importer) renamed(ctx context.Context, q store.DBTX, t TransferUser) TransferUser {
 	base := t.Username
 	for i := 2; i < 1000; i++ {
 		cand := fmt.Sprintf("%s-%d", base, i)
-		if _, err := store.GetUserByUsername(ctx, im.st.DB, cand); isNotFound(err) {
+		if _, err := store.GetUserByUsername(ctx, q, cand); isNotFound(err) {
 			t.Username = cand
 			return t
 		}
@@ -175,16 +212,24 @@ func (im *Importer) create(ctx context.Context, t TransferUser, rep *Report) err
 	u.Status = normalizeImportStatus(u.Status, store.StatusActive)
 	u.Disabled = u.Status == store.StatusDisabled
 	u.ResetStrategy = normalizeImportReset(u.ResetStrategy)
-	if u.SubToken == "" || im.opt.ReissueTokens || !safeImportSubTokenRe.MatchString(u.SubToken) {
+	var q store.DBTX = im.st.DB
+	if im.preview != nil {
+		q = im.preview
+	}
+	mint := im.opt.ReissueTokens || !safeImportSubTokenRe.MatchString(u.SubToken)
+	if !mint {
+		_, err := store.GetUserBySubToken(ctx, q, u.SubToken)
+		if err != nil && !isNotFound(err) {
+			return err
+		}
+		mint = err == nil
+	}
+	if mint {
 		tok, err := im.newToken()
 		if err != nil {
 			return err
 		}
 		u.SubToken = tok
-	} else if other, err := store.GetUserBySubToken(ctx, im.st.DB, u.SubToken); err == nil && other != nil {
-		if tok, err := im.newToken(); err == nil {
-			u.SubToken = tok
-		}
 	}
 	if !im.opt.WithTraffic {
 		u.TrafficUsedBytes = 0
@@ -193,12 +238,7 @@ func (im *Importer) create(ctx context.Context, t TransferUser, rep *Report) err
 		u.LifetimeUsedBytes = u.TrafficUsedBytes
 	}
 	u.CreatedBy = im.opt.Actor
-	if im.opt.DryRun {
-		im.inspectGroupsDryRun(ctx, t.Groups)
-		rep.Created++
-		return nil
-	}
-	err := im.st.Tx(ctx, func(q store.DBTX) error {
+	err := im.rowTx(ctx, func(q store.DBTX) error {
 		if err := im.resolveUniqueCollisions(ctx, q, u); err != nil {
 			return err
 		}
@@ -211,7 +251,7 @@ func (im *Importer) create(ctx context.Context, t TransferUser, rep *Report) err
 		return err
 	}
 	rep.Created++
-	if im.opt.ReissueTokens {
+	if im.opt.ReissueTokens && !im.opt.DryRun {
 		if link, err := im.link(u); err == nil {
 			rep.Links = append(rep.Links, ReportLink{Username: u.Username, Link: link})
 		}
@@ -230,15 +270,15 @@ func (im *Importer) upsert(ctx context.Context, id int64, t TransferUser, rep *R
 		}
 		u.SubToken = tok
 	}
-	if im.opt.DryRun {
-		im.inspectGroupsDryRun(ctx, t.Groups)
-		rep.Updated++
-		return nil
-	}
-	err := im.st.Tx(ctx, func(q store.DBTX) error {
+	err := im.rowTx(ctx, func(q store.DBTX) error {
 		current, err := store.GetUser(ctx, q, id)
 		if err != nil {
 			return err
+		}
+		if !im.opt.ReissueTokens {
+			if err := preserveOwnedToken(ctx, q, u, current.SubToken); err != nil {
+				return err
+			}
 		}
 		u.LastResetAt = current.LastResetAt
 		if !im.opt.WithTraffic {
@@ -251,9 +291,6 @@ func (im *Importer) upsert(ctx context.Context, id int64, t TransferUser, rep *R
 		}
 		u.Status = normalizeImportStatus(u.Status, current.Status)
 		u.Disabled = u.Status == store.StatusDisabled
-		if !im.opt.ReissueTokens && !safeImportSubTokenRe.MatchString(u.SubToken) {
-			u.SubToken = current.SubToken
-		}
 		if err := im.resolveUniqueCollisions(ctx, q, u); err != nil {
 			return err
 		}
@@ -266,11 +303,25 @@ func (im *Importer) upsert(ctx context.Context, id int64, t TransferUser, rep *R
 		return err
 	}
 	rep.Updated++
-	if im.opt.ReissueTokens {
+	if im.opt.ReissueTokens && !im.opt.DryRun {
 		if link, err := im.link(u); err == nil {
 			rep.Links = append(rep.Links, ReportLink{Username: u.Username, Link: link})
 		}
 	}
+	return nil
+}
+
+func preserveOwnedToken(ctx context.Context, q store.DBTX, u *store.User, current string) error {
+	if safeImportSubTokenRe.MatchString(u.SubToken) {
+		owner, err := store.GetUserBySubToken(ctx, q, u.SubToken)
+		if isNotFound(err) || (err == nil && owner.ID == u.ID) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+	u.SubToken = current
 	return nil
 }
 
@@ -311,30 +362,6 @@ func appendTag(note, tag string) string {
 	return note + " (" + tag + ")"
 }
 
-func (im *Importer) inspectGroupsDryRun(ctx context.Context, names []string) {
-	for _, n := range names {
-		n = strings.TrimSpace(n)
-		if n == "" {
-			continue
-		}
-		_, err := store.GetGroupByName(ctx, im.st.DB, n)
-		if isNotFound(err) {
-			if im.opt.CreateGroups {
-				if im.report != nil {
-					im.report.createdGroups[n] = true
-				}
-			} else {
-				if im.report != nil {
-					im.report.unknowns[n] = true
-				}
-				if im.OnUnknownGroup != nil {
-					im.OnUnknownGroup(n)
-				}
-			}
-		}
-	}
-}
-
 // applyGroups maps group names to this panel's groups; names it does not have are either
 // auto-created with AccessAll (when CreateGroups is set) or recorded in the report.
 func (im *Importer) applyGroups(ctx context.Context, q store.DBTX, userID int64, names []string) error {
@@ -342,6 +369,7 @@ func (im *Importer) applyGroups(ctx context.Context, q store.DBTX, userID int64,
 		return nil
 	}
 	var ids []int64
+	var created, missing []string
 	for _, n := range names {
 		n = strings.TrimSpace(n)
 		if n == "" {
@@ -357,18 +385,11 @@ func (im *Importer) applyGroups(ctx context.Context, q store.DBTX, userID int64,
 				if err := store.AddAccessRule(ctx, q, &store.AccessRule{GroupID: g.ID, Kind: store.AccessAll, RefID: 0}); err != nil {
 					return err
 				}
-				if im.report != nil {
-					im.report.createdGroups[n] = true
-				}
+				created = append(created, n)
 				ids = append(ids, g.ID)
 				continue
 			}
-			if im.report != nil {
-				im.report.unknowns[n] = true
-			}
-			if im.OnUnknownGroup != nil {
-				im.OnUnknownGroup(n)
-			}
+			missing = append(missing, n)
 			continue
 		}
 		if err != nil {
@@ -376,7 +397,19 @@ func (im *Importer) applyGroups(ctx context.Context, q store.DBTX, userID int64,
 		}
 		ids = append(ids, g.ID)
 	}
-	return store.SetUserGroups(ctx, q, userID, ids)
+	if err := store.SetUserGroups(ctx, q, userID, ids); err != nil {
+		return err
+	}
+	for _, name := range created {
+		im.report.createdGroups[name] = true
+	}
+	for _, name := range missing {
+		im.report.unknowns[name] = true
+		if im.OnUnknownGroup != nil {
+			im.OnUnknownGroup(name)
+		}
+	}
+	return nil
 }
 
 // newToken and link are set by the caller that knows how (service or standalone).

@@ -104,6 +104,12 @@ func (s *Service) IngestStats(ctx context.Context, nodeID int64, b *nodev1.Stats
 			}); err != nil {
 				return err
 			}
+			// Maintenance scans the last hour. Rebuild older buckets when a node replays its queue.
+			if bucket := ts - ts%300; bucket < now.Unix()-now.Unix()%300-3600 && bucket >= now.Unix()-90*86400 {
+				if err := store.RollupLateMetrics(ctx, q, nodeID, ts, now.Unix()); err != nil {
+					return err
+				}
+			}
 		}
 		// Traffic only adds up: the users it can change are the active ones now over their limit.
 		var over []int64
@@ -217,6 +223,9 @@ func (s *Service) ResetDueTraffic(ctx context.Context) (int, error) {
 
 // Maintenance runs the periodic jobs: status refresh (expiry), traffic resets, pruning.
 func (s *Service) Maintenance(ctx context.Context, prune bool) error {
+	if paused, err := store.WritesPaused(ctx, s.st.DB); err != nil || paused {
+		return err
+	}
 	if _, err := s.RefreshStatuses(ctx); err != nil {
 		return err
 	}

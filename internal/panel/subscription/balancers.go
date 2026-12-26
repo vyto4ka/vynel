@@ -15,13 +15,7 @@ const balancerTag = "proxy-balancer"
 
 // XrayOutboundWithTag renders one proxy outbound with the given Xray tag and optional finalmask.
 func XrayOutboundWithTag(h service.Host, uuid, tag string) map[string]any {
-	out := service.HostOutbound(h, cred(h, uuid), tag)
-	if len(h.FinalMask) > 0 {
-		if ss, ok := out["streamSettings"].(map[string]any); ok {
-			ss["finalmask"] = h.FinalMask
-		}
-	}
-	return out
+	return service.HostOutbound(h, cred(h, uuid), tag)
 }
 
 // compatibleMembers filters balancer members to those supported by format f.

@@ -292,11 +292,7 @@ func mihomoXHTTP(h service.Host) map[string]any {
 	if h.HostHeader != "" {
 		o["host"] = h.HostHeader
 	}
-	mode := h.Mode
-	if m, ok := h.Extra["mode"].(string); ok && m != "" {
-		mode = m
-	}
-	if mode != "" {
+	if mode := h.XHTTPMode(); mode != "" {
 		o["mode"] = mode
 	}
 	for k, v := range h.Extra {
@@ -496,13 +492,7 @@ func singBoxOutbounds(hosts []service.Host, uuid string) ([]map[string]any, []st
 // XrayOutbound renders the proxy outbound of a host, with its finalmask (the ClientHello
 // fragment) when it has one.
 func XrayOutbound(h service.Host, uuid string) map[string]any {
-	out := service.HostOutbound(h, cred(h, uuid), "proxy")
-	if len(h.FinalMask) > 0 {
-		if ss, ok := out["streamSettings"].(map[string]any); ok {
-			ss["finalmask"] = h.FinalMask
-		}
-	}
-	return out
+	return service.HostOutbound(h, cred(h, uuid), "proxy")
 }
 
 // cred is the secret a host takes: its own (a cascade, another subscription) or the user's.

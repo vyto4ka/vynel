@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.server
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -39,6 +41,33 @@ def make_sqlite(sql: str) -> str:
 
 
 class ExportSQLiteTests(unittest.TestCase):
+    def test_reads_committed_clients_from_wal(self) -> None:
+        db = make_sqlite("CREATE TABLE inbounds (settings TEXT)")
+        try:
+            writer = sqlite3.connect(db)
+            try:
+                writer.execute("PRAGMA journal_mode=WAL")
+                writer.execute("PRAGMA wal_autocheckpoint=0")
+                writer.execute(
+                    "INSERT INTO inbounds VALUES (?)",
+                    ('{"clients":[{"email":"synthetic-user","id":"uuid-a"}]}',),
+                )
+                writer.commit()
+                clients, _ = MOD.load_from_sqlite(db)
+                self.assertEqual([c.email for c in clients], ["synthetic-user"])
+            finally:
+                writer.close()
+        finally:
+            os.unlink(db)
+
+    def test_merge_prefers_absolute_expiry_and_minimum_ip_limit(self) -> None:
+        absolute = MOD.RawClient(email="synthetic-user", uuid="uuid-a", expiry_time=2000000000000, limit_ip=1)
+        pending = MOD.RawClient(email="synthetic-user", uuid="uuid-a", expiry_time=-86400000, limit_ip=5)
+        for pair in ((absolute, pending), (pending, absolute)):
+            payload, _ = MOD.build_export([MOD.RawClient(**c.__dict__) for c in pair])
+            self.assertEqual(payload["users"][0]["expireAt"], 2000000000)
+            self.assertEqual(payload["users"][0]["ipLimit"], 1)
+
     def test_v2_classic_merges_email_keeps_subid_and_sets_group_3x(self) -> None:
         db = make_sqlite(
             """
@@ -128,6 +157,14 @@ class ExportSQLiteTests(unittest.TestCase):
         self.assertEqual(p1["users"][0]["subToken"], "sharedsub123456")
         self.assertNotIn("subToken", p1["users"][1])
         self.assertEqual(len(s1.duplicate_sub_ids), 1)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            MOD.print_summary(s1, "-", "")
+        self.assertIn("Дубли ссылки подписки: 1", stderr.getvalue())
+        self.assertIn("строки после объединения: 1, 2", stderr.getvalue())
+        for client in raw:
+            self.assertNotIn(client.sub_id, stderr.getvalue())
+            self.assertNotIn(client.email, stderr.getvalue())
 
         # С --merge-by-subid: один пользователь с суммарным трафиком и общим subToken.
         p2, s2 = MOD.build_export([MOD.RawClient(**c.__dict__) for c in raw], merge_by_subid=True)

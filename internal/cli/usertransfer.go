@@ -145,7 +145,7 @@ func userTransferCmd() *cobra.Command {
 	}
 	importXUI.Flags().StringVar(&xuiMode, "mode", "skip", "what to do with users already here: skip, upsert or rename")
 	importXUI.Flags().BoolVar(&xuiDryRun, "dry-run", false, "only report what would happen")
-	importXUI.Flags().BoolVar(&xuiReissue, "reissue-tokens", true, "give imported users new subscription links and print them")
+	importXUI.Flags().BoolVar(&xuiReissue, "reissue-tokens", false, "give imported users new subscription links and print them")
 
 	c.AddCommand(export, importCmd, importRn, importXUI)
 	return c

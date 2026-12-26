@@ -29,6 +29,7 @@ type SaveAsTemplateSpec struct {
 	ID      string `json:"id"`
 	Title   string `json:"title"`
 	Summary string `json:"summary"`
+	Replace bool   `json:"replace,omitempty"`
 }
 
 // InboundTemplateRef identifies which XrayTemplate an inbound in a manually edited config came from.
@@ -1382,13 +1383,21 @@ func (s *Service) ApplyNodeConfig(ctx context.Context, actor Actor, nodeID int64
 		if err != nil {
 			return err
 		}
-		if in.Append {
+		grantDefaultGroup := false
+		if in.Append || in.GrantDefaultGroup {
 			current, err := store.GetNodeConfig(ctx, q, nodeID)
 			if err != nil && !errors.Is(err, store.ErrNotFound) {
 				return err
 			}
-			if !reflect.DeepEqual(current, resolved.previousConfig) {
+			if in.Append && !reflect.DeepEqual(current, resolved.previousConfig) {
 				return ErrNodeConfigChanged
+			}
+			if in.GrantDefaultGroup && current == nil && node.BaseConfigID == nil {
+				inbounds, err := store.ListNodeInbounds(ctx, q, nodeID, 0)
+				if err != nil {
+					return err
+				}
+				grantDefaultGroup = len(inbounds) == 0
 			}
 		}
 		if in.Domain != nil {
@@ -1408,11 +1417,24 @@ func (s *Service) ApplyNodeConfig(ctx context.Context, actor Actor, nodeID int64
 		if in.SaveAsTemplate != nil && strings.TrimSpace(in.SaveAsTemplate.Title) != "" {
 			title := strings.TrimSpace(in.SaveAsTemplate.Title)
 			slug := strings.TrimSpace(in.SaveAsTemplate.ID)
+			if in.SaveAsTemplate.Replace && slug == "" {
+				return InField("id", invalid("choose a template to replace"))
+			}
 			if slug == "" {
 				slug = slugifyTemplateTitle(title)
 			}
 			if !templateSlugRe.MatchString(slug) {
 				return InField("id", invalid("template id must use lowercase latin letters, digits, '-' or '_'"))
+			}
+			if in.SaveAsTemplate.Replace {
+				if xrayconf.IsBuiltinPreset(slug) {
+					return InField("id", invalid("choose a custom template to replace"))
+				}
+				if _, err := store.GetXrayTemplate(ctx, q, slug); err != nil {
+					return err
+				}
+			} else if err := requireNewTemplateID(ctx, q, slug); err != nil {
+				return err
 			}
 			tokenized, aErr := xrayconf.AnalyzeConfig(preview.ConfigJSON, true)
 			if aErr != nil {
@@ -1483,7 +1505,7 @@ func (s *Service) ApplyNodeConfig(ctx context.Context, actor Actor, nodeID int64
 			return err
 		}
 
-		if in.GrantDefaultGroup {
+		if grantDefaultGroup {
 			if err := ensureDefaultGroupCoversNodeTx(ctx, q, node.ID, tplID); err != nil {
 				return err
 			}
@@ -1584,8 +1606,11 @@ func syncNodeInboundsTx(ctx context.Context, q store.DBTX, nodeID int64, doc map
 
 func ensureDefaultGroupCoversNodeTx(ctx context.Context, q store.DBTX, nodeID int64, tplID string) error {
 	g, err := store.GetGroupByName(ctx, q, "Основная")
-	if err != nil {
+	if errors.Is(err, store.ErrNotFound) {
 		return nil
+	}
+	if err != nil {
+		return err
 	}
 	rules, err := store.ListAccessRules(ctx, q, g.ID)
 	if err != nil {
@@ -1601,13 +1626,6 @@ func ensureDefaultGroupCoversNodeTx(ctx context.Context, q store.DBTX, nodeID in
 		if tplID != "" && r.Kind == store.AccessXrayTemplate && r.RefKey == tplID {
 			return nil
 		}
-	}
-	if tplID != "" {
-		return store.AddAccessRule(ctx, q, &store.AccessRule{
-			GroupID: g.ID,
-			Kind:    store.AccessXrayTemplate,
-			RefKey:  tplID,
-		})
 	}
 	return store.AddAccessRule(ctx, q, &store.AccessRule{
 		GroupID: g.ID,

@@ -37,7 +37,10 @@ func Export(ctx context.Context, st *store.Store, opt ExportOptions) (*ExportFil
 	if err != nil {
 		return nil, err
 	}
-	out := &ExportFile{Meta: ExportMeta{Format: Format, CreatedAt: unixNow(), Source: SourceVynel, Users: len(users)}}
+	out := &ExportFile{
+		Meta:  ExportMeta{Format: Format, CreatedAt: unixNow(), Source: SourceVynel, Users: len(users)},
+		Users: make([]TransferUser, 0, len(users)),
+	}
 	for _, u := range users {
 		t := TransferUser{
 			Username:          u.Username,
@@ -129,9 +132,10 @@ func Unmarshal(b []byte) (*ExportFile, error) {
 	if f.Meta.Format > Format {
 		return nil, errFormat("export format %d is newer than this panel knows (%d); update vynel first", f.Meta.Format, Format)
 	}
-	if len(f.Users) == 0 {
-		return nil, errFormat("the export has no users")
+	if len(f.Users) == 0 && (f.Meta.Source == "" || f.Meta.Users != 0) {
+		return nil, errFormat("invalid empty users export")
 	}
+	f.Meta.Users = len(f.Users)
 	return f, nil
 }
 

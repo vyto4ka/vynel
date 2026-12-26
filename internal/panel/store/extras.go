@@ -94,19 +94,20 @@ type ExternalSub struct {
 	URL     string
 	Enabled bool
 	FetchIdentity
-	Links     string // the last good copy: one link per line
-	FetchedAt *int64
-	Error     string // the last fetch error ("" = fine)
-	CreatedAt int64
+	Links         string // the last good copy: one link per line
+	FetchedAt     *int64
+	Error         string // the last fetch error ("" = fine)
+	CreatedAt     int64
+	SourceVersion int64
 }
 
-const externalCols = `id, name, url, enabled, links, fetched_at, error, created_at, user_agent, hwid, device_os, os_version, device_model`
+const externalCols = `id, name, url, enabled, links, fetched_at, error, created_at, user_agent, hwid, device_os, os_version, device_model, source_version`
 
 func scanExternal(sc interface{ Scan(...any) error }) (*ExternalSub, error) {
 	e := &ExternalSub{}
 	var at sql.NullInt64
 	if err := sc.Scan(&e.ID, &e.Name, &e.URL, &e.Enabled, &e.Links, &at, &e.Error, &e.CreatedAt,
-		&e.UserAgent, &e.HWID, &e.DeviceOS, &e.OSVersion, &e.DeviceModel); err != nil {
+		&e.UserAgent, &e.HWID, &e.DeviceOS, &e.OSVersion, &e.DeviceModel, &e.SourceVersion); err != nil {
 		return nil, mapErr(err)
 	}
 	e.FetchedAt = ptrInt(at)
@@ -128,19 +129,37 @@ func CreateExternalSub(ctx context.Context, q DBTX, e *ExternalSub) error {
 
 // UpdateExternalSub saves name, link, identity and switch.
 func UpdateExternalSub(ctx context.Context, q DBTX, e *ExternalSub) error {
-	return execOne(ctx, q, `UPDATE external_subs SET name=?, url=?, enabled=?, user_agent=?, hwid=?, device_os=?, os_version=?, device_model=? WHERE id=?`,
-		e.Name, e.URL, e.Enabled, e.UserAgent, e.HWID, e.DeviceOS, e.OSVersion, e.DeviceModel, e.ID)
+	return execOne(ctx, q, `WITH next(url, user_agent, hwid, device_os, os_version, device_model) AS (VALUES (?, ?, ?, ?, ?, ?))
+		UPDATE external_subs SET name=?, enabled=?,
+			(url, user_agent, hwid, device_os, os_version, device_model)=(SELECT * FROM next),
+			(links, fetched_at, error, source_version)=(
+				SELECT '', NULL, '', source_version+1
+				WHERE (url, user_agent, hwid, device_os, os_version, device_model) != (SELECT * FROM next)
+				UNION ALL
+				SELECT links, fetched_at, error, source_version
+				WHERE (url, user_agent, hwid, device_os, os_version, device_model) = (SELECT * FROM next)
+			)
+		WHERE id=?`,
+		e.URL, e.UserAgent, e.HWID, e.DeviceOS, e.OSVersion, e.DeviceModel, e.Name, e.Enabled, e.ID)
 }
 
 // SetExternalFetch records a fetch: new links (when err is "") or the error, keeping the last
 // good links.
-func SetExternalFetch(ctx context.Context, q DBTX, id int64, links, fetchErr string) error {
+func SetExternalFetch(ctx context.Context, q DBTX, source *ExternalSub, links, fetchErr string) (bool, error) {
+	var res sql.Result
+	var err error
 	if fetchErr != "" {
-		_, err := q.ExecContext(ctx, `UPDATE external_subs SET error=? WHERE id=?`, fetchErr, id)
-		return err
+		res, err = q.ExecContext(ctx, `UPDATE external_subs SET error=? WHERE id=? AND source_version=?`,
+			fetchErr, source.ID, source.SourceVersion)
+	} else {
+		res, err = q.ExecContext(ctx, `UPDATE external_subs SET links=?, fetched_at=?, error='' WHERE id=? AND source_version=?`,
+			links, unix(), source.ID, source.SourceVersion)
 	}
-	_, err := q.ExecContext(ctx, `UPDATE external_subs SET links=?, fetched_at=?, error='' WHERE id=?`, links, unix(), id)
-	return err
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 // GetExternalSub loads an external subscription.

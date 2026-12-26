@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -458,11 +459,14 @@ func (s *Service) CheckNodeWarp(ctx context.Context, nodeID int64) (*warp.CheckR
 		return nil, err
 	}
 	w, err := store.GetNodeWarp(ctx, s.st.DB, nodeID)
-	if errors.Is(err, store.ErrNotFound) || w.SecretKey == "" {
+	if errors.Is(err, store.ErrNotFound) {
 		return nil, invalid("у ноды %s ещё нет ключей WARP", n.Code)
 	}
 	if err != nil {
 		return nil, err
+	}
+	if w.SecretKey == "" {
+		return nil, invalid("у ноды %s ещё нет ключей WARP", n.Code)
 	}
 	if s.WarpCheck == nil {
 		return nil, invalid("проверка WARP недоступна в текущем режиме запуска")
@@ -494,42 +498,71 @@ func (s *Service) CheckNodeWarp(ctx context.Context, nodeID int64) (*warp.CheckR
 		DomainStrategy: w.DomainStrategy,
 	})
 	if err != nil {
-		_ = store.UpdateNodeWarpCheck(ctx, s.st.DB, n.ID, false, "", "", 0, err.Error())
-		return &warp.CheckResult{OK: false, Error: err.Error()}, nil
-	}
-	if res.OK {
-		_ = store.UpdateNodeWarpCheck(ctx, s.st.DB, n.ID, true, res.IP, res.Colo, res.RTTMs, "")
-		return res, nil
+		res = &warp.CheckResult{Error: err.Error()}
 	}
 
 	// Auto-heal auto-managed nodes when UDP 2408 (WireGuard) or UDP 443 (MASQUE H3) is blocked by the hoster.
-	if w.CredMode == "auto" {
-		if healed := s.tryAutoHealWarp(ctx, n, w, curTransport); healed != nil && healed.OK {
-			return healed, nil
+	if err == nil && !res.OK && w.CredMode == "auto" {
+		if healed, healErr := s.tryAutoHealWarp(ctx, n, w, curTransport); healed != nil || healErr != nil {
+			return healed, healErr
 		}
 	}
 
-	_ = store.UpdateNodeWarpCheck(ctx, s.st.DB, n.ID, false, "", "", 0, res.Error)
-	return res, nil
+	return res, s.st.Tx(ctx, func(q store.DBTX) error {
+		current, err := warpCheckStillCurrent(ctx, q, w)
+		if err != nil || !current {
+			return err
+		}
+		return store.UpdateNodeWarpCheck(ctx, q, n.ID, res.OK, res.IP, res.Colo, res.RTTMs, res.Error)
+	})
 }
 
-func (s *Service) tryAutoHealWarp(ctx context.Context, n *store.Node, w *store.NodeWarp, curTransport string) *warp.CheckResult {
-	saveHealed := func(res *warp.CheckResult) *warp.CheckResult {
-		w.LastCheckAt = time.Now().Unix()
-		w.LastCheckOK = true
-		w.LastCheckIP = res.IP
-		w.LastCheckColo = res.Colo
-		w.LastCheckMs = res.RTTMs
-		w.LastCheckErr = ""
-		_ = s.mutate(ctx, change{
+func warpCheckStillCurrent(ctx context.Context, q store.DBTX, checked *store.NodeWarp) (bool, error) {
+	current, err := store.GetNodeWarp(ctx, q, checked.NodeID)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	return reflect.DeepEqual(current, checked), err
+}
+
+func (s *Service) tryAutoHealWarp(ctx context.Context, n *store.Node, w *store.NodeWarp, curTransport string) (*warp.CheckResult, error) {
+	saveHealed := func(res *warp.CheckResult, transport, endpoint string, creds *warp.Credentials) (*warp.CheckResult, error) {
+		stale := errors.New("WARP configuration changed during the check")
+		err := s.mutate(ctx, change{
 			actor: ActorSystem, action: "node.warp.autoheal", entity: "node",
 			entityID: func() int64 { return n.ID },
 			event:    EvNodeChanged,
-			diff:     map[string]any{"transport": w.Transport, "endpoint": w.Endpoint},
+			diff:     map[string]any{"transport": transport, "endpoint": endpoint},
 		}, func(q store.DBTX) error {
-			return store.UpsertNodeWarp(ctx, q, w)
+			current, err := warpCheckStillCurrent(ctx, q, w)
+			if err != nil {
+				return err
+			}
+			if !current {
+				return stale
+			}
+			if creds == nil {
+				if err := store.UpdateNodeWarpEndpoint(ctx, q, n.ID, transport, endpoint); err != nil {
+					return err
+				}
+			} else {
+				next := *w
+				applyCredsToStore(&next, creds)
+				next.Transport, next.Endpoint = transport, endpoint
+				if err := store.UpsertNodeWarp(ctx, q, &next); err != nil {
+					return err
+				}
+			}
+			return store.UpdateNodeWarpCheck(ctx, q, n.ID, true, res.IP, res.Colo, res.RTTMs, "")
 		})
-		return res
+		if errors.Is(err, stale) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		res.Transport = transport
+		return res, nil
 	}
 
 	// 1. If MASQUE HTTP/3 (UDP 443) failed, try MASQUE HTTP/2 (TCP 443) with the same enrolled ECDSA key.
@@ -545,19 +578,16 @@ func (s *Service) tryAutoHealWarp(ctx context.Context, n *store.Node, w *store.N
 			MTU:            creds.MTU,
 			DomainStrategy: w.DomainStrategy,
 		}); err == nil && res2 != nil && res2.OK {
-			w.Transport = warp.TransportMasqueH2
-			w.Endpoint = ep
-			res2.Transport = warp.TransportMasqueH2
-			return saveHealed(res2)
+			return saveHealed(res2, warp.TransportMasqueH2, ep, nil)
 		}
-		return nil
+		return nil, nil
 	}
 
 	// 2. If legacy auto WireGuard failed (UDP 2408 filtered), enroll MASQUE and test h3 -> h2.
 	if curTransport == warp.TransportWireGuard {
 		newCreds, err := s.provisionWarpCreds(ctx, n, warp.TransportMasqueH3, w.LicenseKey, nil)
 		if err != nil || newCreds == nil || !warp.IsMasqueKey(newCreds.SecretKey) {
-			return nil
+			return nil, nil
 		}
 		candidates := []string{warp.TransportMasqueH3, warp.TransportMasqueH2}
 		if newCreds.Transport == warp.TransportMasqueH2 {
@@ -575,15 +605,11 @@ func (s *Service) tryAutoHealWarp(ctx context.Context, n *store.Node, w *store.N
 				DomainStrategy: w.DomainStrategy,
 			})
 			if cerr == nil && resM != nil && resM.OK {
-				applyCredsToStore(w, newCreds)
-				w.Transport = cand
-				w.Endpoint = ep
-				resM.Transport = cand
-				return saveHealed(resM)
+				return saveHealed(resM, cand, ep, newCreds)
 			}
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 func (s *Service) provisionWarpCreds(ctx context.Context, n *store.Node, transport, licenseKey string, existing *store.NodeWarp) (*warp.Credentials, error) {

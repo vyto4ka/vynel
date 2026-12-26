@@ -125,10 +125,7 @@ func karingXHTTP(h service.Host) map[string]any {
 	if h.HostHeader != "" {
 		t["host"] = h.HostHeader
 	}
-	mode := h.Mode
-	if m, ok := h.Extra["mode"].(string); ok && m != "" {
-		mode = m
-	}
+	mode := h.XHTTPMode()
 	if mode != "" {
 		t["mode"] = mode
 	}

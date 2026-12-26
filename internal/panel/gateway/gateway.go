@@ -46,6 +46,7 @@ type Server struct {
 	sni       string
 	log       *slog.Logger
 	joinGuard *joinGuard
+	Ready     func()
 }
 
 // New creates the gateway.
@@ -138,6 +139,9 @@ func (g *Server) Serve(ctx context.Context, addr string) error {
 		<-ctx.Done()
 		srv.Stop()
 	}()
+	if g.Ready != nil {
+		g.Ready()
+	}
 	g.log.Info("node gateway listening", "addr", lis.Addr().String(), "sni", g.sni)
 	if err := srv.Serve(lis); err != nil && ctx.Err() == nil {
 		return err

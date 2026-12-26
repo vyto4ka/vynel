@@ -198,11 +198,41 @@ func AddMetrics(ctx context.Context, q DBTX, m Metrics) error {
 // RollupMetrics folds the samples of [from, to) into 5-minute rows (again when run twice: the
 // rows are replaced). to should be the start of the current 5 minutes.
 func RollupMetrics(ctx context.Context, q DBTX, from, to int64) error {
+	return rollupMetrics(ctx, q, from, to, 0)
+}
+
+// Once raw samples expire, merge the new observation with the retained aggregate.
+// Legacy rows have an unknown sample count and must keep their original averages.
+func RollupLateMetrics(ctx context.Context, q DBTX, nodeID, ts, now int64) error {
+	bucket := ts - ts%300
+	if bucket >= now-7*86400 {
+		return rollupMetrics(ctx, q, bucket, bucket+300, nodeID)
+	}
+	_, err := q.ExecContext(ctx, `INSERT INTO node_metrics_5m
+ (node_id, ts, cpu, cpu_max, steal, mem_used, mem_total, rx_bps, tx_bps, rx_max, tx_max, online, samples)
+ SELECT node_id, ?, cpu, cpu, steal, mem_used, mem_total, rx_bps, tx_bps, rx_bps, tx_bps, online, 1
+ FROM node_metrics WHERE node_id=? AND ts=?
+ ON CONFLICT(node_id, ts) DO UPDATE SET
+ cpu=(cpu*samples+excluded.cpu)/(samples+1), steal=(steal*samples+excluded.steal)/(samples+1),
+ mem_used=(mem_used*samples+excluded.mem_used)/(samples+1), mem_total=max(mem_total,excluded.mem_total),
+ rx_bps=(rx_bps*samples+excluded.rx_bps)/(samples+1), tx_bps=(tx_bps*samples+excluded.tx_bps)/(samples+1),
+ cpu_max=max(cpu_max,excluded.cpu_max), rx_max=max(rx_max,excluded.rx_max), tx_max=max(tx_max,excluded.tx_max),
+ online=max(online,excluded.online), samples=samples+1 WHERE samples>0`, bucket, nodeID, ts)
+	return err
+}
+
+func rollupMetrics(ctx context.Context, q DBTX, from, to, nodeID int64) error {
+	filter := "node_id IN (SELECT id FROM nodes)"
+	args := []any{from, to}
+	if nodeID != 0 {
+		filter = "node_id=?"
+		args = append(args, nodeID)
+	}
 	_, err := q.ExecContext(ctx, `INSERT OR REPLACE INTO node_metrics_5m
-		(node_id, ts, cpu, cpu_max, steal, mem_used, mem_total, rx_bps, tx_bps, rx_max, tx_max, online)
-		SELECT node_id, ts - ts % 300, avg(cpu), max(cpu), avg(steal), CAST(avg(mem_used) AS INTEGER), max(mem_total),
-			CAST(avg(rx_bps) AS INTEGER), CAST(avg(tx_bps) AS INTEGER), max(rx_bps), max(tx_bps), max(online)
-		FROM node_metrics WHERE ts >= ? AND ts < ? GROUP BY node_id, ts - ts % 300`, from, to)
+  (node_id, ts, cpu, cpu_max, steal, mem_used, mem_total, rx_bps, tx_bps, rx_max, tx_max, online, samples)
+  SELECT node_id, ts - ts % 300, avg(cpu), max(cpu), avg(steal), CAST(avg(mem_used) AS INTEGER), max(mem_total),
+   CAST(avg(rx_bps) AS INTEGER), CAST(avg(tx_bps) AS INTEGER), max(rx_bps), max(tx_bps), max(online), count(*)
+  FROM node_metrics WHERE ts >= ? AND ts < ? AND `+filter+` GROUP BY node_id, ts - ts % 300`, args...)
 	return err
 }
 

@@ -181,7 +181,7 @@ func happClient(h service.Host, uuid string, r service.ClientRouting) map[string
 	}
 	if c := h.Client; c != nil {
 		if c.Mode == "json" {
-			if cfg, err := service.ParseClientConfig(c.Config); err == nil {
+			if cfg, err := service.ParseHappClientConfig(c.Config); err == nil {
 				hCopy := h
 				hCopy.Remark = remark
 				return applyHappTemplate(cfg, hCopy, uuid, r)
@@ -253,7 +253,7 @@ func happBalancerClient(h service.Host, uuid string, r service.ClientRouting) ma
 // and automatically fills in the panel's routes (including RU direct) and split DNS whenever the
 // template does not define its own routing.rules.
 func HappJSONFromTemplate(hosts []service.Host, uuid, tpl string, r service.ClientRouting) ([]byte, error) {
-	cfg, err := service.ParseClientConfig(tpl)
+	cfg, err := service.ParseHappClientConfig(tpl)
 	if err != nil {
 		return nil, err
 	}
@@ -484,9 +484,14 @@ func xrayRawOutbound(raw, tag string) (map[string]any, string, bool) {
 	if (u.User == nil && !noAuth) || u.Hostname() == "" {
 		return nil, "", false
 	}
-	q := u.Query()
-	if q.Get("pinSHA256") != "" || q.Get("ech") != "" {
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil || q.Get("pinSHA256") != "" || q.Get("ech") != "" || q.Get("serverName") != "" {
 		return nil, "", false
+	}
+	for _, values := range q {
+		if len(values) != 1 {
+			return nil, "", false
+		}
 	}
 	port, err := strconv.Atoi(u.Port())
 	if u.Port() == "" && (scheme == "hy2" || scheme == "hysteria2" || scheme == "trojan") {
@@ -508,7 +513,7 @@ func xrayRawOutbound(raw, tag string) (map[string]any, string, bool) {
 	}
 	switch scheme {
 	case "hy2", "hysteria2":
-		if _, hasPass := u.User.Password(); hasPass {
+		if _, hasPass := u.User.Password(); hasPass || q.Get("fm") != "" || q.Get("ports") != "" || q.Get("mport") != "" || q.Get("peer") != "" {
 			return nil, "", false
 		}
 		if q.Get("insecure") == "1" || strings.EqualFold(q.Get("insecure"), "true") || q.Get("allowInsecure") == "1" || strings.EqualFold(q.Get("allowInsecure"), "true") {
@@ -550,6 +555,9 @@ func xrayRawOutbound(raw, tag string) (map[string]any, string, bool) {
 		}, remark, true
 
 	case "vless", "trojan":
+		if _, hasPass := u.User.Password(); hasPass {
+			return nil, "", false
+		}
 		if q.Get("allowInsecure") == "1" || strings.EqualFold(q.Get("allowInsecure"), "true") || q.Get("insecure") == "1" || strings.EqualFold(q.Get("insecure"), "true") || q.Get("ech") != "" {
 			return nil, "", false // Xray v26 removed allowInsecure
 		}
@@ -605,6 +613,11 @@ func xrayRawOutbound(raw, tag string) (map[string]any, string, bool) {
 		}
 		if netType == "xhttp" && q.Get("extra") != "" {
 			if json.Unmarshal([]byte(q.Get("extra")), &h.Extra) != nil {
+				return nil, "", false
+			}
+		}
+		if fm := q.Get("fm"); fm != "" {
+			if json.Unmarshal([]byte(fm), &h.FinalMask) != nil || service.CheckFinalMask(h.FinalMask) != nil {
 				return nil, "", false
 			}
 		}
