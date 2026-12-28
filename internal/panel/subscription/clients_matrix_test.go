@@ -38,6 +38,7 @@ func TestAllClientsSubscriptionMatrix(t *testing.T) {
 	// Rich routing profile exercising every category (RU direct, ads block, torrent, custom domain/IP/process, DNS, fragment).
 	r := service.DefaultClientRouting()
 	r.RUDirect = true
+	r.RUDirectIP = true
 	r.BlockAds = true
 	r.Torrent = "direct"
 	r.DNSDirect = []string{"77.88.8.8", "https://common.dot.dns.yandex.net/dns-query"}

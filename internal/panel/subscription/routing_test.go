@@ -41,10 +41,13 @@ func TestXrayJSONRouting(t *testing.T) {
 		t.Fatalf("last rule %v", last)
 	}
 	text, _ := json.Marshal(rs)
-	for _, want := range []string{`"geoip:ru"`, `"geosite:category-ru"`, `"domain:xn--p1ai"`, `"bittorrent"`, `"dns-out"`} {
+	for _, want := range []string{`"geosite:category-ru"`, `"domain:xn--p1ai"`, `"bittorrent"`, `"dns-out"`} {
 		if !strings.Contains(string(text), want) {
 			t.Fatalf("rules lack %s: %s", want, text)
 		}
+	}
+	if strings.Contains(string(text), `"geoip:ru"`) {
+		t.Fatalf("default rules must not include geoip:ru: %s", text)
 	}
 	dns, _ := json.Marshal(cfg["dns"])
 	if !strings.Contains(string(dns), `"address":"77.88.8.8"`) || !strings.Contains(string(dns), `"skipFallback":true`) ||
@@ -59,9 +62,22 @@ func TestXrayJSONRouting(t *testing.T) {
 		t.Fatalf("outbounds %v", tags)
 	}
 
-	// Without RU direct the Russian rules and the split DNS go away.
+	// Enabling RUDirectIP explicitly adds geoip:ru alongside the RU domain rules.
+	rIP := service.DefaultClientRouting()
+	rIP.RUDirectIP = true
+	if err := e.svc.SetClientRouting(e.ctx, actor, &rIP); err != nil {
+		t.Fatal(err)
+	}
+	configs = nil
+	_ = json.Unmarshal(e.get(e.path()+"/json", "x", "hw-1").Body.Bytes(), &configs)
+	text, _ = json.Marshal(rulesOf(t, configs[0]))
+	if !strings.Contains(string(text), `"geoip:ru"`) {
+		t.Fatalf("rules with RUDirectIP lack geoip:ru: %s", text)
+	}
+
+	// Without RU direct the Russian rules and the split DNS go away (and RUDirectIP is cleared).
 	r := service.DefaultClientRouting()
-	r.RUDirect, r.Torrent, r.Proxy = false, "block", []string{"youtube.com", "geoip:nl"}
+	r.RUDirect, r.RUDirectIP, r.Torrent, r.Proxy = false, true, "block", []string{"youtube.com", "geoip:nl"}
 	if err := e.svc.SetClientRouting(e.ctx, actor, &r); err != nil {
 		t.Fatal(err)
 	}
@@ -159,10 +175,13 @@ func TestMihomoAndSingBoxRouting(t *testing.T) {
 	if err := yaml.Unmarshal(e.get(e.path(), "clash-verge/v2.0 mihomo", "hw-1").Body.Bytes(), &doc); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"GEOSITE,category-ru,DIRECT", "DOMAIN-SUFFIX,xn--p1ai,DIRECT", "GEOIP,ru,DIRECT", "GEOIP,private,DIRECT,no-resolve"} {
+	for _, want := range []string{"GEOSITE,category-ru,DIRECT", "DOMAIN-SUFFIX,xn--p1ai,DIRECT", "GEOIP,private,DIRECT,no-resolve"} {
 		if !slices.Contains(doc.Rules, want) {
 			t.Fatalf("mihomo rules lack %s: %v", want, doc.Rules)
 		}
+	}
+	if slices.Contains(doc.Rules, "GEOIP,ru,DIRECT") {
+		t.Fatalf("default mihomo rules must not include GEOIP,ru,DIRECT: %v", doc.Rules)
 	}
 	if doc.Rules[len(doc.Rules)-1] != "MATCH,VPN" {
 		t.Fatalf("mihomo last rule %v", doc.Rules)
@@ -178,14 +197,39 @@ func TestMihomoAndSingBoxRouting(t *testing.T) {
 		t.Fatal(err)
 	}
 	route, _ := json.Marshal(sb["route"])
-	for _, want := range []string{`"geosite-category-ru"`, `"geoip-ru"`, `"domain_suffix":["ru","su","xn--p1ai"]`, `"protocol":"bittorrent"`, `"final":"proxy"`} {
+	for _, want := range []string{`"geosite-category-ru"`, `"domain_suffix":["ru","su","xn--p1ai"]`, `"protocol":"bittorrent"`, `"final":"proxy"`} {
 		if !strings.Contains(string(route), want) {
 			t.Fatalf("sing-box route lacks %s: %s", want, route)
 		}
 	}
+	if strings.Contains(string(route), `"geoip-ru"`) {
+		t.Fatalf("default sing-box route must not include geoip-ru: %s", route)
+	}
 	dns, _ := json.Marshal(sb["dns"])
 	if !strings.Contains(string(dns), `"server":"dns-direct"`) || !strings.Contains(string(dns), `"detour":"proxy"`) {
 		t.Fatalf("sing-box dns %s", dns)
+	}
+
+	// Enabling RUDirectIP adds GEOIP,ru / geoip-ru to Mihomo and sing-box.
+	r := service.DefaultClientRouting()
+	r.RUDirectIP = true
+	if err := e.svc.SetClientRouting(e.ctx, actor, &r); err != nil {
+		t.Fatal(err)
+	}
+	doc.Rules = nil
+	if err := yaml.Unmarshal(e.get(e.path(), "clash-verge/v2.0 mihomo", "hw-1").Body.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(doc.Rules, "GEOIP,ru,DIRECT") {
+		t.Fatalf("mihomo rules with RUDirectIP lack GEOIP,ru,DIRECT: %v", doc.Rules)
+	}
+	sb = nil
+	if err := json.Unmarshal(e.get(e.path(), "SFA/1.12.0 (sing-box 1.12.0)", "hw-1").Body.Bytes(), &sb); err != nil {
+		t.Fatal(err)
+	}
+	route, _ = json.Marshal(sb["route"])
+	if !strings.Contains(string(route), `"geoip-ru"`) {
+		t.Fatalf("sing-box route with RUDirectIP lacks geoip-ru: %s", route)
 	}
 }
 

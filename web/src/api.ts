@@ -809,6 +809,7 @@ export interface SubConfig {
 // Маршрутизация, которую подписка отдаёт приложениям (Xray JSON, Mihomo, sing-box).
 export interface ClientRouting {
   ruDirect: boolean
+  ruDirectIp?: boolean
   dnsDirect: string[]
   dnsProxy: string[]
   torrent: 'proxy' | 'direct' | 'block'

@@ -19,9 +19,11 @@ const SettingSubRouting = "sub.routing"
 
 // ClientRouting is the routing a subscription gives client apps (docs/USER_GUIDE.md §5.1).
 type ClientRouting struct {
-	// RUDirect sends Russian sites (geosite:category-ru, .ru/.su/.рф) and addresses (geoip:ru)
-	// past the tunnel.
+	// RUDirect sends Russian sites (geosite:category-ru, .ru/.su/.рф) past the tunnel.
 	RUDirect bool `json:"ruDirect"`
+	// RUDirectIP additionally routes geoip:ru directly when RUDirect is enabled.
+	// Off by default because geoip:ru catches CDN/DDoS frontends (Qrator, EdgeCenter, etc.) and ISP caches.
+	RUDirectIP bool `json:"ruDirectIp,omitempty"`
 	// DNSDirect resolve the names that go direct: "localhost" is the device's own resolver.
 	DNSDirect []string `json:"dnsDirect"`
 	// DNSProxy resolve everything else, through the tunnel: IPs, or DoH links (https://…).
@@ -189,6 +191,9 @@ var processRe = regexp.MustCompile(`^[\p{L}\p{N}_.+()-][\p{L}\p{N}_.+() -]{0,127
 // CheckClientRouting validates and tidies a routing (empty lines dropped). Errors name the
 // field and the line as the panel shows them.
 func CheckClientRouting(r *ClientRouting) error {
+	if !r.RUDirect {
+		r.RUDirectIP = false
+	}
 	if err := checkFragment(&r.Fragment); err != nil {
 		return err
 	}

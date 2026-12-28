@@ -22,7 +22,16 @@ import { extractInboundTagsFromJson, NodeNeedsSummary, PortRulesEditor, TokenBar
 import { t, Trans } from '../i18n'
 import { RoutingForm } from '../routing'
 import { DEFAULT_STARTER_JSON, DEFAULT_STARTER_PORTS } from '../templateStarter'
-import { hasBlockRuTraffic, setBlockRuTraffic } from '../xrayRouting'
+import {
+  formatRuExceptionEntry,
+  getBlockRuExceptions,
+  hasBlockRuIp,
+  hasBlockRuTraffic,
+  parseRuExceptionEntries,
+  setBlockRuExceptions,
+  setBlockRuIp,
+  setBlockRuTraffic,
+} from '../xrayRouting'
 import { Badge, Empty, Field, Icon, Loading, Menu, Modal, Switch, useAction, useConfirm, useLoad } from '../ui'
 
 export function XrayTemplatesPage() {
@@ -415,9 +424,35 @@ function XrayTemplateEditorModal({
 
   const inboundTags = useMemo(() => extractInboundTagsFromJson(configText), [configText])
   const blockRu = useMemo(() => hasBlockRuTraffic(configText), [configText])
+  const blockRuIp = useMemo(() => hasBlockRuIp(configText), [configText])
+  const ruExceptions = useMemo(() => getBlockRuExceptions(configText), [configText])
+  const [ruAllowText, setRuAllowText] = useState(() =>
+    getBlockRuExceptions(initTpl ? initTpl.configJson : DEFAULT_STARTER_JSON).map(formatRuExceptionEntry).join('\n'),
+  )
+
+  // Синхронизируем поле исключений, только если JSON поменяли извне (редактором или сбросом блока),
+  // чтобы не перебивать ввод пользователя при наборе доменов.
+  useEffect(() => {
+    const parsed = parseRuExceptionEntries(ruAllowText)
+    const localNorm = [...parsed.domains, ...parsed.ips]
+    if (localNorm.length !== ruExceptions.length || localNorm.some((v, i) => v !== ruExceptions[i])) {
+      setRuAllowText(ruExceptions.map(formatRuExceptionEntry).join('\n'))
+    }
+  }, [ruExceptions])
 
   const toggleBlockRu = (on: boolean) => {
     const next = setBlockRuTraffic(configText, on)
+    if (next !== null) setConfigText(next)
+  }
+
+  const toggleBlockRuIp = (on: boolean) => {
+    const next = setBlockRuIp(configText, on)
+    if (next !== null) setConfigText(next)
+  }
+
+  const updateRuAllow = (text: string) => {
+    setRuAllowText(text)
+    const next = setBlockRuExceptions(configText, text)
     if (next !== null) setConfigText(next)
   }
 
@@ -642,6 +677,48 @@ function XrayTemplateEditorModal({
               </div>
               <Switch checked={blockRu} disabled={!!syntaxErr} onChange={toggleBlockRu} />
             </div>
+            {blockRu && (
+              <div
+                style={{
+                  borderTop: '1px solid var(--outline-variant)',
+                  padding: '12px 14px',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 12,
+                }}
+              >
+                <div
+                  className="row between"
+                  style={{
+                    gap: 12,
+                    alignItems: 'center',
+                    flexWrap: 'nowrap',
+                    cursor: syntaxErr ? 'not-allowed' : 'pointer',
+                  }}
+                  onClick={(e) => {
+                    if (!syntaxErr && !(e.target as HTMLElement).closest('.switch')) {
+                      toggleBlockRuIp(!blockRuIp)
+                    }
+                  }}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontWeight: 500, fontSize: 13 }}>{t('profiles.block_ru_ip_title')}</div>
+                    <div className="muted small" style={{ marginTop: 2 }}>{t('profiles.block_ru_ip_desc')}</div>
+                  </div>
+                  <Switch checked={blockRuIp} disabled={!!syntaxErr} onChange={toggleBlockRuIp} />
+                </div>
+                <Field label={t('profiles.block_ru_allow_title')} help={t('profiles.block_ru_allow_desc')}>
+                  <textarea
+                    className="input mono"
+                    rows={2}
+                    disabled={!!syntaxErr}
+                    value={ruAllowText}
+                    onChange={(e) => updateRuAllow(e.target.value)}
+                    placeholder={'habr.com\naeza.net\n1cent.host'}
+                  />
+                </Field>
+              </div>
+            )}
           </div>
 
           <PortRulesEditor

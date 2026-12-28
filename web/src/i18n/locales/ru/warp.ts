@@ -53,6 +53,7 @@ export default {
   geo_deleted: 'Geo-файл удалён',
   geo_delete_confirm: 'Удалить geo-файл {name}?',
   geo_override_reset_confirm: 'Снять переопределение {name} и вернуться к системной базе Xray?',
+  geo_presets_label: 'Готовые открытые источники (скачиваются напрямую с GitHub):',
   geo_url: 'Прямая ссылка на .dat файл',
   geo_url_placeholder: 'https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geosite.dat',
   geo_name: 'Имя файла (необязательно)',

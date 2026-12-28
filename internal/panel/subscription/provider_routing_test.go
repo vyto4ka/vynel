@@ -185,13 +185,28 @@ func TestProviderRoutingHeaders(t *testing.T) {
 			t.Fatalf("%s: unexpected routing: %v", ua, p)
 		}
 		text, _ := json.Marshal(p)
-		for _, want := range []string{"geosite:category-ru", "geoip:ru", "geoip:private", "geoip:by", "domain:youtube.com", "full:ads.example.org", "geosite:category-ads-all"} {
+		for _, want := range []string{"geosite:category-ru", "geoip:private", "geoip:by", "domain:youtube.com", "full:ads.example.org", "geosite:category-ads-all"} {
 			if !strings.Contains(string(text), want) {
 				t.Fatalf("routing lacks %s", want)
 			}
 		}
+		if strings.Contains(string(text), "geoip:ru") {
+			t.Fatalf("default provider routing must not include geoip:ru: %s", text)
+		}
 		if strings.Contains(string(text), "process:") {
 			t.Fatal("unsupported process entry in Happ profile")
+		}
+	}
+	r.RUDirectIP = true
+	if err := e.svc.SetClientRouting(e.ctx, actor, &r); err != nil {
+		t.Fatal(err)
+	}
+	for _, ua := range []string{"Happ/4.1", "INCY/3.6.5", "KeqDroid/0.34.1"} {
+		rec := e.get(e.path(), ua, "hw-1")
+		p := decodeRouting(t, rec.Header().Get("Routing"))
+		text, _ := json.Marshal(p)
+		if !strings.Contains(string(text), "geoip:ru") {
+			t.Fatalf("%s with RUDirectIP lacks geoip:ru: %s", ua, text)
 		}
 	}
 	if got := e.get(e.path(), "v2rayNG/1.9", "hw-1").Header().Get("Routing"); got != "" {
