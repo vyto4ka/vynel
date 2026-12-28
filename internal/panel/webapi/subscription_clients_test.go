@@ -161,7 +161,7 @@ func TestSubscriptionTestBodyAndDecodedUris(t *testing.T) {
 	// Happ JSON (explicit format and User-Agent match, including RU direct and custom template)
 	w = c.do("POST", "/api/subscription/test", fmt.Sprintf(`{"userId":%d,"userAgent":"Happ/4.8.0"}`, u.ID), true)
 	var happResp testResp
-	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &happResp) != nil || happResp.Format != "happ" || !strings.Contains(happResp.Body, `"geosite:category-ru"`) || !strings.Contains(happResp.Body, `"geoip:ru"`) || happResp.DecodedUris != "" {
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &happResp) != nil || happResp.Format != "happ" || !strings.Contains(happResp.Body, `"geosite:category-ru"`) || strings.Contains(happResp.Body, `"geoip:ru"`) || happResp.DecodedUris != "" {
 		t.Fatalf("happ test: %d %+v", w.Code, happResp)
 	}
 	w = c.do("POST", "/api/subscription/template", `{"format":"happ","text":"{\"meta\":{\"serverDescription\":\"Reality\"},\"inbounds\":[{\"tag\":\"socks\",\"listen\":\"127.0.0.1\",\"port\":10808,\"protocol\":\"socks\"}]}"}`, true)

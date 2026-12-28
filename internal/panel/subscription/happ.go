@@ -35,7 +35,9 @@ func buildHappRouting(scheme, name string, r service.ClientRouting, extraSites, 
 	directIP = append([]string{"geoip:private"}, directIP...)
 	if r.RUDirect {
 		direct = append(append([]string{}, ruDomains...), direct...)
-		directIP = append(directIP, "geoip:ru")
+		if r.RUDirectIP {
+			directIP = append(directIP, "geoip:ru")
+		}
 	}
 	if r.BlockAds {
 		block = append([]string{"geosite:category-ads-all"}, block...)

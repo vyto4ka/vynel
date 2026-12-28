@@ -1035,7 +1035,10 @@ function ClientsTab({ rules, set, routing, setRouting, onReset }: {
   const takeRouting = (t: ClientRouting) => {
     const merge = (a: string[], b: string[]) => [...a, ...b.filter((x) => !a.includes(x))]
     setRouting({
-      ...routing, ruDirect: routing.ruDirect || t.ruDirect, blockAds: routing.blockAds || t.blockAds,
+      ...routing,
+      ruDirect: routing.ruDirect || t.ruDirect,
+      ruDirectIp: Boolean(routing.ruDirectIp || t.ruDirectIp),
+      blockAds: routing.blockAds || t.blockAds,
       dnsDirect: t.dnsDirect.length ? t.dnsDirect : routing.dnsDirect, dnsProxy: t.dnsProxy.length ? t.dnsProxy : routing.dnsProxy,
       direct: merge(routing.direct, t.direct), proxy: merge(routing.proxy, t.proxy), block: merge(routing.block, t.block),
     })

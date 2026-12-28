@@ -305,7 +305,7 @@ func ReadTemplate(format, text string) (*TemplateInfo, error) {
 			}
 		}
 	}
-	if found > 0 || len(r.DNSProxy) > 0 || len(r.DNSDirect) > 0 {
+	if found > 0 || r.RUDirect || r.RUDirectIP || r.BlockAds || len(r.DNSProxy) > 0 || len(r.DNSDirect) > 0 {
 		if err := service.CheckClientRouting(&r); err == nil {
 			info.Routing = &r
 		}
@@ -361,7 +361,11 @@ func mihomoRuleToEntry(line string, r *service.ClientRouting, put func(target, e
 	switch {
 	case kind == "GEOIP" && strings.EqualFold(value, "private"):
 		return true // the panel always sends local addresses direct
-	case to == "direct" && (entry == "geosite:category-ru" || entry == "geoip:ru" || entry == "ru" || entry == "su" || entry == "xn--p1ai"):
+	case to == "direct" && entry == "geoip:ru":
+		r.RUDirect = true
+		r.RUDirectIP = true
+		return true
+	case to == "direct" && (entry == "geosite:category-ru" || entry == "ru" || entry == "su" || entry == "xn--p1ai"):
 		r.RUDirect = true
 		return true
 	case to == "block" && entry == "geosite:category-ads-all":
@@ -400,7 +404,12 @@ func singBoxRuleToEntries(m map[string]any, r *service.ClientRouting, put func(t
 					return false
 				}
 				matched = true
-				if to == "direct" && (tag == "geosite-category-ru" || tag == "geoip-ru") {
+				if to == "direct" && tag == "geoip-ru" {
+					r.RUDirect = true
+					r.RUDirectIP = true
+					continue
+				}
+				if to == "direct" && tag == "geosite-category-ru" {
 					r.RUDirect = true
 					continue
 				}

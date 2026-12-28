@@ -307,7 +307,11 @@ func karingRouting(subURL string, r service.ClientRouting) (map[string]any, map[
 		"172.16.0.0/12", "192.168.0.0/16", "::1/128", "fc00::/7", "fe80::/10",
 	}})
 	if r.RUDirect {
-		add("ru", "direct", append(append([]string{}, ruDomains...), "geoip:ru"))
+		ru := append([]string{}, ruDomains...)
+		if r.RUDirectIP {
+			ru = append(ru, "geoip:ru")
+		}
+		add("ru", "direct", ru)
 	}
 	add("direct", "direct", r.Direct)
 	add("final", "proxy", nil, map[string]any{"network": []string{"tcp", "udp"}})

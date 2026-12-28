@@ -41,7 +41,16 @@ function renderTemplatesPage(templatesData) {
     },
     '../routing': { RoutingForm: () => null },
     '../templateStarter': { DEFAULT_STARTER_JSON: '{}', DEFAULT_STARTER_PORTS: [] },
-    '../xrayRouting': { hasBlockRuTraffic: () => false, setBlockRuTraffic: (x) => x },
+    '../xrayRouting': {
+      formatRuExceptionEntry: (x) => x,
+      getBlockRuExceptions: () => [],
+      hasBlockRuIp: () => false,
+      hasBlockRuTraffic: () => false,
+      parseRuExceptionEntries: () => ({ domains: [], ips: [] }),
+      setBlockRuExceptions: (x) => x,
+      setBlockRuIp: (x) => x,
+      setBlockRuTraffic: (x) => x,
+    },
     '../ui': {
       Badge: ({ children }) => createElement('span', null, children),
       Empty: ({ children }) => createElement('div', null, children),

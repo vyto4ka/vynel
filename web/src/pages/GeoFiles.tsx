@@ -5,6 +5,75 @@ import { Badge, Field, Icon, Loading, Modal, Switch, useAction, useConfirm, useL
 import { t } from '../i18n'
 import { GeoExplorerModal } from '../components/GeoExplorerModal'
 
+interface GeoPreset {
+  id: string
+  label: string
+  license: string
+  url: string
+  name: string
+  title: string
+}
+
+// Проверенные открытые первоисточники (скачиваются напрямую с GitHub Releases в рантайме).
+const GEO_PRESETS: GeoPreset[] = [
+  {
+    id: 'xtls-geoip-lite',
+    label: 'XTLS GeoIP Lite',
+    license: 'GPL-3.0',
+    url: 'https://github.com/XTLS/Xray-rules-dat/releases/latest/download/geoip-lite.dat',
+    name: 'xtls-geoip.dat',
+    title: 'XTLS GeoIP Lite (in-ru, blacklist-ru)',
+  },
+  {
+    id: 'xtls-geosite',
+    label: 'XTLS GeoSite',
+    license: 'GPL-3.0',
+    url: 'https://github.com/XTLS/Xray-rules-dat/releases/latest/download/geosite.dat',
+    name: 'xtls-geosite.dat',
+    title: 'XTLS GeoSite (available-only-in-ru, blocked-in-ru)',
+  },
+  {
+    id: 'rnf-geoip',
+    label: 'runetfreedom GeoIP',
+    license: 'GPL-3.0',
+    url: 'https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geoip.dat',
+    name: 'runetfreedom-geoip.dat',
+    title: 'runetfreedom GeoIP (ru-blocked, re-filter, ru-whitelist)',
+  },
+  {
+    id: 'rnf-geosite',
+    label: 'runetfreedom GeoSite',
+    license: 'GPL-3.0',
+    url: 'https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geosite.dat',
+    name: 'runetfreedom-geosite.dat',
+    title: 'runetfreedom GeoSite (ru-available-only-inside, refilter)',
+  },
+  {
+    id: 'refilter-geosite',
+    label: 'Re-filter GeoSite',
+    license: 'MIT',
+    url: 'https://github.com/1andrevich/Re-filter-lists/releases/latest/download/geosite.dat',
+    name: 'refilter-geosite.dat',
+    title: 'Re-filter GeoSite (refilter)',
+  },
+  {
+    id: 'refilter-geoip',
+    label: 'Re-filter GeoIP',
+    license: 'MIT',
+    url: 'https://github.com/1andrevich/Re-filter-lists/releases/latest/download/geoip.dat',
+    name: 'refilter-geoip.dat',
+    title: 'Re-filter GeoIP (refilter)',
+  },
+  {
+    id: 'geoslim-geoip',
+    label: 'geo-slim GeoIP',
+    license: 'GPL-3.0',
+    url: 'https://github.com/xmaxcher/geo-slim/releases/latest/download/geoip.dat',
+    name: 'geoslim-geoip.dat',
+    title: 'geo-slim GeoIP (RU slim)',
+  },
+]
+
 export function GeoFiles() {
   const files = useLoad(() => get<GeoFileView[]>('geo/files'), [], 15000, 'geo-files')
   const act = useAction()
@@ -157,6 +226,30 @@ export function GeoFiles() {
           }
         >
           <form id="add-geo-form" onSubmit={submitAdd}>
+            <div style={{ marginBottom: 12 }}>
+              <div className="muted small" style={{ marginBottom: 6 }}>{t('warp.geo_presets_label')}</div>
+              <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                {GEO_PRESETS.map((p) => {
+                  const active = url.trim() === p.url
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      className={'chip-btn' + (active ? ' on' : '')}
+                      title={`${p.title} · ${p.license}`}
+                      onClick={() => {
+                        setUrl(p.url)
+                        setName(p.name)
+                        setTitle(p.title)
+                        setReplaceSystem(false)
+                      }}
+                    >
+                      {p.label} <span className="muted">{p.license}</span>
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
             <Field label={t('warp.geo_url')}>
               <input className="input" required value={url} onChange={(e) => setUrl(e.target.value)} placeholder={t('warp.geo_url_placeholder')} autoFocus />
             </Field>

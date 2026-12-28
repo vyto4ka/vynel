@@ -141,9 +141,15 @@ func TestReadTemplate(t *testing.T) {
 		"route":{"rules":[{"action":"sniff"},{"domain_suffix":["epicgames.com"],"outbound":"direct"},{"rule_set":["geosite-category-ru"],"outbound":"direct"},
 		{"process_name":["game.exe"],"action":"reject"}]}}`
 	info, err = ReadTemplate("singbox", sb)
-	if err != nil || info.Routing == nil || !info.Routing.RUDirect || !slices.Equal(info.Routing.Direct, []string{"epicgames.com"}) ||
+	if err != nil || info.Routing == nil || !info.Routing.RUDirect || info.Routing.RUDirectIP || !slices.Equal(info.Routing.Direct, []string{"epicgames.com"}) ||
 		!slices.Equal(info.Routing.Block, []string{"process:game.exe"}) {
 		t.Fatalf("sing-box: %+v %v", info, err)
+	}
+	sbIP := `{"outbounds":[{"type":"selector","tag":"proxy"},{"type":"direct","tag":"direct"}],
+		"route":{"rules":[{"rule_set":["geosite-category-ru","geoip-ru"],"outbound":"direct"}]}}`
+	infoIP, err := ReadTemplate("singbox", sbIP)
+	if err != nil || infoIP.Routing == nil || !infoIP.Routing.RUDirect || !infoIP.Routing.RUDirectIP {
+		t.Fatalf("sing-box with geoip-ru: %+v %v", infoIP, err)
 	}
 }
 

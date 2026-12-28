@@ -7,9 +7,9 @@ const parse = (s: string) => s.split('\n').map((x) => x.trim())
 
 // Пресеты — типовые комбинации переключателей; списки и DNS не трогают, сохранение руками.
 const presets: { key: string; label: () => string; apply: (r: ClientRouting) => ClientRouting }[] = [
-  { key: 'runet', label: () => t('routing.preset_runet'), apply: (r) => ({ ...r, ruDirect: true, blockAds: false, torrent: 'direct' }) },
-  { key: 'allvpn', label: () => t('routing.preset_all_vpn'), apply: (r) => ({ ...r, ruDirect: false, blockAds: false, torrent: 'proxy' }) },
-  { key: 'antiads', label: () => t('routing.preset_antiads'), apply: (r) => ({ ...r, ruDirect: true, blockAds: true, torrent: 'block' }) },
+  { key: 'runet', label: () => t('routing.preset_runet'), apply: (r) => ({ ...r, ruDirect: true, ruDirectIp: false, blockAds: false, torrent: 'direct' }) },
+  { key: 'allvpn', label: () => t('routing.preset_all_vpn'), apply: (r) => ({ ...r, ruDirect: false, ruDirectIp: false, blockAds: false, torrent: 'proxy' }) },
+  { key: 'antiads', label: () => t('routing.preset_antiads'), apply: (r) => ({ ...r, ruDirect: true, ruDirectIp: false, blockAds: true, torrent: 'block' }) },
 ]
 
 // RoutingForm edits how client apps route traffic: Russian sites past the tunnel, DNS for direct
@@ -32,13 +32,22 @@ export function RoutingForm({ r, set }: { r: ClientRouting; set: (r: ClientRouti
       <details className="form-section" open>
         <summary>{t('routing.block_direct_title')}</summary>
         <div className="form-section-body">
-          <label className="row" style={{ gap: 10, marginBottom: 6 }}>
-            <Switch checked={r.ruDirect} onChange={(v) => set({ ...r, ruDirect: v })} />
+          <label className="row" style={{ gap: 10, marginBottom: 8 }}>
+            <Switch checked={r.ruDirect} onChange={(v) => set({ ...r, ruDirect: v, ruDirectIp: v ? Boolean(r.ruDirectIp) : false })} />
             <span>
               <b>{t('routing.russia_direct')}<Info>{t('routing.russian_sites_geosite_category')}</Info></b>
               <div className="small muted">{t('routing.ru_direct_consequence')}</div>
             </span>
           </label>
+          {r.ruDirect && (
+            <label className="row" style={{ gap: 10, marginBottom: 10, marginLeft: 12, paddingLeft: 12, borderLeft: '2px solid var(--outline-variant)' }}>
+              <Switch checked={Boolean(r.ruDirectIp)} onChange={(v) => set({ ...r, ruDirectIp: v })} />
+              <span>
+                <span style={{ fontWeight: 500 }}>{t('routing.ru_direct_ip')}</span>
+                <div className="small muted">{t('routing.ru_direct_ip_desc')}</div>
+              </span>
+            </label>
+          )}
           <Field label={t('routing.always_direct')} help={t('routing.one_per_line')}>
             <textarea className="input mono" rows={4} {...list('direct')} placeholder={'domain:example.ru\ngeoip:by'} />
           </Field>

@@ -38,6 +38,20 @@ func TestHappRoutingSubscription(t *testing.T) {
 	if err := e.svc.SetClientRouting(e.ctx, actor, &r); err != nil {
 		t.Fatal(err)
 	}
+	// Default RUDirect keeps RU matching domain-only without geoip:ru.
+	wDef := e.get(e.path(), "Happ/4.1.0", "phone")
+	pDef := decodeHapp(t, wDef.Header().Get("Routing"))
+	if rawDef, _ := json.Marshal(pDef["DirectIp"]); strings.Contains(string(rawDef), "geoip:ru") {
+		t.Fatalf("default Happ routing must not include geoip:ru: %s", rawDef)
+	}
+	if strings.Contains(wDef.Body.String(), `"geoip:ru"`) {
+		t.Fatalf("default Happ JSON must not include geoip:ru:\n%s", wDef.Body.String())
+	}
+
+	r.RUDirectIP = true
+	if err := e.svc.SetClientRouting(e.ctx, actor, &r); err != nil {
+		t.Fatal(err)
+	}
 	w := e.get(e.path(), "Happ/4.1.0", "phone")
 	p := decodeHapp(t, w.Header().Get("Routing"))
 	for key, want := range map[string][]string{
@@ -205,7 +219,7 @@ func TestHappJSONRoutesAndCustomTemplate(t *testing.T) {
 		if logObj["loglevel"] != "error" {
 			t.Fatalf("config #%d lost custom loglevel: %+v", i, cfg["log"])
 		}
-		// Verify RU direct rule specifically routes RU domains and geoip:ru to direct!
+		// Verify default RU direct rule routes RU domains directly without forcing geoip:ru.
 		routingObj, _ := cfg["routing"].(map[string]any)
 		ruleList, _ := routingObj["rules"].([]any)
 		hasRUDomainsDirect, hasRUIPDirect, hasOpenAIProxy := false, false, false
@@ -223,8 +237,8 @@ func TestHappJSONRoutesAndCustomTemplate(t *testing.T) {
 				hasOpenAIProxy = true
 			}
 		}
-		if !hasRUDomainsDirect || !hasRUIPDirect || !hasOpenAIProxy {
-			t.Fatalf("config #%d missing injected panel routes (ruDomains=%v ruIP=%v openai=%v): %+v",
+		if !hasRUDomainsDirect || hasRUIPDirect || !hasOpenAIProxy {
+			t.Fatalf("config #%d unexpected injected panel routes (ruDomains=%v ruIP=%v openai=%v): %+v",
 				i, hasRUDomainsDirect, hasRUIPDirect, hasOpenAIProxy, ruleList)
 		}
 		if cfg["dns"] == nil {

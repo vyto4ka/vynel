@@ -169,7 +169,11 @@ func v2rayTunRouting(title string, r service.ClientRouting) string {
 	add("proxy", "Proxy", "proxy", pd, pi)
 	add("private", "Direct Private", "direct", nil, []string{"geoip:private"})
 	if r.RUDirect {
-		add("ru", "Direct Russia", "direct", ruDomains, []string{"geoip:ru"})
+		var ruIP []string
+		if r.RUDirectIP {
+			ruIP = []string{"geoip:ru"}
+		}
+		add("ru", "Direct Russia", "direct", ruDomains, ruIP)
 	}
 	dd, di := split(r.Direct)
 	add("direct", "Direct", "direct", dd, di)

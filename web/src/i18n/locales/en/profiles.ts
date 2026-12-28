@@ -72,7 +72,11 @@ export default {
   diff_new_from_template: 'New from template',
   fleet_updated_toast: 'Updated nodes: {ok}, skipped: {skip}',
   block_ru_title: 'Drop RU traffic',
-  block_ru_desc: 'Russian domains (geosite:category-ru, .ru, .su, .xn--p1ai) and IPs (geoip:ru) are dropped to BLOCK. Applies only to this template.',
+  block_ru_desc: 'Russian domains (geosite:category-ru, .ru, .su, .xn--p1ai) are dropped to BLOCK. Applies only to this template.',
+  block_ru_ip_title: 'Also drop by IP (geoip:ru)',
+  block_ru_ip_desc: 'Enables IPIfNonMatch and drops geoip:ru. May catch non-RU sites behind Qrator, EdgeCenter or DDoS proxies and conflict with re-filter.',
+  block_ru_allow_title: 'Exceptions (keep direct)',
+  block_ru_allow_desc: 'Domains, IPs or geo tags inserted into DIRECT above the RU block (one per line or comma-separated).',
   block_ru_badge: 'Drop RU',
   combined_node_config_hint: 'Part of a combined node config',
 }

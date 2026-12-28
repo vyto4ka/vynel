@@ -72,7 +72,11 @@ export default {
   diff_new_from_template: 'Новое из шаблона',
   fleet_updated_toast: 'Обновлено нод: {ok}, пропущено: {skip}',
   block_ru_title: 'Блокировать RU-трафик',
-  block_ru_desc: 'Российские сайты (geosite:category-ru, .ru, .su, .рф) и адреса (geoip:ru) сбрасываются в BLOCK. Действует только в этом шаблоне.',
+  block_ru_desc: 'Российские домены (geosite:category-ru, .ru, .su, .рф) сбрасываются в BLOCK. Действует только в этом шаблоне.',
+  block_ru_ip_title: 'Также блокировать по IP (geoip:ru)',
+  block_ru_ip_desc: 'Включает IPIfNonMatch и блокирует geoip:ru. Может задевать не-RU сайты за Qrator, EdgeCenter и DDoS-защитами и конфликтовать с re-filter.',
+  block_ru_allow_title: 'Исключения (не блокировать)',
+  block_ru_allow_desc: 'Домены, IP или geo-категории — вставляются в DIRECT выше RU-блока (по одному в строке или через запятую).',
   block_ru_badge: 'Блок RU',
   combined_node_config_hint: 'В составе объединённого конфига ноды',
 }

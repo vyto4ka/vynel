@@ -91,10 +91,10 @@
 
 В редакторе шаблона доступен переключатель «Блокировать RU-трафик» (`web/src/xrayRouting.ts`), который правит только JSON этого шаблона:
 
-1. Добавляет перед первым правилом на `DIRECT` два правила сброса в `BLOCK` (или первый `blackhole`-выход, кроме `VYNEL_BLOCK`): домены `geosite:category-ru`, `domain:ru`, `domain:su`, `domain:xn--p1ai` (зоны .ru, .su, .рф) и адреса `geoip:ru`.
-2. Если `routing.domainStrategy` не задан или равен `AsIs`, выставляет `IPIfNonMatch`, чтобы правило `geoip:ru` срабатывало при обращении по домену.
-3. Преобразует замыкающее правило `network: "tcp,udp"` на `DIRECT` в `ip: ["0.0.0.0/0", "::/0"]`.
-4. При выключении переключателя удаляет добавленные RU-правила. Если других пользовательских IP-правил нет, возвращает `network: "tcp,udp"` и убирает выставленную ранее `domainStrategy: "IPIfNonMatch"`.
+1. По умолчанию добавляет перед первым правилом на `DIRECT` только доменное правило сброса в `BLOCK` (или первый `blackhole`-выход, кроме `VYNEL_BLOCK`): `geosite:category-ru`, `domain:ru`, `domain:su`, `domain:xn--p1ai` (зоны .ru, .su, .рф), не включая `geoip:ru` и `IPIfNonMatch`, чтобы не задевать не-RU сайты за Qrator/EdgeCenter/DDoS-защитами и списки `re-filter`.
+2. Отдельный вложенный переключатель «Также блокировать по IP (`geoip:ru`)» добавляет правило `ip: ["geoip:ru"]` в `BLOCK`, выставляет `domainStrategy: "IPIfNonMatch"` (если не задан или равен `AsIs`) и преобразует замыкающее правило `network: "tcp,udp"` на `DIRECT` в `ip: ["0.0.0.0/0", "::/0"]`.
+3. Поле «Исключения (не блокировать)» вставляет правила `DIRECT` (`ruleTag: "vynel-ru-allow-domain"` и при наличии IP/CIDR/`geoip:` — `"vynel-ru-allow-ip"`) строго выше RU-блока, чтобы нужные домены, IP или geo-категории (например `habr.com`, `aeza.net`, `1cent.host`, `ext:xtls-geoip.dat:blacklist-ru`) проходили без блокировки.
+4. При выключении основного переключателя удаляются все добавленные RU-правила и исключения. Если других пользовательских IP-правил нет, возвращается `network: "tcp,udp"` и убирается выставленная ранее `domainStrategy: "IPIfNonMatch"`.
 
 Параметры клиентских подписок (адрес, порт, протокол, транспорт, TLS или Reality, SNI, публичный ключ X25519, `shortId`, путь XHTTP, пароль Hysteria2) выводятся автоматически из `config.json` и правил `PortRule` функцией `DeriveHostFromInbound`. Любое поле можно переопределить для конкретной ноды в окне «Точка подключения» (хранится в `node_inbounds.host_json`).
 

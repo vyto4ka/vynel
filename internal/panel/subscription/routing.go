@@ -146,7 +146,11 @@ func xrayRulesTarget(r service.ClientRouting, proxyOutbound, proxyBalancer strin
 	add(proxyOutbound, proxyBalancer, pd, pi, processes(r.Proxy)...)
 	rules = append(rules, field("direct", "ip", []string{"geoip:private"}))
 	if r.RUDirect {
-		add("direct", "", ruDomains, []string{"geoip:ru"})
+		var ruIP []string
+		if r.RUDirectIP {
+			ruIP = []string{"geoip:ru"}
+		}
+		add("direct", "", ruDomains, ruIP)
 	}
 	dd, di := split(r.Direct)
 	add("direct", "", dd, di, processes(r.Direct)...)
@@ -283,7 +287,9 @@ func mihomoRules(r service.ClientRouting, group string) []string {
 	rules = append(rules, "GEOIP,private,DIRECT,no-resolve")
 	if r.RUDirect {
 		add("DIRECT", ruDomains...)
-		add("DIRECT", "geoip:ru")
+		if r.RUDirectIP {
+			add("DIRECT", "geoip:ru")
+		}
 	}
 	add("DIRECT", r.Direct...)
 	return append(rules, "MATCH,"+group)
@@ -469,7 +475,11 @@ func singBoxRouting(r service.ClientRouting) (route, dns map[string]any) {
 	}
 	s.add(r.Proxy, map[string]any{"outbound": "proxy"})
 	if r.RUDirect {
-		s.add(append(append([]string{}, ruDomains...), "geoip:ru"), map[string]any{"outbound": "direct"})
+		ru := append([]string{}, ruDomains...)
+		if r.RUDirectIP {
+			ru = append(ru, "geoip:ru")
+		}
+		s.add(ru, map[string]any{"outbound": "direct"})
 	}
 	s.add(r.Direct, map[string]any{"outbound": "direct"})
 
