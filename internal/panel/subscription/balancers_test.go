@@ -511,7 +511,7 @@ func TestBalancerXrayCoreInProcessValidation(t *testing.T) {
 			// Strict Xray-core v26 in-process parse & build validation!
 			validateXrayConfigInProcess(t, cfg)
 
-			if cfg["remarks"] != "🇪🇺 Bal "+tc.name {
+			if cfg["remarks"] != "🇪🇺 Bal "+tc.name+" · alice" {
 				t.Fatalf("unexpected remarks: %v", cfg["remarks"])
 			}
 			if _, hasObs := cfg["observatory"]; hasObs {
@@ -616,7 +616,7 @@ func TestBalancerXrayCoreInProcessValidation(t *testing.T) {
 		t.Fatalf("degraded balancer failed: %v\n%s", err, rec.Body.String())
 	}
 	validateXrayConfigInProcess(t, degCfgs[0])
-	if degCfgs[0]["remarks"] != "🇪🇺 Degrade" {
+	if degCfgs[0]["remarks"] != "🇪🇺 Degrade · alice" {
 		t.Fatalf("degraded balancer lost remark: %v", degCfgs[0]["remarks"])
 	}
 	if _, hasBurst := degCfgs[0]["burstObservatory"]; hasBurst {
@@ -688,8 +688,8 @@ func TestBalancerMihomoSingBoxHiddenMembersAndOrder(t *testing.T) {
 	for _, x := range vpnGroup["proxies"].([]any) {
 		vpnProxies = append(vpnProxies, x.(string))
 	}
-	// First 4 entries must be Auto, 🇪🇺 Авто Топ, ⚖️ Баланс, 🇳🇱 Амстердам.
-	if len(vpnProxies) < 4 || vpnProxies[0] != "Auto" || vpnProxies[1] != "🇪🇺 Авто Топ" || vpnProxies[2] != "⚖️ Баланс" || vpnProxies[3] != "🇳🇱 Амстердам" {
+	// First 4 entries must be Auto, 🇪🇺 Авто Топ · alice, ⚖️ Баланс, 🇳🇱 Амстердам.
+	if len(vpnProxies) < 4 || vpnProxies[0] != "Auto" || vpnProxies[1] != "🇪🇺 Авто Топ · alice" || vpnProxies[2] != "⚖️ Баланс" || vpnProxies[3] != "🇳🇱 Амстердам" {
 		t.Fatalf("unexpected Mihomo VPN order: %v", vpnProxies)
 	}
 	// Hidden DE and FI must not appear directly in VPN.
@@ -702,8 +702,8 @@ func TestBalancerMihomoSingBoxHiddenMembersAndOrder(t *testing.T) {
 		}
 	}
 	// Check balancer group types & no duplicate proxies in top-level proxies list.
-	if groupsByName["🇪🇺 Авто Топ"]["type"] != "url-test" {
-		t.Fatalf("leastPing balancer must be url-test in Mihomo: %v", groupsByName["🇪🇺 Авто Топ"])
+	if groupsByName["🇪🇺 Авто Топ · alice"]["type"] != "url-test" {
+		t.Fatalf("leastPing balancer must be url-test in Mihomo: %v", groupsByName["🇪🇺 Авто Топ · alice"])
 	}
 	rrGroup := groupsByName["⚖️ Баланс"]
 	if rrGroup["type"] != "load-balance" || rrGroup["strategy"] != "consistent-hashing" || rrGroup["interval"] != 45 {
@@ -761,10 +761,10 @@ func TestBalancerMihomoSingBoxHiddenMembersAndOrder(t *testing.T) {
 	for _, x := range sel["outbounds"].([]any) {
 		selOut = append(selOut, x.(string))
 	}
-	if len(selOut) < 3 || selOut[0] != "🇪🇺 Авто Топ" || selOut[1] != "⚖️ Баланс" || selOut[2] != "🇳🇱 Амстердам" {
+	if len(selOut) < 3 || selOut[0] != "🇪🇺 Авто Топ · alice" || selOut[1] != "⚖️ Баланс" || selOut[2] != "🇳🇱 Амстердам" {
 		t.Fatalf("unexpected sing-box selector order: %v", selOut)
 	}
-	autoSB := sbByTag["🇪🇺 Авто Топ"]
+	autoSB := sbByTag["🇪🇺 Авто Топ · alice"]
 	if autoSB == nil || autoSB["type"] != "urltest" {
 		t.Fatalf("missing sing-box urltest balancer: %v", autoSB)
 	}
@@ -998,7 +998,7 @@ func TestBalancerMultiInboundSingleNodeConfig(t *testing.T) {
 			var foundBalGroup bool
 			for _, raw := range mDoc["proxy-groups"].([]any) {
 				g := raw.(map[string]any)
-				if g["name"] == "🇩🇪 DE Multi" {
+				if g["name"] == "🇩🇪 DE Multi · alice" {
 					foundBalGroup = true
 					members := g["proxies"].([]any)
 					if len(members) != 2 || members[0] == members[1] {
@@ -1007,7 +1007,7 @@ func TestBalancerMultiInboundSingleNodeConfig(t *testing.T) {
 				}
 			}
 			if !foundBalGroup {
-				t.Fatalf("Mihomo missing balancer group 🇩🇪 DE Multi: %v", mDoc["proxy-groups"])
+				t.Fatalf("Mihomo missing balancer group 🇩🇪 DE Multi · alice: %v", mDoc["proxy-groups"])
 			}
 
 			// 5. sing-box JSON: no outbound tag collisions (XHTTP filtered out, Hysteria2 kept).

@@ -301,7 +301,7 @@ func TestPanelAndNodesEndToEnd(t *testing.T) {
 	if b, err := xraytest.Fetch(ctx, linkSocks, origin); err != nil || len(b) != xraytest.OriginSize {
 		t.Fatalf("client built from the subscription failed: %v (link %s)", err, nlLink)
 	}
-	if u.Fragment != "🇳🇱 Нидерланды" {
+	if u.Fragment != "🇳🇱 Нидерланды · alice" {
 		t.Fatalf("remark %q", u.Fragment)
 	}
 

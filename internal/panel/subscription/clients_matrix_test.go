@@ -200,7 +200,7 @@ func TestAllClientsSubscriptionMatrix(t *testing.T) {
 			t.Fatalf("INCY missing fragmentation headers: %v", w.Header())
 		}
 		uris := decodeB64Links(t, w.Body.String())
-		assertURIRemarksOrder(t, uris, []string{"🇩🇪 Берлин Основной", "🛡️ Каскад NL-DE", "🇳🇱 Амстердам", "🇫🇮 Хельсинки Hy2", "🇳🇱 Амстердам XHTTP"})
+		assertURIRemarksOrder(t, uris, []string{"🇩🇪 Берлин Основной · alice", "🛡️ Каскад NL-DE", "🇳🇱 Амстердам", "🇫🇮 Хельсинки Hy2", "🇳🇱 Амстердам XHTTP"})
 	})
 
 	t.Run("INCY_xray_json", func(t *testing.T) {
@@ -212,7 +212,7 @@ func TestAllClientsSubscriptionMatrix(t *testing.T) {
 		if err := json.Unmarshal(w.Body.Bytes(), &cfgs); err != nil || len(cfgs) < 5 {
 			t.Fatalf("INCY /json invalid: err=%v count=%d", err, len(cfgs))
 		}
-		if cfgs[0]["remarks"] != "🇪🇺 Европа Авто" || cfgs[1]["remarks"] != "🇩🇪 Берлин Основной" || cfgs[2]["remarks"] != "🛡️ Каскад NL-DE" {
+		if cfgs[0]["remarks"] != "🇪🇺 Европа Авто · alice" || cfgs[1]["remarks"] != "🇩🇪 Берлин Основной" || cfgs[2]["remarks"] != "🛡️ Каскад NL-DE" {
 			t.Fatalf("INCY /json order mismatch: %v, %v, %v", cfgs[0]["remarks"], cfgs[1]["remarks"], cfgs[2]["remarks"])
 		}
 		for i, cfg := range cfgs {
@@ -233,7 +233,7 @@ func TestAllClientsSubscriptionMatrix(t *testing.T) {
 		if err := json.Unmarshal(wHapp.Body.Bytes(), &happCfgs); err != nil || len(happCfgs) < 6 {
 			t.Fatalf("Happ default JSON invalid: err=%v count=%d", err, len(happCfgs))
 		}
-		if happCfgs[0]["remarks"] != "🇪🇺 Европа Авто" || happCfgs[0]["stats"] == nil {
+		if happCfgs[0]["remarks"] != "🇪🇺 Европа Авто · alice" || happCfgs[0]["stats"] == nil {
 			t.Fatalf("Happ balancer config must include stats:{} and remarks: %+v", happCfgs[0])
 		}
 		hasVMess := false
@@ -309,7 +309,7 @@ func TestAllClientsSubscriptionMatrix(t *testing.T) {
 			t.Fatalf("KeqMixed expected >=6 lines, got %d", len(lines))
 		}
 		var firstCfg map[string]any
-		if err := json.Unmarshal([]byte(lines[0]), &firstCfg); err != nil || firstCfg["remarks"] != "🇪🇺 Европа Авто" {
+		if err := json.Unmarshal([]byte(lines[0]), &firstCfg); err != nil || firstCfg["remarks"] != "🇪🇺 Европа Авто · alice" {
 			t.Fatalf("KeqMixed line 0 must be balancer JSON: %v\n%s", err, lines[0])
 		}
 		validateXrayConfigInProcess(t, firstCfg)
@@ -380,7 +380,7 @@ func TestAllClientsSubscriptionMatrix(t *testing.T) {
 				t.Fatalf("%s invalid JSON: %v", ua, err)
 			}
 			raw := w.Body.String()
-			for _, want := range []string{`"urltest"`, `"🇪🇺 Европа Авто"`, `"openai.com"`, `"corp.local"`, `"ads.bad.example"`, `"Discord.exe"`, `"Steam.exe"`, `"bittorrent"`, `"dns-proxy"`} {
+			for _, want := range []string{`"urltest"`, `"🇪🇺 Европа Авто · alice"`, `"openai.com"`, `"corp.local"`, `"ads.bad.example"`, `"Discord.exe"`, `"Steam.exe"`, `"bittorrent"`, `"dns-proxy"`} {
 				if !strings.Contains(raw, want) {
 					t.Fatalf("%s sing-box output missing %s", ua, want)
 				}
@@ -436,7 +436,7 @@ func TestAllClientsSubscriptionMatrix(t *testing.T) {
 				t.Fatalf("%s should not receive automatic provider Routing header: %q", ua, w.Header().Get("Routing"))
 			}
 			uris := decodeB64Links(t, w.Body.String())
-			assertURIRemarksOrder(t, uris, []string{"🇩🇪 Берлин Основной", "🛡️ Каскад NL-DE", "🇳🇱 Амстердам", "🇫🇮 Хельсинки Hy2", "🇳🇱 Амстердам XHTTP"})
+			assertURIRemarksOrder(t, uris, []string{"🇩🇪 Берлин Основной · alice", "🛡️ Каскад NL-DE", "🇳🇱 Амстердам", "🇫🇮 Хельсинки Hy2", "🇳🇱 Амстердам XHTTP"})
 			if strings.Contains(uris[0], "fm=") {
 				t.Fatalf("%s must not get v2RayTun fm= param: %s", ua, uris[0])
 			}
@@ -451,7 +451,7 @@ func TestAllClientsSubscriptionMatrix(t *testing.T) {
 			t.Fatalf("keqwrt should not receive Happ/KeqDroid Routing header: %q", w.Header().Get("Routing"))
 		}
 		uris := decodeB64Links(t, w.Body.String())
-		assertURIRemarksOrder(t, uris, []string{"🇩🇪 Берлин Основной", "🛡️ Каскад NL-DE", "🇳🇱 Амстердам", "🇫🇮 Хельсинки Hy2", "🇳🇱 Амстердам XHTTP"})
+		assertURIRemarksOrder(t, uris, []string{"🇩🇪 Берлин Основной · alice", "🛡️ Каскад NL-DE", "🇳🇱 Амстердам", "🇫🇮 Хельсинки Hy2", "🇳🇱 Амстердам XHTTP"})
 		for _, uri := range uris {
 			if strings.HasPrefix(uri, "vmess://") || strings.HasPrefix(uri, "trojan://") || strings.Contains(uri, "fm=") {
 				t.Fatalf("keqwrt received unsupported link or fm= param: %s", uri)

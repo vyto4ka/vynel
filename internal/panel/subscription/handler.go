@@ -261,6 +261,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if reason != "" {
 		// A refused client gets no credentials at all, only a server named after the reason.
 		hosts, uuid = []service.Host{Stub("⛔ " + reason)}, StubUUID
+	} else if h.svc.SubFirstUsernameEnabled(ctx) {
+		hosts = service.WithFirstConfigUsername(hosts, u.Username)
 	}
 	// Device policy may have changed the format to links.
 	for _, hv := range h.headersFor(ctx, u, r.UserAgent(), format, routing) {

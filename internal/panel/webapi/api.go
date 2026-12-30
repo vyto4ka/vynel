@@ -1767,6 +1767,13 @@ func (s *Server) setSetting(r *http.Request) (any, error) {
 		if in.Value != "" && net.ParseIP(in.Value) == nil {
 			return nil, badRequest("ожидается IP-адрес")
 		}
+	case service.SettingHWIDInactiveDays:
+		if in.Value != "" {
+			n, err := strconv.Atoi(in.Value)
+			if err != nil || n < 0 || n > 3650 {
+				return nil, badRequest("ожидается число дней от 0 до 3650")
+			}
+		}
 	case service.SettingWebDecoyPath, service.SettingSubDecoyPath:
 		if in.Value != "" {
 			cleaned, _, err := decoy.CheckCustomPath(in.Value)

@@ -14,25 +14,27 @@ import (
 
 // Subscription settings (docs/ARCHITECTURE.md §8, docs/STEALTH.md §2.4).
 const (
-	SettingSubDomain      = "sub.domain"       // required for subscription URLs
-	SettingSubPort        = "sub.port"         // public port, default 443
-	SettingSubPrefix      = "sub.prefix"       // path prefix, default /s/, "/" = links at the domain root
-	SettingSubListen      = "sub.listen"       // internal listener behind Caddy, default 127.0.0.1:2096
-	SettingSubTitle       = "sub.title"        // profile-title shown by clients
-	SettingSubUpdateHours = "sub.update_hours" // profile-update-interval
-	SettingSubSupportURL  = "sub.support_url"
-	SettingSubDecoy       = "sub.decoy"        // decoy site shown on the subscription domain
-	SettingSubDecoyPath   = "sub.decoy_path"   // custom HTML file or directory path for the subscription decoy
-	SettingSubPageEnabled = "sub.page_enabled" // "false" = browsers get the decoy instead of the page
-	SettingHWIDEnabled    = "hwid.enabled"
-	SettingHWIDLimit      = "hwid.default_limit" // used when a user has no own limit; 0 = unlimited
-	SettingHWIDAllowNone  = "hwid.allow_missing" // let clients without x-hwid through
+	SettingSubDomain        = "sub.domain"       // required for subscription URLs
+	SettingSubPort          = "sub.port"         // public port, default 443
+	SettingSubPrefix        = "sub.prefix"       // path prefix, default /s/, "/" = links at the domain root
+	SettingSubListen        = "sub.listen"       // internal listener behind Caddy, default 127.0.0.1:2096
+	SettingSubTitle         = "sub.title"        // profile-title shown by clients
+	SettingSubUpdateHours   = "sub.update_hours" // profile-update-interval
+	SettingSubSupportURL    = "sub.support_url"
+	SettingSubDecoy         = "sub.decoy"        // decoy site shown on the subscription domain
+	SettingSubDecoyPath     = "sub.decoy_path"   // custom HTML file or directory path for the subscription decoy
+	SettingSubPageEnabled   = "sub.page_enabled" // "false" = browsers get the decoy instead of the page
+	SettingHWIDEnabled      = "hwid.enabled"
+	SettingHWIDLimit        = "hwid.default_limit" // used when a user has no own limit; 0 = unlimited
+	SettingHWIDAllowNone    = "hwid.allow_missing" // let clients without x-hwid through
+	SettingHWIDInactiveDays = "hwid.inactive_days" // release HWID slot after N days without subscription fetch or traffic; 0 = off
 )
 
 // Defaults of the settings above.
 const (
-	DefaultSubPrefix = "/s/"
-	DefaultSubListen = "127.0.0.1:2096"
+	DefaultSubPrefix        = "/s/"
+	DefaultSubListen        = "127.0.0.1:2096"
+	DefaultHWIDInactiveDays = 3
 )
 
 // Host is one connection point in a subscription (Remnawave "host"), built automatically from
@@ -721,6 +723,83 @@ func (s *Service) devicePolicy(ctx context.Context, u *store.User, d DeviceInfo)
 	return DeviceVerdict{Limit: limit}, false
 }
 
+// HWIDInactiveDays returns how many days of silence (no subscription fetch and no traffic)
+// free a device's HWID slot; 0 disables automatic release.
+func (s *Service) HWIDInactiveDays(ctx context.Context) int {
+	v, _ := s.Setting(ctx, SettingHWIDInactiveDays, strconv.Itoa(DefaultHWIDInactiveDays))
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return DefaultHWIDInactiveDays
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return DefaultHWIDInactiveDays
+	}
+	if n <= 0 {
+		return 0
+	}
+	return n
+}
+
+func pruneInactiveDevicesTx(ctx context.Context, q store.DBTX, userID, cutoff int64) (int, error) {
+	stale, err := store.InactiveDevices(ctx, q, userID, cutoff)
+	if err != nil || len(stale) == 0 {
+		return 0, err
+	}
+	deleted := 0
+	for _, d := range stale {
+		if err := store.DeleteDevice(ctx, q, d.UserID, d.ID); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				continue
+			}
+			return deleted, err
+		}
+		deleted++
+		diff, _ := json.Marshal(map[string]any{"device": d.ID, "hwid": d.HWID, "reason": "inactive"})
+		if err := store.AddAudit(ctx, q, store.AuditEntry{
+			Actor:    ActorSystem.Kind,
+			Action:   "device.auto_delete",
+			Entity:   "user",
+			EntityID: d.UserID,
+			Diff:     string(diff),
+		}); err != nil {
+			return deleted, err
+		}
+		if err := store.AddEvent(ctx, q, "device.expired", d.UserID, map[string]string{"hwid": d.HWID, "model": d.Model}); err != nil {
+			return deleted, err
+		}
+	}
+	return deleted, nil
+}
+
+// PruneInactiveDevices removes HWID devices that have neither fetched a subscription nor
+// generated traffic for SettingHWIDInactiveDays days, freeing their HWID slots.
+// Live IP/connection limits are unaffected.
+func (s *Service) PruneInactiveDevices(ctx context.Context) (int, error) {
+	if enabled, _ := s.Setting(ctx, SettingHWIDEnabled, "true"); enabled != "true" {
+		return 0, nil
+	}
+	days := s.HWIDInactiveDays(ctx)
+	if days <= 0 {
+		return 0, nil
+	}
+	cutoff := s.now().Unix() - int64(days)*86400
+	stale, err := store.InactiveDevices(ctx, s.st.DB, 0, cutoff)
+	if err != nil || len(stale) == 0 {
+		return 0, err
+	}
+	var deleted int
+	err = s.st.Tx(ctx, func(q store.DBTX) error {
+		n, err := pruneInactiveDevicesTx(ctx, q, 0, cutoff)
+		deleted = n
+		return err
+	})
+	if err == nil && deleted > 0 {
+		s.Invalidate()
+	}
+	return deleted, err
+}
+
 // PreviewDevice evaluates access without registering or touching a device.
 func (s *Service) PreviewDevice(ctx context.Context, u *store.User, d DeviceInfo) (DeviceVerdict, error) {
 	v, done := s.devicePolicy(ctx, u, d)
@@ -737,6 +816,14 @@ func (s *Service) PreviewDevice(ctx context.Context, u *store.User, d DeviceInfo
 			v.OK = true
 			return v, nil
 		}
+	}
+	if days := s.HWIDInactiveDays(ctx); days > 0 {
+		cutoff := s.now().Unix() - int64(days)*86400
+		stale, err := store.InactiveDevices(ctx, s.st.DB, u.ID, cutoff)
+		if err != nil {
+			return v, err
+		}
+		v.Count = max(0, v.Count-len(stale))
 	}
 	if v.Limit > 0 && v.Count >= v.Limit {
 		v.Full = true
@@ -757,6 +844,8 @@ func (s *Service) CheckDevice(ctx context.Context, u *store.User, d DeviceInfo) 
 	if count, ok := s.knownDevice(u.ID, d.HWID); ok {
 		return DeviceVerdict{OK: true, Limit: limit, Count: count}, nil // seen a moment ago: nothing to write
 	}
+	inactiveDays := s.HWIDInactiveDays(ctx)
+	pruned := false
 	err := s.st.Tx(ctx, func(q store.DBTX) error {
 		now := s.now().Unix()
 		dev := &store.Device{UserID: u.ID, HWID: d.HWID, Platform: d.Platform, OSVersion: d.OSVersion, Model: d.Model,
@@ -764,6 +853,13 @@ func (s *Service) CheckDevice(ctx context.Context, u *store.User, d DeviceInfo) 
 		known, err := store.TouchDevice(ctx, q, dev)
 		if err != nil {
 			return err
+		}
+		if !known && inactiveDays > 0 {
+			n, err := pruneInactiveDevicesTx(ctx, q, u.ID, now-int64(inactiveDays)*86400)
+			if err != nil {
+				return err
+			}
+			pruned = n > 0
 		}
 		if v.Count, err = store.CountDevices(ctx, q, u.ID); err != nil {
 			return err
@@ -782,6 +878,9 @@ func (s *Service) CheckDevice(ctx context.Context, u *store.User, d DeviceInfo) 
 		v.OK, v.Count = true, v.Count+1
 		return store.AddEvent(ctx, q, "device.added", u.ID, map[string]string{"hwid": d.HWID, "model": d.Model})
 	})
+	if err == nil && pruned {
+		s.Invalidate()
+	}
 	if err == nil && v.OK {
 		s.rememberDevice(u.ID, d.HWID, v.Count)
 	}

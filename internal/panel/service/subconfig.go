@@ -28,6 +28,7 @@ const (
 	SettingSubKeqDroidLinks = "sub.keqdroid_links_v1" // "1" once untouched KeqDroid xray default moved to base64
 	SettingSubKeqDroidMacOS = "sub.keqdroid_macos_v1" // "1" once untouched KeqDroid app platforms gained macos
 	SettingSubHappKeqwrtV1  = "sub.happ_keqwrt_v1"    // "1" once untouched rules split out Happ JSON and added keqwrt
+	SettingSubFirstUsername = "sub.first_username"    // "false" disables appending username to the first config remark (default: true)
 )
 
 // SubRule maps a User-Agent to a subscription format; the first enabled match wins.
@@ -316,13 +317,19 @@ type SubPage struct {
 
 // SubBasics are the plain subscription settings used by headers and the page.
 type SubBasics struct {
-	KaringDNS   []string `json:"karingDns"`
-	Title       string   `json:"title"`
-	UpdateHours int      `json:"updateHours"`
-	SupportURL  string   `json:"supportUrl"`
-	Announce    string   `json:"announce"`
-	AnnounceURL string   `json:"announceUrl"`
-	PageURL     string   `json:"pageUrl"`
+	KaringDNS           []string `json:"karingDns"`
+	Title               string   `json:"title"`
+	UpdateHours         int      `json:"updateHours"`
+	SupportURL          string   `json:"supportUrl"`
+	Announce            string   `json:"announce"`
+	AnnounceURL         string   `json:"announceUrl"`
+	PageURL             string   `json:"pageUrl"`
+	FirstConfigUsername *bool    `json:"firstConfigUsername,omitempty"`
+}
+
+// FirstUsernameEnabled reports whether the user's username is appended to the first config remark (default: true).
+func (b SubBasics) FirstUsernameEnabled() bool {
+	return b.FirstConfigUsername == nil || *b.FirstConfigUsername
 }
 
 // SubVariable documents a {variable} for the UI.
@@ -656,6 +663,12 @@ func CheckSubPage(p *SubPage) error {
 	return nil
 }
 
+// SubFirstUsernameEnabled reports whether the first server remark in a subscription includes the user's username.
+func (s *Service) SubFirstUsernameEnabled(ctx context.Context) bool {
+	v, _ := s.Setting(ctx, SettingSubFirstUsername, "true")
+	return v != "false"
+}
+
 // SubBasicsGet reads the plain subscription settings.
 func (s *Service) SubBasicsGet(ctx context.Context) SubBasics {
 	b := SubBasics{KaringDNS: []string{}}
@@ -672,6 +685,8 @@ func (s *Service) SubBasicsGet(ctx context.Context) SubBasics {
 	b.Announce, _ = s.Setting(ctx, SettingSubAnnounce, "")
 	b.AnnounceURL, _ = s.Setting(ctx, SettingSubAnnounceURL, "")
 	b.PageURL, _ = s.Setting(ctx, SettingSubPageURL, "")
+	firstUser := s.SubFirstUsernameEnabled(ctx)
+	b.FirstConfigUsername = &firstUser
 	return b
 }
 
@@ -690,7 +705,7 @@ func (s *Service) SetSubBasics(ctx context.Context, actor Actor, b SubBasics) er
 		}
 		return s.SetSetting(ctx, actor, key, val)
 	}
-	for _, x := range []struct{ key, old, val string }{
+	changes := []struct{ key, old, val string }{
 		{SettingSubKaringDNS, string(currentDNS), string(nextDNS)},
 		{SettingSubTitle, cur.Title, strings.TrimSpace(b.Title)},
 		{SettingSubUpdateHours, strconv.Itoa(cur.UpdateHours), strconv.Itoa(b.UpdateHours)},
@@ -698,7 +713,15 @@ func (s *Service) SetSubBasics(ctx context.Context, actor Actor, b SubBasics) er
 		{SettingSubAnnounce, cur.Announce, strings.TrimSpace(b.Announce)},
 		{SettingSubAnnounceURL, cur.AnnounceURL, strings.TrimSpace(b.AnnounceURL)},
 		{SettingSubPageURL, cur.PageURL, strings.TrimSpace(b.PageURL)},
-	} {
+	}
+	if b.FirstConfigUsername != nil {
+		changes = append(changes, struct{ key, old, val string }{
+			SettingSubFirstUsername,
+			strconv.FormatBool(cur.FirstUsernameEnabled()),
+			strconv.FormatBool(*b.FirstConfigUsername),
+		})
+	}
+	for _, x := range changes {
 		if err := set(x.key, x.old, x.val); err != nil {
 			return err
 		}

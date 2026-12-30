@@ -208,4 +208,7 @@ export default {
   endpoint_port_info: 'Subscription links are served on this port. Ports 2096, 2097, and 8443 are relocated automatically; before applying, the panel checks whether the port is free on the server.',
   endpoint_apply: 'Apply',
   endpoint_panel_shared_warn: 'The web panel currently shares this port and will move as well after applying.',
+  first_config_username: 'Username in the first server',
+  first_config_username_help: 'Appends the username to the first server remark in the subscription (for example, “🇩🇪 Germany · vasya”).',
+  first_config_username_info: 'Helps identify the owner if the subscription is pasted into third-party servers or shared. The first server stays fully usable.',
 }

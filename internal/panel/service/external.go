@@ -211,17 +211,24 @@ func (s *Service) fetchExternal(ctx context.Context, raw string, who store.Fetch
 		if err != nil {
 			return "", err
 		}
-		var lines []string
+		var visible []Host
 		for _, h := range hosts {
 			if !h.Hidden {
-				// A server with a key of its own (a cascade, one merged in from elsewhere)
-				// keeps it; the user's key is for the rest.
-				id := h.UUID
-				if id == "" {
-					id = user.UUID
-				}
-				lines = append(lines, HostLink(h, id))
+				visible = append(visible, h)
 			}
+		}
+		if s.SubFirstUsernameEnabled(ctx) {
+			visible = WithFirstConfigUsername(visible, user.Username)
+		}
+		var lines []string
+		for _, h := range visible {
+			// A server with a key of its own (a cascade, one merged in from elsewhere)
+			// keeps it; the user's key is for the rest.
+			id := h.UUID
+			if id == "" {
+				id = user.UUID
+			}
+			lines = append(lines, HostLink(h, id))
 		}
 		if user.Status != store.StatusActive || len(lines) == 0 {
 			return "", fmt.Errorf("the subscription of %s on this panel has no servers (%s)", user.Username, user.Status)

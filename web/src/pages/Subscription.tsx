@@ -570,6 +570,13 @@ function BasicsTab({ b, set, endpoint, onEndpointSaved }: { b: SubBasics; set: (
             <input className="input" value={b.supportUrl} onChange={f('supportUrl')} placeholder="https://t.me/your_support" />
           </Field>
         </div>
+        <div className="row" style={{ justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, marginTop: 12 }}>
+          <div>
+            <div style={{ fontWeight: 500 }}>{t('subscription.first_config_username')}{' '}<Info>{t('subscription.first_config_username_info')}</Info></div>
+            <div className="muted small" style={{ marginTop: 4 }}>{t('subscription.first_config_username_help')}</div>
+          </div>
+          <Switch checked={b.firstConfigUsername !== false} onChange={(firstConfigUsername) => set({ ...b, firstConfigUsername })} />
+        </div>
         {pro && (
           <Field label={t('subscription.karing_dns_label')} info={t('subscription.karing_dns_help')}>
             <textarea className="input mono" rows={3} value={(b.karingDns || []).join('\n')} onChange={(e) => set({ ...b, karingDns: e.target.value.split('\n') })} placeholder={'udp://8.8.8.8\nhttps://dns.google/dns-query'} />

@@ -50,6 +50,9 @@ var settingDefs = []settingDef{
 		Hint: "Все серверы вместе; 0 — без ограничения", Help: "Со скольких адресов пользователь может быть подключён сразу. Лишний адрес блокируется на нодах, а подписка с него показывает «лимит»."},
 	{Key: service.SettingHWIDAllowNone, Section: "Устройства (HWID)", Title: "Пускать приложения без HWID", Type: "bool", Default: "false",
 		Help: "Для пользователей с лимитом устройств (без лимита такие приложения и так пускаются, ссылками). Для одного — переключатель «Проверять HWID» в его карточке. Иначе приложение без HWID получит сервер-заглушку с объяснением; Karing передаёт HWID, если включить X-HWID в настройках профиля."},
+	{Key: service.SettingHWIDInactiveDays, Section: "Устройства (HWID)", Title: "Освобождать неактивные устройства, дней", Type: "int", Default: "3",
+		Hint: "0 — не удалять автоматически",
+		Help: "Если устройство столько дней не обновляло подписку и по нему не было трафика, оно автоматически удаляется из списка HWID и освобождает слот. На лимит одновременных IP это не влияет."},
 
 	{Key: service.SettingCaddyEmail, Section: "Сертификаты", Title: "Email для Let's Encrypt", Type: "string"},
 	{Key: service.SettingCaddyIssuer, Section: "Сертификаты", Title: "Кто выдаёт сертификаты", Type: "select", Default: "acme", Options: []string{"acme", "internal"},
@@ -79,7 +82,7 @@ var hiddenSettings = map[string]bool{
 	service.SettingSubTitle: true, service.SettingSubUpdateHours: true, service.SettingSubSupportURL: true,
 	service.SettingSubAnnounce: true, service.SettingSubAnnounceURL: true, service.SettingSubPageURL: true,
 	service.SettingSubHeaders: true, service.SettingSubPage: true, service.SettingSubRules: true,
-	service.SettingSubRouting: true, service.SettingSubKaringDNS: true,
+	service.SettingSubRouting: true, service.SettingSubKaringDNS: true, service.SettingSubFirstUsername: true,
 	// edited on the «Telegram» page
 	service.SettingBotAdmins: true, service.SettingBotBackupTime: true, service.SettingBotTimezone: true,
 	service.SettingBotAlerts: true, service.SettingBotAlertDelay: true, service.SettingBotAlertState: true, "bot.backup_last": true,
