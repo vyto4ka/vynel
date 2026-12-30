@@ -291,8 +291,20 @@ func (s *Server) subTest(r *http.Request) (any, error) {
 	var decodedUris string
 	var bodyBytes []byte
 	if format != subscription.FormatHTML {
+		hosts := selection.Hosts
+		if selection.Reason == "" && b.FirstUsernameEnabled() {
+			hosts = service.WithFirstConfigUsername(hosts, u.Username)
+			if len(hosts) > 0 {
+				for i := range selection.Servers {
+					if selection.Servers[i].Excluded == "" {
+						selection.Servers[i].Name = hosts[0].Remark
+						break
+					}
+				}
+			}
+		}
 		var uris string
-		bodyBytes, _, uris, err = subscription.RenderBody(format, selection.Hosts, selection.Reason, u.UUID, in.UserAgent, subURL, rule, routing)
+		bodyBytes, _, uris, err = subscription.RenderBody(format, hosts, selection.Reason, u.UUID, in.UserAgent, subURL, rule, routing)
 		if err != nil {
 			return nil, err
 		}

@@ -761,6 +761,7 @@ export interface SubBasics {
   announce: string
   announceUrl: string
   pageUrl: string
+  firstConfigUsername?: boolean
 }
 
 export interface SubEndpoint {

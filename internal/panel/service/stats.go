@@ -229,6 +229,9 @@ func (s *Service) Maintenance(ctx context.Context, prune bool) error {
 	if _, err := s.ResetDueTraffic(ctx); err != nil {
 		return err
 	}
+	if _, err := s.PruneInactiveDevices(ctx); err != nil {
+		return err
+	}
 	// A cascade or merged subscription a user had until now ends: nodes and subscriptions change.
 	now := s.now().Unix()
 	if s.grantCheck > 0 && s.grantsExpiredSince(ctx, s.grantCheck, now) && s.OnChange != nil {

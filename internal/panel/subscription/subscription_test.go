@@ -563,3 +563,103 @@ func TestLongTokenMissesSoftRateLimitAndPreValidation(t *testing.T) {
 		t.Fatalf("expected recovery after soft window without bannedUntil, got %d", rec.Code)
 	}
 }
+
+func TestFirstConfigUsernameAcrossFormatsAndToggle(t *testing.T) {
+	e := newEnv(t)
+	if err := e.svc.SetSetting(e.ctx, actor, service.SettingHWIDLimit, "0"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default: enabled -> first config carries " · alice", second does not.
+	wB64 := e.get(e.path(), "v2rayNG/2.2.6", "h1")
+	if wB64.Code != 200 {
+		t.Fatalf("base64 HTTP %d: %s", wB64.Code, wB64.Body.String())
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(wB64.Body.String()))
+	if err != nil {
+		t.Fatalf("decode base64: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("expected >=2 links, got %d", len(lines))
+	}
+	u0, err := url.Parse(lines[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	u1, err := url.Parse(lines[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(u0.Fragment, " · alice") {
+		t.Fatalf("first link fragment missing username: %q", u0.Fragment)
+	}
+	if strings.Contains(u1.Fragment, "alice") {
+		t.Fatalf("second link fragment must not contain username: %q", u1.Fragment)
+	}
+
+	// Happ JSON: first config remarks has " · alice", second does not.
+	wHapp := e.get(e.path(), "Happ/4.8.0", "h2")
+	var happCfgs []map[string]any
+	if err := json.Unmarshal(wHapp.Body.Bytes(), &happCfgs); err != nil || len(happCfgs) < 2 {
+		t.Fatalf("happ JSON err=%v len=%d", err, len(happCfgs))
+	}
+	if r0, _ := happCfgs[0]["remarks"].(string); !strings.HasSuffix(r0, " · alice") {
+		t.Fatalf("happ[0].remarks = %q, want suffix ' · alice'", r0)
+	}
+	if r1, _ := happCfgs[1]["remarks"].(string); strings.Contains(r1, "alice") {
+		t.Fatalf("happ[1].remarks must not contain alice: %q", r1)
+	}
+
+	// Mihomo YAML: first proxy name has " · alice".
+	wMihomo := e.get(e.path()+"/mihomo", "clash-verge/v2.2.3", "")
+	var mDoc map[string]any
+	if err := yaml.Unmarshal(wMihomo.Body.Bytes(), &mDoc); err != nil {
+		t.Fatalf("mihomo YAML: %v", err)
+	}
+	proxies := mDoc["proxies"].([]any)
+	if name, _ := proxies[0].(map[string]any)["name"].(string); !strings.HasSuffix(name, " · alice") {
+		t.Fatalf("mihomo proxies[0].name = %q, want suffix ' · alice'", name)
+	}
+
+	// Karing JSON: first proxy outbound tag has " · alice".
+	wKaring := e.get(e.path(), "karing/1.2.26", "h3")
+	var kDoc map[string]any
+	if err := json.Unmarshal(wKaring.Body.Bytes(), &kDoc); err != nil {
+		t.Fatalf("karing JSON: %v", err)
+	}
+	kSel := kDoc["outbounds"].([]any)[0].(map[string]any)["outbounds"].([]any)
+	if tag, _ := kSel[0].(string); !strings.HasSuffix(tag, " · alice") {
+		t.Fatalf("karing first proxy tag = %q, want suffix ' · alice'", tag)
+	}
+
+	// Toggle off via SubBasics -> username is no longer appended.
+	off := false
+	basics := e.svc.SubBasicsGet(e.ctx)
+	basics.FirstConfigUsername = &off
+	if err := e.svc.SetSubBasics(e.ctx, actor, basics); err != nil {
+		t.Fatal(err)
+	}
+	wOff := e.get(e.path(), "v2rayNG/2.2.6", "h1")
+	rawOff, _ := base64.StdEncoding.DecodeString(strings.TrimSpace(wOff.Body.String()))
+	linesOff := strings.Split(strings.TrimSpace(string(rawOff)), "\n")
+	u0Off, _ := url.Parse(linesOff[0])
+	if strings.Contains(u0Off.Fragment, "alice") {
+		t.Fatalf("disabled toggle still appended username: %q", u0Off.Fragment)
+	}
+
+	// Re-enable and verify refusal stub does NOT receive username.
+	on := true
+	basics.FirstConfigUsername = &on
+	if err := e.svc.SetSubBasics(e.ctx, actor, basics); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.SetUserEnabled(e.ctx, actor, e.user.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	wDis := e.get(e.path(), "v2rayNG/2.2.6", "h1")
+	rawDis, _ := base64.StdEncoding.DecodeString(strings.TrimSpace(wDis.Body.String()))
+	if strings.Contains(string(rawDis), "alice") {
+		t.Fatalf("refusal stub must not contain username: %s", rawDis)
+	}
+}

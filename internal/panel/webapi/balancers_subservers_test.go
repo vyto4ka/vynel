@@ -105,7 +105,7 @@ func TestBalancersAPIAndSubscriptionServersTab(t *testing.T) {
 	}
 	if len(testResp.Selection.Servers) != 3 ||
 		testResp.Selection.Servers[0].Name != "🇪🇺 Авто Черновик" || testResp.Selection.Servers[0].Excluded != "balancer" ||
-		testResp.Selection.Servers[1].Name != "🇩🇪 Берлин Черновик" || testResp.Selection.Servers[1].Excluded != "" ||
+		testResp.Selection.Servers[1].Name != "🇩🇪 Берлин Черновик · alice" || testResp.Selection.Servers[1].Excluded != "" ||
 		testResp.Selection.Servers[2].Excluded != "hidden" {
 		t.Fatalf("unsaved server draft not applied in subTest: %+v", testResp.Selection.Servers)
 	}
@@ -168,5 +168,37 @@ func TestBalancersAPIAndSubscriptionServersTab(t *testing.T) {
 	// 5. Delete balancer via API.
 	if w := c.do("DELETE", fmt.Sprintf("/api/balancers/%d", created.ID), "", true); w.Code != 204 && w.Code != 200 {
 		t.Fatalf("DELETE /api/balancers = %d: %s", w.Code, w.Body.String())
+	}
+
+	// 6. Verify firstConfigUsername toggle in /api/subscription and draft override in /api/subscription/test.
+	w = c.do("POST", "/api/subscription/test", fmt.Sprintf(`{"userId":%d,"userAgent":"v2rayNG/2.2.6","basics":{"title":"VPN","updateHours":12,"firstConfigUsername":false}}`, u.ID), true)
+	if w.Code != 200 {
+		t.Fatalf("subTest firstConfigUsername=false = %d: %s", w.Code, w.Body.String())
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &testResp); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(testResp.DecodedUris, "alice") {
+		t.Fatalf("draft firstConfigUsername=false still included username: %s", testResp.DecodedUris)
+	}
+
+	w = c.do("PUT", "/api/subscription", `{"basics":{"title":"VPN","updateHours":12,"firstConfigUsername":false}}`, true)
+	if w.Code != 200 {
+		t.Fatalf("PUT /api/subscription firstConfigUsername=false = %d: %s", w.Code, w.Body.String())
+	}
+	if svc.SubFirstUsernameEnabled(ctx) {
+		t.Fatal("expected SubFirstUsernameEnabled=false after PUT /api/subscription")
+	}
+
+	// 7. Verify hwid.inactive_days setting bounds validation.
+	for _, bad := range []string{"-1", "3651", "abc"} {
+		if w := c.do("PUT", "/api/settings", fmt.Sprintf(`{"key":%q,"value":%q}`, service.SettingHWIDInactiveDays, bad), true); w.Code != 400 {
+			t.Fatalf("PUT /api/settings %s=%q = %d, want 400", service.SettingHWIDInactiveDays, bad, w.Code)
+		}
+	}
+	for _, okVal := range []string{"0", "3", "14"} {
+		if w := c.do("PUT", "/api/settings", fmt.Sprintf(`{"key":%q,"value":%q}`, service.SettingHWIDInactiveDays, okVal), true); w.Code != 200 {
+			t.Fatalf("PUT /api/settings %s=%q = %d: %s", service.SettingHWIDInactiveDays, okVal, w.Code, w.Body.String())
+		}
 	}
 }

@@ -189,3 +189,98 @@ func (h Host) SupportsLink() bool {
 func encodeQuery(q url.Values) string {
 	return strings.ReplaceAll(q.Encode(), "+", "%20")
 }
+
+// WithFirstConfigUsername appends username to the first server's remark so shared or
+// re-imported subscriptions identify their owner without adding a non-working stub server.
+func WithFirstConfigUsername(hosts []Host, username string) []Host {
+	username = strings.TrimSpace(username)
+	if len(hosts) == 0 || username == "" {
+		return hosts
+	}
+	out := make([]Host, len(hosts))
+	copy(out, hosts)
+	h := out[0]
+
+	base := strings.TrimSpace(h.Remark)
+	if h.Raw != "" && (base == "" || base == strings.TrimSpace(h.Raw)) {
+		if ps, ok := vmessRawRemark(h.Raw); ok {
+			base = strings.TrimSpace(ps)
+		} else {
+			base = ""
+		}
+	}
+	if base == "" {
+		base = strings.TrimSpace(h.Tag)
+	}
+	if base == "" {
+		base = strings.TrimSpace(h.Address)
+	}
+
+	suffix := " · " + username
+	nextRemark := username
+	if base != "" {
+		if base == username || strings.HasSuffix(base, suffix) {
+			nextRemark = base
+		} else {
+			nextRemark = base + suffix
+		}
+	}
+	h.Remark = nextRemark
+	if h.Raw != "" {
+		h.Raw = rewriteRawLinkRemark(h.Raw, nextRemark)
+	}
+	out[0] = h
+	return out
+}
+
+func vmessRawRemark(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) < 8 || !strings.EqualFold(trimmed[:8], "vmess://") {
+		return "", false
+	}
+	payload := strings.TrimSpace(trimmed[8:])
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		b, err := enc.DecodeString(payload)
+		if err != nil {
+			continue
+		}
+		var doc map[string]any
+		if json.Unmarshal(b, &doc) == nil {
+			ps, _ := doc["ps"].(string)
+			return ps, true
+		}
+	}
+	return "", false
+}
+
+func rewriteRawLinkRemark(raw, remark string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || (strings.Contains(trimmed, "[Interface]") && strings.Contains(trimmed, "[Peer]")) {
+		return raw
+	}
+	if len(trimmed) >= 8 && strings.EqualFold(trimmed[:8], "vmess://") {
+		payload := strings.TrimSpace(trimmed[8:])
+		for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+			b, err := enc.DecodeString(payload)
+			if err != nil {
+				continue
+			}
+			var doc map[string]any
+			if json.Unmarshal(b, &doc) != nil {
+				continue
+			}
+			doc["ps"] = remark
+			out, err := json.Marshal(doc)
+			if err != nil {
+				return raw
+			}
+			return "vmess://" + base64.StdEncoding.EncodeToString(out)
+		}
+		return raw
+	}
+	if strings.Contains(trimmed, "://") {
+		base, _, _ := strings.Cut(trimmed, "#")
+		return base + "#" + url.PathEscape(remark)
+	}
+	return raw
+}

@@ -586,5 +586,9 @@
  "неверный URL панели (ожидается https://домен[:порт]/путь/)": "invalid panel URL (expected https://domain[:port]/path/)",
  "не задан домен панели: укажите URL вручную или настройте домен": "panel domain is not configured: enter the URL manually or configure a domain",
  "неверный IP-адрес источника": "invalid source IP address",
- "токен переезда недействителен, просрочен или уже использован": "migration token is invalid, expired, or already used"
+ "токен переезда недействителен, просрочен или уже использован": "migration token is invalid, expired, or already used",
+ "Освобождать неактивные устройства, дней": "Release inactive devices after, days",
+ "0 — не удалять автоматически": "0 — do not remove automatically",
+ "Если устройство столько дней не обновляло подписку и по нему не было трафика, оно автоматически удаляется из списка HWID и освобождает слот. На лимит одновременных IP это не влияет.": "If a device neither refreshes the subscription nor generates traffic for this many days, it is automatically removed from the HWID list to free its slot. Concurrent IP limits are not affected.",
+ "ожидается число дней от 0 до 3650": "expected a number of days from 0 to 3650"
 }
