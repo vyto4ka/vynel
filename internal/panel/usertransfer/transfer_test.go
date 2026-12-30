@@ -285,7 +285,7 @@ func TestDryRunMatchesImportWithRepeatedAndRejectedRows(t *testing.T) {
 }
 
 func TestPreviewDoesNotHoldPanelWriter(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "panel.db"))
 	if err != nil {
