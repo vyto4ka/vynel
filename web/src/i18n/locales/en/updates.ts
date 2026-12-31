@@ -15,7 +15,7 @@ export default {
   restarting_services: 'Restarting services',
   show_update_log: 'Show update log',
   the_panel_is_not_responding: 'The panel is not responding: it is probably restarting for the update. The window will ask again by itself.',
-  the_panel_will_restart_and: 'The panel will restart and the page will refresh by itself.',
+  the_panel_will_restart_and: 'The panel will restart — once finished, click “Reload page”.',
   the_update_failed_if_the: 'The update failed. If the new version did not start, the previous one came back: the server is running on it.',
   the_update_finished_with_errors: 'The update finished with errors',
   update: 'Update · {name}',
@@ -36,4 +36,7 @@ export default {
   up_to_date_no_ver: 'No updates available',
   updates_found: 'Version {latest} is available ({count} outdated)',
   last_checked: 'Last checked: {v}',
+  scroll_to_bottom: 'Bottom',
+  retry_update: 'Retry',
+  release_notes: 'Release notes',
 }

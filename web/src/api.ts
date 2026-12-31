@@ -97,6 +97,21 @@ export const del = <T = any>(p: string, signal?: AbortSignal) => api<T>('DELETE'
 
 // ---- типы ----
 
+export interface SessionInfo {
+  login: string
+  version: string
+  commit?: string
+  method?: string
+  loginMode?: 'password' | 'link' | 'miniapp'
+  webUrl?: string
+  passwordLogin?: boolean
+  subBase?: string
+  ipDefault?: number
+  hwidDefault?: number
+  miniAppFullscreen?: boolean
+  showWelcome?: boolean
+}
+
 export interface User {
   id: number
   username: string
@@ -112,12 +127,45 @@ export interface User {
   ipLimit: number | null
   clientType: string
   note: string
+  telegramId?: number | null
   onlineAt: number | null
   createdAt: number
   subLastAt: number | null
   subLastUA: string
   groupIds: number[]
   templateId: number | null
+}
+
+export type UsersBulkAction =
+  | 'extend'
+  | 'reset'
+  | 'enable'
+  | 'disable'
+  | 'addGroup'
+  | 'removeGroup'
+  | 'setGroups'
+  | 'applyTemplate'
+  | 'delete'
+
+export interface UsersBulkRequest {
+  ids: number[]
+  action: UsersBulkAction
+  months?: number
+  days?: number
+  groupId?: number
+  groupIds?: number[]
+  templateId?: number
+  applyExpiry?: boolean
+}
+
+export interface UsersBulkResult {
+  done: number
+  failed: number
+}
+
+export interface DeleteDevicesResult {
+  ok: true
+  deleted: number
 }
 
 export interface Device {
@@ -685,10 +733,68 @@ export interface AuditEntry {
   ts: number
   actor: string
   actorId: string
+  actorLabel?: string
   action: string
   entity: string
   entityId: number
   diff: string
+}
+
+export interface AuditPage {
+  items: AuditEntry[]
+  total: number
+  hasMore: boolean
+}
+
+export interface BotAdmin {
+  id: number
+  name: string
+  username?: string
+  boundAt: number
+}
+
+export interface BotConfig {
+  hasToken: boolean
+  paused?: boolean
+  status: { running: boolean; paused?: boolean; username?: string; error?: string }
+  admins: BotAdmin[]
+  backupTime: string
+  summaryTime: string
+  timezone: string
+  alerts: boolean
+  alertDelay: string
+  miniAppFullscreen: boolean
+  backupEncrypted: boolean
+  quietHours?: string
+  quietCritical?: boolean
+  notifyApply?: boolean
+  notifyLogin?: boolean
+  notifyLoginSelf?: boolean
+  notifyIpLimit?: boolean
+  notifyBilling?: boolean
+  notifyIntegrations?: boolean
+  botLang?: 'ru' | 'en'
+}
+
+export interface WebSession {
+  id: string
+  method: string
+  actor: string
+  actorLabel?: string
+  ip: string
+  userAgent: string
+  createdAt: number
+  lastSeenAt: number
+  expiresAt?: number
+  current: boolean
+}
+
+export interface WebSessionsResponse {
+  sessions: WebSession[]
+  passwordLogin: boolean
+  loginMode: 'password' | 'link' | 'miniapp' | string
+  sessionPaths: boolean
+  hasBot: boolean
 }
 
 export interface JoinInfo {
@@ -736,6 +842,7 @@ export interface SubApp {
   name: string
   link: string
   download: string
+  downloads?: Record<string, string>
   platforms: string[]
   enabled: boolean
   note?: string
@@ -750,6 +857,12 @@ export interface SubPage {
   accent: string
   showQr: boolean
   showTraffic: boolean
+  showChart?: boolean
+  showDevices?: boolean
+  showInstructions?: boolean
+  showLocations?: boolean
+  logoUrl?: string
+  inviteTemplate?: string
   apps: SubApp[]
 }
 
@@ -1148,6 +1261,18 @@ export interface Integrations {
   tokens: ApiToken[]
   webhooks: Webhook[]
   headers: { signature: string; timestamp: string; event: string; delivery: string }
+}
+
+export type APIToken = ApiToken
+
+export interface RotateTokenResult {
+  token: ApiToken
+  secret: string
+}
+
+export interface RetryFailedDeliveriesResult {
+  ok: true
+  requeued: number
 }
 
 // ---- шаблоны Xray (config.json + правила портов) и конфиги нод ----

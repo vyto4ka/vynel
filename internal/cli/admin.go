@@ -243,13 +243,134 @@ func adminNodeCmd() *cobra.Command {
 
 	rm := &cobra.Command{
 		Use: "rm CODE", Short: "Delete a node", Args: cobra.ExactArgs(1),
-		RunE: withService(func(ctx context.Context, s *service.Service, _ *cobra.Command, args []string) error {
+		RunE: withService(func(ctx context.Context, s *service.Service, cmd *cobra.Command, args []string) error {
 			n, err := s.NodeByCode(ctx, args[0])
 			if err != nil {
 				return err
 			}
-			return s.DeleteNode(ctx, service.ActorCLI, n.ID)
+			if err := s.DeleteNode(ctx, service.ActorCLI, n.ID); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "deleted node %s (id %d)\n", n.Code, n.ID)
+			return nil
 		}),
+	}
+
+	show := &cobra.Command{
+		Use: "show CODE", Short: "Show node details, status, addresses and inbounds", Args: cobra.ExactArgs(1),
+		RunE: withService(func(ctx context.Context, s *service.Service, cmd *cobra.Command, args []string) error {
+			n, err := s.NodeByCode(ctx, args[0])
+			if err != nil {
+				return err
+			}
+			w := cmd.OutOrStdout()
+			state := "unknown"
+			var ns *service.NodeStatus
+			if statuses, serr := s.NodeStatuses(ctx, nil); serr == nil {
+				for i := range statuses {
+					if statuses[i].Node.ID == n.ID {
+						ns = &statuses[i]
+						state = ns.State()
+						break
+					}
+				}
+			}
+			mode := "remote"
+			switch {
+			case n.Local:
+				mode = "local"
+			case n.Manual:
+				mode = "manual"
+			}
+			fmt.Fprintf(w, "node      %s (id %d)\n", n.Code, n.ID)
+			fmt.Fprintf(w, "name      %s\n", strings.TrimSpace(xrayconf.CountryFlag(n.Country)+" "+n.Name))
+			if n.Country != "" {
+				fmt.Fprintf(w, "country   %s\n", n.Country)
+			}
+			fmt.Fprintf(w, "domain    %s\n", firstNonEmptyStr(n.Domain, "—"))
+			fmt.Fprintf(w, "state     %s\n", state)
+			fmt.Fprintf(w, "enabled   %v\n", n.Enabled)
+			fmt.Fprintf(w, "mode      %s\n", mode)
+			fmt.Fprintf(w, "last seen %s\n", ts(n.LastSeenAt))
+			var vers []string
+			if n.AgentVersion != "" {
+				vers = append(vers, "agent="+n.AgentVersion)
+			}
+			if n.XrayVersion != "" {
+				vers = append(vers, "xray="+n.XrayVersion)
+			}
+			if n.NginxVersion != "" {
+				vers = append(vers, "nginx="+n.NginxVersion)
+			}
+			if len(vers) > 0 {
+				fmt.Fprintf(w, "versions  %s\n", strings.Join(vers, " "))
+			}
+			if ns != nil && ns.Metrics != nil {
+				m := ns.Metrics
+				mem := "—"
+				if m.MemTotal > 0 {
+					mem = fmt.Sprintf("%.0f%%", 100*float64(m.MemUsed)/float64(m.MemTotal))
+				}
+				fmt.Fprintf(w, "metrics   cpu=%.0f%% ram=%s online=%d today=%s\n", m.CPU, mem, m.Online, gib(ns.TodayBytes))
+			}
+			if addrs, aerr := s.Addresses(ctx, n.ID); aerr == nil && len(addrs) > 0 {
+				ips := make([]string, 0, len(addrs))
+				for _, a := range addrs {
+					label := a.IP
+					if a.IsPrimary {
+						label += " (primary)"
+					}
+					ips = append(ips, label)
+				}
+				fmt.Fprintf(w, "addresses %s\n", strings.Join(ips, ", "))
+			}
+			if inbounds, ierr := s.NodeInbounds(ctx, n.ID); ierr == nil && len(inbounds) > 0 {
+				tags := make([]string, 0, len(inbounds))
+				for _, ni := range inbounds {
+					tag := ni.Tag
+					if !ni.Enabled {
+						tag += " (disabled)"
+					}
+					tags = append(tags, tag)
+				}
+				fmt.Fprintf(w, "inbounds  %s\n", strings.Join(tags, ", "))
+			}
+			if len(n.Warnings) > 0 {
+				fmt.Fprintf(w, "warnings  %s\n", strings.Join(n.Warnings, "; "))
+			}
+			if n.LastError != "" {
+				fmt.Fprintf(w, "error     %s\n", n.LastError)
+			}
+			return nil
+		}),
+	}
+
+	setNodeEnabled := func(use, short string, enabled bool) *cobra.Command {
+		return &cobra.Command{
+			Use: use + " CODE", Short: short, Args: cobra.ExactArgs(1),
+			RunE: withService(func(ctx context.Context, s *service.Service, cmd *cobra.Command, args []string) error {
+				n, err := s.NodeByCode(ctx, args[0])
+				if err != nil {
+					return err
+				}
+				updated, err := s.UpdateNode(ctx, service.ActorCLI, n.ID, service.NodeInput{
+					Name:    n.Name,
+					Code:    n.Code,
+					Country: n.Country,
+					Domain:  n.Domain,
+					Manual:  n.Manual,
+				}, enabled)
+				if err != nil {
+					return err
+				}
+				state := "disabled"
+				if updated.Enabled {
+					state = "enabled"
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "node %s %s\n", updated.Code, state)
+				return nil
+			}),
+		}
 	}
 
 	addrs := &cobra.Command{
@@ -318,8 +439,24 @@ func adminNodeCmd() *cobra.Command {
 	apply.Flags().StringVar(&applyDomain, "domain", "", "set node domain before applying")
 	apply.Flags().BoolVar(&importClients, "import-clients", false, "import settings.clients into panel users with preserved UUIDs")
 
-	c.AddCommand(add, list, token, revoke, rm, addrs, apply)
+	c.AddCommand(add, list, show, setNodeEnabled("enable", "Enable a node in subscriptions", true), setNodeEnabled("disable", "Disable a node (omit from subscriptions)", false), token, revoke, rm, addrs, apply)
 	return c
+}
+
+func formatKVMap(m map[string]any) string {
+	if len(m) == 0 {
+		return "—"
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s=%v", k, m[k]))
+	}
+	return strings.Join(parts, " ")
 }
 
 func yes(b bool) string {
@@ -437,7 +574,7 @@ func adminProfileCmd() *cobra.Command {
 			}
 			var rows [][]string
 			for _, p := range ps {
-				rows = append(rows, []string{strconv.FormatInt(p.ID, 10), p.Name, p.TemplateID, p.TagPattern, fmt.Sprint(p.Values)})
+				rows = append(rows, []string{strconv.FormatInt(p.ID, 10), p.Name, p.TemplateID, p.TagPattern, formatKVMap(p.Values)})
 			}
 			table(cmd.OutOrStdout(), "ID\tNAME\tTEMPLATE\tTAG\tVALUES", rows)
 			return nil
@@ -574,12 +711,16 @@ func adminInboundCmd() *cobra.Command {
 
 	detach := &cobra.Command{
 		Use: "detach TAG", Short: "Remove a node inbound", Args: cobra.ExactArgs(1),
-		RunE: withService(func(ctx context.Context, s *service.Service, _ *cobra.Command, args []string) error {
+		RunE: withService(func(ctx context.Context, s *service.Service, cmd *cobra.Command, args []string) error {
 			ni, err := s.NodeInboundByTag(ctx, args[0])
 			if err != nil {
 				return err
 			}
-			return s.DetachInbound(ctx, service.ActorCLI, ni.ID)
+			if err := s.DetachInbound(ctx, service.ActorCLI, ni.ID); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "detached inbound %s (id %d)\n", ni.Tag, ni.ID)
+			return nil
 		}),
 	}
 	var hostSets []string
@@ -609,8 +750,8 @@ func adminInboundCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "remark   %s\naddress  %s:%d\nnetwork  %s/%s\nsni      %s\nfp       %s\nhidden   %v\noverride %v\n",
-				h.Remark, h.Address, h.Port, h.Network, h.Security, h.SNI, h.Fingerprint, h.Hidden, ni.Host)
+			fmt.Fprintf(cmd.OutOrStdout(), "remark   %s\naddress  %s:%d\nnetwork  %s/%s\nsni      %s\nfp       %s\nhidden   %v\noverride %s\n",
+				h.Remark, h.Address, h.Port, h.Network, h.Security, h.SNI, h.Fingerprint, h.Hidden, formatKVMap(ni.Host))
 			return nil
 		}),
 	}
@@ -652,9 +793,9 @@ func adminGroupCmd() *cobra.Command {
 		}),
 	}
 	grant := func(revoke bool) *cobra.Command {
-		use, short := "grant", "Grant access: template ID[:TAG] | profile NAME | node CODE | inbound [CODE/]TAG | all -"
+		use, short := "grant", "Grant access: template ID[:TAG] | profile NAME | node CODE | node_exclude CODE | inbound [CODE/]TAG | all -"
 		if revoke {
-			use, short = "revoke", "Revoke access: template ID[:TAG] | profile NAME | node CODE | inbound [CODE/]TAG | all -"
+			use, short = "revoke", "Revoke access: template ID[:TAG] | profile NAME | node CODE | node_exclude CODE | inbound [CODE/]TAG | all -"
 		}
 		return &cobra.Command{
 			Use: use + " GROUP KIND REF", Short: short, Args: cobra.ExactArgs(3),
@@ -681,6 +822,24 @@ func adminGroupCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			profileNames := map[int64]string{}
+			if ps, perr := s.Profiles(ctx); perr == nil {
+				for _, p := range ps {
+					profileNames[p.ID] = p.Name
+				}
+			}
+			nodeCodes := map[int64]string{}
+			if ns, nerr := s.Nodes(ctx); nerr == nil {
+				for _, n := range ns {
+					nodeCodes[n.ID] = n.Code
+				}
+			}
+			inboundTags := map[int64]string{}
+			if nis, ierr := s.NodeInbounds(ctx, 0); ierr == nil {
+				for _, ni := range nis {
+					inboundTags[ni.ID] = ni.Tag
+				}
+			}
 			var rows [][]string
 			for _, g := range gs {
 				rules, err := s.AccessRules(ctx, g.ID)
@@ -689,9 +848,20 @@ func adminGroupCmd() *cobra.Command {
 				}
 				var rs []string
 				for _, r := range rules {
-					if r.RefKey != "" {
+					switch {
+					case r.Kind == store.AccessAll:
+						rs = append(rs, "all")
+					case r.RefKey != "":
 						rs = append(rs, fmt.Sprintf("%s:%s", r.Kind, r.RefKey))
-					} else {
+					case r.Kind == store.AccessProfile && profileNames[r.RefID] != "":
+						rs = append(rs, "profile:"+profileNames[r.RefID])
+					case r.Kind == store.AccessNode && nodeCodes[r.RefID] != "":
+						rs = append(rs, "node:"+nodeCodes[r.RefID])
+					case r.Kind == store.AccessNodeExclude && nodeCodes[r.RefID] != "":
+						rs = append(rs, "node_exclude:"+nodeCodes[r.RefID])
+					case r.Kind == store.AccessNodeInbound && inboundTags[r.RefID] != "":
+						rs = append(rs, "inbound:"+inboundTags[r.RefID])
+					default:
 						rs = append(rs, fmt.Sprintf("%s:%d", r.Kind, r.RefID))
 					}
 				}
@@ -790,13 +960,31 @@ func adminTemplateCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			groupNames := map[int64]string{}
+			if gs, gerr := s.Groups(ctx); gerr == nil {
+				for _, g := range gs {
+					groupNames[g.ID] = g.Name
+				}
+			}
 			var rows [][]string
 			for _, t := range ts {
 				limit := "∞"
 				if t.TrafficLimitBytes != nil {
 					limit = fmt.Sprintf("%d GiB", *t.TrafficLimitBytes>>30)
 				}
-				rows = append(rows, []string{t.Name, yes(t.IsDefault), fmt.Sprintf("%dm %dd", t.ExpireMonths, t.ExpireDays), limit, t.ResetStrategy, fmt.Sprint(t.GroupIDs)})
+				names := make([]string, 0, len(t.GroupIDs))
+				for _, id := range t.GroupIDs {
+					if name := groupNames[id]; name != "" {
+						names = append(names, name)
+					} else {
+						names = append(names, strconv.FormatInt(id, 10))
+					}
+				}
+				grpCol := "—"
+				if len(names) > 0 {
+					grpCol = strings.Join(names, ", ")
+				}
+				rows = append(rows, []string{t.Name, yes(t.IsDefault), fmt.Sprintf("%dm %dd", t.ExpireMonths, t.ExpireDays), limit, t.ResetStrategy, grpCol})
 			}
 			table(cmd.OutOrStdout(), "NAME\tDEFAULT\tEXPIRES\tLIMIT\tRESET\tGROUPS", rows)
 			return nil
@@ -892,22 +1080,91 @@ func adminUserCmd() *cobra.Command {
 	extend.Flags().IntVar(&days, "days", 0, "days")
 
 	var setGroups []string
-	groupsCmd := byName("groups", "Replace the user's groups", func(ctx context.Context, s *service.Service, u *store.User) (*store.User, error) {
-		ids, err := groupIDs(ctx, s, setGroups)
-		if err != nil {
-			return nil, err
-		}
-		return s.SetUserGroups(ctx, service.ActorCLI, u.ID, ids)
-	})
-	groupsCmd.Flags().StringArrayVar(&setGroups, "group", nil, "group (repeatable)")
+	var clearGroups bool
+	groupsCmd := &cobra.Command{
+		Use: "groups USERNAME", Short: "Show or replace the user's groups (use --clear to remove all)", Args: cobra.ExactArgs(1),
+		RunE: withService(func(ctx context.Context, s *service.Service, cmd *cobra.Command, args []string) error {
+			u, err := s.UserByUsername(ctx, args[0])
+			if err != nil {
+				return fmt.Errorf("user %q: %w", args[0], err)
+			}
+			w := cmd.OutOrStdout()
+			groupFlagSet := cmd.Flags().Changed("group")
+			if clearGroups && groupFlagSet {
+				return fmt.Errorf("cannot combine --clear with --group")
+			}
+			if !groupFlagSet && !clearGroups {
+				ids, err := s.UserGroupIDs(ctx, u.ID)
+				if err != nil {
+					return err
+				}
+				groupNames := map[int64]string{}
+				if gs, gerr := s.Groups(ctx); gerr == nil {
+					for _, g := range gs {
+						groupNames[g.ID] = g.Name
+					}
+				}
+				names := make([]string, 0, len(ids))
+				for _, id := range ids {
+					if name := groupNames[id]; name != "" {
+						names = append(names, name)
+					} else {
+						names = append(names, strconv.FormatInt(id, 10))
+					}
+				}
+				if len(names) == 0 {
+					fmt.Fprintf(w, "user %s: no groups\n", u.Username)
+				} else {
+					fmt.Fprintf(w, "user %s groups: %s\n", u.Username, strings.Join(names, ", "))
+				}
+				return nil
+			}
+			var ids []int64
+			if !clearGroups {
+				if ids, err = groupIDs(ctx, s, setGroups); err != nil {
+					return err
+				}
+			}
+			u, err = s.SetUserGroups(ctx, service.ActorCLI, u.ID, ids)
+			if err != nil {
+				return err
+			}
+			printUser(w, u)
+			if len(ids) == 0 {
+				fmt.Fprintln(w, "groups    (none)")
+			} else {
+				fmt.Fprintf(w, "groups    %s\n", strings.Join(setGroups, ", "))
+			}
+			return nil
+		}),
+	}
+	groupsCmd.Flags().StringArrayVar(&setGroups, "group", nil, "group (repeatable; replaces user's groups)")
+	groupsCmd.Flags().BoolVar(&clearGroups, "clear", false, "remove the user from all groups")
 
 	var newToken, newUUID bool
-	reissue := byName("reissue", "Issue a new subscription token and/or UUID", func(ctx context.Context, s *service.Service, u *store.User) (*store.User, error) {
-		if !newToken && !newUUID {
-			newToken = true
-		}
-		return s.ReissueUser(ctx, service.ActorCLI, u.ID, newToken, newUUID)
-	})
+	reissue := &cobra.Command{
+		Use: "reissue USERNAME", Short: "Issue a new subscription token and/or UUID", Args: cobra.ExactArgs(1),
+		RunE: withService(func(ctx context.Context, s *service.Service, cmd *cobra.Command, args []string) error {
+			u, err := s.UserByUsername(ctx, args[0])
+			if err != nil {
+				return fmt.Errorf("user %q: %w", args[0], err)
+			}
+			nt, nu := newToken, newUUID
+			if !nt && !nu {
+				nt = true
+			}
+			u, err = s.ReissueUser(ctx, service.ActorCLI, u.ID, nt, nu)
+			if err != nil {
+				return err
+			}
+			w := cmd.OutOrStdout()
+			printUser(w, u)
+			if url, err := s.SubscriptionURL(ctx, u); err == nil && url != "" {
+				fmt.Fprintf(w, "sub url   %s\n", url)
+			}
+			return nil
+		}),
+	}
 	reissue.Flags().BoolVar(&newToken, "token", false, "new subscription token")
 	reissue.Flags().BoolVar(&newUUID, "uuid", false, "new VLESS UUID")
 
@@ -1029,9 +1286,20 @@ func adminUserCmd() *cobra.Command {
 		byName("reset", "Reset the traffic counter", func(ctx context.Context, s *service.Service, u *store.User) (*store.User, error) {
 			return s.ResetUserTraffic(ctx, service.ActorCLI, u.ID)
 		}),
-		byName("rm", "Delete a user", func(ctx context.Context, s *service.Service, u *store.User) (*store.User, error) {
-			return nil, s.DeleteUser(ctx, service.ActorCLI, u.ID)
-		}),
+		&cobra.Command{
+			Use: "rm USERNAME", Short: "Delete a user", Args: cobra.ExactArgs(1),
+			RunE: withService(func(ctx context.Context, s *service.Service, cmd *cobra.Command, args []string) error {
+				u, err := s.UserByUsername(ctx, args[0])
+				if err != nil {
+					return fmt.Errorf("user %q: %w", args[0], err)
+				}
+				if err := s.DeleteUser(ctx, service.ActorCLI, u.ID); err != nil {
+					return err
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "deleted user %s (id %d)\n", u.Username, u.ID)
+				return nil
+			}),
+		},
 	)
 	return c
 }

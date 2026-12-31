@@ -21,17 +21,39 @@ var statusText = map[string]string{
 	store.StatusActive: "активна", store.StatusExpired: "истекла", store.StatusLimited: "трафик исчерпан", store.StatusDisabled: "отключена",
 }
 
-// UserVars computes the variables for a user. subURL is the user's subscription link.
+var statusTextEN = map[string]string{
+	store.StatusActive: "active", store.StatusExpired: "expired", store.StatusLimited: "traffic limit", store.StatusDisabled: "disabled",
+}
+
+// UserVars computes the variables for a user in Russian. subURL is the user's subscription link.
 func UserVars(u *store.User, subURL string, b service.SubBasics, now time.Time) Vars {
+	return UserVarsLang(u, subURL, b, now, "ru")
+}
+
+// UserVarsLang computes the variables for a user localized to lang ("ru" or "en").
+func UserVarsLang(u *store.User, subURL string, b service.SubBasics, now time.Time, lang string) Vars {
+	isEN := lang == "en"
 	var total, expire int64
-	limit, expireDate, daysLeft := "∞", "бессрочно", ""
+	limit, left, expireDate, daysLeft := "∞", "∞", "бессрочно", ""
+	if isEN {
+		expireDate = "unlimited"
+	}
 	if u.TrafficLimitBytes != nil {
 		total = *u.TrafficLimitBytes
-		limit = human(total)
+		limit = humanLang(total, lang)
+		rem := total - u.TrafficUsedBytes
+		if rem < 0 {
+			rem = 0
+		}
+		left = humanLang(rem, lang)
 	}
 	if u.ExpireAt != nil {
 		expire = *u.ExpireAt
-		expireDate = time.Unix(expire, 0).Format("02.01.2006")
+		if isEN {
+			expireDate = time.Unix(expire, 0).Format("Jan 2, 2006")
+		} else {
+			expireDate = time.Unix(expire, 0).Format("02.01.2006")
+		}
 		d := (expire - now.Unix()) / 86400
 		if d < 0 {
 			d = 0
@@ -46,14 +68,19 @@ func UserVars(u *store.User, subURL string, b service.SubBasics, now time.Time) 
 	if b.UpdateHours > 0 {
 		hours = strconv.Itoa(b.UpdateHours)
 	}
+	status := statusText[u.Status]
+	if isEN {
+		status = statusTextEN[u.Status]
+	}
 	karingDNS, _ := service.KaringOutboundDNS(b.KaringDNS)
 	return Vars{
 		"karing_dns": url.QueryEscape(strings.Join(karingDNS, ",")),
 		"title":      b.Title, "username": u.Username,
 		"upload": "0", "download": strconv.FormatInt(u.TrafficUsedBytes, 10),
 		"total": strconv.FormatInt(total, 10), "expire": strconv.FormatInt(expire, 10),
-		"used": human(u.TrafficUsedBytes), "limit": limit, "expire_date": expireDate, "days_left": daysLeft,
-		"status": statusText[u.Status], "update_hours": hours,
+		"used": humanLang(u.TrafficUsedBytes, lang), "limit": limit, "left": left,
+		"expire_date": expireDate, "days_left": daysLeft,
+		"status": status, "update_hours": hours,
 		"support_url": b.SupportURL, "announce": b.Announce, "announce_url": b.AnnounceURL,
 		"sub_url": subURL, "page_url": pageURL, "url": subURL,
 		"url_enc": url.QueryEscape(subURL), "url_mihomo_enc": url.QueryEscape(strings.TrimRight(subURL, "/") + "/mihomo"),

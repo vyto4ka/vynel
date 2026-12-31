@@ -2,17 +2,20 @@ package setup
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/vyto4ka/vynel/internal/panel/backup"
 )
 
 func TestShellAnswersAreSafe(t *testing.T) {
-	a := &Answers{Mode: "aio", Domain: "nl.example.com", Name: "It's $(rm -rf /) `x`", BotToken: "1:AA'b"}
+	a := &Answers{Mode: "aio", Domain: "nl.example.com", Name: "It's $(rm -rf /) `x`", BotToken: "1:AA'b", MigrateFrom: "vynm1.abc"}
 	var buf bytes.Buffer
 	if err := a.Shell(&buf); err != nil {
 		t.Fatal(err)
@@ -22,11 +25,11 @@ func TestShellAnswersAreSafe(t *testing.T) {
 	if err := os.WriteFile(f, buf.Bytes(), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	out, err := exec.Command("bash", "-c", `set -eu; source "$1"; printf '%s|%s|%s' "$MODE" "$NAME" "$BOT_TOKEN"`, "_", f).Output()
+	out, err := exec.Command("bash", "-c", `set -eu; source "$1"; printf '%s|%s|%s|%s' "$MODE" "$NAME" "$BOT_TOKEN" "$MIGRATE_FROM"`, "_", f).Output()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(out) != "aio|It's $(rm -rf /) `x`|1:AA'b" {
+	if string(out) != "aio|It's $(rm -rf /) `x`|1:AA'b|vynm1.abc" {
 		t.Fatalf("round trip: %q", out)
 	}
 	for _, l := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
@@ -55,7 +58,7 @@ func TestStateKeepsAnswersButFlagsWin(t *testing.T) {
 	if err := os.WriteFile(sentinel, []byte("keep"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	saveState(path, &state{Answers: Answers{Mode: "aio", Domain: "old.example.com", BotToken: "1:AAx", SubPath: "/sub/"}, Security: []string{"port"}})
+	saveState(path, &state{Answers: Answers{Mode: "aio", Domain: "old.example.com", BotToken: "1:AAx", SubPath: "/sub/", MigrateFrom: "vynm1.saved"}, Security: []string{"port"}})
 	if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0o600 {
 		t.Fatalf("state file must be root-only: %v %v", fi, err)
 	}
@@ -71,7 +74,7 @@ func TestStateKeepsAnswersButFlagsWin(t *testing.T) {
 	}
 	a := &Answers{Domain: "flag.example.com", AdminLogin: "admin"}
 	a.restore(&s.Answers, Options{Domain: "flag.example.com"})
-	if a.Domain != "flag.example.com" || a.BotToken != "1:AAx" || a.SubPath != "/sub/" || a.AdminLogin != "admin" {
+	if a.Domain != "flag.example.com" || a.BotToken != "1:AAx" || a.SubPath != "/sub/" || a.AdminLogin != "admin" || a.MigrateFrom != "vynm1.saved" {
 		t.Fatalf("restore: %+v", a)
 	}
 	if loadState(filepath.Join(t.TempDir(), "none")) != nil {
@@ -86,15 +89,15 @@ func TestShellStripsLineBreaksAndSubPathRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSuffix(buf.String(), "\n"), "\n")
-	if len(lines) != 25 {
-		t.Fatalf("expected 25 single-line assignments, got %d:\n%s", len(lines), buf.String())
+	if len(lines) != 26 {
+		t.Fatalf("expected 26 single-line assignments, got %d:\n%s", len(lines), buf.String())
 	}
 	if cleanSubPath("/") != "/" || cleanSubPath("sub") != "/sub/" || cleanSubPath("") != "" {
 		t.Fatalf("cleanSubPath: %q %q %q", cleanSubPath("/"), cleanSubPath("sub"), cleanSubPath(""))
 	}
-	cache := &dnsCache{m: map[string]DNSStatus{
-		"panel.example.com@203.0.113.10": {OK: true, Message: "✓ 203.0.113.10"},
-		"sub.example.com@203.0.113.10":   {OK: true, Message: "✓ 203.0.113.10"},
+	cache := &dnsCache{m: map[string]dnsEntry{
+		"panel.example.com@203.0.113.10": {status: DNSStatus{OK: true, Message: "✓ 203.0.113.10"}},
+		"sub.example.com@203.0.113.10":   {status: DNSStatus{OK: true, Message: "✓ 203.0.113.10"}},
 	}}
 	sum := summary(a, "panel.example.com", true, []string{"firewall"}, cache, func(string) string { return "203.0.113.10" }, nil)
 	for _, want := range []string{
@@ -176,9 +179,9 @@ func TestApplyBackupSetupAndSummary(t *testing.T) {
 		a.Email != "ops@example.com" || a.Name != "Нидерланды" || a.Country != "NL" || a.AdminLogin != "chief" {
 		t.Fatalf("applyBackupSetup mismatch: %+v", a)
 	}
-	cache := &dnsCache{m: map[string]DNSStatus{
-		"vpn.example.com@203.0.113.50": {OK: true, Message: "✓ 203.0.113.50"},
-		"sub.example.com@203.0.113.50": {OK: true, Message: "✓ 203.0.113.50"},
+	cache := &dnsCache{m: map[string]dnsEntry{
+		"vpn.example.com@203.0.113.50": {status: DNSStatus{OK: true, Message: "✓ 203.0.113.50"}},
+		"sub.example.com@203.0.113.50": {status: DNSStatus{OK: true, Message: "✓ 203.0.113.50"}},
 	}}
 	sum := summary(a, a.Domain, true, []string{"firewall"}, cache, func(string) string { return "203.0.113.50" }, info)
 	for _, want := range []string{
@@ -190,5 +193,104 @@ func TestApplyBackupSetupAndSummary(t *testing.T) {
 		if !strings.Contains(sum, want) {
 			t.Fatalf("restored summary missing %q:\n%s", want, sum)
 		}
+	}
+}
+
+func TestDNSCacheNegativeTTLAndReset(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	var calls atomic.Int32
+	c := &dnsCache{
+		m:      map[string]dnsEntry{},
+		negTTL: 5 * time.Second,
+		now:    func() time.Time { return now },
+		lookup: func(_ context.Context, domain, want string) DNSStatus {
+			n := calls.Add(1)
+			if n == 1 {
+				return DNSStatus{OK: false, Message: "✗ нет A-записи"}
+			}
+			return DNSStatus{OK: true, Message: "✓ " + domain + " → " + want}
+		},
+	}
+
+	// First check returns negative and is cached within negTTL.
+	st1 := c.status("nl.example.com", "203.0.113.10")
+	if st1.OK || calls.Load() != 1 {
+		t.Fatalf("first check: st=%+v calls=%d", st1, calls.Load())
+	}
+	now = now.Add(3 * time.Second)
+	st2 := c.status("nl.example.com", "203.0.113.10")
+	if st2.OK || calls.Load() != 1 {
+		t.Fatalf("negative result should stay cached before TTL: st=%+v calls=%d", st2, calls.Load())
+	}
+
+	// After negTTL expires, lookup runs again and sees the newly created A record.
+	now = now.Add(3 * time.Second)
+	st3 := c.status("nl.example.com", "203.0.113.10")
+	if !st3.OK || calls.Load() != 2 {
+		t.Fatalf("negative entry should expire after TTL: st=%+v calls=%d", st3, calls.Load())
+	}
+
+	// Positive entry stays cached beyond negTTL until reset().
+	now = now.Add(time.Minute)
+	if st4 := c.status("nl.example.com", "203.0.113.10"); !st4.OK || calls.Load() != 2 {
+		t.Fatalf("positive entry should stay cached: st=%+v calls=%d", st4, calls.Load())
+	}
+	c.reset()
+	if st5 := c.status("nl.example.com", "203.0.113.10"); !st5.OK || calls.Load() != 3 {
+		t.Fatalf("reset must force a fresh lookup: st=%+v calls=%d", st5, calls.Load())
+	}
+}
+
+func TestDNSCachePeekNonBlocking(t *testing.T) {
+	release := make(chan struct{})
+	done := make(chan struct{})
+	c := &dnsCache{
+		m:        map[string]dnsEntry{},
+		pending:  map[string]bool{},
+		latest:   map[string]string{},
+		negTTL:   5 * time.Second,
+		debounce: 0,
+		lookup: func(_ context.Context, domain, want string) DNSStatus {
+			<-release
+			defer close(done)
+			return DNSStatus{OK: true, Message: "✓ " + domain + " → " + want}
+		},
+	}
+
+	start := time.Now()
+	msg := c.peek("nl.example.com", "203.0.113.10")
+	if time.Since(start) > 100*time.Millisecond {
+		t.Fatalf("peek blocked for %v", time.Since(start))
+	}
+	if !strings.Contains(msg, "проверка DNS") {
+		t.Fatalf("expected pending message, got %q", msg)
+	}
+	close(release)
+	<-done
+	// Wait briefly for map update under mutex.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if got := c.peek("nl.example.com", "203.0.113.10"); strings.HasPrefix(got, "✓") {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("cached result never appeared: %q", c.peek("nl.example.com", "203.0.113.10"))
+}
+
+func TestSummaryReportDNSFlagAndMigrateMode(t *testing.T) {
+	badCache := &dnsCache{m: map[string]dnsEntry{
+		"bad.example.com@203.0.113.10": {status: DNSStatus{OK: false, Message: "✗ нет A-записи"}, checkedAt: time.Now()},
+	}}
+	a := &Answers{Mode: "aio", PublicIP: "203.0.113.10", Country: "NL"}
+	sum, ok := summaryReport(a, "bad.example.com", true, []string{"firewall"}, badCache, func(string) string { return "203.0.113.10" }, nil)
+	if ok || !strings.Contains(sum, "✗ нет A-записи") {
+		t.Fatalf("expected dnsOK=false on DNS error, got ok=%v:\n%s", ok, sum)
+	}
+
+	mig := &Answers{Mode: "migrate", MigrateFrom: "vynm1.supersecrettokenvalue"}
+	migSum, migOK := summaryReport(mig, "", false, []string{"firewall"}, newDNSCache(), func(string) string { return "" }, nil)
+	if !migOK || !strings.Contains(migSum, "vynm1.") || !strings.Contains(migSum, "переезд") {
+		t.Fatalf("unexpected migrate summary (ok=%v):\n%s", migOK, migSum)
 	}
 }

@@ -15,7 +15,7 @@ export default {
   restarting_services: 'Перезапуск служб',
   show_update_log: 'Показать лог обновления',
   the_panel_is_not_responding: 'Панель не отвечает: похоже, она сейчас перезапускается на обновление. Окно спросит ещё раз само.',
-  the_panel_will_restart_and: 'Панель перезапустится, и страница обновится сама.',
+  the_panel_will_restart_and: 'Панель перезапустится — после завершения нажмите «Обновить страницу».',
   the_update_failed_if_the: 'Обновление не удалось. Если новая версия не запустилась, вернулась прежняя: сервер работает на ней.',
   the_update_finished_with_errors: 'Обновление завершилось с ошибками',
   update: 'Обновление · {name}',
@@ -36,4 +36,7 @@ export default {
   up_to_date_no_ver: 'Обновлений нет',
   updates_found: 'Доступна версия {latest} (устарело серверов: {count})',
   last_checked: 'Последняя проверка: {v}',
+  scroll_to_bottom: 'Вниз',
+  retry_update: 'Повторить',
+  release_notes: 'Что нового',
 }

@@ -106,6 +106,11 @@ func UpdateAPIToken(ctx context.Context, q DBTX, t *APIToken) error {
 		t.Name, strings.Join(t.Scopes, ","), strings.Join(t.CIDRs, ","), t.RateLimit, t.ExpiresAt, t.ID)
 }
 
+// RotateAPIToken replaces the prefix and hash of an active (non-revoked) token.
+func RotateAPIToken(ctx context.Context, q DBTX, id int64, prefix, hash string) error {
+	return execOne(ctx, q, `UPDATE api_tokens SET prefix=?, hash=? WHERE id=? AND revoked_at IS NULL`, prefix, hash, id)
+}
+
 // RevokeAPIToken switches a token off for good.
 func RevokeAPIToken(ctx context.Context, q DBTX, id int64) error {
 	return execOne(ctx, q, `UPDATE api_tokens SET revoked_at=? WHERE id=? AND revoked_at IS NULL`, unix(), id)
@@ -488,4 +493,22 @@ func WebhookResult(ctx context.Context, q DBTX, id int64, status int, ok, gaveUp
 	}
 	_, err := q.ExecContext(ctx, `UPDATE webhooks SET last_at=?, last_status=? WHERE id=?`, unix(), status, id)
 	return err
+}
+
+// RequeueFailedDeliveries marks up to limit newest failed deliveries of webhookID as pending again.
+func RequeueFailedDeliveries(ctx context.Context, q DBTX, webhookID int64, limit int) (int64, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	res, err := q.ExecContext(ctx, `UPDATE webhook_deliveries
+		SET state='pending', attempts=0, next_at=?, error='', revision=revision+1
+		WHERE id IN (
+			SELECT id FROM webhook_deliveries
+			WHERE webhook_id=? AND state='failed' AND type<>'ping'
+			ORDER BY id DESC LIMIT ?
+		)`, unix(), webhookID, limit)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }

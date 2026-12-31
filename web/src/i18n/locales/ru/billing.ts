@@ -81,4 +81,9 @@ export default {
   week: 'неделю',
   wk: 'нед.',
   note: 'Заметка',
+  extend_confirm: 'Продлить «{name}» до {date}?',
+  extend_btn: 'Продлить',
+  extended_to: 'Оплата продлена до {date}',
+  more_due_soon: '+{n} ещё скоро',
+  show_due_soon_hint: 'Показать все ближайшие и просроченные платежи',
 }

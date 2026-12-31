@@ -39,6 +39,11 @@ let tgInited = false
 let safeTop = 0
 let contentTop = 0
 let safeBottom = 0
+let backButtonHandler: (() => void) | null = null
+let backButtonWanted = false
+let backButtonSent: boolean | null = null
+const closingGuards = new Set<string>()
+let closingConfirmSent: boolean | null = null
 
 function applyInsets() {
   const root = document.documentElement
@@ -47,6 +52,10 @@ function applyInsets() {
 }
 
 function handleIncoming(eventType: string, eventData: any) {
+  if (eventType === 'back_button_pressed') {
+    backButtonHandler?.()
+    return
+  }
   if (!eventData || typeof eventData !== 'object') return
   if (eventType === 'safe_area_changed') {
     safeTop = Number(eventData.top) || 0
@@ -56,6 +65,43 @@ function handleIncoming(eventType: string, eventData: any) {
     contentTop = Number(eventData.top) || 0
     applyInsets()
   }
+}
+
+// syncTelegramThemeColors синхронизирует цвета шапки и фона Telegram Mini App с текущей темой.
+export function syncTelegramThemeColors() {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return
+  if (!tgInited && !document.documentElement.classList.contains('tg-app')) return
+  const bg = getComputedStyle(document.documentElement).getPropertyValue('--mantle').trim() || '#191c20'
+  postEvent('web_app_set_header_color', { color: bg })
+  postEvent('web_app_set_background_color', { color: bg })
+}
+
+// setTelegramBackButton показывает/скрывает нативную кнопку «Назад» в Telegram Mini App.
+export function setTelegramBackButton(visible: boolean, onClick?: () => void) {
+  backButtonWanted = visible
+  backButtonHandler = visible ? (onClick ?? null) : null
+  if (!tgInited) return
+  if (backButtonSent !== visible) {
+    backButtonSent = visible
+    postEvent('web_app_setup_back_button', { is_visible: visible })
+  }
+}
+
+// setTelegramClosingGuard управляет подтверждением закрытия Mini App по именованным источникам.
+export function setTelegramClosingGuard(source: string, need: boolean) {
+  if (need) closingGuards.add(source)
+  else closingGuards.delete(source)
+  const active = closingGuards.size > 0
+  if (!tgInited) return
+  if (closingConfirmSent !== active) {
+    closingConfirmSent = active
+    postEvent('web_app_setup_closing_behavior', { need_confirmation: active })
+  }
+}
+
+// setTelegramClosingConfirmation включает/выключает подтверждение закрытия Telegram Mini App.
+export function setTelegramClosingConfirmation(need: boolean) {
+  setTelegramClosingGuard('default', need)
 }
 
 // setTelegramFullscreen переключает полноэкранный режим Mini App (Bot API 8.0+: на ПК
@@ -69,7 +115,7 @@ export function initTelegramMiniApp(fullscreen: boolean) {
   document.documentElement.classList.add('tg-app')
   if (!tgInited) {
     tgInited = true
-    // Подписка на события safe-area от Telegram Desktop / iOS / Android / Web.
+    // Подписка на события safe-area и BackButton от Telegram Desktop / iOS / Android / Web.
     const w = window as any
     w.Telegram = w.Telegram || {}
     w.Telegram.WebView = w.Telegram.WebView || {}
@@ -87,13 +133,19 @@ export function initTelegramMiniApp(fullscreen: boolean) {
       } catch { /* чужое сообщение */ }
     })
 
-    const bg = getComputedStyle(document.documentElement).getPropertyValue('--mantle').trim() || '#191c20'
     postEvent('web_app_ready')
     postEvent('web_app_expand')
-    postEvent('web_app_set_header_color', { color: bg })
-    postEvent('web_app_set_background_color', { color: bg })
+    syncTelegramThemeColors()
     postEvent('web_app_request_safe_area')
     postEvent('web_app_request_content_safe_area')
+    if (backButtonWanted) {
+      backButtonSent = true
+      postEvent('web_app_setup_back_button', { is_visible: true })
+    }
+    if (closingGuards.size > 0) {
+      closingConfirmSent = true
+      postEvent('web_app_setup_closing_behavior', { need_confirmation: true })
+    }
   }
   if (fullscreen) {
     postEvent('web_app_request_fullscreen')

@@ -1,7 +1,7 @@
 import { useState } from 'react'
-import { ApiToken, del, get, Integrations, patch, post } from '../api'
+import { ApiToken, del, get, Integrations, patch, post, RotateTokenResult } from '../api'
 import { ago, date, dateTime } from '../format'
-import { Badge, CopyField, Empty, Field, Icon, Info, Loading, Modal, Select, useAction, useConfirm, useLoad } from '../ui'
+import { Badge, CopyField, Empty, Field, Icon, Loading, Modal, Select, useAction, useConfirm, useLoad } from '../ui'
 import { Key, t, Trans } from '../i18n'
 import { snippet } from '../apiSnippets'
 import { Webhooks } from './ApiWebhooks'
@@ -45,7 +45,7 @@ export function Api() {
         </div>
       </div>
       {tab === 'start' && <Start d={d} go={setTab} />}
-      {tab === 'tokens' && <Tokens d={d} reload={info.reload} />}
+      {tab === 'tokens' && <Tokens d={d} reload={info.reload} onTestToken={(secret) => { setToken(secret); setTab('tester') }} />}
       {tab === 'webhooks' && <Webhooks d={d} reload={info.reload} />}
       {tab === 'tester' && <Tester d={d} token={token} setToken={setToken} reloadTokens={info.reload} />}
       {tab === 'events' && <Events d={d} />}
@@ -131,11 +131,15 @@ const presets: { id: string; label: Key; scopes: string[] }[] = [
   { id: 'full', label: 'integrations.preset_full', scopes: ['users:read', 'users:write', 'groups:read', 'templates:read', 'nodes:read', 'stats:read', 'events:read'] },
 ]
 
-function Tokens({ d, reload }: { d: Integrations; reload: () => void }) {
+const SEVEN_DAYS_SEC = 7 * 86400
+
+function Tokens({ d, reload, onTestToken }: { d: Integrations; reload: () => void; onTestToken: (secret: string) => void }) {
   const [form, setForm] = useState<ApiToken | 'new' | null>(null)
-  const [made, setMade] = useState<{ token: ApiToken; secret: string } | null>(null)
+  const [made, setMade] = useState<{ token: ApiToken; secret: string; rotated?: boolean } | null>(null)
   const act = useAction()
   const confirm = useConfirm()
+  const nowSec = Math.floor(Date.now() / 1000)
+
   return (
     <div className="card">
       <div className="card-head">
@@ -152,31 +156,44 @@ function Tokens({ d, reload }: { d: Integrations; reload: () => void }) {
               </tr>
             </thead>
             <tbody>
-              {d.tokens.map((k) => (
-                <tr key={k.id} style={k.state !== 'active' ? { opacity: 0.6 } : undefined}>
-                  <td><b>{k.name}</b><div className="small muted mono">{k.prefix}…</div></td>
-                  <td><div className="badges">{k.scopes.map((s) => <Badge key={s} color={s === 'users:delete' ? 'pink' : undefined}>{s}</Badge>)}</div></td>
-                  <td className="small">{k.cidrs.length ? k.cidrs.join(', ') : <span className="muted">{t('integrations.anywhere')}</span>}</td>
-                  <td className="small nowrap">{k.lastUsedAt ? <>{ago(k.lastUsedAt)}<div className="muted mono">{k.lastUsedIp}</div></> : <span className="muted">{t('integrations.never_used')}</span>}
-                    {k.uses > 0 && <div className="muted">{t('integrations.uses', { n: k.uses })}</div>}</td>
-                  <td className="small nowrap">
-                    <Badge color={k.state === 'active' ? 'green' : k.state === 'expired' ? 'amber' : 'pink'} dot>{t(stateText[k.state])}</Badge>
-                    <div className="muted">{k.expiresAt ? t('integrations.expires', { date: date(k.expiresAt) }) : t('integrations.no_expiry')}</div>
-                  </td>
-                  <td className="nowrap" style={{ textAlign: 'right' }}>
-                    {k.state === 'active' && <button className="btn ghost icon sm" title={t('common.edit')} onClick={() => setForm(k)}><Icon name="edit" /></button>}
-                    {k.state === 'active'
-                      ? <button className="btn ghost icon sm" title={t('integrations.revoke')} onClick={async () => {
-                        if (await confirm(t('integrations.revoke_confirm', { name: k.name }), t('integrations.revoke')))
-                          act(() => post(`integrations/tokens/${k.id}/revoke`), t('integrations.revoked')).then(reload)
-                      }}><Icon name="power" /></button>
-                      : <button className="btn ghost icon sm" title={t('integrations.remove_from_list')} onClick={async () => {
-                        if (await confirm(t('integrations.remove_confirm', { name: k.name }), t('integrations.remove_from_list')))
-                          act(() => del(`integrations/tokens/${k.id}`)).then(reload)
-                      }}><Icon name="trash" /></button>}
-                  </td>
-                </tr>
-              ))}
+              {d.tokens.map((k) => {
+                const expiringSoon = k.state === 'active' && k.expiresAt !== null && k.expiresAt > nowSec && (k.expiresAt - nowSec) <= SEVEN_DAYS_SEC
+                return (
+                  <tr key={k.id} style={k.state !== 'active' ? { opacity: 0.6 } : undefined}>
+                    <td><b>{k.name}</b><div className="small muted mono">{k.prefix}…</div></td>
+                    <td><div className="badges">{k.scopes.map((s) => <Badge key={s} color={s === 'users:delete' ? 'pink' : undefined}>{s}</Badge>)}</div></td>
+                    <td className="small">{k.cidrs.length ? k.cidrs.join(', ') : <span className="muted">{t('integrations.anywhere')}</span>}</td>
+                    <td className="small nowrap">{k.lastUsedAt ? <>{ago(k.lastUsedAt)}<div className="muted mono">{k.lastUsedIp}</div></> : <span className="muted">{t('integrations.never_used')}</span>}
+                      {k.uses > 0 && <div className="muted">{t('integrations.uses', { n: k.uses })}</div>}</td>
+                    <td className="small nowrap">
+                      <div className="badges">
+                        <Badge color={k.state === 'active' ? 'green' : k.state === 'expired' ? 'amber' : 'pink'} dot>{t(stateText[k.state])}</Badge>
+                        {expiringSoon && <Badge color="amber">{t('integrations.expiring_soon')}</Badge>}
+                      </div>
+                      <div className="muted">{k.expiresAt ? t('integrations.expires', { date: date(k.expiresAt) }) : t('integrations.no_expiry')}</div>
+                    </td>
+                    <td className="nowrap" style={{ textAlign: 'right' }}>
+                      {k.state === 'active' && <button className="btn ghost icon sm" title={t('common.edit')} onClick={() => setForm(k)}><Icon name="edit" /></button>}
+                      {k.state === 'active' && (
+                        <button className="btn ghost icon sm" title={t('integrations.rotate_token')} onClick={async () => {
+                          if (!(await confirm(t('integrations.rotate_token_confirm', { name: k.name }), t('integrations.rotate_token')))) return
+                          const r = await act(() => post<RotateTokenResult>(`integrations/tokens/${k.id}/rotate`), t('integrations.token_rotated'))
+                          if (r) { setMade({ ...r, rotated: true }); reload() }
+                        }}><Icon name="refresh" /></button>
+                      )}
+                      {k.state === 'active'
+                        ? <button className="btn ghost icon sm" title={t('integrations.revoke')} onClick={async () => {
+                          if (await confirm(t('integrations.revoke_confirm', { name: k.name }), t('integrations.revoke')))
+                            act(() => post(`integrations/tokens/${k.id}/revoke`), t('integrations.revoked')).then(reload)
+                        }}><Icon name="power" /></button>
+                        : <button className="btn ghost icon sm" title={t('integrations.remove_from_list')} onClick={async () => {
+                          if (await confirm(t('integrations.remove_confirm', { name: k.name }), t('integrations.remove_from_list')))
+                            act(() => del(`integrations/tokens/${k.id}`)).then(reload)
+                        }}><Icon name="trash" /></button>}
+                    </td>
+                  </tr>
+                )
+              })}
             </tbody>
           </table>
         </div>
@@ -184,7 +201,18 @@ function Tokens({ d, reload }: { d: Integrations; reload: () => void }) {
       {form && <TokenForm d={d} token={form === 'new' ? null : form} onClose={() => setForm(null)}
         onSaved={(r) => { setForm(null); reload(); if (r) setMade(r) }} />}
       {made && (
-        <Modal title={t('integrations.token_created')} onClose={() => setMade(null)} footer={<button className="btn primary" onClick={() => setMade(null)}>{t('integrations.done')}</button>}>
+        <Modal
+          title={made.rotated ? t('integrations.token_rotated_title') : t('integrations.token_created')}
+          onClose={() => setMade(null)}
+          footer={
+            <>
+              <button type="button" className="btn" onClick={() => { const s = made.secret; setMade(null); onTestToken(s) }}>
+                <Icon name="code" />{' '}{t('integrations.test_in_tester')}
+              </button>
+              <button type="button" className="btn primary" onClick={() => setMade(null)}>{t('integrations.done')}</button>
+            </>
+          }
+        >
           <div className="alert amber" style={{ marginBottom: 14 }}>{t('integrations.token_warn')}</div>
           <CopyField value={made.secret} wrap />
           <div className="small muted" style={{ margin: '14px 0 6px' }}>{t('integrations.token_try')}</div>
@@ -204,13 +232,23 @@ const expiryOptions: { id: string; label: Key; days: number }[] = [
 ]
 
 function TokenForm({ d, token, onClose, onSaved }: { d: Integrations; token: ApiToken | null; onClose: () => void; onSaved: (r?: { token: ApiToken; secret: string }) => void }) {
+  const initialScopes = token?.scopes ?? presets[0].scopes
+  const initialCidrs = (token?.cidrs ?? []).join('\n')
+  const initialRate = token?.rateLimit ? String(token.rateLimit) : ''
+  const initialExpiry = token ? 'keep' : '90'
   const [name, setName] = useState(token?.name ?? '')
-  const [scopes, setScopes] = useState<string[]>(token?.scopes ?? presets[0].scopes)
-  const [cidrs, setCidrs] = useState((token?.cidrs ?? []).join('\n'))
-  const [rate, setRate] = useState(token?.rateLimit ? String(token.rateLimit) : '')
-  const [expiry, setExpiry] = useState(token ? 'keep' : '90')
+  const [scopes, setScopes] = useState<string[]>(initialScopes)
+  const [cidrs, setCidrs] = useState(initialCidrs)
+  const [rate, setRate] = useState(initialRate)
+  const [expiry, setExpiry] = useState(initialExpiry)
   const act = useAction()
   const preset = presets.find((p) => p.scopes.length === scopes.length && p.scopes.every((s) => scopes.includes(s)))?.id ?? 'custom'
+  const dirty =
+    name !== (token?.name ?? '') ||
+    cidrs !== initialCidrs ||
+    rate !== initialRate ||
+    expiry !== initialExpiry ||
+    JSON.stringify([...scopes].sort()) !== JSON.stringify([...initialScopes].sort())
 
   const save = async () => {
     let expiresAt: number | null = null
@@ -228,7 +266,7 @@ function TokenForm({ d, token, onClose, onSaved }: { d: Integrations; token: Api
     }
   }
   return (
-    <Modal title={token ? t('integrations.edit_token', { name: token.name }) : t('integrations.create_token')} onClose={onClose}
+    <Modal title={token ? t('integrations.edit_token', { name: token.name }) : t('integrations.create_token')} onClose={onClose} dirty={dirty}
       footer={<><button className="btn ghost" onClick={onClose}>{t('integrations.cancel')}</button><button className="btn primary" disabled={!name.trim() || scopes.length === 0} onClick={save}>{token ? t('integrations.save') : t('integrations.create_token')}</button></>}>
       <Field label={t('integrations.f_name')} help={t('integrations.f_name_help')}>
         <input className="input" value={name} maxLength={64} autoFocus onChange={(e) => setName(e.target.value)} />

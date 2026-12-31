@@ -31,4 +31,16 @@ export default {
   onboarding_engineer: 'Полный доступ к конфигам Xray и nginx по нодам, чертежам протоколов, клиентским YAML/JSON шаблонам и API.',
   onboarding_migrant: 'Я переехал с другой панели (Remnawave, 3x-ui) — помочь с переносом пользователей',
   nodes_vycheck: 'Общая проверка',
+
+  quick_jump: 'Быстрый переход',
+  quick_jump_placeholder: 'Перейти к разделу, пользователю, ноде или группе…',
+  quick_jump_empty: 'Ничего не найдено',
+  quick_jump_actions: 'Действия',
+  quick_jump_sections: 'Разделы',
+  quick_jump_new_user: 'Новый пользователь',
+  quick_jump_add_node: 'Добавить ноду',
+  quick_jump_demo_on: 'Включить демо-режим',
+  quick_jump_demo_off: 'Выключить демо-режим',
+  quick_jump_hint: '↑↓ выбор · Enter открыть · Esc закрыть',
+  demo_active_hint: 'Демо-режим активен — нажмите, чтобы выключить',
 }

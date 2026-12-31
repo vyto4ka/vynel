@@ -3,6 +3,7 @@ import { ApiError, get, post, UpdateInfo, UpdateNode } from './api'
 import { setCacheEntry } from './cache'
 import { fmtVersion } from './format'
 import { Badge, copyText, Icon, Modal, Tabs, useAction, useConfirm, useLoad, useToast } from './ui'
+import { openExternal } from './telegram'
 import { t, Trans } from './i18n'
 
 type RunResult = { started: string[]; startedIds?: number[]; panelStarted?: boolean; targets?: UpdateNode[]; failed: Record<string, string> }
@@ -206,10 +207,19 @@ function stripLogs(info: UpdateInfo): UpdateInfo {
   }
 }
 
+function releaseNotesUrl(info: UpdateInfo): string | null {
+  const raw = (info.latest || '').trim()
+  if (!raw || info.channel === 'dev') return null
+  const tag = raw.startsWith('v') ? raw : `v${raw}`
+  return `https://github.com/vyto4ka/vynel/releases/tag/${encodeURIComponent(tag)}`
+}
+
 export function UpdateLog({ id, name, targets, onClose }: { id: number; name: string; targets?: LogTarget[]; onClose: () => void }) {
   const list: LogTarget[] = targets && targets.length > 0 ? targets : [{ id, name }]
+  const [hiddenIds, setHiddenIds] = useState<number[]>([])
+  const visibleList = list.filter((x) => !hiddenIds.includes(x.id))
   const [curId, setCurId] = useState(id)
-  const curTarget = list.find((x) => x.id === curId) || list[0]
+  const curTarget = visibleList.find((x) => x.id === curId) || visibleList[0] || list[0]
   const [byId, setById] = useState<Record<number, UpdateNode>>(() => {
     const init: Record<number, UpdateNode> = {}
     for (const item of list) {
@@ -226,13 +236,17 @@ export function UpdateLog({ id, name, targets, onClose }: { id: number; name: st
   })
   const [isOffline, setIsOffline] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [retrying, setRetrying] = useState(false)
+  const [pollEpoch, setPollEpoch] = useState(0)
+  const [showScrollBtn, setShowScrollBtn] = useState(false)
+  const stickRef = useRef(true)
   const byIdRef = useRef(byId)
   byIdRef.current = byId
   const loadedRef = useRef(loadedIds)
   loadedRef.current = loadedIds
-  const listRef = useRef(list)
-  listRef.current = list
-  const listKey = list.map((x) => x.id).join(',')
+  const listRef = useRef(visibleList)
+  listRef.current = visibleList
+  const listKey = visibleList.map((x) => x.id).join(',')
 
   useEffect(() => {
     setById((prev) => {
@@ -329,7 +343,7 @@ export function UpdateLog({ id, name, targets, onClose }: { id: number; name: st
       if (timer !== undefined) clearTimeout(timer)
       ac?.abort()
     }
-  }, [listKey])
+  }, [listKey, pollEpoch])
 
   const shown = byId[curTarget.id] || null
   const logLoaded = !!loadedIds[curTarget.id] || !!shown?.log
@@ -339,32 +353,122 @@ export function UpdateLog({ id, name, targets, onClose }: { id: number; name: st
   const showOffline = isOffline && !(finished && logLoaded)
   const offlineNote = showOffline && <div className="alert amber" style={{ marginBottom: 14 }}>{t('updates.the_panel_is_not_responding')}</div>
   const errorNote = !showOffline && error && <div className="alert pink" style={{ marginBottom: 14 }}>{error}</div>
-  useTick(!!shown?.updating || list.some((x) => byId[x.id]?.updating))
+  useTick(!!shown?.updating || visibleList.some((x) => byId[x.id]?.updating))
   const pre = useRef<HTMLPreElement>(null)
+
+  const handleLogScroll = () => {
+    const el = pre.current
+    if (!el) return
+    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48
+    stickRef.current = atBottom
+    setShowScrollBtn(!atBottom && el.scrollHeight > el.clientHeight + 48)
+  }
+
+  const scrollToBottom = () => {
+    const el = pre.current
+    stickRef.current = true
+    setShowScrollBtn(false)
+    if (el) el.scrollTop = el.scrollHeight
+  }
+
   useEffect(() => {
+    stickRef.current = true
+    setShowScrollBtn(false)
     if (pre.current) pre.current.scrollTop = pre.current.scrollHeight
-  }, [shown?.log, curTarget.id])
+  }, [curTarget.id])
+
+  useEffect(() => {
+    const el = pre.current
+    if (!el) return
+    if (stickRef.current) {
+      el.scrollTop = el.scrollHeight
+      setShowScrollBtn(false)
+    } else if (el.scrollHeight > el.clientHeight + 48) {
+      setShowScrollBtn(true)
+    }
+  }, [shown?.log])
+
+  const retryTarget = async () => {
+    if (retrying) return
+    setRetrying(true)
+    try {
+      const target = curTarget.id === 0 ? 'panel' : 'node'
+      const body = curTarget.id === 0 ? { target } : { target, id: curTarget.id }
+      const r = await act(() => post<RunResult>('updates/run', body))
+      if (!r) return
+      if (r.started.length) toast(t('updates.command_sent_to', { v: r.started.join(', ') }))
+      for (const [n, err] of Object.entries(r.failed)) toast(`${n}: ${err}`, true)
+      if (r.startedIds && r.startedIds.includes(curTarget.id)) {
+        const snap = (r.targets || []).find((x) => x.id === curTarget.id)
+        const prev = byIdRef.current[curTarget.id]
+        const nowSec = Math.floor(Date.now() / 1000)
+        const nextNode: UpdateNode = snap || {
+          id: curTarget.id,
+          code: prev?.code || '',
+          name: curTarget.name,
+          flag: prev?.flag || '',
+          local: curTarget.id === 0,
+          online: true,
+          version: prev?.version || '',
+          available: prev?.available ?? false,
+          updating: true,
+          state: 'sent',
+          startedAt: nowSec,
+          log: '',
+        }
+        const nextById = { ...byIdRef.current, [curTarget.id]: nextNode }
+        const nextLoaded = { ...loadedRef.current, [curTarget.id]: !!nextNode.log }
+        byIdRef.current = nextById
+        loadedRef.current = nextLoaded
+        setById(nextById)
+        setLoadedIds(nextLoaded)
+        stickRef.current = true
+        setShowScrollBtn(false)
+        setPollEpoch((n) => n + 1)
+      }
+    } finally {
+      setRetrying(false)
+    }
+  }
+
+  const dismissCurrent = async () => {
+    const r = await act(() => post('updates/dismiss', { id: curTarget.id }))
+    if (r === undefined) return
+    const nextHidden = [...hiddenIds, curTarget.id]
+    const remaining = list.filter((x) => !nextHidden.includes(x.id))
+    if (remaining.length === 0) {
+      onClose()
+    } else {
+      setHiddenIds(nextHidden)
+      setCurId(remaining[0].id)
+    }
+  }
 
   const steps: [string, string][] = [['sent', t('updates.command_sent_2')], ['running', t('updates.downloading_and_installing')], ['restarting', t('updates.restarting_services')], ['done', t('common.done')]]
   const at = shown ? Math.max(0, steps.findIndex(([k]) => k === shown.state)) : 0
   return (
     <Modal title={t('updates.update', { name: curTarget.name })} onClose={onClose} wide footer={<>
       {shown?.log && (
-        <button className="btn ghost" onClick={() => copyText(shown.log!).then(() => toast(t('ui.copied')))}>
+        <button type="button" className="btn ghost" onClick={() => copyText(shown.log!).then(() => toast(t('ui.copied')))}>
           <Icon name="copy" /> {t('ui.copy')}
         </button>
       )}
-      {finished && <button className="btn ghost" onClick={async () => { await act(() => post('updates/dismiss', { id: curTarget.id })); onClose() }}>{t('updates.hide_status')}</button>}
-      {curTarget.id === 0 && shown?.state === 'done' && (
-        <button className="btn" onClick={() => location.reload()}><Icon name="refresh" /> {t('updates.reload_page')}</button>
+      {shown?.state === 'failed' && (
+        <button type="button" className="btn" disabled={retrying} onClick={retryTarget}>
+          {retrying ? <span className="spinner" /> : <Icon name="refresh" />} {t('updates.retry_update')}
+        </button>
       )}
-      <button className="btn primary" onClick={onClose}>{t('common.close')}</button>
+      {finished && <button type="button" className="btn ghost" onClick={dismissCurrent}>{t('updates.hide_status')}</button>}
+      {curTarget.id === 0 && shown?.state === 'done' && (
+        <button type="button" className="btn" onClick={() => location.reload()}><Icon name="refresh" /> {t('updates.reload_page')}</button>
+      )}
+      <button type="button" className="btn primary" onClick={onClose}>{t('common.close')}</button>
     </>}>
-      {list.length > 1 && (
+      {visibleList.length > 1 && (
         <Tabs
           value={String(curTarget.id)}
           onChange={(v) => setCurId(Number(v))}
-          items={list.map((x) => {
+          items={visibleList.map((x) => {
             const st = byId[x.id]
             return {
               id: String(x.id),
@@ -384,7 +488,9 @@ export function UpdateLog({ id, name, targets, onClose }: { id: number; name: st
         showOffline ? (
           <>
             {offlineNote}
-            <pre ref={pre} className="code update-log">{t('updates.waiting_for_the_first_log')}</pre>
+            <div className="update-log-wrap">
+              <pre ref={pre} className="code update-log" onScroll={handleLogScroll}>{t('updates.waiting_for_the_first_log')}</pre>
+            </div>
           </>
         ) : error ? <div className="alert pink">{error}</div> : <div className="muted">{t('common.loading')}</div>
       ) : (
@@ -403,7 +509,14 @@ export function UpdateLog({ id, name, targets, onClose }: { id: number; name: st
                   {shown.updating && shown.startedAt ? <div className="muted">{elapsed(shown.startedAt)}</div> : null}
                 </div>
               )}
-          <pre ref={pre} className="code update-log">{shown.log || (!logLoaded ? (shown.updating || showOffline ? t('updates.waiting_for_the_first_log') : t('common.loading')) : shown.updating ? t('updates.waiting_for_the_first_log') : t('updates.no_log_this_server_has'))}</pre>
+          <div className="update-log-wrap">
+            <pre ref={pre} className="code update-log" onScroll={handleLogScroll}>{shown.log || (!logLoaded ? (shown.updating || showOffline ? t('updates.waiting_for_the_first_log') : t('common.loading')) : shown.updating ? t('updates.waiting_for_the_first_log') : t('updates.no_log_this_server_has'))}</pre>
+            {showScrollBtn && (
+              <button type="button" className="btn sm update-scroll-down" onClick={scrollToBottom}>
+                <Icon name="arrow-down" size={14} /> {t('updates.scroll_to_bottom')}
+              </button>
+            )}
+          </div>
           <div className="muted small" style={{ marginTop: 8 }}><Trans k="updates.version_full_log_on_the" v={{ v: fmtVersion(shown.version) }} /></div>
         </>
       )}
@@ -433,9 +546,33 @@ export function UpdateBanner() {
   const all = [data.panel, ...data.nodes]
   const busy = all.filter((n) => n.updating)
   const recent = all.filter((n) => n.state === 'done' || n.state === 'failed')
+  const outdatedNodes = data.nodes.filter((n) => n.available)
+  const what = [data.panel.available && t('common.panel'), outdatedNodes.length > 0 && t('common.nodes_count', { n: outdatedNodes.length })].filter(Boolean).join(t('updates.and'))
+  const notesUrl = releaseNotesUrl(data)
   // Что именно показано: итог этих обновлений или эта новая версия.
   const key = recent.length > 0 ? 'done:' + recent.map((n) => `${n.id}.${n.state}.${n.finishedAt || 0}`).join(',') : 'new:' + data.latest
-  const close = <button className="btn ghost icon sm" title={t('updates.hide')} onClick={() => { dismiss(key); setClosed(key) }}><Icon name="close" /></button>
+  const close = <button type="button" className="btn ghost icon sm" title={t('updates.hide')} onClick={() => { dismiss(key); setClosed(key) }}><Icon name="close" /></button>
+  const confirmUpdateAll = async (okLabel: string) => {
+    if (await confirm(<><Trans k="updates.update_now_everything_updates" v={{ what: what || t('common.servers') }} /></>, okLabel, false)) {
+      run('all')
+    }
+  }
+  const notesLink = notesUrl && (
+    <a
+      className="btn ghost sm"
+      href={notesUrl}
+      target="_blank"
+      rel="noreferrer"
+      onClick={(e) => {
+        if (document.documentElement.classList.contains('tg-app')) {
+          e.preventDefault()
+          openExternal(notesUrl)
+        }
+      }}
+    >
+      <Icon name="external" size={14} /> {t('updates.release_notes')}
+    </a>
+  )
   if (closed === key && !waiting && !panelUpdated && busy.length === 0) return log || null
 
   if (waiting || panelUpdated || busy.length > 0 || recent.length > 0) {
@@ -460,8 +597,8 @@ export function UpdateBanner() {
             {(waiting || data.panel.updating) && <div className="small text-2">{t('updates.the_panel_will_restart_and')}</div>}
           </div>
           <div className="update-banner-actions">
-            {panelUpdated && <button className="btn primary sm" onClick={() => location.reload()}><Icon name="refresh" /> {t('updates.reload_page')}</button>}
-            {busy.length === 0 && data.count > 0 && <button className="btn sm" onClick={() => run('all')}>{t('updates.update_the_rest')}</button>}
+            {panelUpdated && <button type="button" className="btn primary sm" onClick={() => location.reload()}><Icon name="refresh" /> {t('updates.reload_page')}</button>}
+            {busy.length === 0 && data.count > 0 && <button type="button" className="btn sm" onClick={() => confirmUpdateAll(t('updates.update_the_rest'))}>{t('updates.update_the_rest')}</button>}
             {busy.length === 0 && !waiting && close}
           </div>
         </div>
@@ -471,8 +608,6 @@ export function UpdateBanner() {
   }
   if (data.count === 0) return log || null
 
-  const nodes = data.nodes.filter((n) => n.available)
-  const what = [data.panel.available && t('common.panel'), nodes.length > 0 && t('common.nodes_count', { n: nodes.length })].filter(Boolean).join(t('updates.and'))
   return (
     <>
       <div className="banner update-banner">
@@ -481,11 +616,11 @@ export function UpdateBanner() {
           <div className="small text-2"><Trans k="updates.outdated_vynel_xray_and_nginx" v={{ what: what }} /></div>
         </div>
         <div className="update-banner-actions">
+          {notesLink}
           <a className="btn ghost sm" href="#/nodes">{t('updates.details')}</a>
-          <button className="btn primary sm" onClick={async () => {
-            if (await confirm(<><Trans k="updates.update_now_everything_updates" v={{ what: what }} /></>, t('updates.update_all'), false))
-              run('all')
-          }}>{t('updates.update_all')}</button>
+          <button type="button" className="btn primary sm" onClick={() => confirmUpdateAll(t('updates.update_all'))}>
+            {t('updates.update_all')}
+          </button>
           {close}
         </div>
       </div>

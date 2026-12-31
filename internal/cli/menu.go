@@ -63,6 +63,7 @@ type commandMenu struct {
 	form              func(...*huh.Group) error
 	execute           func([]string) error
 	selectItem        func(string, string, []menuItem, string) (string, error)
+	selectToggle      func(string, string, []menuItem, string, map[string]bool) (string, bool, error)
 	showText          func(string, string) error
 	host              func(string, ...string) (string, error)
 	result            bytes.Buffer
@@ -192,12 +193,15 @@ func (m *commandMenu) browse(cmd *cobra.Command) error {
 	for {
 		children := menuChildren(cmd)
 		role, overview := "", ""
-		if cmd == m.root {
+		if cmd == m.root || commandKey(cmd) == "node" {
 			role, overview = m.hostOverview()
 		}
 		items := make([]menuItem, 0, len(children)+3)
 		for _, child := range children {
 			if cmd == m.root && role == "node" && (child.Name() == "admin" || child.Name() == "panel" || child.Name() == "restore") {
+				continue
+			}
+			if commandKey(cmd) == "node" && (role == "aio" || role == "panel") && (child.Name() == "join" || child.Name() == "run") {
 				continue
 			}
 			if commandKey(cmd) == "admin user" && child.Name() == "enable" {
@@ -211,7 +215,7 @@ func (m *commandMenu) browse(cmd *cobra.Command) error {
 		}
 		title := "vynel — управление"
 		description := "Выберите раздел · " + buildinfo.Version
-		if overview != "" {
+		if cmd == m.root && overview != "" {
 			description = buildinfo.Version + " · " + overview
 		}
 		if cmd != m.root {
@@ -378,7 +382,7 @@ func menuFlagsFor(cmd *cobra.Command) []*pflag.Flag {
 func menuChanges(cmd *cobra.Command, args, flags []string) bool {
 	switch commandKey(cmd) {
 	case "version", "net list", "node diag", "firewall status", "admin stats", "admin audit",
-		"admin node list", "admin profile list", "admin profile templates", "admin inbound list",
+		"admin node list", "admin node show", "admin profile list", "admin profile templates", "admin inbound list",
 		"admin inbound show", "admin group list", "admin template list", "admin user list",
 		"admin user show", "admin user links", "admin api-token list", "admin bot", "admin web":
 		return false
@@ -386,6 +390,10 @@ func menuChanges(cmd *cobra.Command, args, flags []string) bool {
 		return len(args) > 1
 	case "admin web mode":
 		return len(args) > 0
+	case "admin user groups":
+		return slices.ContainsFunc(flags, func(s string) bool {
+			return strings.HasPrefix(s, "--group=") || s == "--clear=true"
+		})
 	case "admin inbound host":
 		return slices.ContainsFunc(flags, func(s string) bool { return strings.HasPrefix(s, "--set=") })
 	case "admin user devices":

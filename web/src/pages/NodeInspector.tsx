@@ -8,7 +8,7 @@ import { NodeWarpPanel } from '../components/NodeWarpModal'
 import { extractInboundTagsFromJson, NodeNeedsSummary, PortRulesEditor, TokenBar } from '../components/PortRulesEditor'
 import { ago, bps, bytes, date, dateTime, fmtVersion, nodeStateInfo, uptime } from '../format'
 import { t, Trans } from '../i18n'
-import { scrubDemoText, useDemo } from '../mode'
+import { scrubDemoText, useDemo, useEngineer } from '../mode'
 import { fmtPeriodShort, money, NodeBillingEditor, PaidLeft, ProviderIcon } from './Billing'
 import { LoadT, NodeLoadCharts } from './ServerLoad'
 import { Badge, Bar, CopyField, copyText, Field, Icon, Loading, Menu, MenuItem, Select, Switch, Tabs, useAction, useConfirm, useEscape, useLoad, useToast } from '../ui'
@@ -118,6 +118,7 @@ export function NodeInspector({
   initialTab = 'system',
   actionsMenu,
   onBack,
+  onTabChange,
   onEditHost,
   onReload,
 }: {
@@ -125,12 +126,14 @@ export function NodeInspector({
   initialTab?: NodeDetailTab
   actionsMenu?: MenuItem[]
   onBack: () => void
+  onTabChange?: (tab: NodeDetailTab) => void
   onAttach?: () => void
   onEditHost: (inb: Inbound) => void
   onEditConfig?: (inb: Inbound) => void
   onReload: () => void
 }) {
   const { demo } = useDemo()
+  const eng = typeof useEngineer === 'function' ? useEngineer() : true
   const act = useAction()
   const confirm = useConfirm()
   const toast = useToast()
@@ -152,6 +155,12 @@ export function NodeInspector({
   useEffect(() => {
     setAccessCount(undefined)
   }, [node.id])
+
+  const switchTab = (next: NodeDetailTab) => {
+    const norm = normalizeTab(next)
+    setTab(norm)
+    onTabChange?.(norm)
+  }
 
   useEscape(true, onBack)
 
@@ -218,6 +227,14 @@ export function NodeInspector({
   const [domain, setDomain] = useState(node.domain)
   const [decoyPath, setDecoyPath] = useState(node.decoyPath || '')
   const [enabled, setEnabled] = useState(node.enabled)
+  const [savedGeneral, setSavedGeneral] = useState({
+    name: node.name,
+    country: node.country,
+    domain: node.domain,
+    decoyPath: node.decoyPath || '',
+    enabled: node.enabled,
+  })
+  const [billingDirty, setBillingDirty] = useState(false)
 
   useEffect(() => {
     setName(node.name)
@@ -225,7 +242,27 @@ export function NodeInspector({
     setDomain(node.domain)
     setDecoyPath(node.decoyPath || '')
     setEnabled(node.enabled)
+    setSavedGeneral({
+      name: node.name,
+      country: node.country,
+      domain: node.domain,
+      decoyPath: node.decoyPath || '',
+      enabled: node.enabled,
+    })
   }, [node.id, node.name, node.country, node.domain, node.decoyPath, node.enabled])
+
+  useEffect(() => {
+    if (tab !== 'settings') setBillingDirty(false)
+  }, [tab, node.id])
+
+  const generalDirty =
+    name !== savedGeneral.name ||
+    country !== savedGeneral.country ||
+    domain !== savedGeneral.domain ||
+    enabled !== savedGeneral.enabled ||
+    (!node.manual && decoyPath !== savedGeneral.decoyPath)
+
+  useUnsavedChanges(tab === 'settings' && (generalDirty || billingDirty))
 
   const saveSettings = async (e: FormEvent) => {
     e.preventDefault()
@@ -239,7 +276,10 @@ export function NodeInspector({
       })
       return true
     }, t('common.saved'))
-    if (r !== undefined) onReload()
+    if (r !== undefined) {
+      setSavedGeneral({ name, country, domain, decoyPath, enabled })
+      onReload()
+    }
   }
 
   // Certificates tab state
@@ -336,15 +376,15 @@ export function NodeInspector({
 
       <Tabs
         value={tab}
-        onChange={(v) => { if (v !== tab && confirmPageLeave()) setTab(v as NodeDetailTab) }}
+        onChange={(v) => { if (v !== tab && confirmPageLeave()) switchTab(v as NodeDetailTab) }}
         items={[
-          { id: 'xray', label: t('nodes.tab_xray_config'), count: node.inbounds.length || undefined },
           { id: 'system', label: t('nodes.tab_system') },
           { id: 'access', label: t('nodes.tab_access'), count: accessCount },
           { id: 'interfaces', label: t('nodes.tab_interfaces'), count: ifaceCount },
           { id: 'warp', label: t('nodes.tab_warp') },
           { id: 'settings', label: t('nodes.tab_settings') },
           ...(!node.manual ? [{ id: 'certs', label: t('nodes.certs_title'), count: certs.length }] : []),
+          ...(eng || tab === 'xray' ? [{ id: 'xray', label: t('nodes.tab_xray_config'), count: node.inbounds.length || undefined }] : []),
         ]}
       />
 
@@ -460,7 +500,7 @@ export function NodeInspector({
                           <Icon name="copy" size={12} />
                         </button>
                         {node.addresses.length > 1 && (
-                          <button type="button" className="ip-pill" onClick={() => setTab('interfaces')}>
+                          <button type="button" className="ip-pill" onClick={() => switchTab('interfaces')}>
                             {t('nodes.more_ips', { n: node.addresses.length - 1 })}
                           </button>
                         )}
@@ -531,7 +571,7 @@ export function NodeInspector({
             <div className="card">
               <div className="card-head nowrap">
                 <h3>{t('nodes.inv_hw_card')}</h3>
-                <button type="button" className="btn sm ghost nowrap" onClick={() => setTab('settings')}>
+                <button type="button" className="btn sm ghost nowrap" onClick={() => switchTab('settings')}>
                   <Icon name="wallet" size={14} /> {t('nodes.billing_configure_btn')}
                 </button>
               </div>
@@ -885,9 +925,11 @@ export function NodeInspector({
                   formId={`node-billing-inline-${node.id}`}
                   inlineSubmit
                   onSaved={() => {
+                    setBillingDirty(false)
                     billing.reload()
                     onReload()
                   }}
+                  onDirtyChange={setBillingDirty}
                   onProviderCreated={(provider) => {
                     billing.setData((data) => data && {
                       ...data,
@@ -946,6 +988,7 @@ function NodeXrayConfigTab({
   onReload: () => void
 }) {
   const { demo } = useDemo()
+  const eng = typeof useEngineer === 'function' ? useEngineer() : true
   const [showSecrets, setShowSecrets] = useState(false)
   const detail = useLoad<NodeXrayConfigDetail>(
     (signal) => get<NodeXrayConfigDetail>(`nodes/${node.id}/xray-config?secrets=${!demo && showSecrets ? 1 : 0}`, signal),
@@ -1085,15 +1128,17 @@ function NodeXrayConfigTab({
             <button type="button" className="btn sm" onClick={() => setApplyModal('template')}>
               <Icon name="profiles" /> {t('nodes.apply_template_btn')}
             </button>
-            <button type="button" className="btn sm" onClick={() => setApplyModal('paste')}>
-              <Icon name="code" /> {t('nodes.paste_config_btn')}
-            </button>
-            {!demo && (
+            {eng && (
+              <button type="button" className="btn sm" onClick={() => setApplyModal('paste')}>
+                <Icon name="code" /> {t('nodes.paste_config_btn')}
+              </button>
+            )}
+            {eng && !demo && (
               <button type="button" className="btn sm" onClick={() => setPickerOpen(true)}>
                 <Icon name="plus" /> {t('profiles.add_inbound_from_template')}
               </button>
             )}
-            {dirty && !demo && (
+            {eng && dirty && !demo && (
               <button
                 type="button"
                 className="btn sm ghost"
@@ -1108,106 +1153,110 @@ function NodeXrayConfigTab({
                 {t('common.revert')}
               </button>
             )}
-            <button
-              type="button"
-              className="btn sm primary"
-              disabled={demo || !dirty || !!syntaxErr || saving}
-              onClick={saveConfig}
-            >
-              {saving ? <span className="spinner" /> : <Icon name="check" />} {t('common.save')}
-            </button>
+            {eng && (
+              <button
+                type="button"
+                className="btn sm primary"
+                disabled={demo || !dirty || !!syntaxErr || saving}
+                onClick={saveConfig}
+              >
+                {saving ? <span className="spinner" /> : <Icon name="check" />} {t('common.save')}
+              </button>
+            )}
           </div>
         </div>
       </div>
 
       {d.lastError && <div className="alert pink">{demo ? scrubDemoText(d.lastError) : d.lastError}</div>}
 
-      <div className="editor-split">
-        {/* Left: node config.json / compiled xray / compiled nginx */}
-        <div className="card">
-          <div className="card-head">
-            <div className="seg sm">
-              <button type="button" className={view === 'edit' ? 'on' : ''} onClick={() => setView('edit')}>
-                {t('nodes.node_config_json')}
-              </button>
-              <button type="button" className={view === 'compiled' ? 'on' : ''} onClick={() => setView('compiled')}>
-                {t('nodes.compiled_xray_on_node')}
-              </button>
-              <button type="button" className={view === 'nginx' ? 'on' : ''} onClick={() => setView('nginx')}>
-                nginx.conf
-              </button>
-            </div>
-            <div className="row" style={{ gap: 8 }}>
-              {view === 'edit' && !demo && (
-                <button type="button" className="btn sm ghost" onClick={formatJson}>
-                  {t('nodes.format_json_btn')}
+      <div className={eng ? 'editor-split' : 'cards'}>
+        {/* Left: node config.json / compiled xray / compiled nginx (Engineer mode) */}
+        {eng && (
+          <div className="card">
+            <div className="card-head">
+              <div className="seg sm">
+                <button type="button" className={view === 'edit' ? 'on' : ''} onClick={() => setView('edit')}>
+                  {t('nodes.node_config_json')}
                 </button>
-              )}
-              {view === 'edit' && demo && (
-                <span className="muted small">{t('nodes.demo_hidden_readonly')}</span>
-              )}
-              {view === 'compiled' && !demo && (
-                <label className="check small">
-                  <input
-                    type="checkbox"
-                    checked={showSecrets}
-                    onChange={(e) => setShowSecrets(e.target.checked)}
-                  />
-                  <span>{t('nodes.show_keys_and_uuids')}</span>
-                </label>
-              )}
-              {d.revision && (
-                <span className="muted mono small">rev {d.revision.slice(0, 8)}</span>
-              )}
+                <button type="button" className={view === 'compiled' ? 'on' : ''} onClick={() => setView('compiled')}>
+                  {t('nodes.compiled_xray_on_node')}
+                </button>
+                <button type="button" className={view === 'nginx' ? 'on' : ''} onClick={() => setView('nginx')}>
+                  nginx.conf
+                </button>
+              </div>
+              <div className="row" style={{ gap: 8 }}>
+                {view === 'edit' && !demo && (
+                  <button type="button" className="btn sm ghost" onClick={formatJson}>
+                    {t('nodes.format_json_btn')}
+                  </button>
+                )}
+                {view === 'edit' && demo && (
+                  <span className="muted small">{t('nodes.demo_hidden_readonly')}</span>
+                )}
+                {view === 'compiled' && !demo && (
+                  <label className="check small">
+                    <input
+                      type="checkbox"
+                      checked={showSecrets}
+                      onChange={(e) => setShowSecrets(e.target.checked)}
+                    />
+                    <span>{t('nodes.show_keys_and_uuids')}</span>
+                  </label>
+                )}
+                {d.revision && (
+                  <span className="muted mono small">rev {d.revision.slice(0, 8)}</span>
+                )}
+              </div>
             </div>
-          </div>
-          <div className="card-pad">
-            {view === 'edit' ? (
-              demo ? (
+            <div className="card-pad">
+              {view === 'edit' ? (
+                demo ? (
+                  <CodeEditor
+                    lang="json"
+                    value={scrubDemoText(configText)}
+                    readOnly
+                    height="max(440px, calc(100vh - 340px))"
+                  />
+                ) : (
+                  <>
+                    <TokenBar />
+                    <CodeEditor
+                      lang="json"
+                      value={configText}
+                      onChange={(v) => {
+                        setConfigText(v)
+                        markEdited()
+                      }}
+                      onValidity={setSyntaxErr}
+                      height="max(440px, calc(100vh - 340px))"
+                    />
+                    {syntaxErr && (
+                      <div className="small pink-text" style={{ marginTop: 6 }}>
+                        {syntaxErr}
+                      </div>
+                    )}
+                  </>
+                )
+              ) : view === 'compiled' ? (
                 <CodeEditor
                   lang="json"
-                  value={scrubDemoText(configText)}
+                  value={demo ? scrubDemoText(d.compiledXray) : d.compiledXray}
                   readOnly
                   height="max(440px, calc(100vh - 340px))"
                 />
               ) : (
-                <>
-                  <TokenBar />
-                  <CodeEditor
-                    lang="json"
-                    value={configText}
-                    onChange={(v) => {
-                      setConfigText(v)
-                      markEdited()
-                    }}
-                    onValidity={setSyntaxErr}
-                    height="max(440px, calc(100vh - 340px))"
-                  />
-                  {syntaxErr && (
-                    <div className="small pink-text" style={{ marginTop: 6 }}>
-                      {syntaxErr}
-                    </div>
-                  )}
-                </>
-              )
-            ) : view === 'compiled' ? (
-              <CodeEditor
-                lang="json"
-                value={demo ? scrubDemoText(d.compiledXray) : d.compiledXray}
-                readOnly
-                height="max(440px, calc(100vh - 340px))"
-              />
-            ) : (
-              <pre className="code" style={{ maxHeight: 'calc(100vh - 340px)', fontSize: 12.5, lineHeight: 1.55 }}>
-                {demo ? scrubDemoText(d.compiledNginx) : d.compiledNginx}
-              </pre>
-            )}
+                <pre className="code" style={{ maxHeight: 'calc(100vh - 340px)', fontSize: 12.5, lineHeight: 1.55 }}>
+                  {demo ? scrubDemoText(d.compiledNginx) : d.compiledNginx}
+                </pre>
+              )}
+            </div>
           </div>
-        </div>
+        )}
 
         {/* Right: Ports & Forwarding + Node Needs + Subscription Endpoints */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          {!demo && (
+          {eng && !demo && (
             <PortRulesEditor
               rules={ports}
               onChange={(next) => {

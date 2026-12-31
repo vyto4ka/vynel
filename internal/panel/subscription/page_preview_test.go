@@ -106,10 +106,13 @@ func TestPageExtrasAndDeviceDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 	htmlStr := buf.String()
-	for _, want := range []string{"Трафик по дням", "Устройства (HWID)", "iPhone 16 Pro", "os-tabs", "dev-del"} {
+	for _, want := range []string{"Трафик по дням", "Устройства", "iPhone 16 Pro", "Happ", "os-tabs", "dev-del"} {
 		if !strings.Contains(htmlStr, want) {
 			t.Fatalf("rendered page missing %q", want)
 		}
+	}
+	if strings.Contains(htmlStr, "Устройства (HWID)") {
+		t.Fatal("device heading must not include (HWID) jargon")
 	}
 
 	// Cross-site POST without X-Vynel must be refused and keep the device intact.
@@ -214,10 +217,13 @@ func TestPreviewPageLangAndNoDuplicateHeader(t *testing.T) {
 	if strings.Contains(htmlStr, "Предпросмотр") || strings.Contains(htmlStr, "Открыть сохранённую страницу") {
 		t.Fatalf("duplicate Russian preview header must not be rendered inside iframe")
 	}
-	for _, want := range []string{`<html lang="en" translate="no"`, "Traffic", "Valid until", "Connect"} {
+	for _, want := range []string{`<html lang="en">`, "Traffic", "Valid until", "Connect"} {
 		if !strings.Contains(htmlStr, want) {
 			t.Fatalf("English preview page missing %q", want)
 		}
+	}
+	if strings.Contains(htmlStr, `translate="no"`) || strings.Contains(htmlStr, "notranslate") {
+		t.Fatal("subscription page must not include translate=\"no\" or notranslate")
 	}
 }
 

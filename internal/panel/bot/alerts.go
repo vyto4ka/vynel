@@ -116,8 +116,9 @@ func (b *Bot) checkNodes(ctx context.Context) {
 		case down && len(a.Messages) == 0:
 			if now.Sub(time.Unix(a.DownSince, 0)) >= delay {
 				text := b.downText(ctx, n.Name, n.Code, n.Country, a, now)
+				kb := b.nodeAlertKB(ctx, n)
 				for _, ad := range admins {
-					if m, err := api.send(ctx, ad.ID, text, nil); err == nil {
+					if m, err := b.sendNotify(ctx, api, ad.ID, text, kb, true); err == nil {
 						a.Messages[ad.ID] = m.MessageID
 					}
 				}
@@ -128,13 +129,15 @@ func (b *Bot) checkNodes(ctx context.Context) {
 			a.waitHelloAt = time.Time{}
 			if now.Sub(a.lastEdit) >= editEvery {
 				text := b.downText(ctx, n.Name, n.Code, n.Country, a, now)
+				kb := b.nodeAlertKB(ctx, n)
 				for chat, msg := range a.Messages {
-					_ = api.edit(ctx, chat, msg, text, nil)
+					_ = api.edit(ctx, chat, msg, text, kb)
 				}
 				a.lastEdit = now
 			}
 		case a != nil:
 			// Back (or no longer watched): close the alert.
+			upKB := Keyboard{row(btn(b.tr(ctx, "🛰 Ноды", "🛰 Nodes"), "nodes"))}
 			if watched && len(a.Messages) > 0 {
 				outage, oerr := b.svc.LatestNodeOutage(ctx, n.ID)
 				if oerr == nil && outage.EndedAt == nil {
@@ -150,15 +153,16 @@ func (b *Bot) checkNodes(ctx context.Context) {
 					kind = store.OutageNetwork
 				}
 				text := b.upText(ctx, n.Name, n.Code, n.Country, a, now, kind)
-				reply := b.upReplyText(n.Name, n.Country, kind)
+				reply := b.upReplyText(ctx, n.Name, n.Country, kind)
+				silent := b.isQuiet(ctx) && !b.svc.BotQuietCritical(ctx)
 				for chat, msg := range a.Messages {
-					_ = api.edit(ctx, chat, msg, text, nil)
-					_ = api.reply(ctx, chat, msg, reply)
+					_ = api.edit(ctx, chat, msg, text, upKB)
+					_ = api.replyOpt(ctx, chat, msg, reply, silent)
 				}
 			} else if len(a.Messages) > 0 {
 				text := b.upText(ctx, n.Name, n.Code, n.Country, a, now, store.OutageUnknown)
 				for chat, msg := range a.Messages {
-					_ = api.edit(ctx, chat, msg, text, nil)
+					_ = api.edit(ctx, chat, msg, text, upKB)
 				}
 			}
 			delete(b.alerts.nodes, n.ID)
@@ -176,11 +180,34 @@ func (b *Bot) checkNodes(ctx context.Context) {
 	}
 }
 
+func (b *Bot) nodeAlertKB(ctx context.Context, n *store.Node) Keyboard {
+	id := strconv.FormatInt(n.ID, 10)
+	first := []Button{btn(b.tr(ctx, "🛰 Ноды", "🛰 Nodes"), "nodes")}
+	if n.Enabled {
+		first = append(first, btn(b.tr(ctx, "⏸ Отключить ноду", "⏸ Disable node"), "nd:"+id+":0"))
+	}
+	kb := Keyboard{first}
+	if base, err := b.svc.WebURL(ctx); err == nil && base != "" {
+		kb = append(kb, row(Button{Text: b.tr(ctx, "📱 Открыть ноду", "📱 Open node"), WebApp: &WebApp{URL: base + "#/nodes/" + id}}))
+	}
+	return kb
+}
+
 func (b *Bot) downText(ctx context.Context, name, code, country string, a *nodeAlert, now time.Time) string {
 	since := time.Unix(a.DownSince, 0)
 	var sb strings.Builder
+	if b.isEN(ctx) {
+		fmt.Fprintf(&sb, "🔴 <b>Node %s %s (%s) is unreachable</b>\n\n", xrayconf.CountryFlag(country), esc(name), code)
+		fmt.Fprintf(&sb, "since %s (%s)\n", b.fmtTime(ctx, since.Unix(), "02.01 15:04"), b.duration(ctx, now.Sub(since)))
+		if a.LastSeen > 0 {
+			fmt.Fprintf(&sb, "last seen: %s\n", b.fmtTime(ctx, a.LastSeen, "02.01 15:04:05"))
+		}
+		fmt.Fprintf(&sb, "last check: %s\n\n", b.fmtTime(ctx, now.Unix(), "15:04:05"))
+		sb.WriteString("<i>Outage type (network or full) will be determined after reconnect. On the node: journalctl -u vynel-node -e</i>")
+		return sb.String()
+	}
 	fmt.Fprintf(&sb, "🔴 <b>Нода %s %s (%s) недоступна</b>\n\n", xrayconf.CountryFlag(country), esc(name), code)
-	fmt.Fprintf(&sb, "с %s (уже %s)\n", b.fmtTime(ctx, since.Unix(), "02.01 15:04"), duration(now.Sub(since)))
+	fmt.Fprintf(&sb, "с %s (уже %s)\n", b.fmtTime(ctx, since.Unix(), "02.01 15:04"), b.duration(ctx, now.Sub(since)))
 	if a.LastSeen > 0 {
 		fmt.Fprintf(&sb, "последняя связь: %s\n", b.fmtTime(ctx, a.LastSeen, "02.01 15:04:05"))
 	}
@@ -191,6 +218,19 @@ func (b *Bot) downText(ctx context.Context, name, code, country string, a *nodeA
 
 func (b *Bot) upText(ctx context.Context, name, code, country string, a *nodeAlert, now time.Time, kind string) string {
 	since := time.Unix(a.DownSince, 0)
+	if b.isEN(ctx) {
+		var cause string
+		switch kind {
+		case store.OutageNetwork:
+			cause = "Outage type: <b>network outage</b> (agent stayed running)\n"
+		case store.OutageFull:
+			cause = "Outage type: <b>full outage</b> (agent or server restart)\n"
+		}
+		return fmt.Sprintf("🟢 <b>Node %s %s (%s) is back online</b>\n\n%sdowntime %s – %s (%s)",
+			xrayconf.CountryFlag(country), esc(name), code, cause,
+			b.fmtTime(ctx, since.Unix(), "02.01 15:04"),
+			b.fmtTime(ctx, now.Unix(), "15:04"), b.duration(ctx, now.Sub(since)))
+	}
 	var cause string
 	switch kind {
 	case store.OutageNetwork:
@@ -201,10 +241,21 @@ func (b *Bot) upText(ctx context.Context, name, code, country string, a *nodeAle
 	return fmt.Sprintf("🟢 <b>Нода %s %s (%s) снова в строю</b>\n\n%sбыла недоступна %s – %s (%s)",
 		xrayconf.CountryFlag(country), esc(name), code, cause,
 		b.fmtTime(ctx, since.Unix(), "02.01 15:04"),
-		b.fmtTime(ctx, now.Unix(), "15:04"), duration(now.Sub(since)))
+		b.fmtTime(ctx, now.Unix(), "15:04"), b.duration(ctx, now.Sub(since)))
 }
 
-func (b *Bot) upReplyText(name, country, kind string) string {
+func (b *Bot) upReplyText(ctx context.Context, name, country, kind string) string {
+	if b.isEN(ctx) {
+		base := "🟢 " + xrayconf.CountryFlag(country) + " " + esc(name) + " is back online"
+		switch kind {
+		case store.OutageNetwork:
+			return base + " · network outage (agent kept running)"
+		case store.OutageFull:
+			return base + " · full outage (agent/server restart)"
+		default:
+			return base
+		}
+	}
 	base := "🟢 " + xrayconf.CountryFlag(country) + " " + esc(name) + " снова работает"
 	switch kind {
 	case store.OutageNetwork:
@@ -309,7 +360,7 @@ func (b *Bot) sendNightlyBackup(ctx context.Context, day string) error {
 		if err != nil {
 			return err
 		}
-		pending.Caption = b.backupCaption(ctx, "🌙 Ночной бэкап", pending.Name, data, meta)
+		pending.Caption = b.backupCaption(ctx, b.tr(ctx, "🌙 Ночной бэкап", "🌙 Nightly backup"), pending.Name, data, meta)
 	}
 	saveProgress := func() error {
 		raw, err := json.Marshal(pending)
@@ -321,6 +372,7 @@ func (b *Bot) sendNightlyBackup(ctx context.Context, day string) error {
 	if err := saveProgress(); err != nil {
 		return err
 	}
+	silent := b.isQuiet(ctx)
 	var deliveryErr error
 	for _, admin := range admins {
 		if pending.Sent[admin.ID] {
@@ -330,7 +382,7 @@ func (b *Bot) sendNightlyBackup(ctx context.Context, day string) error {
 			pending.Name = ""
 			return errors.New("backup encryption changed during delivery")
 		}
-		if err := api.sendDocument(ctx, admin.ID, pending.Name, data, pending.Caption); err != nil {
+		if err := api.sendDocumentOpt(ctx, admin.ID, pending.Name, data, pending.Caption, silent); err != nil {
 			deliveryErr = err
 			continue
 		}
@@ -359,13 +411,13 @@ func (b *Bot) SendBackup(ctx context.Context) error {
 	if len(admins) == 0 {
 		return fmt.Errorf("no admins are bound to the bot")
 	}
-	return b.sendBackup(ctx, b.client(), admins, "💾 Бэкап из веб-панели")
+	return b.sendBackup(ctx, b.client(), admins, b.tr(ctx, "💾 Бэкап из веб-панели", "💾 Backup from web panel"))
 }
 
 // backupNow is the «Бэкап сейчас» button.
 func (b *Bot) backupNow(ctx context.Context, api *client, chat int64) {
-	if err := b.sendBackup(ctx, api, []service.BotAdmin{{ID: chat}}, "💾 Бэкап"); err != nil {
-		_, _ = api.send(ctx, chat, "Бэкап не получился: "+esc(err.Error()), nil)
+	if err := b.sendBackup(ctx, api, []service.BotAdmin{{ID: chat}}, b.tr(ctx, "💾 Бэкап", "💾 Backup")); err != nil {
+		_, _ = api.send(ctx, chat, b.tr(ctx, "Бэкап не получился: ", "Backup failed: ")+esc(err.Error()), nil)
 	}
 }
 
@@ -464,6 +516,10 @@ func (b *Bot) sendBackup(ctx context.Context, api *client, to []service.BotAdmin
 }
 
 func (b *Bot) backupCaption(ctx context.Context, title, name string, data []byte, meta *backup.Meta) string {
+	if b.isEN(ctx) {
+		return fmt.Sprintf("%s · %s\n%d users, %d nodes, %s\n\nRestore: <code>vynel restore %s</code> or installer with <code>--restore</code>",
+			title, b.fmtTime(ctx, meta.CreatedAt, "02.01.2006 15:04"), meta.Users, meta.Nodes, b.gb(ctx, int64(len(data))), esc(name))
+	}
 	return fmt.Sprintf("%s · %s\n%d пользователей, %d нод, %s\n\nВосстановить: <code>vynel restore %s</code> или установщик с <code>--restore</code>",
-		title, b.fmtTime(ctx, meta.CreatedAt, "02.01.2006 15:04"), meta.Users, meta.Nodes, gb(int64(len(data))), esc(name))
+		title, b.fmtTime(ctx, meta.CreatedAt, "02.01.2006 15:04"), meta.Users, meta.Nodes, b.gb(ctx, int64(len(data))), esc(name))
 }

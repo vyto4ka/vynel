@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useRef, useState } from 'react'
+import { FormEvent, useEffect, useMemo, useRef, useState } from 'react'
 import { del, get, Group, Inbound, JoinInfo, Node, NodeWizard, patch, post, SelfHost, XrayTemplateInfo } from '../api'
 import { invalidateCache, prefetch } from '../cache'
 import { CodeEditor, parseObject, pretty } from '../code'
@@ -6,22 +6,67 @@ import { NodeConfigApplyModal } from '../components/NodeConfigApplyModal'
 import { NodeNeedsSummary } from '../components/PortRulesEditor'
 import { ago, bps, bytes, fmtVersion, nodeStateInfo, uptime } from '../format'
 import { t, Trans } from '../i18n'
-import { scrubDemoText, useAdvanced, useDemo } from '../mode'
+import { scrubDemoText, useAdvanced, useDemo, useEngineer } from '../mode'
 import { confirmPageLeave } from '../unsaved'
 import { Badge, Bar, CopyField, copyText, Empty, Field, Icon, Loading, Menu, MenuItem, Modal, Select, Switch, useAction, useConfirm, useLoad, useToast } from '../ui'
 import { LogTarget, UpdateChip, UpdateLog, useCheckUpdates, useRunUpdate, useUpdates } from '../updates'
 import { ProviderIcon } from './Billing'
 import { CertsList, NodeDetailTab, NodeInspector, summarizeCerts } from './NodeInspector'
 
+type NodesViewMode = 'cards' | 'table'
+type NodesFilter = 'all' | 'issues' | 'outdated_tpl' | 'updates'
+
+const NODES_VIEW_KEY = 'vynel.nodes.view'
+const VALID_NODE_TABS = new Set<NodeDetailTab>([
+  'system',
+  'access',
+  'interfaces',
+  'warp',
+  'settings',
+  'certs',
+  'xray',
+  'inbounds',
+  'base',
+  'compiled',
+])
+
+function loadNodesView(): NodesViewMode {
+  try {
+    return localStorage.getItem(NODES_VIEW_KEY) === 'table' ? 'table' : 'cards'
+  } catch {
+    return 'cards'
+  }
+}
+
+function tabFromHash(nodeId: number | null): NodeDetailTab | null {
+  if (nodeId == null || typeof location === 'undefined') return null
+  const raw = location.hash.replace(/^#\/?/, '').split('?')[0]
+  const parts = raw.split('/')
+  if (parts[0] === 'nodes' && parts[1] === String(nodeId) && parts[2] && VALID_NODE_TABS.has(parts[2] as NodeDetailTab)) {
+    return parts[2] as NodeDetailTab
+  }
+  return null
+}
+
+function hasNodeIssue(n: Node): boolean {
+  return (n.problems?.length || 0) > 0 || !n.enabled || (n.state !== 'in sync' && n.state !== 'syncing')
+}
+
 export function Nodes({ route, onRouteChange }: { route?: string; onRouteChange?: (route?: string) => void }) {
   const { demo } = useDemo()
+  const eng = typeof useEngineer === 'function' ? useEngineer() : true
   const toast = useToast()
   const nodes = useLoad(() => get<Node[]>('nodes'), [], 10000, 'nodes')
   const selfHost = useLoad(() => get<SelfHost>('self-host'), [], 30000, 'self-host')
   const templates = useLoad(() => get<XrayTemplateInfo[]>('xray/templates'), [], 0, 'xray/templates')
   const [adding, setAdding] = useState(route === 'new')
   const inspectId = route && /^\d+$/.test(route) ? Number(route) : null
-  const [inspectTab, setInspectTab] = useState<NodeDetailTab>('system')
+  const [inspectTab, setInspectTab] = useState<NodeDetailTab>(() => tabFromHash(inspectId) || 'system')
+  const [search, setSearch] = useState('')
+  const [filter, setFilter] = useState<NodesFilter>('all')
+  const [viewMode, setViewModeState] = useState<NodesViewMode>(loadNodesView)
+  const [selectedIds, setSelectedIds] = useState<number[]>([])
+  const [bulkBusy, setBulkBusy] = useState<'resync' | 'xray' | null>(null)
   const [join, setJoin] = useState<JoinInfo | null>(null)
   const [checkOf, setCheckOf] = useState<Node | null>(null)
   const [applyTarget, setApplyTarget] = useState<{ node: Node; mode: 'template' | 'paste' } | null>(null)
@@ -41,14 +86,44 @@ export function Nodes({ route, onRouteChange }: { route?: string; onRouteChange?
   const upd = useRunUpdate(updates.data, () => { updates.reload(); reload() }, (targets) => setUpdLog(targets))
   const updOf = (n: Node) => n.local ? updates.data?.panel : updates.data?.nodes.find((x) => x.id === n.id)
 
+  const setViewMode = (next: NodesViewMode) => {
+    setViewModeState(next)
+    try { localStorage.setItem(NODES_VIEW_KEY, next) } catch { /* ignore */ }
+  }
+
   const replaceNode = (id: number | null, tab: NodeDetailTab = 'system') => {
     setInspectTab(tab)
     onRouteChange?.(id != null ? String(id) : undefined)
-    history.replaceState(history.state, '', id != null ? `#/nodes/${id}` : '#/nodes')
+    if (typeof history !== 'undefined') {
+      const nextHash = id != null ? (tab === 'system' ? `#/nodes/${id}` : `#/nodes/${id}/${tab}`) : '#/nodes'
+      history.replaceState(history.state, '', nextHash)
+    }
   }
   const openNode = (id: number | null, tab: NodeDetailTab = 'system') => {
     if (confirmPageLeave()) replaceNode(id, tab)
   }
+
+  const handleInspectorTabChange = (nextTab: NodeDetailTab) => {
+    setInspectTab(nextTab)
+    if (inspectId == null || typeof history === 'undefined') return
+    const nextHash = `#/nodes/${inspectId}/${nextTab}`
+    if (typeof location === 'undefined' || location.hash !== nextHash) {
+      history.replaceState(history.state, '', nextHash)
+    }
+  }
+
+  useEffect(() => {
+    if (inspectId == null) return
+    const parsed = tabFromHash(inspectId)
+    if (parsed) setInspectTab(parsed)
+    if (typeof window === 'undefined') return
+    const onHash = () => {
+      const tHash = tabFromHash(inspectId)
+      if (tHash) setInspectTab(tHash)
+    }
+    window.addEventListener('hashchange', onHash)
+    return () => window.removeEventListener('hashchange', onHash)
+  }, [inspectId])
 
   useEffect(() => {
     if (route === 'new') setAdding(true)
@@ -61,6 +136,90 @@ export function Nodes({ route, onRouteChange }: { route?: string; onRouteChange?
     else openNode(null)
   }, [route, nodes.data])
 
+  // Drop stale selected IDs when nodes list updates
+  useEffect(() => {
+    if (!nodes.data) return
+    const valid = new Set(nodes.data.map((n) => n.id))
+    setSelectedIds((prev) => {
+      const next = prev.filter((id) => valid.has(id))
+      return next.length === prev.length ? prev : next
+    })
+  }, [nodes.data])
+
+  const filterCounts = useMemo(() => {
+    const list = nodes.data || []
+    let issues = 0
+    let outdatedTpl = 0
+    let hasUpdates = 0
+    for (const n of list) {
+      if (hasNodeIssue(n)) issues++
+      if (n.templateOutdated) outdatedTpl++
+      if (updOf(n)?.available) hasUpdates++
+    }
+    return { all: list.length, issues, outdated_tpl: outdatedTpl, updates: hasUpdates }
+  }, [nodes.data, updates.data]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const visibleNodes = useMemo(() => {
+    const list = nodes.data || []
+    const q = search.trim().toLowerCase()
+    return list.filter((n) => {
+      if (filter === 'issues' && !hasNodeIssue(n)) return false
+      if (filter === 'outdated_tpl' && !n.templateOutdated) return false
+      if (filter === 'updates' && !updOf(n)?.available) return false
+      if (!q) return true
+      if (n.name?.toLowerCase().includes(q) || n.code?.toLowerCase().includes(q)) return true
+      if (!demo) {
+        if (n.domain?.toLowerCase().includes(q)) return true
+        if (n.primaryIp?.toLowerCase().includes(q)) return true
+        if (n.addresses?.some((a) => a.ip.toLowerCase().includes(q))) return true
+      }
+      return false
+    })
+  }, [nodes.data, updates.data, filter, search, demo]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const toggleSelect = (id: number) => {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
+  }
+
+  const allVisibleSelected = visibleNodes.length > 0 && visibleNodes.every((n) => selectedIds.includes(n.id))
+  const toggleSelectAllVisible = () => {
+    if (allVisibleSelected) {
+      const visibleSet = new Set(visibleNodes.map((n) => n.id))
+      setSelectedIds((prev) => prev.filter((id) => !visibleSet.has(id)))
+    } else {
+      setSelectedIds((prev) => Array.from(new Set([...prev, ...visibleNodes.map((n) => n.id)])))
+    }
+  }
+
+  const runBulkAction = async (action: 'resync' | 'xray') => {
+    if (selectedIds.length === 0 || bulkBusy) return
+    const text = action === 'resync'
+      ? t('nodes.bulk_resync_confirm', { n: selectedIds.length })
+      : t('nodes.bulk_restart_xray_confirm', { n: selectedIds.length })
+    const okLabel = action === 'resync' ? t('nodes.bulk_resync') : t('nodes.bulk_restart_xray')
+    if (!(await confirm(text, okLabel, action === 'xray'))) return
+    setBulkBusy(action)
+    let okCount = 0
+    let failCount = 0
+    for (const id of selectedIds) {
+      try {
+        await post(`nodes/${id}/action`, { action })
+        okCount++
+      } catch {
+        failCount++
+      }
+    }
+    setBulkBusy(null)
+    toast(
+      failCount > 0
+        ? t('nodes.bulk_done_summary', { ok: okCount, failed: failCount })
+        : t('nodes.bulk_done_ok', { ok: okCount }),
+      failCount > 0,
+    )
+    setSelectedIds([])
+    reload()
+  }
+
   const nodeAction = async (n: Node, action: string, done: string, warn?: React.ReactNode, ok?: string) => {
     if (warn && !(await confirm(warn, ok || t('common.yes')))) return
     await act(() => post(`nodes/${n.id}/action`, { action }), done)
@@ -70,24 +229,17 @@ export function Nodes({ route, onRouteChange }: { route?: string; onRouteChange?
   const nodeMenuItems = (n: Node): MenuItem[] => {
     const online = n.state === 'in sync' || n.state === 'syncing'
     return [
-      { label: t('nodes.open_node_card'), icon: 'nodes', onClick: () => openNode(n.id, 'system') },
-      { label: t('nodes.tab_access'), icon: 'users', onClick: () => openNode(n.id, 'access') },
-      { label: t('nodes.tab_xray_config'), icon: 'code', onClick: () => openNode(n.id, 'xray') },
       { label: t('nodes.apply_template_btn'), icon: 'profiles', onClick: () => setApplyTarget({ node: n, mode: 'template' }) },
-      { label: t('nodes.paste_config_btn'), icon: 'code', onClick: () => setApplyTarget({ node: n, mode: 'paste' }) },
+      ...(eng ? [{ label: t('nodes.paste_config_btn'), icon: 'code', onClick: () => setApplyTarget({ node: n, mode: 'paste' }) }] : []),
       { label: t('nodes.check_connection_config_dns'), icon: 'search', onClick: () => setCheckOf(n) },
-      { label: t('nodes.tab_settings'), icon: 'edit', onClick: () => openNode(n.id, 'settings') },
-      { label: t('warp.title'), icon: 'cloud', onClick: () => openNode(n.id, 'warp') },
-      ...(!n.manual ? [{ label: t('nodes.certs_title'), icon: 'shield', onClick: () => openNode(n.id, 'certs') }] : []),
       { label: n.enabled ? t('nodes.node_turned_off') : t('nodes.node_turned_on'), icon: 'power', onClick: async () => {
         if (n.enabled && !(await confirm(`${n.name}: ${t('nodes.node_turned_off')}?`, t('common.yes')))) return
         act(() => patch(`nodes/${n.id}`, { enabled: !n.enabled }), !n.enabled ? t('nodes.node_turned_on') : t('nodes.node_turned_off')).then(reload)
       } },
       'divider',
+      { label: t('nodes.resend_the_config'), icon: 'nodes', disabled: !online, onClick: () => nodeAction(n, 'resync', t('nodes.config_sent')) },
       { label: t('nodes.restart_xray'), icon: 'refresh', disabled: !online, onClick: () => nodeAction(n, 'xray', t('nodes.xray_restarted')) },
       ...(!n.manual ? [{ label: t('nodes.restart_the_web_server'), icon: 'refresh', disabled: !online, onClick: () => nodeAction(n, 'caddy', t('nodes.web_server_restarted')) }] : []),
-      { label: t('nodes.resend_the_config'), icon: 'nodes', disabled: !online, onClick: () => nodeAction(n, 'resync', t('nodes.config_sent')) },
-      'divider',
       { label: updOf(n)?.available ? t('nodes.update_to', { latest: updates.data?.latest }) : t('nodes.update_vynel_xray_and_nginx'), icon: 'refresh', disabled: !online || !!updOf(n)?.updating,
         onClick: async () => {
           if (await confirm(n.local ? t('nodes.update_the_panel_and_the') : <><Trans k="nodes.update_the_node_it_will" v={{ name: n.name }} /></>, t('nodes.update'), false))
@@ -97,24 +249,24 @@ export function Nodes({ route, onRouteChange }: { route?: string; onRouteChange?
       { label: n.local ? t('nodes.restart_the_service_and_the') : t('nodes.restart_the_vynel_service'), icon: 'power', disabled: !online,
         onClick: () => nodeAction(n, 'service', t('nodes.the_service_is_restarting'),
           n.local ? t('nodes.restart_the_vynel_service_the') : t('nodes.restart_the_vynel_service_on'), t('nodes.restart')) },
+      ...(!n.local ? [{ label: t('nodes.new_join_token'), icon: 'key', onClick: async () => {
+        if (await confirm(t('nodes.issue_a_new_token_the'), t('nodes.issue'))) {
+          const j = await act(() => post<JoinInfo>(`nodes/${n.id}/token`))
+          if (j) { setJoin(j); reload() }
+        }
+      } }] : []),
+      'divider',
       { label: t('nodes.reboot_the_server'), icon: 'power', danger: true, disabled: !online,
         onClick: () => nodeAction(n, 'reboot', t('nodes.the_server_is_rebooting'),
           <><Trans k="nodes.reboot_the_server_2" v={{ name: n.name }} />{n.local ? t('nodes.this_is_the_panel_server') : t('nodes.the_vpn_on_it_goes')}</>, t('nodes.reboot')) },
-      ...(!n.local ? ['divider' as const,
-        { label: t('nodes.new_join_token'), icon: 'key', onClick: async () => {
-          if (await confirm(t('nodes.issue_a_new_token_the'), t('nodes.issue'))) {
-            const j = await act(() => post<JoinInfo>(`nodes/${n.id}/token`))
-            if (j) { setJoin(j); reload() }
-          }
-        } },
-        { label: t('nodes.delete_the_node'), icon: 'trash', danger: true, onClick: async () => {
-          if (await confirm(<><Trans k="nodes.delete_the_node_its_inbounds" v={{ name: n.name }} /></>, t('common.delete'))) {
-            const result = await act(() => del(`nodes/${n.id}`), t('nodes.node_deleted'))
-            if (result === undefined) return
-            if (location.hash === `#/nodes/${n.id}`) replaceNode(null)
-            reload()
-          }
-        } }] : []),
+      ...(!n.local ? [{ label: t('nodes.delete_the_node'), icon: 'trash', danger: true, onClick: async () => {
+        if (await confirm(<><Trans k="nodes.delete_the_node_its_inbounds" v={{ name: n.name }} /></>, t('common.delete'))) {
+          const result = await act(() => del(`nodes/${n.id}`), t('nodes.node_deleted'))
+          if (result === undefined) return
+          if (typeof location !== 'undefined' && (location.hash === `#/nodes/${n.id}` || location.hash.startsWith(`#/nodes/${n.id}/`))) replaceNode(null)
+          reload()
+        }
+      } }] : []),
     ]
   }
 
@@ -212,8 +364,9 @@ export function Nodes({ route, onRouteChange }: { route?: string; onRouteChange?
         <NodeInspector
           node={inspectedNode}
           initialTab={inspectTab}
-          actionsMenu={nodeMenuItems(inspectedNode).slice(1)}
+          actionsMenu={nodeMenuItems(inspectedNode)}
           onBack={() => openNode(null)}
+          onTabChange={handleInspectorTabChange}
           onEditHost={(inb) => setHostOf(inb)}
           onReload={reload}
         />
@@ -222,10 +375,28 @@ export function Nodes({ route, onRouteChange }: { route?: string; onRouteChange?
     )
   }
 
+  const hasFilters = search.trim() !== '' || filter !== 'all'
+
   return (
     <>
       <div className="toolbar">
-        <div className="grow" />
+        <div className="grow search-box">
+          <input
+            className="input"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder={t('nodes.search_nodes')}
+          />
+          <span className="muted search-icon"><Icon name="search" size={18} /></span>
+        </div>
+        <div className="seg sm" role="group" aria-label={t('common.nodes')}>
+          <button type="button" className={viewMode === 'cards' ? 'on' : ''} onClick={() => setViewMode('cards')}>
+            {t('nodes.view_cards')}
+          </button>
+          <button type="button" className={viewMode === 'table' ? 'on' : ''} onClick={() => setViewMode('table')}>
+            {t('nodes.view_table')}
+          </button>
+        </div>
         <a className="btn" href="#/nodes/vycheck">
           <Icon name="search" />{' '}{t('nodes.vycheck_btn')}
         </a>
@@ -253,7 +424,59 @@ export function Nodes({ route, onRouteChange }: { route?: string; onRouteChange?
         </button>
       </div>
 
-      {selfHost.data && (
+      {nodes.data && nodes.data.length > 0 && (
+        <div className="chips-scroll" style={{ marginBottom: 12 }}>
+          {(
+            [
+              ['all', t('nodes.filter_all'), filterCounts.all],
+              ['issues', t('nodes.filter_issues'), filterCounts.issues],
+              ['outdated_tpl', t('nodes.filter_template_outdated'), filterCounts.outdated_tpl],
+              ['updates', t('nodes.filter_updates'), filterCounts.updates],
+            ] as [NodesFilter, string, number][]
+          ).map(([id, label, count]) => (
+            <button
+              key={id}
+              type="button"
+              className={'chip-btn' + (filter === id ? ' on' : '')}
+              onClick={() => setFilter(id)}
+            >
+              {label}
+              {count > 0 && <span className="muted small num" style={{ marginLeft: 5 }}>{count}</span>}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {selectedIds.length > 0 && (
+        <div className="card card-pad row between" style={{ marginBottom: 12, gap: 8, flexWrap: 'wrap' }}>
+          <div className="row" style={{ gap: 8 }}>
+            <b>{t('nodes.bulk_selected', { n: selectedIds.length })}</b>
+            <button type="button" className="btn sm ghost" disabled={!!bulkBusy} onClick={() => setSelectedIds([])}>
+              {t('profiles.clear_selection')}
+            </button>
+          </div>
+          <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="btn sm"
+              disabled={!!bulkBusy}
+              onClick={() => void runBulkAction('resync')}
+            >
+              {bulkBusy === 'resync' ? <span className="spinner" /> : <Icon name="nodes" />} {t('nodes.bulk_resync')}
+            </button>
+            <button
+              type="button"
+              className="btn sm"
+              disabled={!!bulkBusy}
+              onClick={() => void runBulkAction('xray')}
+            >
+              {bulkBusy === 'xray' ? <span className="spinner" /> : <Icon name="refresh" />} {t('nodes.bulk_restart_xray')}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {selfHost.data && !hasFilters && (
         <SelfHostCard
           sh={selfHost.data}
           panelUpd={updates.data?.panel}
@@ -280,46 +503,198 @@ export function Nodes({ route, onRouteChange }: { route?: string; onRouteChange?
             {t('nodes.no_nodes')}
           </Empty>
         </div>
+      ) : visibleNodes.length === 0 ? (
+        <div className="card">
+          <Empty
+            action={
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => {
+                  setSearch('')
+                  setFilter('all')
+                }}
+              >
+                {t('nodes.reset_filters')}
+              </button>
+            }
+          >
+            {t('nodes.no_nodes_match')}
+          </Empty>
+        </div>
+      ) : viewMode === 'table' ? (
+        <div className="card">
+          <div className="table-wrap">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th style={{ width: 34 }}>
+                    <input
+                      type="checkbox"
+                      checked={allVisibleSelected}
+                      aria-label={t('nodes.vycheck_pick_all')}
+                      onChange={toggleSelectAllVisible}
+                    />
+                  </th>
+                  <th>{t('nodes.col_status')}</th>
+                  <th>{t('common.node')}</th>
+                  <th>{t('nodes.col_load')}</th>
+                  <th className="hide-sm">{t('nodes.col_version')}</th>
+                  <th style={{ width: 120 }} />
+                </tr>
+              </thead>
+              <tbody>
+                {visibleNodes.map((n) => {
+                  const st = nodeStateInfo[n.state] || { label: n.state, color: '' }
+                  const m = n.metrics
+                  const checked = selectedIds.includes(n.id)
+                  const tplNames = n.templateTitles?.length ? n.templateTitles : n.templateTitle ? [n.templateTitle] : []
+                  const u = updOf(n)
+                  return (
+                    <tr
+                      key={n.id}
+                      className={'click' + (checked ? ' selected' : '')}
+                      onMouseEnter={() => prefetch(`node-inv:${n.id}`, () => get(`nodes/${n.id}/inventory`), 15000)}
+                      onClick={() => openNode(n.id, 'system')}
+                    >
+                      <td onClick={(e) => e.stopPropagation()}>
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          aria-label={t('nodes.bulk_select_node', { name: n.name })}
+                          onChange={() => toggleSelect(n.id)}
+                        />
+                      </td>
+                      <td className="nowrap">
+                        <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                          <Badge color={st.color} dot>{st.label}</Badge>
+                          {!n.enabled && <Badge color="amber">{t('nodes.node_turned_off')}</Badge>}
+                          {n.problems.length > 0 && <Badge color="pink">{n.problems.length}</Badge>}
+                        </div>
+                      </td>
+                      <td>
+                        <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                          <span>{n.flag || <Icon name="globe" size={16} />}</span>
+                          <b>{n.name}</b>
+                          <span className="muted small mono">{n.code}</span>
+                          {n.local && <Badge>{t('nodes.on_the_panel_server')}</Badge>}
+                          {n.manual && <Badge>{t('nodes.manual_node')}</Badge>}
+                        </div>
+                        <div className="muted small">
+                          {demo
+                            ? t('nodes.contact', { v: ago(n.lastSeenAt) }).replace(/^·\s*/, '')
+                            : <>{n.domain || n.primaryIp || t('nodes.no_domain')}{' '}<Trans k="nodes.contact" v={{ v: ago(n.lastSeenAt) }} /></>}
+                        </div>
+                      </td>
+                      <td className="nowrap num small">
+                        {m ? (
+                          <>
+                            <div>CPU {m.cpu.toFixed(0)}% · RAM {m.memTotal ? Math.round((100 * m.memUsed) / m.memTotal) : 0}%</div>
+                            <div className="muted">{t('common.online')}: {m.online}</div>
+                          </>
+                        ) : (
+                          <span className="muted">—</span>
+                        )}
+                      </td>
+                      <td className="hide-sm small">
+                        <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                          {tplNames.map((title) => <Badge key={title}>{title}</Badge>)}
+                          {n.templateOutdated && (
+                            <button
+                              type="button"
+                              className="badge-btn"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                setApplyTarget({ node: n, mode: 'template' })
+                              }}
+                            >
+                              <Badge color="amber" dot>{t('nodes.template_outdated_badge')}</Badge>
+                            </button>
+                          )}
+                          {u?.available && (
+                            <span onClick={(e) => e.stopPropagation()}>
+                              <UpdateChip
+                                n={u}
+                                latest={updates.data!.latest}
+                                onLog={() => setUpdLog([{ id: n.local ? 0 : n.id, name: n.local ? (updates.data?.panel.name || t('common.panel')) : n.name, initial: u }])}
+                              />
+                            </span>
+                          )}
+                        </div>
+                        <div className="muted mono" style={{ marginTop: 2 }}>
+                          Xray {n.xrayVersion || '—'} · {n.agentVersion || '—'}
+                        </div>
+                      </td>
+                      <td onClick={(e) => e.stopPropagation()}>
+                        <div className="row" style={{ gap: 4, justifyContent: 'flex-end', flexWrap: 'nowrap' }}>
+                          <button
+                            type="button"
+                            className="btn sm ghost icon"
+                            title={t('nodes.apply_template_btn')}
+                            onClick={() => setApplyTarget({ node: n, mode: 'template' })}
+                          >
+                            <Icon name="profiles" />
+                          </button>
+                          <Menu title={t('common.actions')} items={nodeMenuItems(n)} />
+                        </div>
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
       ) : (
         <div className="cards">
-          {nodes.data.map((n) => {
+          {visibleNodes.map((n) => {
             const st = nodeStateInfo[n.state] || { label: n.state, color: '' }
             const m = n.metrics
             const certsSummary = summarizeCerts(n.certs)
+            const checked = selectedIds.includes(n.id)
             return (
               <div key={n.id} className="card">
                 <div className="card-head node-card-head">
                   <div className="node-head-col">
-                    <button
-                      type="button"
-                      className="node-title-btn"
-                      title={t('nodes.open_node_card')}
-                      onMouseEnter={() => prefetch(`node-inv:${n.id}`, () => get(`nodes/${n.id}/inventory`), 15000)}
-                      onClick={() => openNode(n.id, 'system')}
-                    >
-                      <span className="flag">{n.flag || <Icon name="globe" size={18} />}</span>
-                      <div className="node-title-main">
-                        <h3>
-                          <span className="node-title-name">{n.name}</span>
-                          <span className="muted small">{n.code}</span>
-                          {!n.enabled && <Badge color="amber">{t('nodes.node_turned_off')}</Badge>}
-                          {n.local && <Badge>{t('nodes.on_the_panel_server')}</Badge>}
-                          {n.manual && <Badge>{t('nodes.manual_node')}</Badge>}
-                          {(n.templateTitles?.length ? n.templateTitles : n.templateTitle ? [n.templateTitle] : []).map((title) => (
-                            <Badge key={title}>{title}</Badge>
-                          ))}
-                          {n.configModified && <Badge>{t('nodes.config_modified_badge')}</Badge>}
-                        </h3>
-                        <div className="card-sub">
-                          {demo
-                            ? t('nodes.contact', { v: ago(n.lastSeenAt) }).replace(/^·\s*/, '')
-                            : <>{n.domain || t('nodes.no_domain')}{' '}<Trans k="nodes.contact" v={{ v: ago(n.lastSeenAt) }} /></>}
+                    <div className="row" style={{ gap: 8, alignItems: 'center', flexWrap: 'nowrap' }}>
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        aria-label={t('nodes.bulk_select_node', { name: n.name })}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={() => toggleSelect(n.id)}
+                      />
+                      <button
+                        type="button"
+                        className="node-title-btn"
+                        title={t('nodes.open_node_card')}
+                        onMouseEnter={() => prefetch(`node-inv:${n.id}`, () => get(`nodes/${n.id}/inventory`), 15000)}
+                        onClick={() => openNode(n.id, 'system')}
+                      >
+                        <span className="flag">{n.flag || <Icon name="globe" size={18} />}</span>
+                        <div className="node-title-main">
+                          <h3>
+                            <span className="node-title-name">{n.name}</span>
+                            <span className="muted small">{n.code}</span>
+                            {!n.enabled && <Badge color="amber">{t('nodes.node_turned_off')}</Badge>}
+                            {n.local && <Badge>{t('nodes.on_the_panel_server')}</Badge>}
+                            {n.manual && <Badge>{t('nodes.manual_node')}</Badge>}
+                            {(n.templateTitles?.length ? n.templateTitles : n.templateTitle ? [n.templateTitle] : []).map((title) => (
+                              <Badge key={title}>{title}</Badge>
+                            ))}
+                            {n.configModified && <Badge>{t('nodes.config_modified_badge')}</Badge>}
+                          </h3>
+                          <div className="card-sub">
+                            {demo
+                              ? t('nodes.contact', { v: ago(n.lastSeenAt) }).replace(/^·\s*/, '')
+                              : <>{n.domain || t('nodes.no_domain')}{' '}<Trans k="nodes.contact" v={{ v: ago(n.lastSeenAt) }} /></>}
+                          </div>
                         </div>
-                      </div>
-                      <span className="node-title-arrow" aria-hidden>
-                        <Icon name="expand" size={16} />
-                      </span>
-                    </button>
+                        <span className="node-title-arrow" aria-hidden>
+                          <Icon name="expand" size={16} />
+                        </span>
+                      </button>
+                    </div>
                     {!demo && (n.primaryIp || n.provider) && (
                       <div className="row small node-meta-row">
                         {n.primaryIp && (
@@ -383,7 +758,7 @@ export function Nodes({ route, onRouteChange }: { route?: string; onRouteChange?
                         type="button"
                         className="badge-btn"
                         onClick={() => openNode(n.id, 'warp')}
-                        title={n.warp.colo ? `WARP · ${n.warp.colo}` : 'WARP'}
+                        title={n.warp.colo ? `${t('warp.title')} · ${n.warp.colo}` : t('warp.title')}
                       >
                         <Badge color="green" dot>
                           {n.warp.ruleMode === 'all' ? t('warp.badge_all') : t('warp.badge_rules', { count: n.warp.rulesCount })}
@@ -391,9 +766,11 @@ export function Nodes({ route, onRouteChange }: { route?: string; onRouteChange?
                       </button>
                     )}
                     <Badge color={st.color} dot>{st.label}</Badge>
-                    <button className="btn sm" onClick={() => openNode(n.id, 'xray')}>
-                      <Icon name="code" /> {t('nodes.xray_btn_short')}
-                    </button>
+                    {eng && (
+                      <button className="btn sm" onClick={() => openNode(n.id, 'xray')}>
+                        <Icon name="code" /> {t('nodes.xray_btn_short')}
+                      </button>
+                    )}
                     <Menu title={t('common.actions')} items={nodeMenuItems(n)} />
                   </div>
                 </div>
@@ -478,13 +855,15 @@ export function Nodes({ route, onRouteChange }: { route?: string; onRouteChange?
                           >
                             <Icon name="profiles" />{' '}{t('nodes.apply_template_btn')}
                           </button>
-                          <button
-                            type="button"
-                            className="btn sm ghost"
-                            onClick={() => setApplyTarget({ node: n, mode: 'paste' })}
-                          >
-                            <Icon name="code" />{' '}{t('nodes.paste_config_short')}
-                          </button>
+                          {eng && (
+                            <button
+                              type="button"
+                              className="btn sm ghost"
+                              onClick={() => setApplyTarget({ node: n, mode: 'paste' })}
+                            >
+                              <Icon name="code" />{' '}{t('nodes.paste_config_short')}
+                            </button>
+                          )}
                         </div>
                       </div>
 
@@ -524,9 +903,11 @@ export function Nodes({ route, onRouteChange }: { route?: string; onRouteChange?
                             <button type="button" className="btn sm" onClick={() => setHostOf(i)}>
                               <Icon name="edit" />{' '}{t('nodes.connection_point')}
                             </button>
-                            <button type="button" className="btn sm ghost" onClick={() => openNode(n.id, 'xray')}>
-                              <Icon name="code" />{' '}{t('nodes.xray_btn_short')}
-                            </button>
+                            {eng && (
+                              <button type="button" className="btn sm ghost" onClick={() => openNode(n.id, 'xray')}>
+                                <Icon name="code" />{' '}{t('nodes.xray_btn_short')}
+                              </button>
+                            )}
                             {i.host?.security === 'reality' && (
                               <button
                                 type="button"
@@ -671,6 +1052,7 @@ function AddNode({
   const act = useAction()
   const chosenTpl = templates.find((x) => x.id === templateId)
   const missingDomain = !!chosenTpl?.needs.needsDomain && !domain.trim()
+  const dirty = !!(name.trim() || country.trim() || domain.trim() || manual)
   const close = () => { if (!submitting.current) onClose() }
 
   const submit = async (e: FormEvent) => {
@@ -702,6 +1084,7 @@ function AddNode({
     <Modal
       title={t('nodes.add_a_server_step_1')}
       onClose={close}
+      dirty={dirty && !saving}
       footer={
         <>
           <button className="btn ghost" onClick={close} disabled={saving}>{t('common.cancel')}</button>
@@ -716,7 +1099,7 @@ function AddNode({
         </>
       }
     >
-      <WizardSteps at={0} />
+      <WizardSteps at={0} all />
       <form id="add-node" onSubmit={submit} inert={saving} aria-busy={saving}>
         <Field label={t('nodes.initial_template_label')} help={chosenTpl?.summary || t('nodes.initial_template_help')}>
           <Select className="input" value={templateId} onChange={(e) => setTemplateId(e.target.value)}>
@@ -763,7 +1146,7 @@ function AddNode({
 
 interface Step { key: string; title: string; state: 'ok' | 'wait' | 'fail' | 'skip'; detail?: string }
 
-function WizardSteps({ at, all }: { at: number; all?: boolean }) {
+function WizardSteps({ at, all = true }: { at: number; all?: boolean }) {
   const names = all
     ? [t('nodes.server'), t('nodes.installation'), t('common.template'), t('nodes.checks')]
     : [t('nodes.server'), t('nodes.installation_and_check')]
@@ -965,6 +1348,7 @@ function NodeSetup({ j, node, onClose, onDone }: { j?: JoinInfo; node?: Node; on
   const visible = j ? data?.filter((s) => s.key !== 'inbounds' && s.key !== 'site') : data
   const done = data?.every((s) => s.state === 'ok' || s.state === 'skip')
   const installReady = !!j && !!onDone && !!data && data.filter((s) => installStepKeys.has(s.key)).every((s) => s.state === 'ok' || s.state === 'skip')
+  const hasWarnings = !!((j?.warnings && j.warnings.length > 0) || j?.error || visible?.some((s) => s.state === 'fail'))
   const firstOpen = visible?.findIndex((s) => s.state !== 'ok' && s.state !== 'skip') ?? -1
   const advanced = useRef(false)
 
@@ -989,14 +1373,14 @@ function NodeSetup({ j, node, onClose, onDone }: { j?: JoinInfo; node?: Node; on
   }
 
   useEffect(() => {
-    if (installReady) {
+    if (installReady && !hasWarnings) {
       void proceed()
     }
-  }, [installReady, cur])
+  }, [installReady, hasWarnings, cur])
 
   return (
     <Modal title={title} onClose={onClose} wide footer={(done || installReady) && onDone
-      ? <><button className="btn ghost" onClick={onClose}>{t('nodes.finish_later')}</button><button className="btn primary" onClick={proceed}>{t('nodes.next_step_setup')}</button></>
+      ? <><button className="btn ghost" onClick={onClose}>{t('nodes.finish_later')}</button><button className="btn primary" onClick={proceed}>{hasWarnings ? t('nodes.continue_btn') : t('nodes.next_step_setup')}</button></>
       : <button className="btn primary" autoFocus={!!j} onClick={onClose}>{done ? t('common.done') : t('common.close')}</button>}>
       {j && <WizardSteps at={1} all />}
       {j?.warnings && j.warnings.length > 0 && <div className="alert amber" style={{ marginBottom: 14 }}>{demo ? scrubDemoText(j.warnings.join(' · ')) : j.warnings.join(' · ')}</div>}
@@ -1018,6 +1402,9 @@ function NodeSetup({ j, node, onClose, onDone }: { j?: JoinInfo; node?: Node; on
           </div>
         ))}
       </div>
+      {installReady && hasWarnings && (
+        <div className="alert amber" style={{ marginTop: 12 }}>{t('nodes.install_ready_warnings')}</div>
+      )}
       {done && !j && <div className="alert green" style={{ marginTop: 12 }}>{t('nodes.the_node_works_users_get')}</div>}
     </Modal>
   )
@@ -1031,16 +1418,31 @@ function HostForm({ i, onClose, onSaved }: { i: Inbound; onClose: () => void; on
   const h = i.host
   const hasOverrideRemark = typeof o.remark === 'string' && o.remark.trim() !== ''
   const defaultRemark = demo ? (h?.remark ? scrubDemoText(h.remark) : '') : (h?.remark ?? '')
-  const [remark, setRemark] = useState(hasOverrideRemark ? String(o.remark) : defaultRemark)
-  const [address, setAddress] = useState(String(o.address ?? ''))
-  const [port, setPort] = useState(o.port != null ? String(o.port) : '')
-  const [sni, setSni] = useState(String(o.sni ?? ''))
-  const [fp, setFp] = useState(String(o.fingerprint ?? ''))
-  const [hidden, setHidden] = useState(!!o.hidden)
-  const [maskText, setMaskText] = useState(o.finalmask ? pretty(o.finalmask) : '')
+  const initRemark = hasOverrideRemark ? String(o.remark) : defaultRemark
+  const initAddress = String(o.address ?? '')
+  const initPort = o.port != null ? String(o.port) : ''
+  const initSni = String(o.sni ?? '')
+  const initFp = String(o.fingerprint ?? '')
+  const initHidden = !!o.hidden
+  const initMaskText = o.finalmask ? pretty(o.finalmask) : ''
+  const [remark, setRemark] = useState(initRemark)
+  const [address, setAddress] = useState(initAddress)
+  const [port, setPort] = useState(initPort)
+  const [sni, setSni] = useState(initSni)
+  const [fp, setFp] = useState(initFp)
+  const [hidden, setHidden] = useState(initHidden)
+  const [maskText, setMaskText] = useState(initMaskText)
   const mask = parseObject(maskText)
-  const adv = useAdvanced()
+  const adv = typeof useAdvanced === 'function' ? useAdvanced() : true
   const act = useAction()
+  const dirty =
+    remark !== initRemark ||
+    address !== initAddress ||
+    port !== initPort ||
+    sni !== initSni ||
+    fp !== initFp ||
+    hidden !== initHidden ||
+    maskText !== initMaskText
   const submit = async (e: FormEvent) => {
     e.preventDefault()
     if (mask.error) return
@@ -1063,7 +1465,7 @@ function HostForm({ i, onClose, onSaved }: { i: Inbound; onClose: () => void; on
     if (r !== undefined) onSaved()
   }
   return (
-    <Modal title={t('nodes.connection_point_2', { tag: i.tag })} onClose={onClose}
+    <Modal title={t('nodes.connection_point_2', { tag: i.tag })} onClose={onClose} dirty={dirty}
       footer={<><button className="btn ghost" onClick={onClose}>{t('common.cancel')}</button><button className="btn primary" form="host-form">{t('common.save')}</button></>}>
       <form id="host-form" onSubmit={submit}>
         <Field label={t('nodes.name_in_the_app')} info={t('nodes.point_info')}><input className="input" value={remark} onChange={(e) => setRemark(e.target.value)} placeholder={defaultRemark} /></Field>

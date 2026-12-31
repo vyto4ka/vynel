@@ -2,8 +2,10 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +21,38 @@ import (
 	"github.com/vyto4ka/vynel/internal/panel/backup"
 	"github.com/vyto4ka/vynel/internal/panel/service"
 )
+
+var fetchBotUsername = defaultFetchBotUsername
+
+func defaultFetchBotUsername(ctx context.Context, token string) string {
+	if strings.TrimSpace(token) == "" {
+		return ""
+	}
+	callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(callCtx, http.MethodGet, "https://api.telegram.org/bot"+token+"/getMe", nil)
+	if err != nil {
+		return ""
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	var payload struct {
+		OK     bool `json:"ok"`
+		Result struct {
+			Username string `json:"username"`
+		} `json:"result"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&payload); err != nil || !payload.OK {
+		return ""
+	}
+	return strings.TrimSpace(payload.Result.Username)
+}
 
 func adminBotCmd() *cobra.Command {
 	c := &cobra.Command{
@@ -59,14 +93,19 @@ func adminBotCmd() *cobra.Command {
 	code := &cobra.Command{
 		Use: "code", Short: "Create a one-time code that binds your Telegram account (send /start CODE to the bot)",
 		RunE: withService(func(ctx context.Context, s *service.Service, cmd *cobra.Command, _ []string) error {
-			if s.BotToken(ctx) == "" {
+			tok := s.BotToken(ctx)
+			if tok == "" {
 				fmt.Fprintln(cmd.ErrOrStderr(), "warning: bot token is not set; run 'vynel admin bot token TOKEN' first")
 			}
 			c, err := s.NewBindCode(ctx, service.ActorCLI)
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "code %s (valid %s): send the bot\n\n  /start %s\n", c, service.BindCodeTTL, c)
+			w := cmd.OutOrStdout()
+			fmt.Fprintf(w, "code %s (valid %s): send the bot\n\n  /start %s\n", c, service.BindCodeTTL, c)
+			if user := fetchBotUsername(ctx, tok); user != "" {
+				fmt.Fprintf(w, "  https://t.me/%s?start=%s\n", user, c)
+			}
 			return nil
 		}),
 	}
@@ -112,7 +151,7 @@ func adminLoginLinkCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "%s\n(single use, valid until %s)\n", link, exp.Format("15:04:05"))
+			fmt.Fprintf(cmd.OutOrStdout(), "%s\n(single use, valid until %s)\n", link, exp.Format("15:04:05 MST"))
 			return nil
 		}),
 	}

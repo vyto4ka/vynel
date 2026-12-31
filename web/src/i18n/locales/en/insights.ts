@@ -33,4 +33,5 @@ export default {
   user: 'user',
   user_hwid_model_ip: 'User, HWID, model, IP',
   user_or_ip: 'User or IP',
+  open_user: 'Open user card',
 }

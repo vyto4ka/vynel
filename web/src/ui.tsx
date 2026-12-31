@@ -6,6 +6,7 @@ import { clearAllCache, fetchCached, getCacheEntry, isCacheFresh, setCacheEntry,
 import { bytes } from './format'
 import { Link, useLinkHandlers } from './jsonlink'
 import { fmtDate, locale, t } from './i18n'
+import { setTelegramClosingGuard } from './telegram'
 
 // ---------- иконки ----------
 
@@ -92,19 +93,59 @@ type Toast = { id: number; text: string; err?: boolean }
 const ToastCtx = createContext<(text: string, err?: boolean) => void>(() => {})
 export const useToast = () => useContext(ToastCtx)
 
+function ToastItem({ item, onDismiss }: { item: Toast; onDismiss: (id: number) => void }) {
+  const [paused, setPaused] = useState(false)
+  const remainingRef = useRef(item.err ? 6000 : 3000)
+  const startedAtRef = useRef(0)
+
+  useEffect(() => {
+    if (paused) return
+    startedAtRef.current = Date.now()
+    const timer = setTimeout(() => onDismiss(item.id), remainingRef.current)
+    return () => clearTimeout(timer)
+  }, [paused, item.id, onDismiss])
+
+  const pause = () => {
+    if (paused) return
+    const elapsed = Date.now() - startedAtRef.current
+    remainingRef.current = Math.max(400, remainingRef.current - elapsed)
+    setPaused(true)
+  }
+
+  return (
+    <div
+      className={'toast' + (item.err ? ' err' : '')}
+      onMouseEnter={pause}
+      onMouseLeave={() => setPaused(false)}
+    >
+      <span className="toast-text">{item.text}</span>
+      <button
+        type="button"
+        className="toast-close"
+        onClick={() => onDismiss(item.id)}
+        aria-label={t('common.close')}
+      >
+        <Icon name="close" size={14} />
+      </button>
+    </div>
+  )
+}
+
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [list, setList] = useState<Toast[]>([])
+  const dismiss = useCallback((id: number) => {
+    setList((l) => l.filter((item) => item.id !== id))
+  }, [])
   const push = useCallback((text: string, err?: boolean) => {
     const id = Date.now() + Math.random()
     setList((l) => [...l, { id, text, err }])
-    setTimeout(() => setList((l) => l.filter((t) => t.id !== id)), err ? 6000 : 3000)
   }, [])
   return (
     <ToastCtx.Provider value={push}>
       {children}
       <div className="toasts">
-        {list.map((t) => (
-          <div key={t.id} className={'toast' + (t.err ? ' err' : '')}>{t.text}</div>
+        {list.map((item) => (
+          <ToastItem key={item.id} item={item} onDismiss={dismiss} />
         ))}
       </div>
     </ToastCtx.Provider>
@@ -336,14 +377,36 @@ export class PageErrorBoundary extends Component<
 // ---------- оверлеи и горячие клавиши ----------
 
 const escapeStack: Array<() => void> = []
+const escapeListeners = new Set<(depth: number) => void>()
 let escapeListenerAttached = false
+
+function notifyEscapeStack() {
+  const depth = escapeStack.length
+  escapeListeners.forEach((fn) => fn(depth))
+}
+
+export function getEscapeStackDepth(): number {
+  return escapeStack.length
+}
+
+export function onEscapeStackChange(fn: (depth: number) => void): () => void {
+  escapeListeners.add(fn)
+  fn(escapeStack.length)
+  return () => { escapeListeners.delete(fn) }
+}
+
+export function popEscape(): boolean {
+  if (escapeStack.length === 0) return false
+  const top = escapeStack[escapeStack.length - 1]
+  top()
+  return true
+}
 
 function handleGlobalEscape(e: KeyboardEvent) {
   if (e.key !== 'Escape' || escapeStack.length === 0) return
   e.preventDefault()
   e.stopPropagation()
-  const top = escapeStack[escapeStack.length - 1]
-  top()
+  popEscape()
 }
 
 // useEscape регистрирует обработчик Escape в общем стеке: закрывается только верхний оверлей.
@@ -358,9 +421,13 @@ export function useEscape(active: boolean, onClose: () => void) {
     }
     const fn = () => ref.current()
     escapeStack.push(fn)
+    notifyEscapeStack()
     return () => {
       const idx = escapeStack.lastIndexOf(fn)
-      if (idx >= 0) escapeStack.splice(idx, 1)
+      if (idx >= 0) {
+        escapeStack.splice(idx, 1)
+        notifyEscapeStack()
+      }
     }
   }, [active])
 }
@@ -401,14 +468,65 @@ export function useRangeSelection<T>(items: T[], selected: T[], setSelected: (ne
   return { toggleItem, resetAnchor }
 }
 
-export function Modal({ title, children, footer, onClose, wide, xl }: { title: ReactNode; children: ReactNode; footer?: ReactNode; onClose: () => void; wide?: boolean; xl?: boolean }) {
-  useEscape(true, onClose)
+export function Modal({
+  title,
+  children,
+  footer,
+  onClose,
+  wide,
+  xl,
+  dirty,
+  confirmClose,
+}: {
+  title: ReactNode
+  children: ReactNode
+  footer?: ReactNode
+  onClose: () => void
+  wide?: boolean
+  xl?: boolean
+  dirty?: boolean
+  confirmClose?: string
+}) {
+  const confirm = useConfirm()
+  const guardId = useId()
+  const backdropDown = useRef(false)
+  const confirmingRef = useRef(false)
+
+  useEffect(() => {
+    if (!dirty) return
+    const key = `modal:${guardId}`
+    setTelegramClosingGuard(key, true)
+    return () => setTelegramClosingGuard(key, false)
+  }, [dirty, guardId])
+
+  const requestClose = useCallback(() => {
+    if (!dirty) {
+      onClose()
+      return
+    }
+    if (confirmingRef.current) return
+    confirmingRef.current = true
+    confirm(confirmClose || t('ui.unsaved_close_confirm'), t('ui.discard_close'), true).then((ok) => {
+      confirmingRef.current = false
+      if (ok) onClose()
+    })
+  }, [dirty, confirmClose, confirm, onClose])
+
+  useEscape(true, requestClose)
   return (
-    <div className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+    <div
+      className="modal-back"
+      onMouseDown={(e) => { backdropDown.current = e.target === e.currentTarget }}
+      onClick={(e) => {
+        const shouldClose = backdropDown.current && e.target === e.currentTarget
+        backdropDown.current = false
+        if (shouldClose) requestClose()
+      }}
+    >
       <div className={'modal' + (wide ? ' wide' : '') + (xl ? ' xl' : '')} role="dialog">
         <div className="modal-head">
           <h2>{title}</h2>
-          <button className="btn ghost icon sm" onClick={onClose} aria-label={t('common.close')}><Icon name="close" /></button>
+          <button type="button" className="btn ghost icon sm" onClick={requestClose} aria-label={t('common.close')}><Icon name="close" /></button>
         </div>
         <div className="modal-body">{children}</div>
         {footer && <div className="modal-foot">{footer}</div>}
@@ -450,8 +568,8 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
       {children}
       {st && (
         <Modal title={t('ui.confirmation')} onClose={() => close(false)}
-          footer={<><button className="btn ghost" onClick={() => close(false)}>{t('common.cancel')}</button>
-            <button className={'btn ' + (st.danger ? 'pink' : 'primary')} autoFocus onClick={() => close(true)}>{st.ok}</button></>}>
+          footer={<><button type="button" className="btn ghost" autoFocus={!!st.danger} onClick={() => close(false)}>{t('common.cancel')}</button>
+            <button type="button" className={'btn ' + (st.danger ? 'pink' : 'primary')} autoFocus={!st.danger} onClick={() => close(true)}>{st.ok}</button></>}>
           <div className="text-2">{st.text}</div>
         </Modal>
       )}
@@ -498,11 +616,11 @@ export function Menu({ title, items, icon = 'more' }: { title: string; items: Me
   useEscape(open, () => setOpen(false))
   useEffect(() => {
     if (!open) return
-    const down = (e: MouseEvent) => {
+    const down = (e: PointerEvent) => {
       if (!btn.current?.contains(e.target as Node) && !pop.current?.contains(e.target as Node)) setOpen(false)
     }
-    document.addEventListener('mousedown', down)
-    return () => document.removeEventListener('mousedown', down)
+    document.addEventListener('pointerdown', down)
+    return () => document.removeEventListener('pointerdown', down)
   }, [open])
   return (
     <div className="menu-wrap">
@@ -658,11 +776,11 @@ export function SplitButton({ label, onClick, items, primary, disabled }: {
   useEscape(open, () => setOpen(false))
   useEffect(() => {
     if (!open) return
-    const down = (e: MouseEvent) => {
+    const down = (e: PointerEvent) => {
       if (!box.current?.contains(e.target as Node) && !pop.current?.contains(e.target as Node)) setOpen(false)
     }
-    document.addEventListener('mousedown', down)
-    return () => document.removeEventListener('mousedown', down)
+    document.addEventListener('pointerdown', down)
+    return () => document.removeEventListener('pointerdown', down)
   }, [open])
   const cls = primary ? 'btn primary sm' : 'btn sm'
   return (
@@ -837,6 +955,28 @@ function useDropdownPos(open: boolean, anchor: React.RefObject<HTMLElement | nul
   return pos
 }
 
+function filterSelectItems(items: SelectItem[], rawQuery: string): SelectItem[] {
+  const q = rawQuery.trim().toLowerCase()
+  if (!q) return items
+  const out: SelectItem[] = []
+  let pendingGroup: SelectItem | null = null
+  for (const it of items) {
+    if (it.kind === 'group') {
+      pendingGroup = it
+      continue
+    }
+    const text = nodeToText(it.label).toLowerCase()
+    if (text.includes(q) || it.value.toLowerCase().includes(q)) {
+      if (pendingGroup) {
+        out.push(pendingGroup)
+        pendingGroup = null
+      }
+      out.push(it)
+    }
+  }
+  return out
+}
+
 export function Select({
   value,
   onChange,
@@ -846,6 +986,8 @@ export function Select({
   disabled,
   title,
   id,
+  searchable,
+  searchPlaceholder,
 }: {
   value: string | number
   onChange?: (e: SelectChangeEvent) => void
@@ -855,35 +997,59 @@ export function Select({
   disabled?: boolean
   title?: string
   id?: string
+  searchable?: boolean
+  searchPlaceholder?: string
 }) {
   const [open, setOpen] = useState(false)
+  const [query, setQuery] = useState('')
   const btn = useRef<HTMLButtonElement>(null)
   const pop = useRef<HTMLDivElement>(null)
+  const searchRef = useRef<HTMLInputElement>(null)
   const items = collectSelectItems(children)
   const options = items.filter((it): it is Extract<SelectItem, { kind: 'option' }> => it.kind === 'option')
+  const showSearch = searchable === true || (searchable !== false && options.length > 12)
+  const visibleItems = showSearch ? filterSelectItems(items, query) : items
+  const visibleOptions = visibleItems.filter((it): it is Extract<SelectItem, { kind: 'option' }> => it.kind === 'option')
   const strVal = String(value ?? '')
   const selectedIdx = options.findIndex((o) => o.value === strVal)
   const selected = selectedIdx >= 0 ? options[selectedIdx] : options[0]
+  const visibleSelectedIdx = visibleOptions.findIndex((o) => o.value === strVal)
   const [focusIdx, setFocusIdx] = useState(0)
   const pos = useDropdownPos(open, btn, pop)
 
   useEscape(open, () => setOpen(false))
 
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      setQuery('')
+      return
+    }
     setFocusIdx(selectedIdx >= 0 ? selectedIdx : 0)
-    const down = (e: MouseEvent) => {
+    const down = (e: PointerEvent) => {
       if (!btn.current?.contains(e.target as Node) && !pop.current?.contains(e.target as Node)) setOpen(false)
     }
-    document.addEventListener('mousedown', down)
-    return () => document.removeEventListener('mousedown', down)
+    document.addEventListener('pointerdown', down)
+    return () => document.removeEventListener('pointerdown', down)
   }, [open, selectedIdx])
+
+  useEffect(() => {
+    if (!open) return
+    if (query.trim()) {
+      const firstEnabled = visibleOptions.findIndex((o) => !o.disabled)
+      setFocusIdx(firstEnabled >= 0 ? firstEnabled : 0)
+    } else {
+      setFocusIdx(visibleSelectedIdx >= 0 ? visibleSelectedIdx : 0)
+    }
+  }, [query]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useLayoutEffect(() => {
     if (!open || !pop.current) return
+    if (showSearch) {
+      searchRef.current?.focus({ preventScroll: true })
+    }
     const active = pop.current.querySelector('.select-opt.on') as HTMLElement | null
     active?.scrollIntoView({ block: 'nearest' })
-  }, [open])
+  }, [open, showSearch])
 
   const emit = (val: string) => {
     setOpen(false)
@@ -891,11 +1057,11 @@ export function Select({
   }
 
   const moveFocus = (delta: number) => {
-    if (options.length === 0) return
-    let next = focusIdx
-    for (let step = 0; step < options.length; step++) {
-      next = (next + delta + options.length) % options.length
-      if (!options[next].disabled) {
+    if (visibleOptions.length === 0) return
+    let next = focusIdx >= visibleOptions.length ? -1 : focusIdx
+    for (let step = 0; step < visibleOptions.length; step++) {
+      next = (next + delta + visibleOptions.length) % visibleOptions.length
+      if (!visibleOptions[next].disabled) {
         setFocusIdx(next)
         const el = pop.current?.querySelectorAll('.select-opt')[next] as HTMLElement | undefined
         el?.scrollIntoView({ block: 'nearest' })
@@ -904,7 +1070,7 @@ export function Select({
     }
   }
 
-  const onKeyDown = (e: React.KeyboardEvent) => {
+  const onKeyDown = (e: React.KeyboardEvent, inSearch = false) => {
     if (disabled) return
     if (!open) {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter' || e.key === ' ') {
@@ -919,9 +1085,9 @@ export function Select({
     } else if (e.key === 'ArrowUp') {
       e.preventDefault()
       moveFocus(-1)
-    } else if (e.key === 'Enter' || e.key === ' ') {
+    } else if (e.key === 'Enter' || (!inSearch && e.key === ' ')) {
       e.preventDefault()
-      const opt = options[focusIdx]
+      const opt = visibleOptions[focusIdx]
       if (opt && !opt.disabled) emit(opt.value)
     }
   }
@@ -948,7 +1114,7 @@ export function Select({
           e.stopPropagation()
           if (!disabled) setOpen((o) => !o)
         }}
-        onKeyDown={onKeyDown}
+        onKeyDown={(e) => onKeyDown(e, false)}
       >
         <span className="select-label">{displayLabel}</span>
         <span className={'select-chevron' + (open ? ' up' : '')} aria-hidden>
@@ -959,7 +1125,7 @@ export function Select({
         <div
           ref={pop}
           role="listbox"
-          className={'select-pop' + (pos?.up ? ' up' : '')}
+          className={'select-pop' + (pos?.up ? ' up' : '') + (showSearch ? ' searchable' : '')}
           style={
             pos
               ? { left: pos.left, top: pos.top, minWidth: pos.minWidth, maxHeight: pos.maxHeight }
@@ -967,31 +1133,62 @@ export function Select({
           }
           onClick={(e) => e.stopPropagation()}
         >
-          {items.map((it, idx) => {
-            if (it.kind === 'group') {
-              return <div key={`g-${idx}`} className="select-group">{it.label}</div>
-            }
-            optCursor++
-            const myIdx = optCursor
-            const isSelected = it.value === strVal
-            const isFocused = myIdx === focusIdx
-            const emptyLabel = isEmptyLabel(it.label)
-            return (
-              <button
-                key={`o-${idx}-${it.value}`}
-                type="button"
-                role="option"
-                aria-selected={isSelected}
-                disabled={it.disabled}
-                className={'select-opt' + (isSelected ? ' on' : '') + (isFocused ? ' focus' : '')}
-                onMouseEnter={() => setFocusIdx(myIdx)}
-                onClick={() => emit(it.value)}
-              >
-                <span className="select-opt-text">{emptyLabel ? <span className="muted">—</span> : it.label}</span>
-                {isSelected && <Icon name="check" size={15} />}
-              </button>
-            )
-          })}
+          {showSearch && (
+            <div className="select-search">
+              <span className="select-search-icon" aria-hidden><Icon name="search" size={14} /></span>
+              <input
+                ref={searchRef}
+                type="text"
+                className="select-search-input"
+                value={query}
+                placeholder={searchPlaceholder || t('ui.search_placeholder')}
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => onKeyDown(e, true)}
+              />
+              {query && (
+                <button
+                  type="button"
+                  className="select-search-clear"
+                  aria-label={t('ui.date_clear')}
+                  onClick={() => {
+                    setQuery('')
+                    searchRef.current?.focus({ preventScroll: true })
+                  }}
+                >
+                  <Icon name="close" size={13} />
+                </button>
+              )}
+            </div>
+          )}
+          {visibleOptions.length === 0 ? (
+            <div className="select-empty muted small">{t('ui.nothing_found')}</div>
+          ) : (
+            visibleItems.map((it, idx) => {
+              if (it.kind === 'group') {
+                return <div key={`g-${idx}`} className="select-group">{it.label}</div>
+              }
+              optCursor++
+              const myIdx = optCursor
+              const isSelected = it.value === strVal
+              const isFocused = myIdx === focusIdx
+              const emptyLabel = isEmptyLabel(it.label)
+              return (
+                <button
+                  key={`o-${idx}-${it.value}`}
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  disabled={it.disabled}
+                  className={'select-opt' + (isSelected ? ' on' : '') + (isFocused ? ' focus' : '')}
+                  onMouseEnter={() => setFocusIdx(myIdx)}
+                  onClick={() => emit(it.value)}
+                >
+                  <span className="select-opt-text">{emptyLabel ? <span className="muted">—</span> : it.label}</span>
+                  {isSelected && <Icon name="check" size={15} />}
+                </button>
+              )
+            })
+          )}
         </div>,
         document.body,
       )}
@@ -1020,11 +1217,11 @@ export function ComboInput({
 
   useEffect(() => {
     if (!open) return
-    const down = (e: MouseEvent) => {
+    const down = (e: PointerEvent) => {
       if (!wrap.current?.contains(e.target as Node) && !pop.current?.contains(e.target as Node)) setOpen(false)
     }
-    document.addEventListener('mousedown', down)
-    return () => document.removeEventListener('mousedown', down)
+    document.addEventListener('pointerdown', down)
+    return () => document.removeEventListener('pointerdown', down)
   }, [open])
 
   const emit = (val: string) => {
@@ -1146,11 +1343,11 @@ export function DatePicker({
     setViewYear(base.y)
     setViewMonth(base.m)
     setPickingMonth(false)
-    const down = (e: MouseEvent) => {
+    const down = (e: PointerEvent) => {
       if (!wrap.current?.contains(e.target as Node) && !pop.current?.contains(e.target as Node)) setOpen(false)
     }
-    document.addEventListener('mousedown', down)
-    return () => document.removeEventListener('mousedown', down)
+    document.addEventListener('pointerdown', down)
+    return () => document.removeEventListener('pointerdown', down)
   }, [open, value])
 
   const emit = (iso: string) => {

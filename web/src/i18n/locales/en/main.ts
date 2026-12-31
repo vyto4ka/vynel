@@ -31,4 +31,16 @@ export default {
   onboarding_engineer: 'Full access to per-node Xray & nginx configs, protocol blueprints, client YAML/JSON configs and API.',
   onboarding_migrant: 'I moved from another panel (Remnawave, 3x-ui) — help me transfer users',
   nodes_vycheck: 'Fleet check',
+
+  quick_jump: 'Quick jump',
+  quick_jump_placeholder: 'Jump to a section, user, node, or group…',
+  quick_jump_empty: 'Nothing found',
+  quick_jump_actions: 'Actions',
+  quick_jump_sections: 'Sections',
+  quick_jump_new_user: 'New user',
+  quick_jump_add_node: 'Add node',
+  quick_jump_demo_on: 'Enable demo mode',
+  quick_jump_demo_off: 'Disable demo mode',
+  quick_jump_hint: '↑↓ navigate · Enter open · Esc close',
+  demo_active_hint: 'Demo mode is active — click to turn off',
 }

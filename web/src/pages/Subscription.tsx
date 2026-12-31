@@ -1,17 +1,20 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
-import { ClientFragment, ClientRouting, ExternalSub, get, post, Profile, put, SubApp, SubBasics, SubConfig, SubEndpoint, SubHeader, SubPage, SubRule, SubServerItem, TemplateInfo, User } from '../api'
+import { ClientFragment, ClientRouting, ExternalSub, get, post, Profile, put, Setting, SubApp, SubBasics, SubConfig, SubEndpoint, SubHeader, SubPage, SubRule, SubServerItem, TemplateInfo, User } from '../api'
 import { getUIState, invalidateCache, prefetch, setUIState } from '../cache'
 import { CodeEditor } from '../code'
 import { ExternalList } from '../extras'
 import { PortCheckStatus, usePortCheck } from '../portcheck'
 import { RoutingChain, RoutingForm } from '../routing'
-import { Badge, ComboInput, Empty, Field, Icon, Info, Loading, Modal, Select, Switch, Tabs, useAction, useConfirm, useLoad } from '../ui'
+import { Badge, ComboInput, copyText, Empty, Field, Icon, Info, Loading, Modal, Select, Switch, Tabs, useAction, useConfirm, useLoad, useToast } from '../ui'
 import { lang, t, Trans } from '../i18n'
 import { useUnsavedChanges } from '../unsaved'
 import { useEngineer } from '../mode'
 
-// Вкладки по режимам: Обычный — общие, серверы, страница, приложения, маршруты, внешние;
-// Инженерный — + симулятор выдачи, заголовки и клиентские конфиги (YAML/JSON).
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/
+const HTTPS_URL_RE = /^https:\/\/[^\s]+$/
+
+// Вкладки по режимам: Обычный — общие, серверы, страница, приложения, маршруты, внешние, проверка;
+// Инженерный — + заголовки и клиентские конфиги (YAML/JSON).
 const allTabs: [string, string, 'basic' | 'engineer'][] = [
   ['basics', t('subscription.general'), 'basic'],
   ['servers', t('common.servers'), 'basic'],
@@ -21,14 +24,17 @@ const allTabs: [string, string, 'basic' | 'engineer'][] = [
   ['externals', t('subscription.external'), 'basic'],
   ['rules', t('subscription.clients'), 'engineer'],
   ['headers', t('subscription.headers'), 'engineer'],
-  ['test', t('subscription.check'), 'engineer'],
+  ['test', t('subscription.check'), 'basic'],
 ]
 
 const platformNames: Record<string, string> = { android: 'Android', ios: 'iOS', windows: 'Windows', macos: 'macOS', linux: 'Linux' }
+const downloadPlatforms: ('ios' | 'android' | 'windows' | 'macos' | 'linux')[] = ['ios', 'android', 'windows', 'macos', 'linux']
 
 const formatNames: Record<string, string> = {
   base64: t('subscription.vless_links_base64'), happ: 'Happ JSON', mihomo: 'Clash / Mihomo YAML', singbox: 'sing-box JSON', karing: 'Karing (sing-box)', xray: 'Xray JSON', html: t('subscription.browser_page'),
 }
+
+type PreviewState = 'active' | 'expired' | 'limited' | 'disabled' | 'hwid_full'
 
 function initServerItems(list: SubServerItem[] | undefined): SubServerItem[] {
   return (list || []).map((s) =>
@@ -108,8 +114,19 @@ export function Subscription({ initialTab, onSubChange }: { initialTab?: string;
   const [servers, setServers] = useState<SubServerItem[] | null>(() => (cfg.data ? initServerItems(cfg.data.servers) : null))
   const prevCfgRef = useRef<SubConfig | null>(cfg.data ?? null)
   const [userId, setUserId] = useState(0)
+  const [previewMode, setPreviewMode] = useState<'mobile' | 'desktop'>('mobile')
+  const [previewLang, setPreviewLang] = useState<'ru' | 'en'>(() => (lang() === 'en' ? 'en' : 'ru'))
+  const [previewState, setPreviewState] = useState<PreviewState>('active')
+  const [desktopModal, setDesktopModal] = useState(false)
+  const previewBodyRef = useRef<HTMLDivElement>(null)
+  const [previewBodySize, setPreviewBodySize] = useState({ w: 460, h: 600 })
+  const lastValidAccentRef = useRef('#39c5bb')
   const act = useAction()
   const confirm = useConfirm()
+
+  if (page && HEX_COLOR_RE.test(page.accent)) {
+    lastValidAccentRef.current = page.accent
+  }
 
   useEffect(() => {
     const next = cfg.data
@@ -140,14 +157,33 @@ export function Subscription({ initialTab, onSubChange }: { initialTab?: string;
   const draftRef = useRef('')
   draftRef.current = JSON.stringify({ basics, page, headers, rules, routing, servers: servers ? toServerEdits(servers) : undefined })
 
+  const showPreview = tab === 'basics' || tab === 'page' || tab === 'apps'
+
+  useEffect(() => {
+    const el = previewBodyRef.current
+    if (!showPreview || !el || typeof ResizeObserver === 'undefined') return
+    const update = () => {
+      const r = el.getBoundingClientRect()
+      if (r.width > 0 && r.height > 0) setPreviewBodySize({ w: r.width, h: r.height })
+    }
+    update()
+    const ro = new ResizeObserver(update)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [showPreview, previewMode])
+
   // Первый рендер предпросмотра — сразу без задержки (чтобы карточка не схлопывалась),
-  // дальнейшие правки черновика — с паузой 400 мс.
+  // дальнейшие правки черновика — с паузой 400 мс. Невалидный промежуточный HEX-цвет или logoUrl не ломают превью.
   const [previewSrc, setPreviewSrc] = useState('')
   const [previewReady, setPreviewReady] = useState(false)
   const previewInited = useRef(false)
   useEffect(() => {
     if (!basics || !page) return
-    const nextUrl = `api/subscription/preview?user=${userId}&lang=${lang()}&draft=${encodeDraft({ basics, page })}`
+    const safeAccent = HEX_COLOR_RE.test(page.accent) ? page.accent : lastValidAccentRef.current
+    const trimmedLogo = (page.logoUrl || '').trim()
+    const safeLogoUrl = !trimmedLogo || HTTPS_URL_RE.test(trimmedLogo) ? trimmedLogo : ''
+    const safePage: SubPage = { ...page, accent: safeAccent, logoUrl: safeLogoUrl }
+    const nextUrl = `api/subscription/preview?user=${userId}&lang=${previewLang}&state=${previewState}&draft=${encodeDraft({ basics, page: safePage })}`
     if (!previewInited.current) {
       previewInited.current = true
       setPreviewSrc(nextUrl)
@@ -155,7 +191,7 @@ export function Subscription({ initialTab, onSubChange }: { initialTab?: string;
     }
     const timer = setTimeout(() => setPreviewSrc(nextUrl), 400)
     return () => clearTimeout(timer)
-  }, [basics, page, userId])
+  }, [basics, page, userId, previewLang, previewState])
 
   if (!cfg.data || !basics || !page || !headers || !rules || !routing || !servers) return <Loading error={cfg.error} />
   const c = cfg.data
@@ -175,23 +211,39 @@ export function Subscription({ initialTab, onSubChange }: { initialTab?: string;
       }
     } finally { setSaving(false) }
   }
-  const reset = async (part: 'headers' | 'page' | 'rules' | 'routing' | 'servers') => {
-    const q = { headers: t('subscription.reset_the_headers_to_the'), page: t('subscription.reset_the_page_and_apps'), rules: t('subscription.reset_the_format_rules_to'),
-      routing: t('subscription.reset_the_routes_to_the'), servers: t('subscription.reset_servers_order_confirm') }
-    if (!(await confirm(q[part], t('subscription.reset')))) return
-    const r = await act(() => post<SubConfig>('subscription/reset', { part }), t('subscription.reset_to_defaults'))
+  const reset = async (part: 'headers' | 'page' | 'rules' | 'routing' | 'servers', scope?: 'page' | 'apps' | 'all') => {
+    const promptText =
+      part === 'page' && scope === 'page' ? t('subscription.reset_page_appearance_confirm')
+        : part === 'page' && scope === 'apps' ? t('subscription.reset_apps_list_confirm')
+          : ({
+            headers: t('subscription.reset_the_headers_to_the'),
+            page: t('subscription.reset_page_appearance_confirm'),
+            rules: t('subscription.reset_the_format_rules_to'),
+            routing: t('subscription.reset_the_routes_to_the'),
+            servers: t('subscription.reset_servers_order_confirm'),
+          })[part]
+    if (!(await confirm(promptText, t('subscription.reset')))) return
+    const payload = scope ? { part, scope } : { part }
+    const r = await act(() => post<SubConfig>('subscription/reset', payload), t('subscription.reset_to_defaults'))
     if (r) {
       if (part === 'servers') invalidateCache(['nodes', 'balancers', 'cascades'])
       prevCfgRef.current = r
       cfg.setData(r)
       if (part === 'headers') setHeaders(r.headers)
-      if (part === 'page') setPage(r.page)
+      if (part === 'page') {
+        if (scope === 'page') setPage((cur) => cur ? { ...r.page, apps: cur.apps } : r.page)
+        else if (scope === 'apps') setPage((cur) => cur ? { ...cur, apps: r.page.apps } : r.page)
+        else setPage(r.page)
+      }
       if (part === 'rules') setRules(r.rules)
       if (part === 'routing') setRouting(r.routing)
       if (part === 'servers') setServers(initServerItems(r.servers))
     }
   }
-  const showPreview = tab === 'basics' || tab === 'page' || tab === 'apps'
+
+  const desktopW = 1040
+  const desktopScale = Math.min(1, Math.max(0.25, previewBodySize.w / desktopW))
+  const desktopH = Math.max(560, Math.ceil(previewBodySize.h / desktopScale))
 
   return (
     <>
@@ -221,37 +273,85 @@ export function Subscription({ initialTab, onSubChange }: { initialTab?: string;
           <div className="cards">
             {tab === 'basics' && <BasicsTab b={basics} set={setBasics} endpoint={c.endpoint} onEndpointSaved={cfg.reload} />}
             {tab === 'servers' && <ServersTab items={servers} set={setServers} onReset={() => reset('servers')} />}
-            {tab === 'page' && <PageTab p={page} set={setPage} onReset={() => reset('page')} />}
-            {tab === 'apps' && <AppsTab p={page} set={setPage} catalog={c.appCatalog} />}
+            {tab === 'page' && <PageTab p={page} set={setPage} lastValidAccent={lastValidAccentRef.current} onReset={() => reset('page', 'page')} />}
+            {tab === 'apps' && <AppsTab p={page} set={setPage} catalog={c.appCatalog} onReset={() => reset('page', 'apps')} />}
             {tab === 'headers' && <HeadersTab hs={headers} set={setHeaders} cfg={c} onReset={() => reset('headers')} />}
             {tab === 'rules' && <ClientsTab rules={rules} set={setRules} routing={routing} setRouting={setRouting} onReset={() => reset('rules')} />}
-            {tab === 'routing' && <RoutingTab r={routing} set={setRouting} onReset={() => reset('routing')} onTest={eng ? () => setTab('test') : undefined} />}
+            {tab === 'routing' && <RoutingTab r={routing} set={setRouting} onReset={() => reset('routing')} onTest={() => setTab('test')} />}
             {tab === 'test' && <TestTab routing={routing} page={page} headers={headers} basics={basics} users={users.data || []} rules={rules} servers={servers} dirty={dirty} />}
           </div>
           {showPreview && (
             <div className="card sub-preview">
-              <div className="card-head nowrap">
+              <div className="card-head" style={{ gap: 8 }}>
                 <div className="row" style={{ gap: 6, flexWrap: 'nowrap' }}>
                   <h3>{t('subscription.preview')}</h3>
                   <Info>{t('subscription.preview_hint')}</Info>
                 </div>
-                <div className="row" style={{ gap: 6, flexWrap: 'nowrap', maxWidth: '100%' }}>
-                  <Select className="input sm" style={{ width: 170, maxWidth: 'calc(100vw - 96px)' }} value={userId} onChange={(e) => setUserId(Number(e.target.value))}>
+                <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                  <div className="seg sm">
+                    <button type="button" className={previewMode === 'mobile' ? 'on' : ''} onClick={() => setPreviewMode('mobile')}>{t('subscription.preview_mobile')}</button>
+                    <button type="button" className={previewMode === 'desktop' ? 'on' : ''} onClick={() => setPreviewMode('desktop')}>{t('subscription.preview_desktop')}</button>
+                  </div>
+                  <div className="seg sm">
+                    <button type="button" className={previewLang === 'ru' ? 'on' : ''} onClick={() => setPreviewLang('ru')}>RU</button>
+                    <button type="button" className={previewLang === 'en' ? 'on' : ''} onClick={() => setPreviewLang('en')}>EN</button>
+                  </div>
+                  {previewMode === 'desktop' && (
+                    <button type="button" className="btn ghost icon sm" title={t('subscription.preview_expand')} onClick={() => setDesktopModal(true)}>
+                      <Icon name="fullscreen" />
+                    </button>
+                  )}
+                </div>
+                <div className="row" style={{ gap: 6, flexWrap: 'wrap', width: '100%' }}>
+                  <Select className="input sm" style={{ flex: '1 1 130px', minWidth: 110 }} value={userId} onChange={(e) => setUserId(Number(e.target.value))}>
                     <option value={0}>{t('subscription.first_user')}</option>
                     {(users.data || []).map((u) => <option key={u.id} value={u.id}>{u.username}</option>)}
                   </Select>
-                  <a className="btn ghost icon sm" href={`api/subscription/preview?user=${userId}&open=1`} target="_blank" rel="noopener noreferrer" title={t('subscription.open_saved_page')}>
+                  <Select className="input sm" style={{ flex: '1 1 130px', minWidth: 120 }} value={previewState} onChange={(e) => setPreviewState(e.target.value as PreviewState)}>
+                    <option value="active">{t('subscription.preview_state_active')}</option>
+                    <option value="expired">{t('subscription.preview_state_expired')}</option>
+                    <option value="limited">{t('subscription.preview_state_limited')}</option>
+                    <option value="disabled">{t('subscription.preview_state_disabled')}</option>
+                    <option value="hwid_full">{t('subscription.preview_state_hwid_full')}</option>
+                  </Select>
+                  <a
+                    className={dirty ? 'btn ghost sm' : 'btn ghost icon sm'}
+                    href={`api/subscription/preview?user=${userId}&open=1`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title={dirty ? t('subscription.open_saved_page_dirty') : t('subscription.open_saved_page')}
+                  >
                     <Icon name="external" />
+                    {dirty && <span className="amber-text small">{t('subscription.saved_version_short')}</span>}
                   </a>
                 </div>
               </div>
-              <div className="sub-preview-body">
+              <div className="sub-preview-body" ref={previewBodyRef}>
                 {!previewReady && <div className="sub-preview-loading"><span className="spinner" /></div>}
-                {previewSrc && <iframe title={t('subscription.subscription_page')} src={previewSrc} allow="clipboard-write" onLoad={() => setPreviewReady(true)} />}
+                {previewSrc && previewMode === 'desktop' ? (
+                  <div style={{ width: '100%', height: '100%', overflow: 'hidden', position: 'relative' }}>
+                    <iframe
+                      title={t('subscription.subscription_page')}
+                      src={previewSrc}
+                      allow="clipboard-write"
+                      onLoad={() => setPreviewReady(true)}
+                      style={{ width: desktopW, height: desktopH, transform: `scale(${desktopScale})`, transformOrigin: 'top left' }}
+                    />
+                  </div>
+                ) : previewSrc ? (
+                  <iframe title={t('subscription.subscription_page')} src={previewSrc} allow="clipboard-write" onLoad={() => setPreviewReady(true)} />
+                ) : null}
               </div>
             </div>
           )}
         </div>
+      )}
+      {desktopModal && previewSrc && (
+        <Modal title={t('subscription.preview')} xl onClose={() => setDesktopModal(false)}>
+          <div style={{ height: '75vh', minHeight: 520, borderRadius: 'var(--shape-sm)', overflow: 'hidden', background: '#0f1215' }}>
+            <iframe title={t('subscription.subscription_page')} src={previewSrc} allow="clipboard-write" style={{ width: '100%', height: '100%', border: 0, display: 'block' }} />
+          </div>
+        </Modal>
       )}
     </>
   )
@@ -598,18 +698,99 @@ function BasicsTab({ b, set, endpoint, onEndpointSaved }: { b: SubBasics; set: (
   )
 }
 
-function PageTab({ p, set, onReset }: { p: SubPage; set: (p: SubPage) => void; onReset: () => void }) {
-  const f = (k: keyof SubPage) => (e: { target: { value: string } }) => set({ ...p, [k]: e.target.value })
+const PAGE_VARS = ['{username}', '{used}', '{limit}', '{left}', '{expire_date}', '{days_left}', '{status}'] as const
+type PageTextField = 'heading' | 'description' | 'instructions' | 'footer' | 'inviteTemplate'
+
+function PageTab({ p, set, lastValidAccent, onReset }: { p: SubPage; set: (p: SubPage) => void; lastValidAccent: string; onReset: () => void }) {
+  const settings = useLoad(() => get<Setting[]>('settings'), [], 0, { cacheKey: 'settings', staleTimeMs: 30000 })
+  const [togglingPage, setTogglingPage] = useState(false)
+  const act = useAction()
+  const toast = useToast()
+  const activeFieldRef = useRef<{ key: PageTextField; el: HTMLInputElement | HTMLTextAreaElement } | null>(null)
+
+  const f = (k: PageTextField | 'theme' | 'accent' | 'logoUrl') => (e: { target: { value: string } }) => set({ ...p, [k]: e.target.value })
+  const bindFocus = (key: PageTextField) => (e: React.FocusEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+    activeFieldRef.current = { key, el: e.currentTarget }
+  }
+
+  const insertOrCopyVar = (token: string) => {
+    const active = activeFieldRef.current
+    if (active && active.el.isConnected && document.activeElement === active.el) {
+      const el = active.el
+      const cur = (p[active.key] || '') as string
+      const start = el.selectionStart ?? cur.length
+      const end = el.selectionEnd ?? cur.length
+      const next = cur.slice(0, start) + token + cur.slice(end)
+      set({ ...p, [active.key]: next })
+      requestAnimationFrame(() => {
+        el.focus()
+        const pos = start + token.length
+        try { el.setSelectionRange(pos, pos) } catch { /* unsupported input type */ }
+      })
+      return
+    }
+    copyText(token).then(() => toast(t('subscription.var_copied', { v: token })))
+  }
+
+  const pageSetting = settings.data?.find((s) => s.key === 'sub.page_enabled')
+  const pageEnabled = pageSetting ? (pageSetting.set ? pageSetting.value : pageSetting.default) !== 'false' : true
+  const setPageEnabled = async (next: boolean) => {
+    setTogglingPage(true)
+    try {
+      const r = await act(() => put('settings', { key: 'sub.page_enabled', value: next ? 'true' : 'false' }), t('common.saved'))
+      if (r !== undefined) {
+        invalidateCache(['settings'])
+        settings.reload()
+      }
+    } finally {
+      setTogglingPage(false)
+    }
+  }
+
   const accents = ['#39c5bb', '#ff5fa2', '#7c9cff', '#f2b84b', '#4ade80', '#e2e8f0']
+  const accentValid = p.accent === '' || HEX_COLOR_RE.test(p.accent)
+  const trimmedLogo = (p.logoUrl || '').trim()
+  const logoInvalid = trimmedLogo !== '' && !HTTPS_URL_RE.test(trimmedLogo)
+
   return (
     <div className="card card-pad">
-      <div className="muted small" style={{ marginBottom: 14 }}><Trans k="subscription.variables_in_the_text" />{' '}<Info>{t('subscription.this_is_the_page_a')}</Info>
+      {settings.data && !pageEnabled && (
+        <div className="alert amber alert-row" style={{ marginBottom: 14 }}>
+          <span className="grow">{t('subscription.page_disabled_banner')}</span>
+          <button type="button" className="btn primary sm" disabled={togglingPage} onClick={() => setPageEnabled(true)}>
+            {t('subscription.enable_sub_page')}
+          </button>
+        </div>
+      )}
+      {settings.data && pageEnabled && (
+        <div className="row between" style={{ marginBottom: 14, paddingBottom: 12, borderBottom: '1px solid var(--outline-variant)' }}>
+          <div className="row" style={{ gap: 8 }}>
+            <span>{t('subscription.page_status_label')}</span>
+            <Badge color="green" dot>{t('subscription.page_status_on')}</Badge>
+            <Info>{t('subscription.this_is_the_page_a')}</Info>
+          </div>
+          <Switch checked={pageEnabled} disabled={togglingPage} onChange={(v) => setPageEnabled(v)} />
+        </div>
+      )}
+
+      <div style={{ marginBottom: 14 }}>
+        <div className="muted small" style={{ marginBottom: 6 }}>
+          {t('subscription.var_chips_hint')}{' '}{!settings.data && <Info>{t('subscription.this_is_the_page_a')}</Info>}
+        </div>
+        <div className="row" style={{ gap: 6 }}>
+          {PAGE_VARS.map((v) => (
+            <button key={v} type="button" className="chip mono" onMouseDown={(e) => e.preventDefault()} onClick={() => insertOrCopyVar(v)}>
+              {v}
+            </button>
+          ))}
+        </div>
       </div>
+
       <Field label={t('subscription.title')} help={t('subscription.empty_the_subscription_name')}>
-        <input className="input" value={p.heading} onChange={f('heading')} placeholder={t('subscription.as_in_general')} />
+        <input className="input" value={p.heading} onChange={f('heading')} onFocus={bindFocus('heading')} placeholder={t('subscription.as_in_general')} />
       </Field>
       <Field label={t('subscription.description_under_the_title')}>
-        <textarea className="input" rows={2} value={p.description} onChange={f('description')} placeholder={t('subscription.e_g_hi_subscription_until')} />
+        <textarea className="input" rows={2} value={p.description} onChange={f('description')} onFocus={bindFocus('description')} placeholder={t('subscription.e_g_hi_subscription_until')} />
       </Field>
       <div className="grid2">
         <Field label={t('subscription.theme')}>
@@ -621,39 +802,53 @@ function PageTab({ p, set, onReset }: { p: SubPage; set: (p: SubPage) => void; o
         </Field>
         <Field label={t('subscription.accent_colour')}>
           <div className="row" style={{ flexWrap: 'nowrap' }}>
-            <input type="color" value={p.accent} onChange={f('accent')} style={{ width: 44, height: 36, border: 0, background: 'none', padding: 0 }} />
-            <input className="input mono" value={p.accent} onChange={f('accent')} />
+            <input type="color" value={HEX_COLOR_RE.test(p.accent) ? p.accent : lastValidAccent} onChange={f('accent')} style={{ width: 44, height: 36, border: 0, background: 'none', padding: 0 }} />
+            <input className="input mono" value={p.accent} onChange={f('accent')} placeholder="#39c5bb" />
           </div>
+          {!accentValid && <div className="small pink-text" style={{ marginTop: 4 }}>{t('subscription.accent_hex_hint')}</div>}
           <div className="row" style={{ gap: 6, marginTop: 6 }}>
             {accents.map((a) => <button key={a} type="button" title={a} onClick={() => set({ ...p, accent: a })}
               style={{ width: 22, height: 22, borderRadius: 6, border: '1px solid var(--border-2)', background: a, cursor: 'pointer' }} />)}
           </div>
         </Field>
       </div>
-      <div className="row" style={{ gap: 22, marginBottom: 14 }}>
+      <Field label={t('subscription.logo_url')} help={logoInvalid ? <span className="pink-text">{t('subscription.logo_url_invalid')}</span> : t('subscription.logo_url_help')}>
+        <input className="input mono" type="url" value={p.logoUrl || ''} onChange={f('logoUrl')} placeholder="https://example.com/logo.png" />
+      </Field>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(210px, 1fr))', gap: '4px 16px', marginBottom: 14 }}>
         <label className="check"><input type="checkbox" checked={p.showQr} onChange={(e) => set({ ...p, showQr: e.target.checked })} />{' '}{t('subscription.qr_code')}</label>
         <label className="check"><input type="checkbox" checked={p.showTraffic} onChange={(e) => set({ ...p, showTraffic: e.target.checked })} />{' '}{t('subscription.status_traffic_and_expiry')}</label>
+        <label className="check"><input type="checkbox" checked={p.showChart !== false} onChange={(e) => set({ ...p, showChart: e.target.checked })} />{' '}{t('subscription.show_chart')}</label>
+        <label className="check"><input type="checkbox" checked={p.showDevices !== false} onChange={(e) => set({ ...p, showDevices: e.target.checked })} />{' '}{t('subscription.show_devices')}</label>
+        <label className="check"><input type="checkbox" checked={p.showInstructions !== false} onChange={(e) => set({ ...p, showInstructions: e.target.checked })} />{' '}{t('subscription.show_instructions')}</label>
+        <label className="check"><input type="checkbox" checked={Boolean(p.showLocations)} onChange={(e) => set({ ...p, showLocations: e.target.checked })} />{' '}{t('subscription.show_locations')}</label>
       </div>
-      <Field label={t('subscription.how_to_connect_instructions')} help={t('subscription.empty_the_block_is_not')}>
-        <textarea className="input" rows={4} value={p.instructions} onChange={f('instructions')} />
+      <Field label={t('subscription.how_to_connect_instructions')} help={t('subscription.instructions_help')}>
+        <textarea className="input" rows={4} value={p.instructions} onChange={f('instructions')} onFocus={bindFocus('instructions')} />
       </Field>
       <Field label={t('subscription.footer')}>
-        <input className="input" value={p.footer} onChange={f('footer')} placeholder={t('subscription.e_g_mikuvpn')} />
+        <input className="input" value={p.footer} onChange={f('footer')} onFocus={bindFocus('footer')} placeholder={t('subscription.e_g_mikuvpn')} />
       </Field>
-      <button className="btn ghost sm" onClick={onReset}>{t('subscription.reset_the_page_to_the')}</button>
+      <Field label={t('subscription.invite_template')} help={t('subscription.invite_template_help')}>
+        <textarea className="input" rows={3} value={p.inviteTemplate || ''} onChange={f('inviteTemplate')} onFocus={bindFocus('inviteTemplate')} placeholder={t('subscription.invite_template_placeholder')} />
+      </Field>
+      <button type="button" className="btn ghost sm" onClick={onReset}>{t('subscription.reset_page_appearance')}</button>
     </div>
   )
 }
 
-function AppsTab({ p, set, catalog }: { p: SubPage; set: (p: SubPage) => void; catalog: SubApp[] }) {
+function AppsTab({ p, set, catalog, onReset }: { p: SubPage; set: (p: SubPage) => void; catalog: SubApp[]; onReset: () => void }) {
   const [edit, setEdit] = useState<number | null>(null)
+  const [dragArmed, setDragArmed] = useState<number | null>(null)
+  const [dragIdx, setDragIdx] = useState<number | null>(null)
+  const [overIdx, setOverIdx] = useState<number | null>(null)
   const apps = p.apps
   const update = (i: number, a: SubApp) => set({ ...p, apps: apps.map((x, j) => (j === i ? a : x)) })
-  const move = (i: number, d: number) => {
-    const j = i + d
-    if (j < 0 || j >= apps.length) return
+  const moveItem = (from: number, to: number) => {
+    if (from === to || to < 0 || to >= apps.length) return
     const next = [...apps]
-    ;[next[i], next[j]] = [next[j], next[i]]
+    const [moved] = next.splice(from, 1)
+    next.splice(to, 0, moved)
     set({ ...p, apps: next })
   }
   return (
@@ -663,51 +858,156 @@ function AppsTab({ p, set, catalog }: { p: SubPage; set: (p: SubPage) => void; c
           <h3>{t('subscription.app_buttons')}</h3>
           <div className="card-sub">{t('subscription.the_first_enabled_one_is')}{' '}<Info>{t('subscription.on_a_phone_the_apps')}</Info></div>
         </div>
-        <button className="btn sm" onClick={() => { set({ ...p, apps: [...apps, { id: '', name: t('subscription.new_app'), link: 'app://import/{url}', download: '', platforms: ['android'], enabled: true }] }); setEdit(apps.length) }}>
-          <Icon name="plus" />{' '}{t('subscription.custom')}</button>
+        <div className="row" style={{ gap: 6 }}>
+          <button type="button" className="btn ghost sm" onClick={onReset}>{t('subscription.reset_apps_list')}</button>
+          <button type="button" className="btn sm" onClick={() => { set({ ...p, apps: [...apps, { id: '', name: t('subscription.new_app'), link: 'app://import/{url}', download: '', platforms: ['android'], enabled: true }] }); setEdit(apps.length) }}>
+            <Icon name="plus" />{' '}{t('subscription.custom')}</button>
+        </div>
       </div>
       <div className="table-wrap">
         <table className="table">
           <tbody>
-            {apps.map((a, i) => (
-              <tr key={a.id + i}>
-                <td style={{ width: 50 }}><Switch checked={a.enabled} onChange={(v) => update(i, { ...a, enabled: v })} /></td>
-                <td>
-                  <b>{a.name}</b> {a.id === 'keqdroid' && <Badge color="pink">{t('subscription.recommended')}</Badge>}
-                  <div className="small muted mono ellipsis" style={{ maxWidth: 330 }}>{a.link}</div>
-                  <div className="small text-2">{a.platforms.map((x) => platformNames[x] || x).join(', ')}{a.note && ` · ${a.note}`}</div>
-                </td>
-                <td className="nowrap" style={{ width: 110 }}>
-                  <button className="btn ghost icon sm" title={t('subscription.up')} onClick={() => move(i, -1)}><Icon name="arrow-up" /></button>
-                  <button className="btn ghost icon sm" title={t('subscription.down')} onClick={() => move(i, 1)}><Icon name="arrow-down" /></button>
-                  <button className="btn ghost icon sm" title={t('common.edit')} onClick={() => setEdit(i)}><Icon name="edit" /></button>
-                </td>
-              </tr>
-            ))}
+            {apps.map((a, i) => {
+              const firstFor = a.enabled
+                ? a.platforms.filter((plat) => !apps.slice(0, i).some((prev) => prev.enabled && prev.platforms.includes(plat)))
+                : []
+              const isDragging = dragIdx === i
+              const isOver = overIdx === i && dragIdx !== null && dragIdx !== i
+              return (
+                <tr
+                  key={(a.id || 'custom') + '-' + i}
+                  draggable={dragArmed === i || isDragging}
+                  style={{
+                    opacity: isDragging ? 0.45 : undefined,
+                    borderTop: isOver ? '2px solid var(--primary)' : undefined,
+                  }}
+                  onDragStart={(e) => {
+                    setDragIdx(i)
+                    e.dataTransfer.effectAllowed = 'move'
+                    e.dataTransfer.setData('text/plain', String(i))
+                  }}
+                  onDragOver={(e) => {
+                    e.preventDefault()
+                    e.dataTransfer.dropEffect = 'move'
+                    if (overIdx !== i) setOverIdx(i)
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault()
+                    if (dragIdx !== null) moveItem(dragIdx, i)
+                    setDragArmed(null)
+                    setDragIdx(null)
+                    setOverIdx(null)
+                  }}
+                  onDragEnd={() => {
+                    setDragArmed(null)
+                    setDragIdx(null)
+                    setOverIdx(null)
+                  }}
+                >
+                  <td style={{ width: 28, paddingRight: 0 }}>
+                    <span
+                      className="sub-server-grip"
+                      title={t('subscription.drag_to_reorder')}
+                      onMouseEnter={() => setDragArmed(i)}
+                      onMouseLeave={() => { if (dragIdx !== i) setDragArmed(null) }}
+                      onPointerDown={() => setDragArmed(i)}
+                    >
+                      <Icon name="grip" size={16} />
+                    </span>
+                  </td>
+                  <td style={{ width: 50 }}><Switch checked={a.enabled} onChange={(v) => update(i, { ...a, enabled: v })} /></td>
+                  <td>
+                    <div className="row" style={{ gap: 6 }}>
+                      <b>{a.name}</b>
+                      {firstFor.length > 0 && (
+                        <Badge color="green">{t('subscription.first_for_os', { list: firstFor.map((x) => platformNames[x] || x).join(', ') })}</Badge>
+                      )}
+                    </div>
+                    <div className="small muted mono ellipsis" style={{ maxWidth: 330 }}>{a.link}</div>
+                    <div className="small text-2">{a.platforms.map((x) => platformNames[x] || x).join(', ')}{a.note && ` · ${a.note}`}</div>
+                  </td>
+                  <td className="nowrap" style={{ width: 110 }}>
+                    <button type="button" className="btn ghost icon sm" disabled={i === 0} title={t('subscription.up')} onClick={() => moveItem(i, i - 1)}><Icon name="arrow-up" /></button>
+                    <button type="button" className="btn ghost icon sm" disabled={i === apps.length - 1} title={t('subscription.down')} onClick={() => moveItem(i, i + 1)}><Icon name="arrow-down" /></button>
+                    <button type="button" className="btn ghost icon sm" title={t('common.edit')} onClick={() => setEdit(i)}><Icon name="edit" /></button>
+                  </td>
+                </tr>
+              )
+            })}
           </tbody>
         </table>
       </div>
       {edit !== null && apps[edit] && (
-        <AppForm a={apps[edit]} known={catalog.some((x) => x.id === apps[edit].id)}
+        <AppForm
+          a={apps[edit]}
+          defaultApp={catalog.find((x) => x.id === apps[edit].id)}
           onClose={() => setEdit(null)}
           onSave={(a) => { update(edit, a); setEdit(null) }}
-          onDelete={() => { set({ ...p, apps: apps.filter((_, j) => j !== edit) }); setEdit(null) }} />
+          onDelete={() => { set({ ...p, apps: apps.filter((_, j) => j !== edit) }); setEdit(null) }}
+        />
       )}
     </div>
   )
 }
 
-function AppForm({ a, known, onClose, onSave, onDelete }: { a: SubApp; known: boolean; onClose: () => void; onSave: (a: SubApp) => void; onDelete: () => void }) {
-  const [v, setV] = useState(a)
+function AppForm({ a, defaultApp, onClose, onSave, onDelete }: { a: SubApp; defaultApp?: SubApp; onClose: () => void; onSave: (a: SubApp) => void; onDelete: () => void }) {
+  const [v, setV] = useState<SubApp>(a)
+  const known = Boolean(defaultApp)
+  const dirty = JSON.stringify(v) !== JSON.stringify(a)
+  const perOsCount = downloadPlatforms.filter((os) => Boolean(v.downloads?.[os]?.trim())).length
+
+  const setOsDownload = (os: string, val: string) => {
+    const next: Record<string, string> = { ...(v.downloads || {}) }
+    if (val.trim()) next[os] = val
+    else delete next[os]
+    setV({ ...v, downloads: Object.keys(next).length > 0 ? next : undefined })
+  }
+
   return (
-    <Modal title={a.name} onClose={onClose}
-      footer={<>{!known && <button className="btn danger" onClick={onDelete}>{t('common.delete')}</button>}<div className="grow" />
-        <button className="btn ghost" onClick={onClose}>{t('common.cancel')}</button><button className="btn primary" onClick={() => onSave(v)}>{t('common.done')}</button></>}>
+    <Modal title={a.name} onClose={onClose} dirty={dirty}
+      footer={<>
+        {!known && <button type="button" className="btn danger" onClick={onDelete}>{t('common.delete')}</button>}
+        {defaultApp && (
+          <button
+            type="button"
+            className="btn ghost"
+            onClick={() => setV({
+              ...defaultApp,
+              platforms: [...defaultApp.platforms],
+              downloads: defaultApp.downloads ? { ...defaultApp.downloads } : undefined,
+            })}
+          >
+            {t('subscription.reset_app_default')}
+          </button>
+        )}
+        <div className="grow" />
+        <button type="button" className="btn ghost" onClick={onClose}>{t('common.cancel')}</button>
+        <button type="button" className="btn primary" onClick={() => onSave(v)}>{t('common.done')}</button>
+      </>}>
       <Field label={t('common.name')}><input className="input" value={v.name} onChange={(e) => setV({ ...v, name: e.target.value })} /></Field>
       <Field label={t('subscription.add_link')} help={t('subscription.variables_the_subscription')}>
         <input className="input mono" value={v.link} onChange={(e) => setV({ ...v, link: e.target.value })} />
       </Field>
       <Field label={t('subscription.where_to_download_optional')}><input className="input" value={v.download} onChange={(e) => setV({ ...v, download: e.target.value })} placeholder="https://…" /></Field>
+      <details className="form-section" open={perOsCount > 0}>
+        <summary>
+          {t('subscription.per_os_downloads')}
+          {perOsCount > 0 && <span className="muted small">({perOsCount})</span>}
+        </summary>
+        <div className="form-section-body">
+          <div className="muted small" style={{ marginBottom: 10 }}>{t('subscription.per_os_downloads_help')}</div>
+          {downloadPlatforms.map((os) => (
+            <Field key={os} label={platformNames[os]}>
+              <input
+                className="input mono"
+                value={v.downloads?.[os] || ''}
+                onChange={(e) => setOsDownload(os, e.target.value)}
+                placeholder={v.download || 'https://…'}
+              />
+            </Field>
+          ))}
+        </div>
+      </details>
       <Field label={t('subscription.label')}><input className="input" value={v.note || ''} onChange={(e) => setV({ ...v, note: e.target.value })} /></Field>
       <Field label={t('common.platforms')}>
         <div className="row">
@@ -846,16 +1146,35 @@ function HeaderForm({ h, onClose, onSave }: { h: SubHeader; onClose: () => void;
   )
 }
 
+const BROWSER_PRESET_LABEL = 'Browser (Safari iOS / Chrome)'
+const BROWSER_PRESET_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0.0.0 Mobile/15E148 Safari/604.1'
+
 function TestTab({ headers, basics, users, rules, servers, dirty, routing, page }: { routing: ClientRouting; page: SubPage; headers: SubHeader[]; basics: SubBasics; users: User[]; rules: SubRule[]; servers: SubServerItem[]; dirty: boolean }) {
-  const uas = ['keqdroid/0.39.3', 'keqwrt/0.2.2 (Xray)', 'Happ/4.8.0', 'INCY/3.6.5', 'v2RayTun/5.25.82', 'karing/1.2.26.2934', 'Hiddify/4.1.1 (android)', 'clash-verge/v2.2.3', 'FlClashX/0.5.8 core/1.19.34', 'SFA/1.14.0', 'Streisand/1.6.76', 'v2rayNG/2.2.6', 'v2rayN/7.19.3']
+  const uas = [
+    'keqdroid/0.39.3',
+    'keqwrt/0.2.2 (Xray)',
+    'Happ/4.8.0',
+    'INCY/3.6.5',
+    'v2RayTun/5.25.82',
+    'karing/1.2.26.2934',
+    'Hiddify/4.1.1 (android)',
+    'clash-verge/v2.2.3',
+    'FlClashX/0.5.8 core/1.19.34',
+    'SFA/1.14.0',
+    'Streisand/1.6.76',
+    'v2rayNG/2.2.6',
+    'v2rayN/7.19.3',
+    BROWSER_PRESET_LABEL,
+  ]
   const [ua, setUa] = useState(uas[0])
   const [userId, setUserId] = useState(0)
   const [hwid, setHwid] = useState('')
   const [requestIP, setRequestIP] = useState('')
   const [explicitFormat, setExplicitFormat] = useState('')
   const serverEdits = toServerEdits(servers)
-  const { data: result, error, loading } = useLoad(() => post<{ user: string; format: string; client: string; ownTemplate: boolean; body?: string; decodedUris?: string; selection: { allowed: boolean; reason: string; hwid: { off: boolean; noHwid: boolean; count: number; limit: number }; servers: { name: string; node: string; protocol: string; network: string; excluded?: string }[] }; routingProfile: unknown; routingProfileFormat?: string; appLinks: { name: string; value: string }[]; headers: { name: string; value: string }[] }>('subscription/test', { userId, userAgent: ua, hwid, ip: requestIP, format: explicitFormat, headers, basics, rules, routing, page, servers: serverEdits }),
-    [ua, userId, hwid, requestIP, explicitFormat, JSON.stringify(headers), JSON.stringify(basics), JSON.stringify(rules), JSON.stringify(routing), JSON.stringify(page), JSON.stringify(serverEdits)])
+  const effectiveUa = ua === BROWSER_PRESET_LABEL ? BROWSER_PRESET_UA : ua
+  const { data: result, error, loading } = useLoad(() => post<{ user: string; format: string; client: string; ownTemplate: boolean; body?: string; decodedUris?: string; selection: { allowed: boolean; reason: string; hwid: { off: boolean; noHwid: boolean; count: number; limit: number }; servers: { name: string; node: string; protocol: string; network: string; excluded?: string }[] }; routingProfile: unknown; routingProfileFormat?: string; appLinks: { name: string; value: string }[]; headers: { name: string; value: string }[] }>('subscription/test', { userId, userAgent: effectiveUa, hwid, ip: requestIP, format: explicitFormat, headers, basics, rules, routing, page, servers: serverEdits }),
+    [effectiveUa, userId, hwid, requestIP, explicitFormat, JSON.stringify(headers), JSON.stringify(basics), JSON.stringify(rules), JSON.stringify(routing), JSON.stringify(page), JSON.stringify(serverEdits)])
   const data = loading || error ? null : result
   const bodyLang: 'yaml' | 'json' = data?.format === 'mihomo' ? 'yaml' : 'json'
   const renderedBody = data?.decodedUris || data?.body || ''
@@ -871,7 +1190,12 @@ function TestTab({ headers, basics, users, rules, servers, dirty, routing, page 
         </div>
         <div className="grid3">
           <Field label={t('subscription.app_user_agent')}>
-            <ComboInput className="input mono" options={uas} value={ua} onChange={(e) => setUa(e.target.value)} />
+            <ComboInput
+              className="input mono"
+              options={uas}
+              value={ua}
+              onChange={(e) => setUa(e.target.value === BROWSER_PRESET_LABEL ? BROWSER_PRESET_UA : e.target.value)}
+            />
           </Field>
           <Field label={t('common.user')}>
             <Select className="input" value={userId} onChange={(e) => setUserId(Number(e.target.value))}>

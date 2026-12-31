@@ -205,10 +205,17 @@ func (c *client) getUpdates(ctx context.Context, offset int64, timeout int) ([]U
 var noPreview = map[string]any{"is_disabled": true}
 
 func (c *client) send(ctx context.Context, chat int64, html string, kb Keyboard) (*Message, error) {
+	return c.sendOpt(ctx, chat, html, kb, false)
+}
+
+func (c *client) sendOpt(ctx context.Context, chat int64, html string, kb Keyboard, silent bool) (*Message, error) {
 	var m Message
 	p := map[string]any{"chat_id": chat, "text": html, "parse_mode": "HTML", "link_preview_options": noPreview}
 	if kb != nil {
 		p["reply_markup"] = kb.markup()
+	}
+	if silent {
+		p["disable_notification"] = true
 	}
 	return &m, c.call(ctx, "sendMessage", p, &m)
 }
@@ -229,9 +236,13 @@ func (c *client) sendQuickKeys(ctx context.Context, chat int64, html string, key
 		"reply_markup": map[string]any{"keyboard": rows, "is_persistent": true, "resize_keyboard": true, "input_field_placeholder": placeholder}}, &m)
 }
 
-func (c *client) reply(ctx context.Context, chat, to int64, html string) error {
-	return c.call(ctx, "sendMessage", map[string]any{"chat_id": chat, "text": html, "parse_mode": "HTML",
-		"reply_parameters": map[string]any{"message_id": to, "allow_sending_without_reply": true}, "link_preview_options": noPreview}, nil)
+func (c *client) replyOpt(ctx context.Context, chat, to int64, html string, silent bool) error {
+	p := map[string]any{"chat_id": chat, "text": html, "parse_mode": "HTML",
+		"reply_parameters": map[string]any{"message_id": to, "allow_sending_without_reply": true}, "link_preview_options": noPreview}
+	if silent {
+		p["disable_notification"] = true
+	}
+	return c.call(ctx, "sendMessage", p, nil)
 }
 
 // edit changes a message; "message is not modified" is not an error.
@@ -263,8 +274,15 @@ func (c *client) answer(ctx context.Context, id, text string, alert bool) {
 }
 
 func (c *client) sendDocument(ctx context.Context, chat int64, name string, data []byte, caption string) error {
-	return c.upload(ctx, "sendDocument", "document", name, data,
-		map[string]string{"chat_id": strconv.FormatInt(chat, 10), "caption": caption, "parse_mode": "HTML"}, nil)
+	return c.sendDocumentOpt(ctx, chat, name, data, caption, false)
+}
+
+func (c *client) sendDocumentOpt(ctx context.Context, chat int64, name string, data []byte, caption string, silent bool) error {
+	params := map[string]string{"chat_id": strconv.FormatInt(chat, 10), "caption": caption, "parse_mode": "HTML"}
+	if silent {
+		params["disable_notification"] = "true"
+	}
+	return c.upload(ctx, "sendDocument", "document", name, data, params, nil)
 }
 
 func (c *client) sendPhoto(ctx context.Context, chat int64, name string, data []byte, caption string) error {
@@ -284,4 +302,33 @@ func (c *client) setCommands(ctx context.Context, cmds [][2]string) error {
 func (c *client) setMenuButton(ctx context.Context, chat int64, text, url string) error {
 	return c.call(ctx, "setChatMenuButton", map[string]any{"chat_id": chat,
 		"menu_button": map[string]any{"type": "web_app", "text": text, "web_app": map[string]string{"url": url}}}, nil)
+}
+
+// inQuietHours reports whether now (evaluated in loc) falls within quietHours ("HH:MM-HH:MM").
+// Supports both same-day windows (e.g. "01:00-07:00") and overnight windows (e.g. "23:00-08:00").
+func inQuietHours(now time.Time, quietHours string, loc *time.Location) bool {
+	if quietHours == "" {
+		return false
+	}
+	var startH, startM, endH, endM int
+	if n, err := fmt.Sscanf(quietHours, "%d:%d-%d:%d", &startH, &startM, &endH, &endM); err != nil || n != 4 {
+		return false
+	}
+	if startH < 0 || startH > 23 || endH < 0 || endH > 23 || startM < 0 || startM > 59 || endM < 0 || endM > 59 {
+		return false
+	}
+	startMin := startH*60 + startM
+	endMin := endH*60 + endM
+	if startMin == endMin {
+		return false
+	}
+	if loc == nil {
+		loc = time.UTC
+	}
+	t := now.In(loc)
+	curMin := t.Hour()*60 + t.Minute()
+	if startMin < endMin {
+		return curMin >= startMin && curMin < endMin
+	}
+	return curMin >= startMin || curMin < endMin
 }

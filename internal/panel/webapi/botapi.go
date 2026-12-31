@@ -28,6 +28,7 @@ func (s *Server) botRoutes() {
 	s.handle("POST /api/bot/code", s.botCode)
 	s.handle("DELETE /api/bot/admins/{id}", s.botUnbind)
 	s.handle("POST /api/bot/backup", s.botBackup)
+	s.handle("POST /api/bot/test", s.botTest)
 	s.handle("GET /api/backup/info", s.backupInfo)
 	s.handle("GET /api/backup", s.downloadBackup)
 	s.handle("POST /api/migrate/token", s.migrateCreateToken)
@@ -80,13 +81,22 @@ func (s *Server) botInfo(r *http.Request) (any, error) {
 	paused := s.svc.BotPaused(ctx)
 	out := map[string]any{
 		"hasToken": s.svc.BotToken(ctx) != "", "admins": admins,
-		"paused":            paused,
-		"backupTime":        get(service.SettingBotBackupTime, service.DefaultBackupTime),
-		"summaryTime":       get(service.SettingBotSummaryTime, service.DefaultSummaryTime),
-		"timezone":          get(service.SettingBotTimezone, service.DefaultTimezone),
-		"alerts":            get(service.SettingBotAlerts, "true") != "false",
-		"alertDelay":        get(service.SettingBotAlertDelay, "60"),
-		"miniAppFullscreen": get(service.SettingBotMiniAppFullscreen, "false") == "true",
+		"paused":             paused,
+		"backupTime":         get(service.SettingBotBackupTime, service.DefaultBackupTime),
+		"summaryTime":        get(service.SettingBotSummaryTime, service.DefaultSummaryTime),
+		"timezone":           get(service.SettingBotTimezone, service.DefaultTimezone),
+		"alerts":             get(service.SettingBotAlerts, "true") != "false",
+		"alertDelay":         get(service.SettingBotAlertDelay, "60"),
+		"miniAppFullscreen":  get(service.SettingBotMiniAppFullscreen, "false") == "true",
+		"quietHours":         s.svc.BotQuietHours(ctx),
+		"quietCritical":      s.svc.BotQuietCritical(ctx),
+		"notifyApply":        s.svc.BotNotifyApply(ctx),
+		"notifyLogin":        s.svc.BotNotifyLogin(ctx),
+		"notifyLoginSelf":    s.svc.BotNotifyLoginSelf(ctx),
+		"notifyIpLimit":      s.svc.BotNotifyIPLimit(ctx),
+		"notifyBilling":      s.svc.BotNotifyBilling(ctx),
+		"notifyIntegrations": s.svc.BotNotifyIntegrations(ctx),
+		"botLang":            s.svc.BotLang(ctx),
 		// Only whether backups are encrypted; the password never leaves the server.
 		"backupEncrypted": s.svc.BackupPassword(ctx) != "",
 		"status":          map[string]any{"running": false, "paused": paused},
@@ -101,14 +111,23 @@ func (s *Server) botInfo(r *http.Request) (any, error) {
 
 func (s *Server) botSave(r *http.Request) (any, error) {
 	var in struct {
-		Token             *string `json:"token"`
-		Paused            *bool   `json:"paused"`
-		BackupTime        *string `json:"backupTime"`
-		SummaryTime       *string `json:"summaryTime"`
-		Timezone          *string `json:"timezone"`
-		Alerts            *bool   `json:"alerts"`
-		AlertDelay        *int    `json:"alertDelay"`
-		MiniAppFullscreen *bool   `json:"miniAppFullscreen"`
+		Token              *string `json:"token"`
+		Paused             *bool   `json:"paused"`
+		BackupTime         *string `json:"backupTime"`
+		SummaryTime        *string `json:"summaryTime"`
+		Timezone           *string `json:"timezone"`
+		Alerts             *bool   `json:"alerts"`
+		AlertDelay         *int    `json:"alertDelay"`
+		MiniAppFullscreen  *bool   `json:"miniAppFullscreen"`
+		QuietHours         *string `json:"quietHours"`
+		QuietCritical      *bool   `json:"quietCritical"`
+		NotifyApply        *bool   `json:"notifyApply"`
+		NotifyLogin        *bool   `json:"notifyLogin"`
+		NotifyLoginSelf    *bool   `json:"notifyLoginSelf"`
+		NotifyIPLimit      *bool   `json:"notifyIpLimit"`
+		NotifyBilling      *bool   `json:"notifyBilling"`
+		NotifyIntegrations *bool   `json:"notifyIntegrations"`
+		BotLang            *string `json:"botLang"`
 		// BackupPassword: a new password encrypts backups, "" turns encryption off.
 		BackupPassword *string `json:"backupPassword"`
 	}
@@ -188,6 +207,42 @@ func (s *Server) botSave(r *http.Request) (any, error) {
 			return nil, err
 		}
 	}
+	if in.QuietHours != nil {
+		norm, err := service.ValidateQuietHours(*in.QuietHours)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.svc.SetSetting(ctx, a, service.SettingBotQuietHours, norm); err != nil {
+			return nil, err
+		}
+	}
+	for _, bopt := range []struct {
+		key string
+		val *bool
+	}{
+		{service.SettingBotQuietCritical, in.QuietCritical},
+		{service.SettingBotNotifyApply, in.NotifyApply},
+		{service.SettingBotNotifyLogin, in.NotifyLogin},
+		{service.SettingBotNotifyLoginSelf, in.NotifyLoginSelf},
+		{service.SettingBotNotifyIPLimit, in.NotifyIPLimit},
+		{service.SettingBotNotifyBilling, in.NotifyBilling},
+		{service.SettingBotNotifyIntegrations, in.NotifyIntegrations},
+	} {
+		if bopt.val != nil {
+			if err := s.svc.SetSetting(ctx, a, bopt.key, strconv.FormatBool(*bopt.val)); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if in.BotLang != nil {
+		lang, err := service.ValidateBotLang(*in.BotLang)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.svc.SetSetting(ctx, a, service.SettingBotLang, lang); err != nil {
+			return nil, err
+		}
+	}
 	return s.botInfo(r)
 }
 
@@ -219,6 +274,13 @@ func (s *Server) botBackup(r *http.Request) (any, error) {
 		return nil, badRequest("бот не запущен — задайте токен")
 	}
 	return nil, s.cfg.Bot.SendBackup(r.Context())
+}
+
+func (s *Server) botTest(r *http.Request) (any, error) {
+	if s.cfg.Bot == nil || !s.cfg.Bot.Status().Running {
+		return nil, badRequest("бот не запущен — задайте токен")
+	}
+	return nil, s.cfg.Bot.SendTestNotification(r.Context())
 }
 
 func (s *Server) backupInfo(r *http.Request) (any, error) {
@@ -378,17 +440,22 @@ func (s *Server) loginOptions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) sessions(r *http.Request) (any, error) {
-	ws, err := s.svc.WebSessions(r.Context())
+	ctx := r.Context()
+	ws, err := s.svc.WebSessions(ctx)
 	if err != nil {
 		return nil, err
 	}
+	labels := s.svc.BotAdminLabels(ctx)
 	cur := current(r).ID
 	out := make([]map[string]any, 0, len(ws))
 	for _, w := range ws {
-		out = append(out, map[string]any{"id": w.ID, "method": w.Method, "actor": w.Actor, "ip": w.IP, "userAgent": w.UserAgent,
+		actorLabel := w.Actor
+		if strings.HasPrefix(w.Actor, "bot:") {
+			actorLabel = service.ResolveBotActorLabel(w.Actor, labels)
+		}
+		out = append(out, map[string]any{"id": w.ID, "method": w.Method, "actor": w.Actor, "actorLabel": actorLabel, "ip": w.IP, "userAgent": w.UserAgent,
 			"createdAt": w.CreatedAt, "lastSeenAt": w.LastSeenAt, "expiresAt": w.ExpiresAt, "current": w.ID == cur})
 	}
-	ctx := r.Context()
 	return map[string]any{"sessions": out, "passwordLogin": s.svc.PasswordLoginEnabled(ctx),
 		"loginMode": s.svc.LoginMode(ctx), "sessionPaths": s.svc.SessionPaths(ctx), "hasBot": s.svc.BotToken(ctx) != ""}, nil
 }

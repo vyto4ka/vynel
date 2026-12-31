@@ -1,4 +1,4 @@
-import { createContext, ReactNode, useCallback, useContext, useState } from 'react'
+import { createContext, ReactNode, useCallback, useContext, useEffect, useState } from 'react'
 
 // Interface mode: two honest modes without the middle clutter.
 // «Обычный» ('basic') is a clean daily dashboard (users, groups, tariffs, nodes, subscription page & simple routes);
@@ -101,9 +101,23 @@ export function markModeChosen() {
 
 // Флаг «я переехал с другой панели»: меняет чеклист на дашборде.
 const migrantKey = 'vynel.migrant'
+const migrantListeners = new Set<(v: boolean) => void>()
+
 export function isMigrant(): boolean {
   try { return localStorage.getItem(migrantKey) === '1' } catch { return false }
 }
+
 export function setMigrant(v: boolean) {
   try { v ? localStorage.setItem(migrantKey, '1') : localStorage.removeItem(migrantKey) } catch { /* приватный режим */ }
+  migrantListeners.forEach((fn) => fn(v))
+}
+
+export function useMigrant(): [boolean, (v: boolean) => void] {
+  const [migrant, setState] = useState(isMigrant)
+  useEffect(() => {
+    const sync = (v: boolean) => setState(v)
+    migrantListeners.add(sync)
+    return () => { migrantListeners.delete(sync) }
+  }, [])
+  return [migrant, setMigrant]
 }

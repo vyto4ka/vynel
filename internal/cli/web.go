@@ -102,7 +102,9 @@ func printWeb(ctx context.Context, w io.Writer, s *service.Service, password str
 		url = fmt.Sprintf("http://%s%s (no domain: open through an SSH tunnel, ssh -L %s:%s root@server)", listen, path, "2097", listen)
 	}
 	if m := s.LoginMode(ctx); m != service.ModePassword {
-		fmt.Fprintf(w, "url      %s\n", url)
+		if m != service.ModeLink || !s.SessionPaths(ctx) {
+			fmt.Fprintf(w, "url      %s\n", url)
+		}
 		return printMode(ctx, w, s)
 	}
 	login, _ := s.Setting(ctx, service.SettingWebLogin, "")

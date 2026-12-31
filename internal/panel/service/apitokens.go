@@ -172,6 +172,41 @@ func (s *Service) UpdateAPIToken(ctx context.Context, actor Actor, id int64, in 
 	return t, err
 }
 
+// RotateAPIToken issues a fresh secret for an active token while keeping its metadata, scopes, CIDRs, rate limit, and expiry.
+// The old secret stops working immediately; the new secret is returned once.
+func (s *Service) RotateAPIToken(ctx context.Context, actor Actor, id int64) (*store.APIToken, string, error) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return nil, "", err
+	}
+	secret := TokenPrefix + base64.RawURLEncoding.EncodeToString(raw)
+	prefix := secret[:len(TokenPrefix)+4]
+	hash := hashAPIToken(secret)
+	var t *store.APIToken
+	err := s.mutate(ctx, change{actor: actor, action: "api_token.rotate", entity: "api_token", entityID: func() int64 { return id }},
+		func(q store.DBTX) error {
+			var err error
+			if t, err = store.GetAPIToken(ctx, q, id); err != nil {
+				return err
+			}
+			if t.RevokedAt != nil {
+				return invalid("нельзя перевыпустить отозванный токен")
+			}
+			if t.ExpiresAt != nil && s.now().Unix() >= *t.ExpiresAt {
+				return invalid("нельзя перевыпустить истёкший токен")
+			}
+			if err := store.RotateAPIToken(ctx, q, id, prefix, hash); err != nil {
+				return err
+			}
+			t.Prefix, t.Hash = prefix, hash
+			return nil
+		})
+	if err != nil {
+		return nil, "", err
+	}
+	return t, secret, nil
+}
+
 // RevokeAPIToken switches a token off at once; it stays in the list.
 func (s *Service) RevokeAPIToken(ctx context.Context, actor Actor, id int64) error {
 	return s.mutate(ctx, change{actor: actor, action: "api_token.revoke", entity: "api_token", entityID: func() int64 { return id }},

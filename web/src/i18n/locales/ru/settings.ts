@@ -106,6 +106,9 @@ export default {
   port_status_shared: 'Общий',
   port_status_busy: 'Занят',
   port_invalid_range: 'Порт должен быть числом от 1 до 65535',
+  unsaved_changes_count: 'Несохранённые изменения ({n})',
+  save_all: 'Сохранить всё',
+  saved_all: 'Сохранено настроек: {n}',
 }
 
 

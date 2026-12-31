@@ -326,6 +326,7 @@ export function XrayTemplatesPage() {
             setPickNodeForTpl(null)
             setApplyModal({ node, templateId: tplId })
           }}
+          onApplied={reloadAll}
         />
       )}
 
@@ -368,6 +369,7 @@ function CreateFromPasteModal({
     <Modal
       title={t('profiles.create_from_config_btn')}
       wide
+      dirty={!!raw.trim() && !busy}
       onClose={onClose}
       footer={
         <>
@@ -397,15 +399,21 @@ function XrayTemplateEditorModal({
 }) {
   const isEdit = state.mode === 'edit'
   const initTpl = state.mode === 'edit' ? state.tpl : null
+  const initId = state.mode === 'edit' ? state.tpl.id : ''
+  const initTitle = state.mode === 'edit' ? state.tpl.title : state.title
+  const initSummary = state.mode === 'edit' ? state.tpl.summary : state.summary
+  const initConfigJson = state.mode === 'edit' ? state.tpl.configJson : state.configJson
+  const initPorts = state.mode === 'edit' ? state.tpl.ports : state.ports
+  const initClient: ProfileClient = (state.mode === 'edit' ? state.tpl.client : state.client) || { custom: false, mode: '' }
 
-  const [id, setId] = useState(state.mode === 'edit' ? state.tpl.id : '')
-  const [title, setTitle] = useState(state.mode === 'edit' ? state.tpl.title : state.title)
-  const [summary, setSummary] = useState(state.mode === 'edit' ? state.tpl.summary : state.summary)
-  const [configText, setConfigText] = useState(state.mode === 'edit' ? state.tpl.configJson : state.configJson)
-  const [ports, setPorts] = useState<PortRule[]>(state.mode === 'edit' ? state.tpl.ports : state.ports)
-  const [client, setClient] = useState<ProfileClient>(
-    (state.mode === 'edit' ? state.tpl.client : state.client) || { custom: false, mode: '' },
-  )
+  const [id, setId] = useState(initId)
+  const [title, setTitle] = useState(initTitle)
+  const [summary, setSummary] = useState(initSummary)
+  const [configText, setConfigText] = useState(initConfigJson)
+  const [ports, setPorts] = useState<PortRule[]>(initPorts)
+  const [client, setClient] = useState<ProfileClient>(initClient)
+  const initPortsJson = useMemo(() => JSON.stringify(initPorts), [initPorts])
+  const initClientJson = useMemo(() => JSON.stringify(initClient), [initClient])
 
   const subCfg = useLoad(() => get<SubConfig>('subscription'), [], 0, {
     cacheKey: 'subscription',
@@ -541,10 +549,19 @@ function XrayTemplateEditorModal({
     block: [],
   }
 
+  const dirty =
+    id !== initId ||
+    title !== initTitle ||
+    summary !== initSummary ||
+    configText !== initConfigJson ||
+    JSON.stringify(ports) !== initPortsJson ||
+    JSON.stringify(client) !== initClientJson
+
   return (
     <Modal
       title={isEdit ? `${initTpl!.title} · v${initTpl!.version}` : t('profiles.new_xray_template')}
       xl
+      dirty={dirty && !saving}
       onClose={onClose}
       footer={
         <>
@@ -971,34 +988,196 @@ function FleetUpdateModal({
   )
 }
 
+type BatchApplyRowStatus =
+  | { state: 'pending' }
+  | { state: 'running' }
+  | { state: 'ok' }
+  | { state: 'error'; message: string }
+
 function PickNodeForTemplateModal({
   tpl,
   nodes,
   onClose,
   onPickNode,
+  onApplied,
 }: {
   tpl: XrayTemplateInfo
   nodes: Node[]
   onClose: () => void
   onPickNode: (n: Node) => void
+  onApplied: () => void
 }) {
+  const [selectedIds, setSelectedIds] = useState<number[]>([])
+  const [running, setRunning] = useState(false)
+  const [finished, setFinished] = useState(false)
+  const [statuses, setStatuses] = useState<Record<number, BatchApplyRowStatus>>({})
+  const confirm = useConfirm()
+
+  const isEligible = (n: Node) => !tpl.needs.needsDomain || !!n.domain?.trim()
+  const eligibleIds = useMemo(() => nodes.filter(isEligible).map((n) => n.id), [nodes, tpl.needs.needsDomain])
+  const allEligibleSelected = eligibleIds.length > 0 && eligibleIds.every((id) => selectedIds.includes(id))
+  const selectedNodes = nodes.filter((n) => selectedIds.includes(n.id))
+
+  const toggleNode = (id: number) => {
+    if (running || finished) return
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
+  }
+
+  const toggleAllEligible = () => {
+    if (running || finished) return
+    setSelectedIds(allEligibleSelected ? [] : eligibleIds)
+  }
+
+  const applyBatch = async () => {
+    if (selectedNodes.length === 0 || running) return
+    if (selectedNodes.length === 1) {
+      onPickNode(selectedNodes[0])
+      return
+    }
+    const ok = await confirm(
+      t('profiles.batch_apply_confirm', { title: tpl.title, n: selectedNodes.length }),
+      t('profiles.apply_to_n_nodes', { n: selectedNodes.length }),
+      false,
+    )
+    if (!ok) return
+
+    setRunning(true)
+    setFinished(false)
+    const initial: Record<number, BatchApplyRowStatus> = {}
+    for (const n of selectedNodes) initial[n.id] = { state: 'pending' }
+    setStatuses(initial)
+
+    let appliedCount = 0
+    for (const n of selectedNodes) {
+      setStatuses((prev) => ({ ...prev, [n.id]: { state: 'running' } }))
+      try {
+        await post(`nodes/${n.id}/xray-config/apply`, { templateId: tpl.id })
+        appliedCount++
+        setStatuses((prev) => ({ ...prev, [n.id]: { state: 'ok' } }))
+      } catch (e: any) {
+        setStatuses((prev) => ({ ...prev, [n.id]: { state: 'error', message: e?.message || String(e) } }))
+      }
+    }
+    setRunning(false)
+    setFinished(true)
+    if (appliedCount > 0) onApplied()
+  }
+
+  const okCount = Object.values(statuses).filter((s) => s.state === 'ok').length
+  const errCount = Object.values(statuses).filter((s) => s.state === 'error').length
+
   return (
-    <Modal title={`${tpl.title} → ${t('common.node')}`} onClose={onClose}>
+    <Modal
+      title={t('profiles.apply_to_nodes_title', { title: tpl.title })}
+      wide={nodes.length > 0}
+      onClose={() => { if (!running) onClose() }}
+      footer={
+        nodes.length > 0 ? (
+          finished ? (
+            <>
+              <span className="muted small grow">
+                {t('profiles.batch_summary', { ok: okCount, failed: errCount })}
+              </span>
+              <button type="button" className="btn primary" onClick={onClose}>
+                {t('common.done')}
+              </button>
+            </>
+          ) : (
+            <>
+              <button type="button" className="btn ghost" disabled={running} onClick={onClose}>
+                {t('common.cancel')}
+              </button>
+              <button
+                type="button"
+                className="btn primary"
+                disabled={running || selectedNodes.length === 0}
+                onClick={() => void applyBatch()}
+              >
+                {running ? <span className="spinner" /> : <Icon name="check" />}{' '}
+                {selectedNodes.length <= 1
+                  ? t('nodes.apply_template_btn')
+                  : t('profiles.apply_to_n_nodes', { n: selectedNodes.length })}
+              </button>
+            </>
+          )
+        ) : undefined
+      }
+    >
       {nodes.length === 0 ? (
         <div className="muted">{t('nodes.no_nodes')}</div>
       ) : (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-          {nodes.map((n) => (
-            <div key={n.id} className="row between inb" style={{ margin: 0 }}>
-              <div>
-                <span>{n.flag} <b>{n.name}</b> <span className="muted mono small">({n.code})</span></span>
-                <div className="small muted">{n.domain || t('nodes.no_domain')}</div>
-              </div>
-              <button type="button" className="btn sm primary" onClick={() => onPickNode(n)}>
-                {t('nodes.apply_template_btn')}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          {!running && !finished && eligibleIds.length > 0 && (
+            <div className="row between" style={{ gap: 8 }}>
+              <button type="button" className="btn sm ghost" onClick={toggleAllEligible}>
+                {allEligibleSelected
+                  ? t('profiles.clear_selection')
+                  : t('profiles.select_all_eligible', { n: eligibleIds.length })}
               </button>
+              {selectedIds.length > 0 && (
+                <span className="muted small num">{selectedIds.length} / {nodes.length}</span>
+              )}
             </div>
-          ))}
+          )}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {nodes.map((n) => {
+              const checked = selectedIds.includes(n.id)
+              const eligible = isEligible(n)
+              const st = statuses[n.id]
+              return (
+                <label
+                  key={n.id}
+                  className="row between inb pick-row"
+                  style={{ margin: 0, cursor: running || finished ? 'default' : 'pointer', alignItems: 'center', gap: 10 }}
+                >
+                  <div className="row" style={{ gap: 10, minWidth: 0, flex: 1 }}>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={running || finished}
+                      onChange={() => toggleNode(n.id)}
+                    />
+                    <div style={{ minWidth: 0 }}>
+                      <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                        <span>{n.flag} <b>{n.name}</b> <span className="muted mono small">({n.code})</span></span>
+                        {!eligible && <Badge color="amber">{t('profiles.needs_node_domain')}</Badge>}
+                      </div>
+                      <div className="small muted">{n.domain || t('nodes.no_domain')}</div>
+                      {st?.state === 'error' && (
+                        <div className="small pink-text" style={{ marginTop: 4 }}>{st.message}</div>
+                      )}
+                    </div>
+                  </div>
+                  <div className="row" style={{ gap: 6, flexWrap: 'nowrap' }}>
+                    {st ? (
+                      st.state === 'pending' ? (
+                        <Badge>{t('profiles.batch_status_pending')}</Badge>
+                      ) : st.state === 'running' ? (
+                        <span className="row small muted" style={{ gap: 6 }}>
+                          <span className="spinner" /> {t('profiles.batch_status_running')}
+                        </span>
+                      ) : st.state === 'ok' ? (
+                        <Badge color="green">✓ {t('profiles.batch_status_ok')}</Badge>
+                      ) : (
+                        <Badge color="red">{t('profiles.batch_status_error')}</Badge>
+                      )
+                    ) : !running && !finished && selectedIds.length === 0 ? (
+                      <button
+                        type="button"
+                        className="btn sm ghost"
+                        onClick={(e) => {
+                          e.preventDefault()
+                          onPickNode(n)
+                        }}
+                      >
+                        {t('nodes.apply_template_btn')}
+                      </button>
+                    ) : null}
+                  </div>
+                </label>
+              )
+            })}
+          </div>
         </div>
       )}
     </Modal>

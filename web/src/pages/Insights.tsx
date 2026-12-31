@@ -4,6 +4,7 @@ import { BarList, fmtBytes, Legend, Segmented, SERIES, TimeChart } from '../char
 import { ago, bytes, dateTime } from '../format'
 import { Empty, Icon, Info, Loading, useLoad } from '../ui'
 import { t, Trans } from '../i18n'
+import { useDemo } from '../mode'
 
 // Аналитика — куда уходит трафик (по профилям и каскадам, по каждому пользователю), все устройства
 // по HWID и все адреса, с которых подключались. Трафик и адреса хранятся 90 дней.
@@ -78,7 +79,7 @@ function ProfileTraffic({ user, setUser }: { user: number; setUser: (id: number)
   }
   const [search, setSearch] = useState('')
   const [sort, setSort] = useState<string>('total')
-  const { data, error, loading } = useLoad((signal) => get<TrafficT>(`insights/traffic?range=${range}${user ? '&user=' + user : ''}`, signal), [range, user], 5 * 60 * 1000, { cacheKey: `insights/traffic:${range}:${user}`, staleTimeMs: 60000 })
+  const { data, error, loading, reload } = useLoad((signal) => get<TrafficT>(`insights/traffic?range=${range}${user ? '&user=' + user : ''}`, signal), [range, user], 5 * 60 * 1000, { cacheKey: `insights/traffic:${range}:${user}`, staleTimeMs: 60000 })
   const groups = useMemo(() => {
     if (!data) return []
     const top = data.profiles.slice(0, data.profiles.length > shown + 1 ? shown : shown + 1)
@@ -107,12 +108,22 @@ function ProfileTraffic({ user, setUser }: { user: number; setUser: (id: number)
       <div className="stats-head">
         <div className="row" style={{ gap: 8 }}>
           {user ? (
-            <span className="chip">{name || `#${user}`}<button onClick={() => setUser(0)} aria-label={t('insights.all_users')}><Icon name="close" size={14} /></button></span>
+            <span className="chip">
+              <a
+                href={`#/users/${user}`}
+                title={t('insights.open_user')}
+                style={{ color: 'inherit', display: 'inline-flex', alignItems: 'center', gap: 5 }}
+              >
+                {name || `#${user}`}
+                <Icon name="external" size={13} />
+              </a>
+              <button onClick={() => setUser(0)} aria-label={t('insights.all_users')}><Icon name="close" size={14} /></button>
+            </span>
           ) : <span className="muted small">{t('insights.all_users_click_a_row')}</span>}
         </div>
         <Segmented value={range} options={ranges} onChange={setRange} />
       </div>
-      {!data ? <Loading error={error} /> : data.profiles.length === 0 ? (
+      {!data ? <Loading error={error} onRetry={reload} /> : data.profiles.length === 0 ? (
         <div className="card"><Empty icon="chart"><Trans k="insights.no_traffic" v={{ v: rangeWord[range] }} />{user ? t('insights.for_this_user') : ''}</Empty></div>
       ) : (
         <div style={loading || data.range !== range ? { opacity: 0.72, transition: 'opacity .15s' } : undefined}>
@@ -179,7 +190,19 @@ function ProfileTraffic({ user, setUser }: { user: number; setUser: (id: number)
                     {users.map((u) => (
                       <tr key={u.id} className={'click' + (u.id === user ? ' selected' : '')} onClick={() => setUser(u.id === user ? 0 : u.id)}>
                         <td style={{ minWidth: 140 }}>
-                          <b>{u.username}</b>
+                          <div className="row" style={{ gap: 6, flexWrap: 'nowrap' }}>
+                            <b>{u.username}</b>
+                            <a
+                              className="btn ghost icon sm"
+                              href={`#/users/${u.id}`}
+                              title={t('insights.open_user')}
+                              aria-label={t('insights.open_user')}
+                              onClick={(e) => e.stopPropagation()}
+                              style={{ width: 22, height: 22 }}
+                            >
+                              <Icon name="external" size={13} />
+                            </a>
+                          </div>
                           <div className="sharebar thin" style={{ marginTop: 6 }}>
                             {groups.map((g) => { const v = share(u, g); return v > 0 && <div key={g.key} style={{ flexGrow: v, background: g.color }} title={`${g.label}: ${bytes(v)}`} /> })}
                           </div>
@@ -204,8 +227,8 @@ function ProfileTraffic({ user, setUser }: { user: number; setUser: (id: number)
 interface NewcomersT { days: number[]; devices: number[]; ips: number[]; platforms: { label: string; n: number }[] }
 
 function Newcomers() {
-  const { data, error } = useLoad(() => get<NewcomersT>('insights/newcomers'), [], 5 * 60 * 1000, { cacheKey: 'insights/newcomers', staleTimeMs: 60000 })
-  if (!data) return <Loading error={error} />
+  const { data, error, reload } = useLoad(() => get<NewcomersT>('insights/newcomers'), [], 5 * 60 * 1000, { cacheKey: 'insights/newcomers', staleTimeMs: 60000 })
+  if (!data) return <Loading error={error} onRetry={reload} />
   const count = (v: number) => String(Math.round(v))
   return (
     <div className="cols-2" style={{ marginBottom: 16 }}>
@@ -235,10 +258,15 @@ const pageSize = 100
 
 function usePaged<T>(path: string) {
   const [search, setSearch] = useState('')
+  const [debounced, setDebounced] = useState('')
   const [page, setPage] = useState(0)
-  useEffect(() => setPage(0), [search])
-  const qKey = `${path}:${search}:${page}`
-  const list = useLoad((signal) => get<{ items: T[]; total: number }>(`${path}?q=${encodeURIComponent(search)}&limit=${pageSize}&offset=${page * pageSize}`, signal), [search, page], 60000, { cacheKey: qKey, staleTimeMs: 30000 })
+  useEffect(() => {
+    const timer = setTimeout(() => setDebounced(search), 220)
+    return () => clearTimeout(timer)
+  }, [search])
+  useEffect(() => setPage(0), [debounced])
+  const qKey = `${path}:${debounced}:${page}`
+  const list = useLoad((signal) => get<{ items: T[]; total: number }>(`${path}?q=${encodeURIComponent(debounced)}&limit=${pageSize}&offset=${page * pageSize}`, signal), [debounced, page], 60000, { cacheKey: qKey, staleTimeMs: 30000 })
   return { search, setSearch, page, setPage, list }
 }
 
@@ -261,6 +289,7 @@ interface DeviceRow {
 }
 
 function Devices() {
+  const { demo } = useDemo()
   const { search, setSearch, page, setPage, list } = usePaged<DeviceRow>('insights/devices')
   return (
     <div className="card">
@@ -271,7 +300,7 @@ function Devices() {
           <span className="muted search-icon"><Icon name="search" size={18} /></span>
         </div>
       </div>
-      {!list.data ? <Loading error={list.error} /> : list.data.items.length === 0 ? <Empty icon="sub">{search ? t('insights.nothing_found_2') : t('common.no_devices_yet')}</Empty> : (
+      {!list.data ? <Loading error={list.error} onRetry={list.reload} /> : list.data.items.length === 0 ? <Empty icon="sub">{search ? t('insights.nothing_found_2') : t('common.no_devices_yet')}</Empty> : (
         <div className="table-wrap">
           <table className="table">
             <thead><tr><th>{t('common.user')}</th><th>{t('insights.device')}</th><th className="hide-sm">HWID</th><th className="hide-sm">{t('insights.app')}</th><th className="hide-sm">IP</th><th className="hide-sm">{t('insights.first_seen')}</th><th>{t('insights.last_seen')}</th></tr></thead>
@@ -282,7 +311,7 @@ function Devices() {
                   <td><div>{d.model || '—'}</div><div className="muted small">{[d.platform, d.osVersion].filter(Boolean).join(' ')}</div></td>
                   <td className="hide-sm mono small ellipsis" style={{ maxWidth: 180 }} title={d.hwid}>{d.hwid}</td>
                   <td className="hide-sm small text-2 ellipsis" style={{ maxWidth: 200 }} title={d.userAgent}>{d.userAgent || '—'}</td>
-                  <td className="hide-sm small mono">{d.lastIp || '—'}</td>
+                  <td className="hide-sm small mono">{d.lastIp ? (demo ? '•••' : d.lastIp) : '—'}</td>
                   <td className="hide-sm small muted nowrap">{dateTime(d.firstSeen)}</td>
                   <td className="small muted nowrap">{ago(d.lastSeen)}</td>
                 </tr>
@@ -299,6 +328,7 @@ function Devices() {
 interface IPRow { userId: number; username: string; ip: string; node: string; firstAt: number; lastAt: number }
 
 function IPs() {
+  const { demo } = useDemo()
   const { search, setSearch, page, setPage, list } = usePaged<IPRow>('insights/ips')
   const now = Date.now() / 1000
   return (
@@ -312,14 +342,14 @@ function IPs() {
             <span className="muted search-icon"><Icon name="search" size={18} /></span>
           </div>
         </div>
-        {!list.data ? <Loading error={list.error} /> : list.data.items.length === 0 ? <Empty icon="globe">{search ? t('insights.nothing_found_2') : t('insights.no_connections_yet')}</Empty> : (
+        {!list.data ? <Loading error={list.error} onRetry={list.reload} /> : list.data.items.length === 0 ? <Empty icon="globe">{search ? t('insights.nothing_found_2') : t('insights.no_connections_yet')}</Empty> : (
           <div className="table-wrap">
             <table className="table">
               <thead><tr><th>IP</th><th>{t('common.user')}</th><th className="hide-sm">{t('common.node')}</th><th className="hide-sm">{t('insights.first_seen')}</th><th>{t('insights.last_seen')}</th></tr></thead>
               <tbody>
                 {list.data.items.map((r) => (
                   <tr key={r.userId + r.ip} className="click" onClick={() => (location.hash = `#/users/${r.userId}`)}>
-                    <td className="mono small">{r.ip}</td>
+                    <td className="mono small">{demo ? '•••' : r.ip}</td>
                     <td><b>{r.username}</b></td>
                     <td className="hide-sm small text-2">{r.node || '—'}</td>
                     <td className="hide-sm small muted nowrap">{dateTime(r.firstAt)}</td>

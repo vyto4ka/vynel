@@ -1,4 +1,4 @@
-import { FormEvent, ReactNode, useRef, useState } from 'react'
+import { FormEvent, ReactNode, useEffect, useRef, useState } from 'react'
 import { Billing as BillingT, BillingExpense, BillingNode, CostPeriod, del, get, patch, post, Provider, put } from '../api'
 import { addMonths, bytes, date, fromDateInput, GiB, toDateInput, toGiBInput } from '../format'
 import { scrubDemoText, useDemo } from '../mode'
@@ -62,6 +62,36 @@ export const money = (v: number) => (Number.isInteger(v) ? String(v) : v.toFixed
 // Сколько дней до даты (отрицательное — уже прошла).
 const daysTo = (ts: number) => Math.ceil((ts * 1000 - Date.now()) / 86400000)
 
+type BillingSortKey = '' | 'price' | 'paidUntil'
+type BillingSort = { key: BillingSortKey; desc: boolean }
+
+function toggleBillingSort(cur: BillingSort, key: Exclude<BillingSortKey, ''>): BillingSort {
+  if (cur.key !== key) return { key, desc: false }
+  if (!cur.desc) return { key, desc: true }
+  return { key: '', desc: false }
+}
+
+function sortBillingRows<T extends { cost: number; monthlyCost: number; paidUntil: number | null }>(rows: T[], sort: BillingSort): T[] {
+  if (!sort.key) return rows
+  const dir = sort.desc ? -1 : 1
+  return [...rows].sort((a, b) => {
+    if (sort.key === 'paidUntil') {
+      const av = a.paidUntil || 0
+      const bv = b.paidUntil || 0
+      if (!av && !bv) return 0
+      if (!av) return 1
+      if (!bv) return -1
+      return (av - bv) * dir
+    }
+    const ap = a.monthlyCost > 0 ? a.monthlyCost : a.cost > 0 ? a.cost : 0
+    const bp = b.monthlyCost > 0 ? b.monthlyCost : b.cost > 0 ? b.cost : 0
+    if (!ap && !bp) return 0
+    if (!ap) return 1
+    if (!bp) return -1
+    return (ap - bp) * dir
+  })
+}
+
 function safeHttpUrl(raw?: string | null): URL | null {
   if (!raw) return null
   try {
@@ -81,17 +111,31 @@ export function ProviderIcon({ p, size = 18 }: { p: Provider | null | undefined;
 
 export function Billing() {
   const { demo } = useDemo()
-  const { data, error, reload } = useLoad(() => get<BillingT>('billing'), [], 60000, { cacheKey: 'billing', staleTimeMs: 20000 })
+  const { data, error, reload, setData } = useLoad(() => get<BillingT>('billing'), [], 60000, { cacheKey: 'billing', staleTimeMs: 20000 })
   const [editProvider, setEditProvider] = useState<Provider | 'new' | null>(null)
   const [editNode, setEditNode] = useState<BillingNode | null>(null)
   const [editExpense, setEditExpense] = useState<BillingExpense | 'new' | null>(null)
+  const [nodeSort, setNodeSort] = useState<BillingSort>({ key: '', desc: false })
+  const [expenseSort, setExpenseSort] = useState<BillingSort>({ key: '', desc: false })
+  const [extendingKey, setExtendingKey] = useState<string | null>(null)
+  const [highlightDue, setHighlightDue] = useState(false)
+  const nodesSectionRef = useRef<HTMLDivElement>(null)
+  const expensesSectionRef = useRef<HTMLDivElement>(null)
   const act = useAction()
   const confirm = useConfirm()
+
+  useEffect(() => {
+    if (!highlightDue) return
+    const timer = setTimeout(() => setHighlightDue(false), 6000)
+    return () => clearTimeout(timer)
+  }, [highlightDue])
+
   if (!data) return <Loading error={error} onRetry={reload} />
   const providers = Array.isArray(data.providers) ? data.providers : []
   const nodes = Array.isArray(data.nodes) ? data.nodes : []
   const expenses = Array.isArray(data.expenses) ? data.expenses : []
   const byId = new Map(providers.map((p) => [p.id, p]))
+  const soonDays = data.remindDays > 0 ? data.remindDays : 5
 
   // Итоги: в месяц по валютам (ноды + свои расходы), ближайшая оплата.
   const monthly = new Map<string, number>()
@@ -102,19 +146,94 @@ export function Billing() {
     if (e.monthlyCost > 0) monthly.set(e.currency, (monthly.get(e.currency) || 0) + e.monthlyCost)
   }
 
-  const dueItems: { paidUntil: number; label: ReactNode }[] = []
+  const dueItems: { paidUntil: number; label: ReactNode; kind: 'node' | 'expense' }[] = []
   for (const n of nodes) {
-    if (n.paidUntil) dueItems.push({ paidUntil: n.paidUntil, label: <>{n.flag} {n.name}</> })
+    if (n.paidUntil) dueItems.push({ paidUntil: n.paidUntil, label: <>{n.flag} {n.name}</>, kind: 'node' })
   }
   for (const e of expenses) {
-    if (e.paidUntil) dueItems.push({ paidUntil: e.paidUntil, label: <>{demo ? scrubDemoText(e.name) : e.name}</> })
+    if (e.paidUntil) dueItems.push({ paidUntil: e.paidUntil, label: <>{demo ? scrubDemoText(e.name) : e.name}</>, kind: 'expense' })
   }
   dueItems.sort((a, b) => a.paidUntil - b.paidUntil)
   const due = dueItems[0]
+  const dueSoon = dueItems.filter((it) => daysTo(it.paidUntil) <= soonDays)
+  const sortedNodes = sortBillingRows(nodes, nodeSort)
+  const sortedExpenses = sortBillingRows(expenses, expenseSort)
 
   const limited = nodes.filter((n) => n.trafficLimit > 0)
   const fullest = [...limited].sort((a, b) => b.used / b.trafficLimit - a.used / a.trafficLimit)[0]
   const pricedNodes = nodes.filter((n) => n.cost > 0).length
+
+  const handleProviderCreated = (provider: Provider) => {
+    setData((prev) => prev && {
+      ...prev,
+      providers: [...(prev.providers || []).filter((p) => p.id !== provider.id), provider],
+    })
+    void reload()
+  }
+
+  const focusDueSoon = () => {
+    setNodeSort({ key: 'paidUntil', desc: false })
+    setExpenseSort({ key: 'paidUntil', desc: false })
+    setHighlightDue(true)
+    const target = dueSoon.some((it) => it.kind === 'node') ? nodesSectionRef.current : expensesSectionRef.current
+    target?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }
+
+  const quickExtendNode = async (n: BillingNode) => {
+    const every = Math.max(1, n.costEvery || 1)
+    const period: CostPeriod = n.costPeriod || 'month'
+    const nextDateStr = extendPaidDate(toDateInput(n.paidUntil), every, period)
+    const nextTs = fromDateInput(nextDateStr, n.paidUntil) || 0
+    if (!nextTs) return
+    if (!(await confirm(t('billing.extend_confirm', { name: n.name, date: date(nextTs) }), t('billing.extend_btn'), false))) return
+    const key = `node:${n.id}`
+    setExtendingKey(key)
+    const r = await act(
+      () =>
+        patch(`nodes/${n.id}/billing`, {
+          providerId: n.providerId,
+          cost: n.cost,
+          currency: n.currency || '₽',
+          costPeriod: period,
+          costEvery: every,
+          paidUntil: nextTs,
+          trafficLimit: n.trafficLimit,
+          resetDay: n.resetDay || 1,
+          trafficCount: n.trafficCount || 'both',
+        }),
+      t('billing.extended_to', { date: date(nextTs) }),
+    )
+    setExtendingKey(null)
+    if (r !== undefined) reload()
+  }
+
+  const quickExtendExpense = async (e: BillingExpense) => {
+    const every = Math.max(1, e.costEvery || 1)
+    const period: CostPeriod = e.costPeriod || 'month'
+    const nextDateStr = extendPaidDate(toDateInput(e.paidUntil), every, period)
+    const nextTs = fromDateInput(nextDateStr, e.paidUntil) || 0
+    if (!nextTs) return
+    const title = demo ? scrubDemoText(e.name) : e.name
+    if (!(await confirm(t('billing.extend_confirm', { name: title, date: date(nextTs) }), t('billing.extend_btn'), false))) return
+    const key = `exp:${e.id}`
+    setExtendingKey(key)
+    const r = await act(
+      () =>
+        put(`billing/expenses/${e.id}`, {
+          name: e.name,
+          providerId: e.providerId,
+          cost: e.cost,
+          currency: e.currency || '₽',
+          costPeriod: period,
+          costEvery: every,
+          paidUntil: nextTs,
+          note: e.note || '',
+        }),
+      t('billing.extended_to', { date: date(nextTs) }),
+    )
+    setExtendingKey(null)
+    if (r !== undefined) reload()
+  }
 
   const removeExpense = async (e: BillingExpense) => {
     const title = demo ? scrubDemoText(e.name) : e.name
@@ -160,7 +279,24 @@ export function Billing() {
         <div className="card stat kpi pink">
           <div className="k">{t('billing.next_payment')}</div>
           <div className="v num">{due ? date(due.paidUntil) : '—'}</div>
-          <div className="s">{due ? <>{due.label} · <PaidLeft ts={due.paidUntil} /></> : t('billing.no_payment_dates_set')}</div>
+          <div className="s">
+            {due ? (
+              <>
+                {due.label} · <PaidLeft ts={due.paidUntil} />
+                {dueSoon.length > 1 && (
+                  <button
+                    type="button"
+                    className="chip-btn on"
+                    style={{ marginLeft: 8, padding: '1px 8px', fontSize: 11.5, verticalAlign: 'baseline' }}
+                    title={t('billing.show_due_soon_hint')}
+                    onClick={focusDueSoon}
+                  >
+                    {t('billing.more_due_soon', { n: dueSoon.length - 1 })}
+                  </button>
+                )}
+              </>
+            ) : t('billing.no_payment_dates_set')}
+          </div>
         </div>
         <div className="card stat kpi">
           <div className="k">{t('billing.provider_traffic')}</div>
@@ -211,7 +347,7 @@ export function Billing() {
         </div>
       )}
 
-      <div className="card section-gap">
+      <div ref={nodesSectionRef} className="card section-gap">
         <div className="card-head"><div><h3>{t('common.nodes')}</h3><div className="card-sub">{t('billing.click_a_row_to_set')}</div></div></div>
         {nodes.length === 0 ? <Empty>{t('common.no_nodes_yet')}</Empty> : (
           <div className="table-wrap">
@@ -220,18 +356,40 @@ export function Billing() {
                 <tr>
                   <th>{t('common.node')}</th>
                   {!demo && <th className="hide-sm">{t('common.provider')}</th>}
-                  <th>{t('billing.price')}</th>
-                  <th>{t('billing.paid_until')}</th>
+                  <th
+                    className={'sortable' + (nodeSort.key === 'price' ? ' sorted' : '')}
+                    aria-sort={nodeSort.key === 'price' ? (nodeSort.desc ? 'descending' : 'ascending') : 'none'}
+                    onClick={() => setNodeSort((s) => toggleBillingSort(s, 'price'))}
+                  >
+                    {t('billing.price')}
+                    <span className="sort-mark">{nodeSort.key === 'price' ? (nodeSort.desc ? ' ↓' : ' ↑') : ' ↕'}</span>
+                  </th>
+                  <th
+                    className={'sortable' + (nodeSort.key === 'paidUntil' ? ' sorted' : '')}
+                    aria-sort={nodeSort.key === 'paidUntil' ? (nodeSort.desc ? 'descending' : 'ascending') : 'none'}
+                    onClick={() => setNodeSort((s) => toggleBillingSort(s, 'paidUntil'))}
+                  >
+                    {t('billing.paid_until')}
+                    <span className="sort-mark">{nodeSort.key === 'paidUntil' ? (nodeSort.desc ? ' ↓' : ' ↑') : ' ↕'}</span>
+                  </th>
                   <th className="hide-sm">{t('billing.provider_traffic')}</th>
                 </tr>
               </thead>
               <tbody>
-                {nodes.map((n) => {
+                {sortedNodes.map((n) => {
                   const p = n.providerId ? byId.get(n.providerId) : null
                   const every = n.costEvery || 1
-                  const showMonthly = n.cost > 0 && (n.costPeriod !== 'month' || every !== 1)
+                  const period: CostPeriod = n.costPeriod || 'month'
+                  const showMonthly = n.cost > 0 && (period !== 'month' || every !== 1)
+                  const isDueSoon = !!n.paidUntil && daysTo(n.paidUntil) <= soonDays
+                  const busyExt = extendingKey === `node:${n.id}`
                   return (
-                    <tr key={n.id} className="click" onClick={() => setEditNode(n)}>
+                    <tr
+                      key={n.id}
+                      className="click"
+                      style={highlightDue && isDueSoon ? { background: 'color-mix(in srgb, var(--error) 12%, transparent)' } : undefined}
+                      onClick={() => setEditNode(n)}
+                    >
                       <td className="nowrap"><span style={{ fontSize: 16 }}>{n.flag}</span> <b>{n.name}</b> <span className="muted small">{n.code}</span>
                         {n.offByLimit && <div className="small pink-text">{t('billing.switched_off_by_the_limit')}</div>}</td>
                       {!demo && (
@@ -240,12 +398,33 @@ export function Billing() {
                       <td className="nowrap num">
                         {n.cost > 0 ? (
                           <>
-                            <div>{money(n.cost)} {n.currency}<span className="muted small"> / {fmtPeriodShort(every, n.costPeriod)}</span></div>
+                            <div>{money(n.cost)} {n.currency}<span className="muted small"> / {fmtPeriodShort(every, period)}</span></div>
                             {showMonthly && <div className="muted small">≈ {money(n.monthlyCost)} {n.currency} / {t('billing.mo')}</div>}
                           </>
                         ) : <span className="muted">—</span>}
                       </td>
-                      <td className="nowrap num">{n.paidUntil ? <><div>{date(n.paidUntil)}</div><div className="small"><PaidLeft ts={n.paidUntil} /></div></> : <span className="muted">—</span>}</td>
+                      <td className="nowrap num">
+                        {n.paidUntil ? (
+                          <div className="row" style={{ gap: 8, flexWrap: 'nowrap' }}>
+                            <div>
+                              <div>{date(n.paidUntil)}</div>
+                              <div className="small"><PaidLeft ts={n.paidUntil} /></div>
+                            </div>
+                            <button
+                              type="button"
+                              className="btn sm ghost nowrap"
+                              disabled={busyExt}
+                              title={t('billing.extend_btn')}
+                              onClick={(ev) => {
+                                ev.stopPropagation()
+                                void quickExtendNode(n)
+                              }}
+                            >
+                              {busyExt ? <span className="spinner" /> : extendBtnLabel(every, period)}
+                            </button>
+                          </div>
+                        ) : <span className="muted">—</span>}
+                      </td>
                       <td className="hide-sm" style={{ minWidth: 190 }}>
                         {n.trafficLimit > 0 ? <>
                           <div className="small text-2 num"><Trans k="billing.of" v={{ v: bytes(n.used), v2: bytes(n.trafficLimit) }} /></div>
@@ -262,7 +441,7 @@ export function Billing() {
         )}
       </div>
 
-      <div className="card section-gap">
+      <div ref={expensesSectionRef} className="card section-gap">
         <div className="card-head">
           <div>
             <h3>{t('billing.custom_expenses')}</h3>
@@ -290,20 +469,42 @@ export function Billing() {
                 <tr>
                   <th>{t('billing.expense')}</th>
                   {!demo && <th className="hide-sm">{t('common.provider')}</th>}
-                  <th>{t('billing.price')}</th>
-                  <th>{t('billing.paid_until')}</th>
+                  <th
+                    className={'sortable' + (expenseSort.key === 'price' ? ' sorted' : '')}
+                    aria-sort={expenseSort.key === 'price' ? (expenseSort.desc ? 'descending' : 'ascending') : 'none'}
+                    onClick={() => setExpenseSort((s) => toggleBillingSort(s, 'price'))}
+                  >
+                    {t('billing.price')}
+                    <span className="sort-mark">{expenseSort.key === 'price' ? (expenseSort.desc ? ' ↓' : ' ↑') : ' ↕'}</span>
+                  </th>
+                  <th
+                    className={'sortable' + (expenseSort.key === 'paidUntil' ? ' sorted' : '')}
+                    aria-sort={expenseSort.key === 'paidUntil' ? (expenseSort.desc ? 'descending' : 'ascending') : 'none'}
+                    onClick={() => setExpenseSort((s) => toggleBillingSort(s, 'paidUntil'))}
+                  >
+                    {t('billing.paid_until')}
+                    <span className="sort-mark">{expenseSort.key === 'paidUntil' ? (expenseSort.desc ? ' ↓' : ' ↑') : ' ↕'}</span>
+                  </th>
                   <th style={{ width: 44 }} />
                 </tr>
               </thead>
               <tbody>
-                {expenses.map((e) => {
+                {sortedExpenses.map((e) => {
                   const p = e.providerId ? byId.get(e.providerId) : null
                   const every = e.costEvery || 1
-                  const showMonthly = e.cost > 0 && (e.costPeriod !== 'month' || every !== 1)
+                  const period: CostPeriod = e.costPeriod || 'month'
+                  const showMonthly = e.cost > 0 && (period !== 'month' || every !== 1)
                   const dispName = demo ? scrubDemoText(e.name) : e.name
                   const dispNote = demo ? scrubDemoText(e.note) : e.note
+                  const isDueSoon = !!e.paidUntil && daysTo(e.paidUntil) <= soonDays
+                  const busyExt = extendingKey === `exp:${e.id}`
                   return (
-                    <tr key={e.id} className="click" onClick={() => setEditExpense(e)}>
+                    <tr
+                      key={e.id}
+                      className="click"
+                      style={highlightDue && isDueSoon ? { background: 'color-mix(in srgb, var(--error) 12%, transparent)' } : undefined}
+                      onClick={() => setEditExpense(e)}
+                    >
                       <td>
                         <div><b>{dispName}</b></div>
                         {dispNote && <div className="muted small">{dispNote}</div>}
@@ -316,13 +517,32 @@ export function Billing() {
                       <td className="nowrap num">
                         {e.cost > 0 ? (
                           <>
-                            <div>{money(e.cost)} {e.currency}<span className="muted small"> / {fmtPeriodShort(every, e.costPeriod)}</span></div>
+                            <div>{money(e.cost)} {e.currency}<span className="muted small"> / {fmtPeriodShort(every, period)}</span></div>
                             {showMonthly && <div className="muted small">≈ {money(e.monthlyCost)} {e.currency} / {t('billing.mo')}</div>}
                           </>
                         ) : <span className="muted">—</span>}
                       </td>
                       <td className="nowrap num">
-                        {e.paidUntil ? <><div>{date(e.paidUntil)}</div><div className="small"><PaidLeft ts={e.paidUntil} /></div></> : <span className="muted">—</span>}
+                        {e.paidUntil ? (
+                          <div className="row" style={{ gap: 8, flexWrap: 'nowrap' }}>
+                            <div>
+                              <div>{date(e.paidUntil)}</div>
+                              <div className="small"><PaidLeft ts={e.paidUntil} /></div>
+                            </div>
+                            <button
+                              type="button"
+                              className="btn sm ghost nowrap"
+                              disabled={busyExt}
+                              title={t('billing.extend_btn')}
+                              onClick={(ev) => {
+                                ev.stopPropagation()
+                                void quickExtendExpense(e)
+                              }}
+                            >
+                              {busyExt ? <span className="spinner" /> : extendBtnLabel(every, period)}
+                            </button>
+                          </div>
+                        ) : <span className="muted">—</span>}
                       </td>
                       <td onClick={(ev) => ev.stopPropagation()}>
                         <Menu
@@ -352,7 +572,7 @@ export function Billing() {
           remindDays={data.remindDays}
           onClose={() => setEditNode(null)}
           onSaved={() => { setEditNode(null); reload() }}
-          onNewProvider={() => { setEditNode(null); setEditProvider('new') }}
+          onProviderCreated={handleProviderCreated}
         />
       )}
       {editExpense && (
@@ -363,7 +583,7 @@ export function Billing() {
           onClose={() => setEditExpense(null)}
           onSaved={() => { setEditExpense(null); reload() }}
           onDelete={editExpense === 'new' ? undefined : () => removeExpense(editExpense)}
-          onNewProvider={() => { setEditExpense(null); setEditProvider('new') }}
+          onProviderCreated={handleProviderCreated}
         />
       )}
     </>
@@ -495,6 +715,7 @@ export function ProviderForm({ p, onClose, onSaved }: { p: Provider | null; onCl
   const [name, setName] = useState(p?.name || '')
   const [busy, setBusy] = useState(false)
   const act = useAction()
+  const dirty = url !== (p?.url || '') || loginUrl !== (p?.loginUrl || '') || name !== (p?.name || '')
   const submit = async (e: FormEvent) => {
     e.preventDefault()
     setBusy(true)
@@ -504,7 +725,7 @@ export function ProviderForm({ p, onClose, onSaved }: { p: Provider | null; onCl
     if (r !== undefined) onSaved(r)
   }
   return (
-    <Modal title={p ? p.name : t('billing.new_provider')} onClose={onClose}
+    <Modal title={p ? p.name : t('billing.new_provider')} onClose={onClose} dirty={dirty && !busy}
       footer={<><button className="btn ghost" onClick={onClose}>{t('common.cancel')}</button>
         <button className="btn primary" form="provider-form" disabled={busy || (!url.trim() && !loginUrl.trim() && !name.trim())}>{busy ? t('billing.loading_the_site') : t('common.save')}</button></>}>
       <form id="provider-form" onSubmit={submit}>
@@ -532,6 +753,7 @@ export function NodeBillingEditor({
   onSaved,
   onNewProvider,
   onProviderCreated,
+  onDirtyChange,
 }: {
   n: BillingNode
   providers: Provider[]
@@ -542,25 +764,42 @@ export function NodeBillingEditor({
   onSaved: () => void
   onNewProvider?: () => void
   onProviderCreated?: (provider: Provider) => void
+  onDirtyChange?: (dirty: boolean) => void
 }) {
   const { demo } = useDemo()
   const initialCurrency = n.currency || '₽'
   const initEvery = Math.max(1, n.costEvery || 1)
   const initPeriod: CostPeriod = n.costPeriod || 'month'
+  const initCost = n.cost ? String(n.cost) : ''
+  const initPaid = toDateInput(n.paidUntil)
+  const initLimit = toGiBInput(n.trafficLimit)
+  const initResetDay = String(n.resetDay || 1)
+  const initCount: BillingNode['trafficCount'] = n.trafficCount || 'both'
   const [providerId, setProviderId] = useState(n.providerId || 0)
   const [providerOpen, setProviderOpen] = useState(false)
   const addProviderButton = useRef<HTMLButtonElement>(null)
-  const [cost, setCost] = useState(n.cost ? String(n.cost) : '')
+  const [cost, setCost] = useState(initCost)
   const [currency, setCurrency] = useState(initialCurrency)
   const [customCurrency, setCustomCurrency] = useState(() => !PRESET_CURRENCIES.includes(initialCurrency as (typeof PRESET_CURRENCIES)[number]))
   const [period, setPeriod] = useState<CostPeriod>(initPeriod)
   const [every, setEvery] = useState(String(initEvery))
   const [customPeriod, setCustomPeriod] = useState(() => presetKeyOf(initEvery, initPeriod) === null)
-  const [paid, setPaid] = useState(toDateInput(n.paidUntil))
-  const [limit, setLimit] = useState(toGiBInput(n.trafficLimit))
-  const [resetDay, setResetDay] = useState(String(n.resetDay || 1))
-  const [count, setCount] = useState<BillingNode['trafficCount']>(n.trafficCount || 'both')
+  const [paid, setPaid] = useState(initPaid)
+  const [limit, setLimit] = useState(initLimit)
+  const [resetDay, setResetDay] = useState(initResetDay)
+  const [count, setCount] = useState<BillingNode['trafficCount']>(initCount)
   const [saving, setSaving] = useState(false)
+  const [savedBase, setSavedBase] = useState({
+    providerId: n.providerId || 0,
+    cost: initCost,
+    currency: initialCurrency,
+    period: initPeriod,
+    every: String(initEvery),
+    paid: initPaid,
+    limit: initLimit,
+    resetDay: initResetDay,
+    count: initCount,
+  })
   const act = useAction()
   const countLabels: Record<BillingNode['trafficCount'], string> = {
     both: t('billing.incoming_outgoing'),
@@ -568,6 +807,23 @@ export function NodeBillingEditor({
     in: t('billing.incoming_only'),
   }
   const everyNum = Math.min(3650, Math.max(1, Number(every) || 1))
+  const dirty =
+    providerId !== savedBase.providerId ||
+    cost !== savedBase.cost ||
+    currency !== savedBase.currency ||
+    period !== savedBase.period ||
+    every !== savedBase.every ||
+    paid !== savedBase.paid ||
+    limit !== savedBase.limit ||
+    resetDay !== savedBase.resetDay ||
+    count !== savedBase.count
+
+  useEffect(() => {
+    onDirtyChange?.(dirty)
+  }, [dirty]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => () => { onDirtyChange?.(false) }, []) // eslint-disable-line react-hooks/exhaustive-deps
+
   const closeProvider = () => {
     setProviderOpen(false)
     requestAnimationFrame(() => addProviderButton.current?.focus())
@@ -589,7 +845,11 @@ export function NodeBillingEditor({
     }
     const r = await act(() => patch(`nodes/${n.id}/billing`, body), t('common.saved'))
     setSaving(false)
-    if (r !== undefined) onSaved()
+    if (r !== undefined) {
+      setSavedBase({ providerId, cost, currency, period, every, paid, limit, resetDay, count })
+      onDirtyChange?.(false)
+      onSaved()
+    }
   }
 
   const editor = (
@@ -681,13 +941,21 @@ export function NodeBillingEditor({
   )
 }
 
-function NodeBillingForm({ n, providers, margin, remindDays, onClose, onSaved, onNewProvider }: {
-  n: BillingNode; providers: Provider[]; margin: number; remindDays: number; onClose: () => void; onSaved: () => void; onNewProvider: () => void
+function NodeBillingForm({ n, providers, margin, remindDays, onClose, onSaved, onProviderCreated }: {
+  n: BillingNode
+  providers: Provider[]
+  margin: number
+  remindDays: number
+  onClose: () => void
+  onSaved: () => void
+  onProviderCreated?: (provider: Provider) => void
 }) {
+  const [dirty, setDirty] = useState(false)
   return (
     <Modal
       title={<>{n.flag} {n.name} <span className="muted small">{n.code}</span></>}
       onClose={onClose}
+      dirty={dirty}
       footer={<><button className="btn ghost" onClick={onClose}>{t('common.cancel')}</button><button className="btn primary" form="node-billing">{t('common.save')}</button></>}
     >
       <NodeBillingEditor
@@ -697,7 +965,8 @@ function NodeBillingForm({ n, providers, margin, remindDays, onClose, onSaved, o
         remindDays={remindDays}
         formId="node-billing"
         onSaved={onSaved}
-        onNewProvider={onNewProvider}
+        onProviderCreated={onProviderCreated}
+        onDirtyChange={setDirty}
       />
     </Modal>
   )
@@ -710,7 +979,7 @@ function ExpenseForm({
   onClose,
   onSaved,
   onDelete,
-  onNewProvider,
+  onProviderCreated,
 }: {
   item: BillingExpense | null
   providers: Provider[]
@@ -718,25 +987,47 @@ function ExpenseForm({
   onClose: () => void
   onSaved: () => void
   onDelete?: () => void
-  onNewProvider: () => void
+  onProviderCreated?: (provider: Provider) => void
 }) {
   const { demo } = useDemo()
   const initialCurrency = item?.currency || '₽'
   const initEvery = Math.max(1, item?.costEvery || 1)
   const initPeriod: CostPeriod = item?.costPeriod || 'month'
-  const [name, setName] = useState(item?.name || '')
-  const [providerId, setProviderId] = useState(item?.providerId || 0)
-  const [cost, setCost] = useState(item?.cost ? String(item.cost) : '')
+  const initName = item?.name || ''
+  const initProviderId = item?.providerId || 0
+  const initCost = item?.cost ? String(item.cost) : ''
+  const initPaid = toDateInput(item?.paidUntil ?? null)
+  const initNote = item?.note || ''
+  const [name, setName] = useState(initName)
+  const [providerId, setProviderId] = useState(initProviderId)
+  const [providerOpen, setProviderOpen] = useState(false)
+  const addProviderButton = useRef<HTMLButtonElement>(null)
+  const [cost, setCost] = useState(initCost)
   const [currency, setCurrency] = useState(initialCurrency)
   const [customCurrency, setCustomCurrency] = useState(() => !PRESET_CURRENCIES.includes(initialCurrency as (typeof PRESET_CURRENCIES)[number]))
   const [period, setPeriod] = useState<CostPeriod>(initPeriod)
   const [every, setEvery] = useState(String(initEvery))
   const [customPeriod, setCustomPeriod] = useState(() => presetKeyOf(initEvery, initPeriod) === null)
-  const [paid, setPaid] = useState(toDateInput(item?.paidUntil ?? null))
-  const [note, setNote] = useState(item?.note || '')
+  const [paid, setPaid] = useState(initPaid)
+  const [note, setNote] = useState(initNote)
   const [busy, setBusy] = useState(false)
   const act = useAction()
   const everyNum = Math.min(3650, Math.max(1, Number(every) || 1))
+
+  const dirty =
+    name !== initName ||
+    providerId !== initProviderId ||
+    cost !== initCost ||
+    currency !== initialCurrency ||
+    period !== initPeriod ||
+    every !== String(initEvery) ||
+    paid !== initPaid ||
+    note !== initNote
+
+  const closeProvider = () => {
+    setProviderOpen(false)
+    requestAnimationFrame(() => addProviderButton.current?.focus())
+  }
 
   const submit = async (e: FormEvent) => {
     e.preventDefault()
@@ -763,72 +1054,90 @@ function ExpenseForm({
   const title = item ? (demo ? scrubDemoText(item.name) : item.name) : t('billing.new_expense')
 
   return (
-    <Modal
-      title={title}
-      onClose={onClose}
-      footer={
-        <>
-          {onDelete && (
-            <button type="button" className="btn danger" onClick={onDelete}>
-              <Icon name="trash" /> {t('common.delete')}
+    <>
+      <Modal
+        title={title}
+        onClose={onClose}
+        dirty={dirty && !busy}
+        footer={
+          <>
+            {onDelete && (
+              <button type="button" className="btn danger" onClick={onDelete}>
+                <Icon name="trash" /> {t('common.delete')}
+              </button>
+            )}
+            {onDelete && <div className="grow" />}
+            <button type="button" className="btn ghost" onClick={onClose}>{t('common.cancel')}</button>
+            <button type="submit" className="btn primary" form="expense-form" disabled={busy || !name.trim()}>
+              {t('common.save')}
             </button>
+          </>
+        }
+      >
+        <form id="expense-form" onSubmit={submit} inert={providerOpen}>
+          <Field label={t('common.name')}>
+            <input
+              className="input"
+              autoFocus={!item}
+              value={name}
+              maxLength={120}
+              placeholder={t('billing.expense_name_placeholder')}
+              onChange={(e) => setName(e.target.value)}
+            />
+          </Field>
+          {!demo && (
+            <Field label={t('common.provider')} help={t('common.optional')}>
+              <div className="input-row">
+                <Select className="input" value={providerId} onChange={(e) => setProviderId(Number(e.target.value))}>
+                  <option value={0}>{t('common.not_set')}</option>
+                  {providers.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                </Select>
+                <button type="button" ref={addProviderButton} className="btn ghost nowrap" onClick={() => setProviderOpen(true)}>
+                  <Icon name="plus" /> {t('billing.new')}
+                </button>
+              </div>
+            </Field>
           )}
-          {onDelete && <div className="grow" />}
-          <button type="button" className="btn ghost" onClick={onClose}>{t('common.cancel')}</button>
-          <button type="submit" className="btn primary" form="expense-form" disabled={busy || !name.trim()}>
-            {t('common.save')}
-          </button>
-        </>
-      }
-    >
-      <form id="expense-form" onSubmit={submit}>
-        <Field label={t('common.name')}>
-          <input
-            className="input"
-            autoFocus={!item}
-            value={name}
-            maxLength={120}
-            placeholder={t('billing.expense_name_placeholder')}
-            onChange={(e) => setName(e.target.value)}
+          <PriceCurrencyPeriodFields
+            cost={cost}
+            setCost={setCost}
+            currency={currency}
+            setCurrency={setCurrency}
+            customCurrency={customCurrency}
+            setCustomCurrency={setCustomCurrency}
+            period={period}
+            setPeriod={setPeriod}
+            every={every}
+            setEvery={setEvery}
+            customPeriod={customPeriod}
+            setCustomPeriod={setCustomPeriod}
           />
-        </Field>
-        {!demo && (
-          <Field label={t('common.provider')} help={t('common.optional')}>
+          <Field label={t('billing.paid_until')} help={t('billing.the_bot_reminds_you_days', { remindDays })}>
             <div className="input-row">
-              <Select className="input" value={providerId} onChange={(e) => setProviderId(Number(e.target.value))}>
-                <option value={0}>{t('common.not_set')}</option>
-                {providers.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-              </Select>
-              <button type="button" className="btn ghost" onClick={onNewProvider}><Icon name="plus" /> {t('billing.new')}</button>
+              <DatePicker className="input" value={paid} onChange={(e) => setPaid(e.target.value)} />
+              <button type="button" className="btn ghost nowrap" onClick={() => setPaid(extendPaidDate(paid, everyNum, period))}>
+                {extendBtnLabel(everyNum, period)}
+              </button>
             </div>
           </Field>
-        )}
-        <PriceCurrencyPeriodFields
-          cost={cost}
-          setCost={setCost}
-          currency={currency}
-          setCurrency={setCurrency}
-          customCurrency={customCurrency}
-          setCustomCurrency={setCustomCurrency}
-          period={period}
-          setPeriod={setPeriod}
-          every={every}
-          setEvery={setEvery}
-          customPeriod={customPeriod}
-          setCustomPeriod={setCustomPeriod}
+          <Field label={t('billing.note')} help={t('common.optional')}>
+            <input className="input" value={note} maxLength={500} onChange={(e) => setNote(e.target.value)} />
+          </Field>
+        </form>
+      </Modal>
+      {providerOpen && (
+        <ProviderForm
+          p={null}
+          onClose={closeProvider}
+          onSaved={(created) => {
+            if (created) {
+              onProviderCreated?.(created)
+              setProviderId(created.id)
+            }
+            closeProvider()
+          }}
         />
-        <Field label={t('billing.paid_until')} help={t('billing.the_bot_reminds_you_days', { remindDays })}>
-          <div className="input-row">
-            <DatePicker className="input" value={paid} onChange={(e) => setPaid(e.target.value)} />
-            <button type="button" className="btn ghost nowrap" onClick={() => setPaid(extendPaidDate(paid, everyNum, period))}>
-              {extendBtnLabel(everyNum, period)}
-            </button>
-          </div>
-        </Field>
-        <Field label={t('billing.note')} help={t('common.optional')}>
-          <input className="input" value={note} maxLength={500} onChange={(e) => setNote(e.target.value)} />
-        </Field>
-      </form>
-    </Modal>
+      )}
+    </>
   )
 }

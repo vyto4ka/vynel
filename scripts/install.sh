@@ -134,38 +134,46 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --mode) MODE="${2:-}"; shift 2 ;;
-    --domain) DOMAIN="${2:-}"; DOMAIN_SET=1; shift 2 ;;
-    --sub-domain) SUB_DOMAIN="${2:-}"; SUB_DOMAIN_SET=1; shift 2 ;;
-    --web-domain) WEB_DOMAIN="${2:-}"; WEB_DOMAIN_SET=1; shift 2 ;;
-    --email) EMAIL="${2:-}"; shift 2 ;;
-    --name) NAME="${2:-}"; shift 2 ;;
-    --country) COUNTRY="${2:-}"; shift 2 ;;
-    --ip) PUBLIC_IP="${2:-}"; shift 2 ;;
-    --vpn-ip) VPN_IP="${2:-}"; shift 2 ;;
-    --sub-ip) SUB_IP="${2:-}"; shift 2 ;;
-    --firewall) FIREWALL="${2:-}"; shift 2 ;;
+    --mode=*|--domain=*|--sub-domain=*|--web-domain=*|--email=*|--name=*|--country=*|--ip=*|--vpn-ip=*|--sub-ip=*|--firewall=*|--ssh-port=*|--gateway-listen=*|--admin-login=*|--login-mode=*|--sub-path=*|--panel-path=*|--bot-token=*|--restore=*|--migrate-from=*|--migrate-source-ip=*|--migrate-url=*|--users=*|--backup-password=*|--token=*|--ref=*|--channel=*|--binary=*|--gh-proxy=*)
+      _opt="${1%%=*}"
+      _val="${1#*=}"
+      shift
+      set -- "$_opt" "$_val" "$@"
+      ;;
+  esac
+  case "$1" in
+    --mode) [[ $# -ge 2 ]] || die "missing value for $1"; MODE="$2"; shift 2 ;;
+    --domain) [[ $# -ge 2 ]] || die "missing value for $1"; DOMAIN="$2"; DOMAIN_SET=1; shift 2 ;;
+    --sub-domain) [[ $# -ge 2 ]] || die "missing value for $1"; SUB_DOMAIN="$2"; SUB_DOMAIN_SET=1; shift 2 ;;
+    --web-domain) [[ $# -ge 2 ]] || die "missing value for $1"; WEB_DOMAIN="$2"; WEB_DOMAIN_SET=1; shift 2 ;;
+    --email) [[ $# -ge 2 ]] || die "missing value for $1"; EMAIL="$2"; shift 2 ;;
+    --name) [[ $# -ge 2 ]] || die "missing value for $1"; NAME="$2"; shift 2 ;;
+    --country) [[ $# -ge 2 ]] || die "missing value for $1"; COUNTRY="$2"; shift 2 ;;
+    --ip) [[ $# -ge 2 ]] || die "missing value for $1"; PUBLIC_IP="$2"; shift 2 ;;
+    --vpn-ip) [[ $# -ge 2 ]] || die "missing value for $1"; VPN_IP="$2"; shift 2 ;;
+    --sub-ip) [[ $# -ge 2 ]] || die "missing value for $1"; SUB_IP="$2"; shift 2 ;;
+    --firewall) [[ $# -ge 2 ]] || die "missing value for $1"; FIREWALL="$2"; shift 2 ;;
     --ssh-keys-only) SSH_KEYS_ONLY=yes; shift ;;
-    --ssh-port) SSH_PORT="${2:-}"; shift 2 ;;
-    --gateway-listen) GATEWAY_LISTEN="${2:-}"; GATEWAY_SET=1; shift 2 ;;
-    --admin-login) ADMIN_LOGIN="${2:-}"; ADMIN_LOGIN_SET=1; shift 2 ;;
-    --login-mode) LOGIN_MODE="${2:-}"; shift 2 ;;
+    --ssh-port) [[ $# -ge 2 ]] || die "missing value for $1"; SSH_PORT="$2"; shift 2 ;;
+    --gateway-listen) [[ $# -ge 2 ]] || die "missing value for $1"; GATEWAY_LISTEN="$2"; GATEWAY_SET=1; shift 2 ;;
+    --admin-login) [[ $# -ge 2 ]] || die "missing value for $1"; ADMIN_LOGIN="$2"; ADMIN_LOGIN_SET=1; shift 2 ;;
+    --login-mode) [[ $# -ge 2 ]] || die "missing value for $1"; LOGIN_MODE="$2"; shift 2 ;;
     --session-paths) SESSION_PATHS=yes; shift ;;
-    --sub-path) SUB_PATH="${2:-}"; shift 2 ;;
-    --panel-path) PANEL_PATH="${2:-}"; shift 2 ;;
-    --bot-token) BOT_TOKEN="${2:-}"; shift 2 ;;
-    --restore) RESTORE="${2:-}"; shift 2 ;;
-    --migrate-from) MIGRATE_FROM="${2:-}"; shift 2 ;;
-    --migrate-source-ip) MIGRATE_SOURCE_IP="${2:-}"; shift 2 ;;
-    --migrate-url) MIGRATE_URL="${2:-}"; shift 2 ;;
-    --users) USERS_FILE="${2:-}"; shift 2 ;;
-    --backup-password) export VYNEL_BACKUP_PASSWORD="${2:-}"; shift 2 ;;
-    --token) TOKEN="${2:-}"; shift 2 ;;
+    --sub-path) [[ $# -ge 2 ]] || die "missing value for $1"; SUB_PATH="$2"; shift 2 ;;
+    --panel-path) [[ $# -ge 2 ]] || die "missing value for $1"; PANEL_PATH="$2"; shift 2 ;;
+    --bot-token) [[ $# -ge 2 ]] || die "missing value for $1"; BOT_TOKEN="$2"; shift 2 ;;
+    --restore) [[ $# -ge 2 ]] || die "missing value for $1"; RESTORE="$2"; shift 2 ;;
+    --migrate-from) [[ $# -ge 2 ]] || die "missing value for $1"; MIGRATE_FROM="$2"; shift 2 ;;
+    --migrate-source-ip) [[ $# -ge 2 ]] || die "missing value for $1"; MIGRATE_SOURCE_IP="$2"; shift 2 ;;
+    --migrate-url) [[ $# -ge 2 ]] || die "missing value for $1"; MIGRATE_URL="$2"; shift 2 ;;
+    --users) [[ $# -ge 2 ]] || die "missing value for $1"; USERS_FILE="$2"; shift 2 ;;
+    --backup-password) [[ $# -ge 2 ]] || die "missing value for $1"; export VYNEL_BACKUP_PASSWORD="$2"; shift 2 ;;
+    --token) [[ $# -ge 2 ]] || die "missing value for $1"; TOKEN="$2"; shift 2 ;;
     --manual) MANUAL=1; shift ;;
-    --ref) REF="${2:-}"; REF_SET=1; shift 2 ;;
-    --channel) CHANNEL="${2:-}"; shift 2 ;;
-    --binary) LOCAL_BIN="${2:-}"; shift 2 ;;
-    --gh-proxy) GH_PROXY="${2:-}"; PROXY_SET=1; shift 2 ;;
+    --ref) [[ $# -ge 2 ]] || die "missing value for $1"; REF="$2"; REF_SET=1; shift 2 ;;
+    --channel) [[ $# -ge 2 ]] || die "missing value for $1"; CHANNEL="$2"; shift 2 ;;
+    --binary) [[ $# -ge 2 ]] || die "missing value for $1"; LOCAL_BIN="$2"; shift 2 ;;
+    --gh-proxy) [[ $# -ge 2 ]] || die "missing value for $1"; GH_PROXY="$2"; PROXY_SET=1; shift 2 ;;
     --allow-unsigned-updates) ALLOW_UNSIGNED=1; shift ;;
     --build-from-source) FROM_SOURCE=1; shift ;;
     --yes|-y) ASSUME_YES=1; shift ;;
@@ -244,12 +252,13 @@ resolve() {
 # ask_domain VAR "question" "default" [IP] -> asks until the A record points at IP (default: the
 # public IP) or the user accepts
 ask_domain() {
-  local d r want="${4:-$PUBLIC_IP}"
+  local d="" r want="${4:-$PUBLIC_IP}"
   while true; do
-    ask d "$2" "$3"
+    ask d "$2" "${d:-$3}"
     d="$(printf '%s' "$d" | tr '[:upper:]' '[:lower:]' | sed 's#^https\?://##; s#/.*##')"
     if [[ ! "$d" =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$ ]]; then
       red "  «$d» не похоже на домен"
+      d=""
       continue
     fi
     r="$(resolve "$d")"
@@ -346,12 +355,19 @@ bash_menu() {
   echo "  6) Защитить сервер: файрвол, SSH только по ключу, другой порт SSH"
   echo "  7) Удалить"
   echo "  8) Восстановить из бэкапа: переезд или возврат 1 в 1 (.tar.gz / .age)"
+  echo "  9) Переезд со старой панели по токену (vynm1.…)"
   echo
   local def=1 choice=""
   [[ $PANEL_INSTALLED -eq 1 || $NODE_INSTALLED -eq 1 ]] && def=5
   ask choice "Выберите" "$def"
   case "$choice" in
     1) MODE=aio ;; 2) MODE=panel ;; 3) MODE=node ;; 4) MODE=node-manual; MANUAL=1 ;; 5) MODE=update ;; 6) MODE=harden ;; 7) MODE=uninstall ;; 8) MODE=restore ;;
+    9)
+      MODE=restore
+      ask MIGRATE_FROM "Токен переезда со старой панели (vynm1.…)" "$MIGRATE_FROM"
+      MIGRATE_FROM="$(printf '%s' "$MIGRATE_FROM" | tr -d '[:space:]')"
+      [[ "$MIGRATE_FROM" == vynm1.* && "${#MIGRATE_FROM}" -gt 6 ]] || die "токен переезда должен начинаться с vynm1."
+      ;;
     *) die "нет такого пункта: $choice" ;;
   esac
   WIZARD=1
@@ -372,15 +388,15 @@ case "$FIREWALL" in ""|on|off) ;; *) die "--firewall: on or off" ;; esac
 # ---- uninstall ----
 
 do_uninstall() {
-  [[ $PANEL_INSTALLED -eq 1 || $NODE_INSTALLED -eq 1 ]] || { green "nothing is installed"; exit 0; }
-  echo "  installed: $(installed_text)"
+  [[ $PANEL_INSTALLED -eq 1 || $NODE_INSTALLED -eq 1 ]] || { green "vynel не установлен"; exit 0; }
+  echo "  Установлено: $(installed_text)"
   if [[ $WIZARD -eq 1 && $PURGE -eq 0 ]] && ask_yes "Удалить и все данные (пользователи, ключи, сертификаты)?" n; then
     PURGE=1
   fi
   if [[ $PURGE -eq 1 ]]; then
-    confirm "delete $DATA and $NODE_DATA (users, keys, certificates) and the binaries?" || die "aborted"
+    confirm "Удалить $DATA, $NODE_DATA (пользователи, ключи, сертификаты) и бинарные файлы?" || die "отменено"
   elif [[ $WIZARD -eq 1 ]]; then
-    confirm "remove the services (data stays in $DATA)?" || die "aborted"
+    confirm "Удалить службы (данные останутся в $DATA)?" || die "отменено"
   fi
   vynel firewall off >/dev/null 2>&1 || true # the rules follow the services; do not leave a closed server
   for unit in vynel vynel-node; do
@@ -395,7 +411,7 @@ do_uninstall() {
     rm -rf "$DATA" "$NODE_DATA" /etc/sysctl.d/90-vynel.conf "$SRC" /etc/vynel \
       /usr/local/bin/vynel /usr/local/bin/vynel.prev /usr/local/bin/xray /usr/local/bin/caddy /usr/local/share/xray /var/www/vynel /var/www/vynel-node
   fi
-  green "removed$([[ $PURGE -eq 1 ]] && echo " with all data")"
+  green "Удалено$([[ $PURGE -eq 1 ]] && echo " вместе со всеми данными")"
 }
 
 if [[ "$MODE" == uninstall ]]; then
@@ -501,9 +517,9 @@ run_step() {
     printf '  \033[2m· %s: %s\033[0m\n' "$label" "$([[ $rc -eq 124 ]] && echo "no progress" || echo "not this way")"
   else
     red "  ✗ $label: $([[ $rc -eq 124 ]] && echo "no progress, stopped" || echo "exit code $rc")"
-    if [[ $tty -eq 0 ]]; then
-      tail -c +"$((from + 1))" "$APT_LOG" | tr '\r' '\n' | grep -v '^[[:space:]]*$' | tail -n 20 | sed 's/^/    /' || true
-    fi
+    local tail_n=20
+    [[ $tty -eq 1 ]] && tail_n=12
+    tail -c +"$((from + 1))" "$APT_LOG" | tr '\r' '\n' | grep -v '^[[:space:]]*$' | tail -n "$tail_n" | sed 's/^/    /' || true
   fi
   return $rc
 }
@@ -1941,13 +1957,13 @@ wait_cert() {
       CERT_OK=1
       return 0
     fi
-    resolved_now="$(resolve "$1")"
-    if [[ "$resolved_now" != "$target_ip" ]]; then
-      CERT_OK=0
-      pink "  DNS $1 -> ${resolved_now:-ничего} (ожидается $target_ip): ожидание сертификата пропущено."
-      echo "  Переведите A-запись $1 -> $target_ip — служба vynel выпустит сертификат сама в течение минуты."
-      return 1
-    fi
+  fi
+  resolved_now="$(resolve "$1")"
+  if [[ "$resolved_now" != "$target_ip" ]]; then
+    CERT_OK=0
+    pink "  DNS $1 -> ${resolved_now:-ничего} (ожидается $target_ip): ожидание сертификата пропущено."
+    echo "  Создайте или переведите A-запись $1 -> $target_ip — служба vynel выпустит сертификат сама в течение минуты."
+    return 1
   fi
   info "waiting for the certificate of $1"
   local code start now line msg err last="" beat=0 nginx_err=""
@@ -2422,13 +2438,14 @@ print_web_block() {
 
 print_common_commands() {
   echo "  Сервер"
+  line "  интерактивное меню" "vynel"
   line "  адрес и логин панели" "vynel admin web"
   line "  новый пароль панели" "vynel admin web password"
   line "  состояние нод" "vynel admin node list"
   line "  все команды" "vynel admin --help"
   line "  логи" "journalctl -u vynel -f"
   line "  перезапуск" "systemctl restart vynel"
-  line "  обновить / удалить" "запустить установщик ещё раз и выбрать пункт"
+  line "  обновить" "vynel update"
 }
 
 # ================================================================== aio
@@ -2436,7 +2453,7 @@ do_aio() {
   detect_ip
   detect_country
   if [[ $WIZARD -eq 1 ]]; then
-    preflight_system
+    preflight_ports
     echo
     green "Всё на одном сервере: панель + VPN-нода"
     echo "  Enter — оставить значение в скобках."
@@ -2593,13 +2610,10 @@ do_aio() {
   line "Сайт-заглушка" "https://$DOMAIN/"
   line "Подписки" "https://$SUB_DOMAIN${sub_prefix:-/s/}<токен>"
   line "Подключение других нод" "$([[ "$(gateway_port_spec "$GATEWAY_LISTEN")" != *:any ]] && echo "закрыто (только этот сервер)" || echo "порт $(gateway_port "$GATEWAY_LISTEN") открыт")"
-  line "Данные" "$DATA  (бэкап: скопировать папку)"
-  echo
-  print_web_block
+  line "Данные" "$DATA  (бэкап: vynel admin backup)"
   echo
   print_security_block
   echo
-  print_bot_block
   echo "  Пользователи — в панели: «Пользователи» → «+ Пользователь», ввести имя, скопировать ссылку."
   echo "  Внешний вид подписки и заголовки для приложений — в панели: «Подписка»."
   echo "  Из терминала:"
@@ -2614,6 +2628,9 @@ do_aio() {
   echo "  Ссылку подписки откройте на телефоне — там QR-код и кнопки для приложений."
   echo "  Подробно: https://github.com/vyto4ka/vynel/blob/$REF/docs/INSTALL_GUIDE.md"
   echo
+  print_web_block
+  echo
+  print_bot_block
 }
 
 # ================================================================== panel
@@ -2713,13 +2730,10 @@ do_panel() {
   sub_prefix="$(admin setting sub.prefix 2>/dev/null || true)"
   line "Подписки" "https://$SUB_DOMAIN${sub_prefix:-/s/}<токен>"
   line "Ноды подключаются" "$PUBLIC_IP:$(gateway_port "$GATEWAY_LISTEN")"
-  line "Данные" "$DATA  (бэкап: скопировать папку)"
-  echo
-  print_web_block
+  line "Данные" "$DATA  (бэкап: vynel admin backup)"
   echo
   print_security_block
   echo
-  print_bot_block
   pink "  Дальше: добавьте VPN-ноду"
   echo "  1. В панели: «Ноды» → «Добавить сервер» → название, страна, домен ноды (A-запись на IP нового сервера)."
   echo "  2. Панель покажет команду вида:"
@@ -2729,6 +2743,9 @@ do_panel() {
   echo
   print_common_commands
   echo
+  print_web_block
+  echo
+  print_bot_block
 }
 
 # ================================================================== node
@@ -2845,12 +2862,24 @@ do_node() (
     swapping=1
     for f in "${files[@]}"; do mv -fT -- "$stage/activate/$f" "$NODE_DATA/$f"; done
   fi
+  local node_start
+  node_start="$(date +%s)"
   writing_unit=1
   write_node_unit
   start_unit vynel-node
   info "starting the node"
-  wait_active vynel-node 30 || die "vynel-node did not start: journalctl -u vynel-node -e"
+  wait_active vynel-node 30 ready || die "vynel-node did not start: journalctl -u vynel-node -e"
   committed=1
+  local node_log="" node_warn=""
+  node_log="$(journalctl -u vynel-node --since "@$node_start" -n 25 -o cat --no-pager 2>/dev/null || true)"
+  if [[ "$node_log" != *"connected to panel"* ]]; then
+    node_warn="$(grep -E 'panel session ended|rejected this node|connection refused|tls:|x509:|context deadline exceeded|Unavailable' <<<"$node_log" | tail -1 || true)"
+    if [[ -n "$node_warn" ]]; then
+      red "  Предупреждение: нода запущена, но ещё не подключилась к панели:"
+      echo "    $node_warn"
+      red "  Проверьте доступность порта шлюза панели (9443) и логи: journalctl -u vynel-node -e"
+    fi
+  fi
   if [[ "$MODE" != node-manual ]]; then
     apply_firewall
     apply_ssh
@@ -2874,11 +2903,12 @@ do_node() (
     echo "  Проверьте в панели: «Ноды» — через минуту состояние «работает»."
   fi
   echo
+  line "  интерактивное меню" "vynel"
   line "  логи" "journalctl -u vynel-node -f"
   line "  перезапуск" "systemctl restart vynel-node"
   line "  панель переехала" "vynel node set-panel НОВЫЙ_IP:9443"
   line "  ещё один IP" "vynel net add-ip 203.0.113.12"
-  line "  обновить / удалить" "запустить установщик ещё раз и выбрать пункт"
+  line "  обновить" "vynel update"
   echo
 )
 
@@ -3238,7 +3268,7 @@ run_tui() {
   clear_screen
   "$SETUP_BIN" setup-tui --out "$out" --installed "$installed" --version "$version" \
     --public-ip "$PUBLIC_IP" --country "$COUNTRY" --domain "$DOMAIN" --email "$EMAIL" --token "$TOKEN" \
-    --restore "$RESTORE" --state "$STATE_FILE" </dev/tty >/dev/tty 2>/dev/tty || rc=$?
+    --restore "$RESTORE" --migrate-from "$MIGRATE_FROM" --state "$STATE_FILE" </dev/tty >/dev/tty 2>/dev/tty || rc=$?
   if [[ $rc -eq 2 ]]; then rm -f "$out"; die "отменено"; fi
   if [[ $rc -eq 3 ]]; then rm -f "$out"; return 1; fi
   if [[ $rc -ne 0 ]]; then rm -f "$out"; exit "$rc"; fi
@@ -3268,6 +3298,11 @@ fi
 
 if [[ "$MODE" == restore ]]; then
   if [[ -n "$MIGRATE_FROM" ]]; then
+    if [[ $WIZARD -eq 1 ]]; then
+      preflight_system
+      ask_security
+      WIZARD=0
+    fi
     detect_ip
     pull_migration
     inspect_backup
