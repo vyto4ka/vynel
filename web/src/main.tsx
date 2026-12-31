@@ -1,11 +1,11 @@
-import { ReactElement, StrictMode, useCallback, useEffect, useRef, useState } from 'react'
+import { ReactElement, StrictMode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import './styles.css'
-import { get, post, setUnauthorizedHandler, UpdateInfo } from './api'
-import { getUIState, prefetch, setCacheEntry, setUIState } from './cache'
-import { clearLoadCache, ConfirmProvider, Icon, Logo, Modal, PageErrorBoundary, SideTooltip, Switch, Tabs, ToastProvider, useAction, useEscape, useLoad } from './ui'
+import { get, Group, Node, post, SessionInfo, setUnauthorizedHandler, UpdateInfo, User } from './api'
+import { fetchCached, getCacheEntry, getUIState, prefetch, setCacheEntry, setUIState } from './cache'
+import { clearLoadCache, ConfirmProvider, Icon, Logo, Modal, onEscapeStackChange, PageErrorBoundary, popEscape, SideTooltip, Switch, Tabs, ToastProvider, useAction, useEscape, useLoad } from './ui'
 import { fmtVersion } from './format'
-import { initTelegramMiniApp, openExternal } from './telegram'
+import { initTelegramMiniApp, openExternal, setTelegramBackButton } from './telegram'
 import { Login } from './pages/Login'
 import { Overview } from './pages/Overview'
 import { Stats } from './pages/Stats'
@@ -28,11 +28,11 @@ import { Api } from './pages/Api'
 import { Account } from './pages/Account'
 import { GeoFiles } from './pages/GeoFiles'
 import { languages, lang, setLang, t } from './i18n'
-import { Mode, ModeProvider, isMigrant, markModeChosen, modeChosen, modeRank, setMigrant, useDemo, useEngineer, useMode } from './mode'
+import { Mode, ModeProvider, isMigrant, markModeChosen, modeChosen, modeRank, scrubDemoText, setMigrant, useDemo, useEngineer, useMode } from './mode'
 import { confirmPageLeave } from './unsaved'
 import { routeHistoryIndex } from './routeHistory'
 
-type RouteTarget = { page: string; sub?: string }
+type RouteTarget = { page: string; sub?: string; tab?: string; query?: string }
 
 function defaultUsersPath(): string {
   let sort: { key: string; desc: boolean } = { key: '', desc: false }
@@ -74,15 +74,22 @@ function prefetchSection(id: string) {
 }
 
 // 6 цельных разделов вместо 16 разрозненных пунктов.
-type PageDef = { id: string; title: string; short?: string; icon: string; min?: Mode; el: (sub?: string, onSubChange?: (sub?: string) => void) => ReactElement }
+type PageDef = {
+  id: string
+  title: string
+  short?: string
+  icon: string
+  min?: Mode
+  el: (route: RouteTarget, onSubChange?: (sub?: string) => void) => ReactElement
+}
 
 const navPages: PageDef[] = [
-  { id: 'overview', title: t('main.dashboard'), icon: 'dashboard', el: (sub, onSub) => <OverviewHub initialTab={sub} onSubChange={onSub} /> },
-  { id: 'users', title: t('common.users'), icon: 'users', el: (sub, onSub) => <UsersHub initialTab={sub} onSubChange={onSub} /> },
-  { id: 'nodes', title: t('common.nodes'), icon: 'nodes', el: (sub, onSub) => <NodesHub initialTab={sub} onSubChange={onSub} /> },
-  { id: 'protocols', title: t('main.protocols'), short: t('main.protocols_short'), icon: 'profiles', el: (sub, onSub) => <ProtocolsHub initialTab={sub} onSubChange={onSub} /> },
-  { id: 'subscription', title: t('common.subscription'), icon: 'sub', el: (sub, onSub) => <Subscription initialTab={sub} onSubChange={onSub} /> },
-  { id: 'system', title: t('main.system'), icon: 'settings', el: (sub, onSub) => <SystemHub initialTab={sub} onSubChange={onSub} /> },
+  { id: 'overview', title: t('main.dashboard'), icon: 'dashboard', el: (r, onSub) => <OverviewHub initialTab={r.sub} onSubChange={onSub} /> },
+  { id: 'users', title: t('common.users'), icon: 'users', el: (r, onSub) => <UsersHub initialTab={r.sub} query={r.query} onSubChange={onSub} /> },
+  { id: 'nodes', title: t('common.nodes'), icon: 'nodes', el: (r, onSub) => <NodesHub initialTab={r.sub} onSubChange={onSub} /> },
+  { id: 'protocols', title: t('main.protocols'), short: t('main.protocols_short'), icon: 'profiles', el: (r, onSub) => <ProtocolsHub initialTab={r.sub} onSubChange={onSub} /> },
+  { id: 'subscription', title: t('common.subscription'), icon: 'sub', el: (r, onSub) => <Subscription initialTab={r.sub} onSubChange={onSub} /> },
+  { id: 'system', title: t('main.system'), icon: 'settings', el: (r, onSub) => <SystemHub initialTab={r.sub} onSubChange={onSub} /> },
 ]
 
 // Совместимость со всеми старыми ссылками (#/groups, #/billing, #/xray и т.д.).
@@ -104,17 +111,26 @@ const legacyMap: Record<string, RouteTarget> = {
 }
 
 function parseRoute(): RouteTarget {
-  const parts = location.hash.replace(/^#\/?/, '').split('/')
+  const raw = location.hash.replace(/^#\/?/, '')
+  const qIdx = raw.indexOf('?')
+  const pathPart = qIdx >= 0 ? raw.slice(0, qIdx) : raw
+  const query = qIdx >= 0 ? raw.slice(qIdx + 1) : undefined
+  const parts = pathPart.split('/')
   const id = parts[0] || 'overview'
-  const sub = parts[1]
-  if (legacyMap[id]) return legacyMap[id]
-  if (navPages.some((p) => p.id === id)) return { page: id, sub }
-  return { page: 'overview' }
+  const sub = parts[1] || undefined
+  const tab = parts[2] || undefined
+  if (legacyMap[id]) {
+    return query ? { ...legacyMap[id], query } : legacyMap[id]
+  }
+  if (navPages.some((p) => p.id === id)) {
+    return { page: id, sub, tab, query }
+  }
+  return query ? { page: 'overview', query } : { page: 'overview' }
 }
 
 function useSyncSavedTab(page: string, initialTab: string | undefined, tab: string, def: string, onSubChange?: (sub?: string) => void) {
   useEffect(() => {
-    if (!initialTab && tab !== def) {
+    if (!initialTab && tab !== def && !location.hash.includes('?')) {
       history.replaceState(history.state, '', `#/${page}/${tab}`)
       onSubChange?.(tab)
     }
@@ -122,8 +138,7 @@ function useSyncSavedTab(page: string, initialTab: string | undefined, tab: stri
 }
 
 function OverviewHub({ initialTab, onSubChange }: { initialTab?: string; onSubChange?: (sub?: string) => void }) {
-  const eng = useEngineer()
-  const valid = new Set(['summary', 'connections', 'servers', ...(eng ? ['analytics'] : [])])
+  const valid = new Set(['summary', 'connections', 'servers', 'analytics'])
   const saved = getUIState('hub.overview', 'summary')
   const [tab, setTab] = useState(initialTab && valid.has(initialTab) ? initialTab : valid.has(saved) ? saved : 'summary')
   useSyncSavedTab('overview', initialTab, tab, 'summary', onSubChange)
@@ -137,11 +152,8 @@ function OverviewHub({ initialTab, onSubChange }: { initialTab?: string; onSubCh
     } else if (changed && !initialTab) {
       setUIState('hub.overview', 'summary')
       setTab('summary')
-    } else if (!eng && tab === 'analytics') {
-      setUIState('hub.overview', 'summary')
-      setTab('summary')
     }
-  }, [initialTab, eng, tab])
+  }, [initialTab])
   const pick = (next: string) => {
     setUIState('hub.overview', next)
     const sub = next === 'summary' ? undefined : next
@@ -175,22 +187,22 @@ function OverviewHub({ initialTab, onSubChange }: { initialTab?: string; onSubCh
           { id: 'summary', label: t('dashboard.summary') },
           { id: 'connections', label: t('dashboard.connections') },
           { id: 'servers', label: t('common.servers') },
-          ...(eng ? [{ id: 'analytics', label: t('main.analytics') }] : []),
+          { id: 'analytics', label: t('main.analytics') },
         ]}
       />
       {tab === 'summary' && <Overview />}
       {tab === 'connections' && <Stats />}
       {tab === 'servers' && <ServerLoad />}
-      {tab === 'analytics' && eng && <Insights />}
+      {tab === 'analytics' && <Insights />}
     </>
   )
 }
 
-function UsersHub({ initialTab, onSubChange }: { initialTab?: string; onSubChange?: (sub?: string) => void }) {
+function UsersHub({ initialTab, query, onSubChange }: { initialTab?: string; query?: string; onSubChange?: (sub?: string) => void }) {
   const saved = getUIState('hub.users', 'list')
   const isSubTab = initialTab === 'groups' || initialTab === 'tariffs'
-  const [tab, setTabState] = useState(isSubTab ? initialTab : initialTab ? 'list' : saved)
-  useSyncSavedTab('users', initialTab, tab, 'list', onSubChange)
+  const [tab, setTabState] = useState(isSubTab ? initialTab : (initialTab || query) ? 'list' : saved)
+  useSyncSavedTab('users', initialTab || (query ? 'list' : undefined), tab, 'list', onSubChange)
   const prevInitial = useRef(initialTab)
   const pick = (next: string) => {
     setUIState('hub.users', next)
@@ -205,11 +217,11 @@ function UsersHub({ initialTab, onSubChange }: { initialTab?: string; onSubChang
     if (initialTab === 'groups' || initialTab === 'tariffs') {
       setUIState('hub.users', initialTab)
       setTabState(initialTab)
-    } else if (initialTab || (changed && !initialTab)) {
+    } else if (initialTab || query || (changed && !initialTab)) {
       setUIState('hub.users', 'list')
       setTabState('list')
     }
-  }, [initialTab])
+  }, [initialTab, query])
   return (
     <>
       <Tabs
@@ -294,13 +306,18 @@ function NodesHub({ initialTab, onSubChange }: { initialTab?: string; onSubChang
 }
 
 function ProtocolsHub({ initialTab, onSubChange }: { initialTab?: string; onSubChange?: (sub?: string) => void }) {
+  const eng = useEngineer()
   const norm = (x?: string) => (x === 'profiles' ? 'templates' : x)
   const valid = new Set(['templates', 'cascades', 'balancers', 'xray'])
+  const visibleTabs = new Set(['templates', 'cascades', 'balancers', ...(eng ? ['xray'] : [])])
   const saved = norm(getUIState('hub.protocols', 'templates')) || 'templates'
   const init = norm(initialTab)
-  const [tab, setTabState] = useState(init && valid.has(init) ? init : valid.has(saved) ? saved : 'templates')
+  const [tab, setTabState] = useState(
+    init && valid.has(init) ? init : visibleTabs.has(saved) ? saved : 'templates',
+  )
   useSyncSavedTab('protocols', initialTab, tab, 'templates', onSubChange)
   const prevInitial = useRef(initialTab)
+  const prevEng = useRef(eng)
   const pick = (next: string) => {
     if (next === tab || !confirmPageLeave()) return
     setUIState('hub.protocols', next)
@@ -311,16 +328,23 @@ function ProtocolsHub({ initialTab, onSubChange }: { initialTab?: string; onSubC
   }
   useEffect(() => {
     const changed = prevInitial.current !== initialTab
+    const engDropped = prevEng.current && !eng
     prevInitial.current = initialTab
+    prevEng.current = eng
     const n = norm(initialTab)
     if (n && valid.has(n)) {
-      setUIState('hub.protocols', n)
+      if (eng || n !== 'xray') setUIState('hub.protocols', n)
       setTabState(n)
     } else if (changed && !initialTab) {
       setUIState('hub.protocols', 'templates')
       setTabState('templates')
+    } else if (engDropped && tab === 'xray') {
+      setUIState('hub.protocols', 'templates')
+      history.replaceState(history.state, '', '#/protocols')
+      onSubChange?.(undefined)
+      setTabState('templates')
     }
-  }, [initialTab])
+  }, [initialTab, eng, tab, onSubChange])
   return (
     <>
       <Tabs
@@ -343,7 +367,7 @@ function ProtocolsHub({ initialTab, onSubChange }: { initialTab?: string; onSubC
           { id: 'templates', label: t('profiles.xray_templates_tab') },
           { id: 'cascades', label: t('profiles.cascades') },
           { id: 'balancers', label: t('profiles.balancers') },
-          { id: 'xray', label: t('xray.default_routing_tab') },
+          ...(eng || tab === 'xray' ? [{ id: 'xray', label: t('xray.default_routing_tab') }] : []),
         ]}
       />
       {tab === 'templates' && <XrayTemplatesPage />}
@@ -356,7 +380,7 @@ function ProtocolsHub({ initialTab, onSubChange }: { initialTab?: string; onSubC
 
 function SystemHub({ initialTab, onSubChange }: { initialTab?: string; onSubChange?: (sub?: string) => void }) {
   const eng = useEngineer()
-  const valid = new Set(['settings', 'resources', 'telegram', 'account', ...(eng ? ['api', 'audit'] : [])])
+  const valid = new Set(['settings', 'resources', 'telegram', 'audit', 'account', ...(eng ? ['api'] : [])])
   const saved = getUIState('hub.system', 'settings')
   const [tab, setTabState] = useState(initialTab && valid.has(initialTab) ? initialTab : valid.has(saved) ? saved : 'settings')
   useSyncSavedTab('system', initialTab, tab, 'settings', onSubChange)
@@ -386,10 +410,8 @@ function SystemHub({ initialTab, onSubChange }: { initialTab?: string; onSubChan
     { id: 'settings', label: t('common.settings') },
     { id: 'resources', label: t('main.resources') },
     { id: 'telegram', label: 'Telegram' },
-    ...(eng ? [
-      { id: 'api', label: t('integrations.title') },
-      { id: 'audit', label: t('main.log') },
-    ] : []),
+    { id: 'audit', label: t('main.log') },
+    ...(eng ? [{ id: 'api', label: t('integrations.title') }] : []),
     { id: 'account', label: t('main.account') },
   ]
   return (
@@ -413,8 +435,8 @@ function SystemHub({ initialTab, onSubChange }: { initialTab?: string; onSubChan
       {tab === 'settings' && <Settings />}
       {tab === 'resources' && <GeoFiles />}
       {tab === 'telegram' && <Telegram />}
+      {tab === 'audit' && <Audit />}
       {tab === 'api' && eng && <Api />}
-      {tab === 'audit' && eng && <Audit />}
       {tab === 'account' && <Account />}
     </>
   )
@@ -439,18 +461,310 @@ function useIsMobile(maxWidth = 860): boolean {
   return mobile
 }
 
-function Shell({ login, version, onLogout, inTelegram }: { login: string; version: string; onLogout: () => void; inTelegram?: boolean }) {
+type PaletteItem = {
+  id: string
+  group: string
+  label: string
+  meta?: string
+  icon: string
+  keywords?: string
+  run: () => void
+}
+
+function CommandPalette({ onClose }: { onClose: () => void }) {
+  const eng = useEngineer()
+  const { demo, setDemo } = useDemo()
+  const [query, setQuery] = useState('')
+  const [activeIdx, setActiveIdx] = useState(0)
+  const [usersData, setUsersData] = useState<{ users: User[]; total: number } | null>(() => getCacheEntry<{ users: User[]; total: number }>('cmdk:users')?.data ?? null)
+  const [remoteUsers, setRemoteUsers] = useState<User[] | null>(null)
+  const [nodesData, setNodesData] = useState<Node[]>(() => getCacheEntry<Node[]>('nodes')?.data ?? [])
+  const [groupsData, setGroupsData] = useState<Group[]>(() => getCacheEntry<Group[]>('groups')?.data ?? [])
+  const inputRef = useRef<HTMLInputElement>(null)
+  const listRef = useRef<HTMLDivElement>(null)
+  const backdropDown = useRef(false)
+
+  useEscape(true, onClose)
+
+  useEffect(() => {
+    inputRef.current?.focus({ preventScroll: true })
+    let cancelled = false
+    fetchCached<{ users: User[]; total: number }>('cmdk:users', () => get('users?limit=200&offset=0'), false)
+      .then((res) => { if (!cancelled && res) setUsersData(res) }, () => {})
+    fetchCached<Node[]>('nodes', () => get('nodes'), false)
+      .then((res) => { if (!cancelled && Array.isArray(res)) setNodesData(res) }, () => {})
+    fetchCached<Group[]>('groups', () => get('groups'), false)
+      .then((res) => { if (!cancelled && Array.isArray(res)) setGroupsData(res) }, () => {})
+    return () => { cancelled = true }
+  }, [])
+
+  // Если пользователей больше 200 и введён запрос, подгружаем точные совпадения с сервера.
+  useEffect(() => {
+    const q = query.trim()
+    if (!q || !usersData || usersData.total <= usersData.users.length) {
+      setRemoteUsers(null)
+      return
+    }
+    let cancelled = false
+    const timer = setTimeout(() => {
+      get<{ users: User[]; total: number }>(`users?search=${encodeURIComponent(q)}&limit=30&offset=0`)
+        .then((res) => { if (!cancelled && res) setRemoteUsers(res.users) }, () => {})
+    }, 180)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [query, usersData])
+
+  const jump = useCallback((href: string) => {
+    onClose()
+    if (location.hash === href) {
+      window.dispatchEvent(new HashChangeEvent('hashchange'))
+    } else {
+      location.hash = href
+    }
+  }, [onClose])
+
+  const items = useMemo<PaletteItem[]>(() => {
+    const q = query.trim().toLowerCase()
+    const match = (label: string, meta?: string, keywords?: string) => {
+      if (!q) return true
+      return (
+        label.toLowerCase().includes(q) ||
+        (meta ? meta.toLowerCase().includes(q) : false) ||
+        (keywords ? keywords.toLowerCase().includes(q) : false)
+      )
+    }
+
+    const rawActions: PaletteItem[] = [
+      {
+        id: 'act:new-user',
+        group: t('main.quick_jump_actions'),
+        label: t('main.quick_jump_new_user'),
+        icon: 'plus',
+        keywords: 'user create add новый пользователь создать',
+        run: () => jump('#/users/new'),
+      },
+      {
+        id: 'act:new-node',
+        group: t('main.quick_jump_actions'),
+        label: t('main.quick_jump_add_node'),
+        icon: 'plus',
+        keywords: 'node server add новая нода сервер добавить',
+        run: () => jump('#/nodes/new'),
+      },
+      {
+        id: 'act:demo',
+        group: t('main.quick_jump_actions'),
+        label: demo ? t('main.quick_jump_demo_off') : t('main.quick_jump_demo_on'),
+        icon: demo ? 'eye-off' : 'eye',
+        keywords: 'demo mask hide демо режим скрыть',
+        run: () => { setDemo(!demo); onClose() },
+      },
+    ]
+    const actions = rawActions.filter((x) => match(x.label, x.meta, x.keywords))
+
+    const rawSections: PaletteItem[] = [
+      { id: 'sec:overview', group: t('main.quick_jump_sections'), label: t('main.dashboard'), meta: t('dashboard.summary'), icon: 'dashboard', keywords: 'overview summary dashboard', run: () => jump('#/overview') },
+      { id: 'sec:connections', group: t('main.quick_jump_sections'), label: `${t('main.dashboard')} · ${t('dashboard.connections')}`, icon: 'chart', keywords: 'stats connections', run: () => jump('#/overview/connections') },
+      { id: 'sec:servers', group: t('main.quick_jump_sections'), label: `${t('main.dashboard')} · ${t('common.servers')}`, icon: 'nodes', keywords: 'load servers availability', run: () => jump('#/overview/servers') },
+      { id: 'sec:analytics', group: t('main.quick_jump_sections'), label: `${t('main.dashboard')} · ${t('main.analytics')}`, icon: 'chart', keywords: 'insights analytics devices ip', run: () => jump('#/overview/analytics') },
+      { id: 'sec:users', group: t('main.quick_jump_sections'), label: t('common.users'), icon: 'users', keywords: 'users list', run: () => jump('#/users') },
+      { id: 'sec:groups', group: t('main.quick_jump_sections'), label: `${t('common.users')} · ${t('common.groups')}`, icon: 'groups', keywords: 'groups access', run: () => jump('#/users/groups') },
+      { id: 'sec:tariffs', group: t('main.quick_jump_sections'), label: `${t('common.users')} · ${t('main.tariffs')}`, icon: 'templates', keywords: 'templates tariffs', run: () => jump('#/users/tariffs') },
+      { id: 'sec:nodes', group: t('main.quick_jump_sections'), label: t('common.nodes'), icon: 'nodes', keywords: 'nodes servers', run: () => jump('#/nodes') },
+      { id: 'sec:vycheck', group: t('main.quick_jump_sections'), label: `${t('common.nodes')} · ${t('main.nodes_vycheck')}`, icon: 'shield', keywords: 'vycheck fleet audit check', run: () => jump('#/nodes/vycheck') },
+      { id: 'sec:billing', group: t('main.quick_jump_sections'), label: `${t('common.nodes')} · ${t('main.billing')}`, icon: 'wallet', keywords: 'billing hosting cost', run: () => jump('#/nodes/billing') },
+      { id: 'sec:protocols', group: t('main.quick_jump_sections'), label: t('main.protocols'), meta: t('profiles.xray_templates_tab'), icon: 'profiles', keywords: 'protocols templates xray', run: () => jump('#/protocols/templates') },
+      { id: 'sec:cascades', group: t('main.quick_jump_sections'), label: `${t('main.protocols')} · ${t('profiles.cascades')}`, icon: 'move', keywords: 'cascades relay', run: () => jump('#/protocols/cascades') },
+      { id: 'sec:balancers', group: t('main.quick_jump_sections'), label: `${t('main.protocols')} · ${t('profiles.balancers')}`, icon: 'profiles', keywords: 'balancers', run: () => jump('#/protocols/balancers') },
+      ...(eng ? [{ id: 'sec:xray', group: t('main.quick_jump_sections'), label: `${t('main.protocols')} · ${t('xray.default_routing_tab')}`, icon: 'xray', keywords: 'xray json base routing', run: () => jump('#/protocols/xray') }] : []),
+      { id: 'sec:subscription', group: t('main.quick_jump_sections'), label: t('common.subscription'), icon: 'sub', keywords: 'subscription page apps routing', run: () => jump('#/subscription') },
+      { id: 'sec:settings', group: t('main.quick_jump_sections'), label: `${t('main.system')} · ${t('common.settings')}`, icon: 'settings', keywords: 'settings theme backup', run: () => jump('#/system/settings') },
+      { id: 'sec:resources', group: t('main.quick_jump_sections'), label: `${t('main.system')} · ${t('main.resources')}`, icon: 'globe', keywords: 'geo geosite geoip resources', run: () => jump('#/system/resources') },
+      { id: 'sec:telegram', group: t('main.quick_jump_sections'), label: `${t('main.system')} · Telegram`, icon: 'telegram', keywords: 'telegram bot miniapp', run: () => jump('#/system/telegram') },
+      { id: 'sec:audit', group: t('main.quick_jump_sections'), label: `${t('main.system')} · ${t('main.log')}`, icon: 'audit', keywords: 'audit log history', run: () => jump('#/system/audit') },
+      ...(eng ? [{ id: 'sec:api', group: t('main.quick_jump_sections'), label: `${t('main.system')} · ${t('integrations.title')}`, icon: 'code', keywords: 'api tokens webhooks integrations', run: () => jump('#/system/api') }] : []),
+      { id: 'sec:account', group: t('main.quick_jump_sections'), label: `${t('main.system')} · ${t('main.account')}`, icon: 'account', keywords: 'account password sessions', run: () => jump('#/system/account') },
+    ]
+    const sections = rawSections.filter((x) => match(x.label, x.meta, x.keywords))
+
+    const userSource = remoteUsers ?? usersData?.users ?? []
+    const userItems: PaletteItem[] = userSource
+      .filter((u) => match(u.username, u.note, `${u.status} ${u.telegramId ?? ''}`))
+      .slice(0, q ? 12 : 5)
+      .map((u) => ({
+        id: `usr:${u.id}`,
+        group: t('common.users'),
+        label: u.username,
+        meta: u.note ? (demo ? scrubDemoText(u.note) : u.note) : u.status,
+        icon: 'users',
+        run: () => jump(`#/users/${u.id}`),
+      }))
+
+    const nodeItems: PaletteItem[] = nodesData
+      .filter((n) => match(n.name, `${n.code} ${demo ? '' : n.domain}`, n.country))
+      .slice(0, q ? 10 : 5)
+      .map((n) => ({
+        id: `nod:${n.id}`,
+        group: t('common.nodes'),
+        label: `${n.flag ? n.flag + ' ' : ''}${n.name}`,
+        meta: [n.code, n.domain ? (demo ? scrubDemoText(n.domain) : n.domain) : ''].filter(Boolean).join(' · '),
+        icon: 'nodes',
+        run: () => jump(`#/nodes/${n.id}`),
+      }))
+
+    const groupItems: PaletteItem[] = groupsData
+      .filter((g) => match(g.name, g.description))
+      .slice(0, q ? 8 : 5)
+      .map((g) => ({
+        id: `grp:${g.id}`,
+        group: t('common.groups'),
+        label: g.name,
+        meta: t('common.users_count', { n: g.users }),
+        icon: 'groups',
+        run: () => jump(`#/users?group=${g.id}`),
+      }))
+
+    return [...actions, ...(q ? sections : sections.slice(0, 8)), ...userItems, ...nodeItems, ...groupItems]
+  }, [query, eng, demo, setDemo, onClose, jump, usersData, remoteUsers, nodesData, groupsData])
+
+  useEffect(() => {
+    setActiveIdx(0)
+  }, [query])
+
+  useEffect(() => {
+    if (activeIdx >= items.length && items.length > 0) setActiveIdx(items.length - 1)
+  }, [activeIdx, items.length])
+
+  const move = (delta: number) => {
+    if (items.length === 0) return
+    const next = (activeIdx + delta + items.length) % items.length
+    setActiveIdx(next)
+    const el = listRef.current?.querySelectorAll('.cmdk-item')[next] as HTMLElement | undefined
+    el?.scrollIntoView({ block: 'nearest' })
+  }
+
+  let prevGroup = ''
+  return (
+    <div
+      className="cmdk-back"
+      onMouseDown={(e) => { backdropDown.current = e.target === e.currentTarget }}
+      onClick={(e) => {
+        const shouldClose = backdropDown.current && e.target === e.currentTarget
+        backdropDown.current = false
+        if (shouldClose) onClose()
+      }}
+    >
+      <div className="cmdk" role="dialog" aria-label={t('main.quick_jump')}>
+        <div className="cmdk-head">
+          <span className="cmdk-search-icon" aria-hidden><Icon name="search" size={16} /></span>
+          <input
+            ref={inputRef}
+            type="text"
+            className="cmdk-input"
+            value={query}
+            placeholder={t('main.quick_jump_placeholder')}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowDown') {
+                e.preventDefault()
+                move(1)
+              } else if (e.key === 'ArrowUp') {
+                e.preventDefault()
+                move(-1)
+              } else if (e.key === 'Enter') {
+                e.preventDefault()
+                items[activeIdx]?.run()
+              }
+            }}
+          />
+          {query && (
+            <button
+              type="button"
+              className="btn ghost icon sm"
+              aria-label={t('ui.date_clear')}
+              onClick={() => {
+                setQuery('')
+                inputRef.current?.focus({ preventScroll: true })
+              }}
+            >
+              <Icon name="close" size={14} />
+            </button>
+          )}
+        </div>
+        <div ref={listRef} className="cmdk-list" role="listbox">
+          {items.length === 0 ? (
+            <div className="cmdk-empty muted small">{t('main.quick_jump_empty')}</div>
+          ) : (
+            items.map((it, idx) => {
+              const showGroup = it.group !== prevGroup
+              prevGroup = it.group
+              const active = idx === activeIdx
+              return (
+                <div key={it.id}>
+                  {showGroup && <div className="cmdk-group">{it.group}</div>}
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={active}
+                    className={'cmdk-item' + (active ? ' active' : '')}
+                    onMouseEnter={() => setActiveIdx(idx)}
+                    onClick={it.run}
+                  >
+                    <Icon name={it.icon} size={16} />
+                    <span className="cmdk-label">{it.label}</span>
+                    {it.meta && <span className="cmdk-meta muted small">{it.meta}</span>}
+                  </button>
+                </div>
+              )
+            })
+          )}
+        </div>
+        <div className="cmdk-foot muted small">{t('main.quick_jump_hint')}</div>
+      </div>
+    </div>
+  )
+}
+
+function Shell({ login, version, onLogout, inTelegram, loginMode }: { login: string; version: string; onLogout: () => void; inTelegram?: boolean; loginMode?: 'password' | 'link' | 'miniapp' }) {
   const [route, setRoute] = useState(parseRoute)
   const routeIndex = useRef(0)
   const [collapsed, setCollapsed] = useState(() => load('vynel.sidebar', 'open') === 'collapsed')
   const [mobileOpen, setMobileOpen] = useState(false)
+  const [cmdkOpen, setCmdkOpen] = useState(false)
   const isMobile = useIsMobile(860)
   const [bpReady, setBpReady] = useState<'mobile' | 'desktop' | null>(null)
   const railTip = collapsed && !isMobile
   const [scrolled, setScrolled] = useState(false)
   const updates = useLoad(() => get<UpdateInfo>('updates'), [], 300000, { cacheKey: 'updates', staleTimeMs: 15000 })
+  const { demo, setDemo } = useDemo()
 
   useEscape(mobileOpen, () => setMobileOpen(false))
+
+  // Синхронизация нативной кнопки «Назад» Telegram Mini App со стеком оверлеев.
+  useEffect(() => {
+    if (!inTelegram) return
+    return onEscapeStackChange((depth) => {
+      setTelegramBackButton(depth > 0, () => {
+        popEscape()
+      })
+    })
+  }, [inTelegram])
+
+  // Глобальная палитра Ctrl+K / Cmd+K (работает и на русской раскладке через e.code).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return
+      if (e.key.toLowerCase() !== 'k' && e.code !== 'KeyK') return
+      if (e.target instanceof HTMLElement && e.target.closest('.cm-editor')) return
+      e.preventDefault()
+      setCmdkOpen((o) => !o)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
+
   useEffect(() => {
     setBpReady(null)
     if (!isMobile && mobileOpen) setMobileOpen(false)
@@ -508,7 +822,7 @@ function Shell({ login, version, onLogout, inTelegram }: { login: string; versio
     const h = () => {
       const index = routeHistoryIndex(routeIndex.current + 1)
       const next = parseRoute()
-      if (next.page === route.page && next.sub === route.sub) {
+      if (next.page === route.page && next.sub === route.sub && next.tab === route.tab && next.query === route.query) {
         routeIndex.current = index
         return
       }
@@ -524,7 +838,7 @@ function Shell({ login, version, onLogout, inTelegram }: { login: string; versio
     }
     window.addEventListener('hashchange', h)
     return () => window.removeEventListener('hashchange', h)
-  }, [route.page, route.sub])
+  }, [route.page, route.sub, route.tab, route.query])
 
   const syncSub = useCallback((page: string, sub?: string) => {
     setRoute((cur) => (cur.page !== page || cur.sub === sub ? cur : { page, sub }))
@@ -549,6 +863,7 @@ function Shell({ login, version, onLogout, inTelegram }: { login: string; versio
   const curLang = languages.find((l) => l.code === lang()) ?? languages[0]
   const nextLang = languages.find((l) => l.code !== curLang.code) ?? languages[0]
   const ver = fmtVersion(version)
+  const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent)
 
   return (
     <div className={'app' + (collapsed ? ' collapsed' : '') + (mobileOpen ? ' mobile-open' : '') + (bpReady === 'mobile' ? ' mobile-ready' : bpReady === 'desktop' ? ' desktop-ready' : '')}>
@@ -570,7 +885,7 @@ function Shell({ login, version, onLogout, inTelegram }: { login: string; versio
                   setMobileOpen(false)
                   if (x.id === route.page && location.hash === '#/' + x.id) {
                     e.preventDefault()
-                    if (route.sub) setRoute({ page: x.id })
+                    if (route.sub || route.tab || route.query) setRoute({ page: x.id })
                   }
                 }}
               >
@@ -642,18 +957,65 @@ function Shell({ login, version, onLogout, inTelegram }: { login: string; versio
       <div className="scrim" onClick={() => setMobileOpen(false)} />
       <div className="main">
         <header className={'topbar' + (scrolled ? ' scrolled' : '')}>
-          <button className="btn ghost icon burger" onClick={() => setMobileOpen(true)} aria-label={t('main.menu')}><Icon name="menu" /></button>
+          <button type="button" className="btn ghost icon burger" onClick={() => setMobileOpen(true)} aria-label={t('main.menu')}><Icon name="menu" /></button>
           <h1>{p.title}</h1>
           <div className="spacer" />
-          {route.page === 'nodes' && <DemoModeToggle />}
-          {inTelegram && <BrowserButton />}
+          <button
+            type="button"
+            className="cmdk-trigger"
+            title={`${t('main.quick_jump')} (${isMac ? '⌘K' : 'Ctrl+K'})`}
+            aria-label={t('main.quick_jump')}
+            onClick={() => setCmdkOpen(true)}
+          >
+            <Icon name="search" size={15} />
+            <span className="cmdk-trigger-label">{t('main.quick_jump')}</span>
+            <kbd className="cmdk-kbd">{isMac ? '⌘K' : 'Ctrl K'}</kbd>
+          </button>
+          {route.page === 'nodes' ? (
+            <DemoModeToggle />
+          ) : demo ? (
+            <button
+              type="button"
+              className="demo-pill"
+              title={t('main.demo_active_hint')}
+              onClick={() => setDemo(false)}
+            >
+              <Icon name="eye-off" size={14} />
+              <span className="demo-toggle-label">{t('nodes.demo_mode')}</span>
+              <span className="demo-toggle-short">{t('nodes.demo_mode_short')}</span>
+              <Icon name="close" size={13} />
+            </button>
+          ) : null}
+          {inTelegram && loginMode !== 'miniapp' && <BrowserButton />}
         </header>
         <main className="content">
           <PageErrorBoundary resetKey={`${route.page}:${route.sub ?? ''}`}>
-            {p.el(route.sub, (sub) => syncSub(p.id, sub))}
+            {p.el(route, (sub) => syncSub(p.id, sub))}
           </PageErrorBoundary>
         </main>
       </div>
+      <nav className="mobile-nav" aria-label={t('main.menu')}>
+        <a href="#/overview" className={'mobile-nav-item' + (route.page === 'overview' && !mobileOpen ? ' active' : '')} onClick={() => setMobileOpen(false)}>
+          <Icon name="dashboard" size={20} />
+          <span>{t('main.dashboard')}</span>
+        </a>
+        <a href="#/users" className={'mobile-nav-item' + (route.page === 'users' && !mobileOpen ? ' active' : '')} onClick={() => setMobileOpen(false)}>
+          <Icon name="users" size={20} />
+          <span>{t('common.users')}</span>
+        </a>
+        <a href="#/nodes" className={'mobile-nav-item' + (route.page === 'nodes' && !mobileOpen ? ' active' : '')} onClick={() => setMobileOpen(false)}>
+          <span className="mobile-nav-icon">
+            <Icon name="nodes" size={20} />
+            {(updates.data?.count || 0) > 0 && <span className="mobile-nav-dot" aria-hidden />}
+          </span>
+          <span>{t('common.nodes')}</span>
+        </a>
+        <button type="button" className={'mobile-nav-item' + (mobileOpen ? ' active' : '')} onClick={() => setMobileOpen((o) => !o)}>
+          <Icon name="menu" size={20} />
+          <span>{t('main.menu')}</span>
+        </button>
+      </nav>
+      {cmdkOpen && <CommandPalette onClose={() => setCmdkOpen(false)} />}
     </div>
   )
 }
@@ -722,11 +1084,11 @@ function Onboarding({ onDone }: { onDone: () => void }) {
 }
 
 function App() {
-  const [session, setSession] = useState<{ login: string; version: string; method?: string; miniAppFullscreen?: boolean; showWelcome?: boolean } | null | undefined>(undefined)
+  const [session, setSession] = useState<SessionInfo | null | undefined>(undefined)
   const [magicError, setMagicError] = useState('')
   const [onboardingDismissed, setOnboardingDismissed] = useState(false)
   const check = useCallback(() => {
-    get('session').then((s) => { setCacheEntry('session', s); setSession(s) }, () => setSession(null))
+    get<SessionInfo>('session').then((s) => { setCacheEntry('session', s); setSession(s) }, () => setSession(null))
   }, [])
   useEffect(() => {
     if (session && session.showWelcome === false && !modeChosen()) {
@@ -756,7 +1118,7 @@ function App() {
     const tg = location.hash.includes('tgWebAppData=') ? new URLSearchParams(location.hash.slice(1)).get('tgWebAppData') : null
     if (tg) {
       history.replaceState(null, '', location.pathname + '#/overview')
-      get('session').then(setSession, () =>
+      get<SessionInfo>('session').then(setSession, () =>
         post('login/telegram', { initData: tg }).then(check, (e) => {
           setMagicError(e.message)
           check()
@@ -771,7 +1133,7 @@ function App() {
   const showOnboarding = !!session.showWelcome && !modeChosen() && !onboardingDismissed
   return (
     <>
-      <Shell login={session.login} version={session.version} inTelegram={session.method === 'telegram'}
+      <Shell login={session.login} version={session.version} inTelegram={session.method === 'telegram'} loginMode={session.loginMode}
         onLogout={() => post('logout').finally(() => setSession(null))} />
       {showOnboarding && <Onboarding onDone={() => setOnboardingDismissed(true)} />}
     </>

@@ -10,4 +10,8 @@ export default {
   reload_page: 'Reload page',
   retry: 'Retry',
   what_is_this: 'What is this',
+  unsaved_close_confirm: 'There are unsaved changes. Close the dialog and discard them?',
+  discard_close: 'Discard and close',
+  search_placeholder: 'Search…',
+  nothing_found: 'Nothing found',
 }

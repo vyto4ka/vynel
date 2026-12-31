@@ -10,4 +10,8 @@ export default {
   reload_page: 'Обновить страницу',
   retry: 'Повторить',
   what_is_this: 'Что это',
+  unsaved_close_confirm: 'Есть несохранённые изменения. Закрыть окно и потерять их?',
+  discard_close: 'Закрыть без сохранения',
+  search_placeholder: 'Поиск…',
+  nothing_found: 'Ничего не найдено',
 }

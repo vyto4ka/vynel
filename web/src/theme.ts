@@ -1,3 +1,5 @@
+import { syncTelegramThemeColors } from './telegram'
+
 // Panel theme. The colors are tokens in styles.css: «miku» is the default set on :root, the
 // others are Catppuccin palettes (Mocha, Macchiato, Frappé, Latte) applied via data-theme.
 // The choice is client-side only, like the interface mode and language.
@@ -29,4 +31,5 @@ export function applyTheme(theme: Theme) {
   try { localStorage.setItem(key, theme) } catch { /* приватный режим */ }
   const base = themes.find((x) => x.id === theme)?.base
   if (base) document.querySelector('meta[name="theme-color"]')?.setAttribute('content', base)
+  syncTelegramThemeColors()
 }

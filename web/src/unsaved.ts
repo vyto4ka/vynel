@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect } from 'react'
 import { t } from './i18n'
+import { setTelegramClosingGuard } from './telegram'
 
 let dirtyPage = false
 
@@ -11,7 +12,11 @@ export function confirmPageLeave(): boolean {
 export function useUnsavedChanges(dirty: boolean) {
   useLayoutEffect(() => {
     dirtyPage = dirty
-    return () => { dirtyPage = false }
+    setTelegramClosingGuard('page', dirty)
+    return () => {
+      dirtyPage = false
+      setTelegramClosingGuard('page', false)
+    }
   }, [dirty])
   useEffect(() => {
     if (!dirty) return
