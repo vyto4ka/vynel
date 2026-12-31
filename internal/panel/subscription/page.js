@@ -10,6 +10,47 @@
     } catch (_) {}
   }
 
+  var avImg = document.querySelector('.avatar-img');
+  if (avImg) {
+    function showAvatarFallback() {
+      avImg.style.display = 'none';
+      var fb = avImg.nextElementSibling;
+      if (fb) fb.hidden = false;
+    }
+    avImg.addEventListener('error', showAvatarFallback);
+    if (avImg.complete && avImg.naturalWidth === 0) showAvatarFallback();
+  }
+
+  var webviewHint = document.getElementById('webview-hint');
+  if (webviewHint) {
+    var uaStr = navigator.userAgent || '';
+    var isWebView = /Telegram|WhatsApp|Instagram|FBAN|FBAV|Line\/|Viber/i.test(uaStr) ||
+      typeof window.TelegramWebviewProxy !== 'undefined' ||
+      typeof window.TelegramWebview !== 'undefined';
+    if (isWebView) webviewHint.hidden = false;
+  }
+
+  var qrBox = document.getElementById('qr-box');
+  if (qrBox && window.matchMedia) {
+    var mq = window.matchMedia('(min-width: 900px)');
+    var qrUserToggled = false;
+    qrBox.addEventListener('toggle', function () {
+      if (qrBox._autoSync) return;
+      qrUserToggled = true;
+    });
+    function syncQR() {
+      qrBox._autoSync = true;
+      if (mq.matches) {
+        qrBox.open = true;
+      } else if (!qrUserToggled) {
+        qrBox.open = false;
+      }
+      setTimeout(function () { qrBox._autoSync = false; }, 0);
+    }
+    syncQR();
+    if (mq.addEventListener) mq.addEventListener('change', syncQR);
+  }
+
   function copyValue(text, inputEl) {
     if (!text) return Promise.resolve(false);
     function syncFallback() {
@@ -48,6 +89,16 @@
   }
 
   var uInput = document.getElementById('u');
+  var copyHint = document.getElementById('copy-hint');
+  function promptManualCopy() {
+    if (uInput) {
+      uInput.focus();
+      uInput.select();
+      if (uInput.setSelectionRange) uInput.setSelectionRange(0, uInput.value.length);
+    }
+    if (copyHint) copyHint.hidden = false;
+  }
+
   if (uInput) {
     uInput.addEventListener('click', function () {
       uInput.select();
@@ -60,7 +111,12 @@
     var cSpan = cBtn.querySelector('span');
     var cTimer = null;
     cBtn.addEventListener('click', function () {
-      copyValue(uInput.value, uInput).then(function () {
+      copyValue(uInput.value, uInput).then(function (ok) {
+        if (!ok) {
+          promptManualCopy();
+          return;
+        }
+        if (copyHint) copyHint.hidden = true;
         if (!cSpan) return;
         cSpan.textContent = L.copied || 'Copied';
         if (cTimer) clearTimeout(cTimer);
@@ -120,6 +176,7 @@
   var grid = document.getElementById('apps-grid');
   var badge = document.getElementById('os-badge');
   var gTitle = document.getElementById('guide-title');
+  var step2El = document.getElementById('guide-step-2');
 
   if (tabsWrap && grid) {
     var tabs = [].slice.call(tabsWrap.querySelectorAll('.os-tab'));
@@ -142,44 +199,102 @@
       return false;
     }
 
+    function updateDownloadLink(card, os) {
+      var dl = card.querySelector('.app-dl');
+      if (!dl) return;
+      var href = dl.getAttribute('data-dl-' + os) || dl.getAttribute('data-dl-default') || '';
+      if (href) {
+        dl.setAttribute('href', href);
+        dl.style.display = '';
+      } else {
+        dl.removeAttribute('href');
+        dl.style.display = 'none';
+      }
+    }
+
     function selectOS(os) {
       tabs.forEach(function (t) { t.classList.toggle('on', t.dataset.os === os); });
       var shown = 0;
+      var recCard = null;
       cards.forEach(function (el) {
         var ps = (el.dataset.p || '').trim();
         var ok = hasPlatform(ps, os);
         el.style.display = ok ? '' : 'none';
         var isRec = ok && shown === 0;
+        if (isRec) recCard = el;
         el.classList.toggle('rec', isRec);
         var tag = el.querySelector('.rec-tag');
         if (tag) tag.style.display = isRec ? '' : 'none';
-        if (ok) shown++;
+        if (ok) {
+          updateDownloadLink(el, os);
+          shown++;
+        }
       });
       if (!shown) {
         cards.forEach(function (el, idx) {
           el.style.display = '';
-          el.classList.toggle('rec', idx === 0);
+          var isRec = idx === 0;
+          if (isRec) recCard = el;
+          el.classList.toggle('rec', isRec);
           var tag = el.querySelector('.rec-tag');
-          if (tag) tag.style.display = idx === 0 ? '' : 'none';
+          if (tag) tag.style.display = isRec ? '' : 'none';
+          updateDownloadLink(el, os);
         });
       }
       if (gTitle && osNames[os]) {
         gTitle.textContent = (L.howOn || '') + osNames[os];
       }
+      if (step2El) {
+        var copyOnly = recCard && recCard.dataset.hasLink === '0';
+        step2El.textContent = (copyOnly ? L.step2Copy : L.step2) || step2El.textContent;
+      }
     }
 
     grid.addEventListener('click', function (e) {
       var b = e.target && e.target.closest ? e.target.closest('.app-copy') : null;
-      if (!b) return;
-      var sp = b.querySelector('span');
-      var val = uInput ? uInput.value : '';
-      copyValue(val, uInput).then(function () {
-        if (!sp) return;
-        sp.textContent = L.copied || 'Copied';
-        setTimeout(function () {
-          sp.textContent = L.copyLink || 'Copy link';
-        }, 1600);
-      });
+      if (b) {
+        var sp = b.querySelector('span');
+        var val = uInput ? uInput.value : '';
+        copyValue(val, uInput).then(function (ok) {
+          if (!ok) {
+            promptManualCopy();
+            return;
+          }
+          if (copyHint) copyHint.hidden = true;
+          if (!sp) return;
+          sp.textContent = L.copied || 'Copied';
+          setTimeout(function () {
+            sp.textContent = L.copyLink || 'Copy link';
+          }, 1600);
+        });
+        return;
+      }
+      var addLink = e.target && e.target.closest ? e.target.closest('.app-add') : null;
+      if (!addLink) return;
+      var card = addLink.closest('.app');
+      if (!card || !L.appFallback) return;
+      var cancelled = false;
+      function cancel() { cancelled = true; }
+      function onVis() {
+        if (document.visibilityState === 'hidden') cancel();
+      }
+      document.addEventListener('visibilitychange', onVis);
+      window.addEventListener('pagehide', cancel, { once: true });
+      window.addEventListener('blur', cancel, { once: true });
+      setTimeout(function () {
+        document.removeEventListener('visibilitychange', onVis);
+        window.removeEventListener('pagehide', cancel);
+        window.removeEventListener('blur', cancel);
+        if (cancelled || document.visibilityState !== 'visible') return;
+        var hint = card.querySelector('.app-hint');
+        if (!hint) {
+          hint = document.createElement('div');
+          hint.className = 'app-hint';
+          card.appendChild(hint);
+        }
+        hint.textContent = L.appFallback;
+        hint.hidden = false;
+      }, 1500);
     });
 
     tabs.forEach(function (t) {
@@ -191,11 +306,13 @@
     selectOS(detected);
   }
 
-  var dCard = document.getElementById('devices-card');
+  var dCard = document.getElementById('sec-devices') || document.getElementById('devices-card');
   if (dCard && dCard.dataset.base) {
     var base = dCard.dataset.base;
+    var limit = parseInt(dCard.dataset.limit || '0', 10) || 0;
     var list = document.getElementById('dev-list');
     var counter = document.getElementById('dev-counter');
+    var fullBanner = document.getElementById('hwid-full-banner');
     var armTimers = typeof WeakMap === 'function' ? new WeakMap() : null;
     dCard.addEventListener('click', function (e) {
       var btn = e.target && e.target.closest ? e.target.closest('.dev-del') : null;
@@ -243,12 +360,20 @@
             if (counter && counter.textContent) {
               counter.textContent = counter.textContent.replace(/^\d+/, String(left));
             }
+            if (fullBanner && limit > 0 && left < limit) {
+              fullBanner.hidden = true;
+            }
           }
         })
         .catch(function () {
           btn.disabled = false;
           btn.classList.remove('arm');
           btn.textContent = L.err || 'Error';
+          setTimeout(function () {
+            if (btn.isConnected && !btn.disabled && !btn.classList.contains('arm')) {
+              btn.textContent = L.del || 'Delete';
+            }
+          }, 2500);
         });
     });
   }

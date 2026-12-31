@@ -27,6 +27,10 @@ var keqClient = regexp.MustCompile(`(?i)keqdroid|keqdis`)
 var keqwrtClient = regexp.MustCompile(`(?i)keqwrt`)
 var v2rayTunClient = regexp.MustCompile(`(?i)v2raytun`)
 
+// linkPreviewBot matches messenger and social link-preview crawlers so sharing a subscription link
+// never triggers TouchSubscription, device registration, or leaks keys/pages.
+var linkPreviewBot = regexp.MustCompile(`(?i)TelegramBot|WhatsApp|Discordbot|Slackbot|Twitterbot|facebookexternalhit|vkShare|LinkedInBot`)
+
 // ruleRes caches compiled rule patterns; rules change rarely and are few.
 var ruleRes sync.Map // pattern → *regexp.Regexp (nil when invalid)
 
@@ -43,8 +47,8 @@ func ruleRe(p string) *regexp.Regexp {
 	return re
 }
 
-// Detect picks the format: explicit URL suffix, then the user's client type, then the
-// User-Agent rules (first enabled match), then HTML for browsers, else base64.
+// Detect picks the format: explicit URL suffix, then HTML for browsers (unless a client UA rule
+// matched), then the user's client type, then the User-Agent rules (first enabled match), else base64.
 func Detect(r *http.Request, explicit, clientType string, rules []service.SubRule) Format {
 	f, _ := Pick(r, explicit, clientType, rules)
 	return f
@@ -69,15 +73,15 @@ func Pick(r *http.Request, explicit, clientType string, rules []service.SubRule)
 	if f, ok := ParseFormat(explicit); ok {
 		return f, matched
 	}
+	if matched == nil && strings.Contains(r.Header.Get("Accept"), "text/html") && strings.Contains(ua, "Mozilla") {
+		return FormatHTML, nil
+	}
 	if f, ok := ParseFormat(clientType); ok {
 		return f, matched
 	}
 	if matched != nil {
 		f, _ := ParseFormat(matched.Format)
 		return f, matched
-	}
-	if strings.Contains(r.Header.Get("Accept"), "text/html") && strings.Contains(ua, "Mozilla") {
-		return FormatHTML, nil
 	}
 	return FormatBase64, nil
 }
@@ -154,7 +158,7 @@ func (h *Handler) Serve(ctx context.Context, addr string) error {
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	ip := clientIP(r)
-	if h.missRateLimited(ip) {
+	if h.missRateLimited(ip) || linkPreviewBot.MatchString(r.UserAgent()) {
 		h.notFound(ctx, w)
 		return
 	}

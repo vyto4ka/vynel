@@ -718,7 +718,7 @@ func (s *Service) devicePolicy(ctx context.Context, u *store.User, d DeviceInfo)
 			return DeviceVerdict{OK: true, NoHWID: true, Limit: limit}, true
 		}
 		return DeviceVerdict{NoHWID: true, Limit: limit,
-			Reason: "Приложение не передаёт HWID: включите отправку HWID в настройках профиля (Karing, FlClashX, v2rayNG/v2rayN) или используйте Happ, v2RayTun, KeqDroid"}, true
+			Reason: "Нет HWID: включите в настройках приложения или используйте Happ / KeqDroid / v2RayTun"}, true
 	}
 	return DeviceVerdict{Limit: limit}, false
 }
@@ -827,7 +827,7 @@ func (s *Service) PreviewDevice(ctx context.Context, u *store.User, d DeviceInfo
 	}
 	if v.Limit > 0 && v.Count >= v.Limit {
 		v.Full = true
-		v.Reason = fmt.Sprintf("Лимит устройств: %d/%d", v.Count, v.Limit)
+		v.Reason = fmt.Sprintf("Лимит устройств (%d/%d): удалите старое на странице подписки", v.Count, v.Limit)
 		return v, nil
 	}
 	v.OK = true
@@ -869,7 +869,7 @@ func (s *Service) CheckDevice(ctx context.Context, u *store.User, d DeviceInfo) 
 			return nil
 		}
 		if limit > 0 && v.Count >= limit {
-			v.Reason, v.Full = fmt.Sprintf("Лимит устройств: %d/%d", v.Count, limit), true
+			v.Reason, v.Full = fmt.Sprintf("Лимит устройств (%d/%d): удалите старое на странице подписки", v.Count, limit), true
 			return store.AddEvent(ctx, q, "device.limit_reached", u.ID, map[string]string{"hwid": d.HWID, "model": d.Model})
 		}
 		if err := store.AddDevice(ctx, q, dev); err != nil {

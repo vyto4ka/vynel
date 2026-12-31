@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -293,26 +295,63 @@ type SubHeader struct {
 // SubApp is a button on the subscription page. Link may contain {url}, {url_enc}, {url_b64},
 // {title_url}.
 type SubApp struct {
-	ID        string   `json:"id"`
-	Name      string   `json:"name"`
-	Link      string   `json:"link"`
-	Download  string   `json:"download"`  // where to get the app (optional)
-	Platforms []string `json:"platforms"` // android, ios, windows, macos, linux
-	Enabled   bool     `json:"enabled"`
-	Note      string   `json:"note,omitempty"`
+	ID        string            `json:"id"`
+	Name      string            `json:"name"`
+	Link      string            `json:"link"`
+	Download  string            `json:"download"`            // where to get the app (optional)
+	Downloads map[string]string `json:"downloads,omitempty"` // per-OS download links (ios, android, windows, macos, linux)
+	Platforms []string          `json:"platforms"`           // android, ios, windows, macos, linux
+	Enabled   bool              `json:"enabled"`
+	Note      string            `json:"note,omitempty"`
+}
+
+// DownloadForOS returns the OS-specific download link when set, falling back to Download.
+func (a SubApp) DownloadForOS(osName string) string {
+	if osName != "" && len(a.Downloads) > 0 {
+		if u := strings.TrimSpace(a.Downloads[osName]); u != "" {
+			return u
+		}
+	}
+	return strings.TrimSpace(a.Download)
 }
 
 // SubPage is the look of the subscription page opened in a browser.
 type SubPage struct {
-	Heading      string   `json:"heading"`      // empty = sub.title
-	Description  string   `json:"description"`  // under the heading
-	Instructions string   `json:"instructions"` // how to connect
-	Footer       string   `json:"footer"`
-	Theme        string   `json:"theme"`  // auto | dark | light
-	Accent       string   `json:"accent"` // #rrggbb
-	ShowQR       bool     `json:"showQr"`
-	ShowTraffic  bool     `json:"showTraffic"`
-	Apps         []SubApp `json:"apps"`
+	Heading          string   `json:"heading"`      // empty = sub.title
+	Description      string   `json:"description"`  // under the heading
+	Instructions     string   `json:"instructions"` // how to connect
+	Footer           string   `json:"footer"`
+	Theme            string   `json:"theme"`  // auto | dark | light
+	Accent           string   `json:"accent"` // #rrggbb
+	ShowQR           bool     `json:"showQr"`
+	ShowTraffic      bool     `json:"showTraffic"`
+	ShowChart        *bool    `json:"showChart,omitempty"`
+	ShowDevices      *bool    `json:"showDevices,omitempty"`
+	ShowInstructions *bool    `json:"showInstructions,omitempty"`
+	ShowLocations    *bool    `json:"showLocations,omitempty"`
+	LogoURL          string   `json:"logoUrl,omitempty"`
+	InviteTemplate   string   `json:"inviteTemplate,omitempty"`
+	Apps             []SubApp `json:"apps"`
+}
+
+// ShowChartEnabled reports whether the daily traffic chart is shown on the subscription page (default: true).
+func (p SubPage) ShowChartEnabled() bool {
+	return p.ShowChart == nil || *p.ShowChart
+}
+
+// ShowDevicesEnabled reports whether the devices block is shown on the subscription page (default: true).
+func (p SubPage) ShowDevicesEnabled() bool {
+	return p.ShowDevices == nil || *p.ShowDevices
+}
+
+// ShowInstructionsEnabled reports whether the setup instructions block is shown on the subscription page (default: true).
+func (p SubPage) ShowInstructionsEnabled() bool {
+	return p.ShowInstructions == nil || *p.ShowInstructions
+}
+
+// ShowLocationsEnabled reports whether the available locations list is shown on the subscription page (default: false).
+func (p SubPage) ShowLocationsEnabled() bool {
+	return p.ShowLocations != nil && *p.ShowLocations
 }
 
 // SubBasics are the plain subscription settings used by headers and the page.
@@ -479,39 +518,132 @@ func DefaultSubHeaders() []SubHeader {
 
 // SubAppCatalog lists known apps; the enabled ones form the default page.
 var SubAppCatalog = []SubApp{
-	{ID: "keqdroid", Name: "KeqDroid", Link: "keqdroid://install-config?url={url_enc}", Download: "https://github.com/Lemonochka/keqdroid/releases/latest",
-		Platforms: []string{"android", "windows", "macos", "linux"}, Enabled: true, Note: "Рекомендуем: маршруты, HWID, объявления"},
-	{ID: "happ", Name: "Happ", Link: "happ://add/{url}", Download: "https://www.happ.su/",
-		Platforms: []string{"android", "ios", "windows", "macos", "linux"}, Enabled: true},
-	{ID: "v2raytun", Name: "v2RayTun", Link: "v2raytun://import/{url}", Download: "https://v2raytun.com/",
-		Platforms: []string{"android", "ios", "windows", "macos"}, Enabled: true},
-	{ID: "hiddify", Name: "Hiddify", Link: "hiddify://import/{url}#{title_url}", Download: "https://github.com/hiddify/hiddify-app/releases/latest",
-		Platforms: []string{"android", "ios", "windows", "macos", "linux"}, Enabled: true},
-	{ID: "streisand", Name: "Streisand", Link: "streisand://import/{url}#{title_url}",
-		Platforms: []string{"ios", "macos"}, Enabled: true},
-	{ID: "clash", Name: "Clash / Mihomo", Link: "clash://install-config?url={url_enc}", Download: "https://github.com/clash-verge-rev/clash-verge-rev/releases/latest",
-		Platforms: []string{"android", "windows", "macos", "linux"}, Enabled: true},
-	{ID: "v2rayng", Name: "v2rayNG", Link: "v2rayng://install-config?url={url_enc}&name={title_query}", Download: "https://github.com/2dust/v2rayNG/releases/latest",
-		Platforms: []string{"android"}, Enabled: true},
-	{ID: "v2rayn", Name: "v2rayN", Link: "", Download: "https://github.com/2dust/v2rayN/releases/latest",
-		Platforms: []string{"windows", "linux", "macos"}},
-	{ID: "flclashx", Name: "FlClashX", Link: "flclashx://install-config?url={url_mihomo_enc}", Download: "https://github.com/pluralplay/FlClashX/releases/latest",
-		Platforms: []string{"android", "windows", "macos", "linux"}},
-	{ID: "karing", Name: "Karing", Link: DefaultKaringLink, Download: "https://karing.app/",
-		Platforms: []string{"android", "ios", "windows", "macos", "linux"}},
-	{ID: "singbox", Name: "sing-box", Link: "sing-box://import-remote-profile?url={url_enc}#{title_url}", Download: "https://sing-box.sagernet.org/",
-		Platforms: []string{"android", "ios", "macos"}},
-	{ID: "shadowrocket", Name: "Shadowrocket", Link: "sub://{url_b64}",
-		Platforms: []string{"ios"}},
+	{
+		ID: "keqdroid", Name: "KeqDroid", Link: "keqdroid://install-config?url={url_enc}",
+		Download:  "https://github.com/Lemonochka/keqdroid/releases/latest",
+		Platforms: []string{"android", "windows", "macos", "linux"}, Enabled: true,
+		Note: "Рекомендуем: маршруты, HWID, объявления",
+	},
+	{
+		ID: "happ", Name: "Happ", Link: "happ://add/{url}",
+		Download: "https://www.happ.su/",
+		Downloads: map[string]string{
+			"ios":     "https://apps.apple.com/app/happ-proxy-utility/id6504287215",
+			"android": "https://play.google.com/store/apps/details?id=com.happproxy",
+			"windows": "https://github.com/Happ-proxy/happ-desktop/releases/latest",
+			"macos":   "https://github.com/Happ-proxy/happ-desktop/releases/latest",
+			"linux":   "https://github.com/Happ-proxy/happ-desktop/releases/latest",
+		},
+		Platforms: []string{"android", "ios", "windows", "macos", "linux"}, Enabled: true,
+	},
+	{
+		ID: "v2raytun", Name: "v2RayTun", Link: "v2raytun://import/{url}",
+		Download: "https://v2raytun.com/",
+		Downloads: map[string]string{
+			"ios":     "https://apps.apple.com/app/v2raytun/id6476628951",
+			"android": "https://play.google.com/store/apps/details?id=com.v2raytun.android",
+			"macos":   "https://apps.apple.com/app/v2raytun/id6476628951",
+			"windows": "https://v2raytun.com/",
+		},
+		Platforms: []string{"android", "ios", "windows", "macos"}, Enabled: true,
+	},
+	{
+		ID: "hiddify", Name: "Hiddify", Link: "hiddify://import/{url}#{title_url}",
+		Download: "https://github.com/hiddify/hiddify-app/releases/latest",
+		Downloads: map[string]string{
+			"ios":     "https://apps.apple.com/app/hiddify-proxy-vpn/id6596777532",
+			"android": "https://play.google.com/store/apps/details?id=app.hiddify.com",
+			"windows": "https://github.com/hiddify/hiddify-app/releases/latest",
+			"macos":   "https://github.com/hiddify/hiddify-app/releases/latest",
+			"linux":   "https://github.com/hiddify/hiddify-app/releases/latest",
+		},
+		Platforms: []string{"android", "ios", "windows", "macos", "linux"}, Enabled: true,
+	},
+	{
+		ID: "streisand", Name: "Streisand", Link: "streisand://import/{url}#{title_url}",
+		Download: "https://apps.apple.com/app/streisand/id6450534064",
+		Downloads: map[string]string{
+			"ios":   "https://apps.apple.com/app/streisand/id6450534064",
+			"macos": "https://apps.apple.com/app/streisand/id6450534064",
+		},
+		Platforms: []string{"ios", "macos"}, Enabled: true,
+	},
+	{
+		ID: "clash", Name: "Clash / Mihomo", Link: "clash://install-config?url={url_enc}",
+		Download: "https://github.com/clash-verge-rev/clash-verge-rev/releases/latest",
+		Downloads: map[string]string{
+			"android": "https://github.com/MetaCubeX/ClashMetaForAndroid/releases/latest",
+			"windows": "https://github.com/clash-verge-rev/clash-verge-rev/releases/latest",
+			"macos":   "https://github.com/clash-verge-rev/clash-verge-rev/releases/latest",
+			"linux":   "https://github.com/clash-verge-rev/clash-verge-rev/releases/latest",
+		},
+		Platforms: []string{"android", "windows", "macos", "linux"}, Enabled: true,
+	},
+	{
+		ID: "v2rayng", Name: "v2rayNG", Link: "v2rayng://install-config?url={url_enc}&name={title_query}",
+		Download: "https://github.com/2dust/v2rayNG/releases/latest",
+		Downloads: map[string]string{
+			"android": "https://github.com/2dust/v2rayNG/releases/latest",
+		},
+		Platforms: []string{"android"}, Enabled: true,
+	},
+	{
+		ID: "v2rayn", Name: "v2rayN", Link: "",
+		Download:  "https://github.com/2dust/v2rayN/releases/latest",
+		Platforms: []string{"windows", "linux", "macos"},
+	},
+	{
+		ID: "flclashx", Name: "FlClashX", Link: "flclashx://install-config?url={url_mihomo_enc}",
+		Download:  "https://github.com/pluralplay/FlClashX/releases/latest",
+		Platforms: []string{"android", "windows", "macos", "linux"},
+	},
+	{
+		ID: "karing", Name: "Karing", Link: DefaultKaringLink,
+		Download: "https://karing.app/",
+		Downloads: map[string]string{
+			"ios":     "https://apps.apple.com/app/karing/id6472431552",
+			"android": "https://github.com/KaringX/karing/releases/latest",
+			"windows": "https://github.com/KaringX/karing/releases/latest",
+			"macos":   "https://apps.apple.com/app/karing/id6472431552",
+			"linux":   "https://github.com/KaringX/karing/releases/latest",
+		},
+		Platforms: []string{"android", "ios", "windows", "macos", "linux"},
+	},
+	{
+		ID: "singbox", Name: "sing-box", Link: "sing-box://import-remote-profile?url={url_enc}#{title_url}",
+		Download: "https://sing-box.sagernet.org/",
+		Downloads: map[string]string{
+			"ios":     "https://apps.apple.com/app/sing-box-vt/id6673731168",
+			"macos":   "https://apps.apple.com/app/sing-box-vt/id6673731168",
+			"android": "https://play.google.com/store/apps/details?id=io.nekohasekai.sfa",
+		},
+		Platforms: []string{"android", "ios", "macos"},
+	},
+	{
+		ID: "shadowrocket", Name: "Shadowrocket", Link: "sub://{url_b64}",
+		Download: "https://apps.apple.com/app/shadowrocket/id932747118",
+		Downloads: map[string]string{
+			"ios": "https://apps.apple.com/app/shadowrocket/id932747118",
+		},
+		Platforms: []string{"ios"},
+	},
+}
+
+func cloneSubApp(a SubApp) SubApp {
+	a.Platforms = slices.Clone(a.Platforms)
+	a.Downloads = maps.Clone(a.Downloads)
+	return a
 }
 
 // DefaultSubPage is the page used when none is configured.
 func DefaultSubPage() SubPage {
 	apps := make([]SubApp, len(SubAppCatalog))
-	copy(apps, SubAppCatalog)
+	for i, a := range SubAppCatalog {
+		apps[i] = cloneSubApp(a)
+	}
 	return SubPage{
 		Description:  "",
-		Instructions: "1. Установите приложение — для вашего устройства оно показано первым.\n2. Нажмите кнопку с его названием: подписка добавится сама.\n3. Или скопируйте ссылку и добавьте её в приложении вручную («Добавить подписку» / «Импорт из буфера»).",
+		Instructions: "",
 		Theme:        "dark",
 		Accent:       "#39c5bb",
 		ShowQR:       true,
@@ -602,8 +734,9 @@ func (s *Service) SubPage(ctx context.Context) (SubPage, error) {
 	}
 	for _, a := range SubAppCatalog {
 		if !have[a.ID] {
-			a.Enabled = false
-			p.Apps = append(p.Apps, a)
+			next := cloneSubApp(a)
+			next.Enabled = false
+			p.Apps = append(p.Apps, next)
 		}
 	}
 	return p, nil
@@ -623,6 +756,35 @@ func (s *Service) SetSubPage(ctx context.Context, actor Actor, p *SubPage) error
 	return s.SetSetting(ctx, actor, SettingSubPage, string(b))
 }
 
+func hasControlRune(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func validHTTPSURL(s string) bool {
+	if s == "" || hasControlRune(s) || strings.ContainsAny(s, " \t") {
+		return false
+	}
+	u, err := url.Parse(s)
+	return err == nil && strings.EqualFold(u.Scheme, "https") && u.Host != ""
+}
+
+func validDownloadURL(s string) bool {
+	if s == "" || hasControlRune(s) {
+		return false
+	}
+	low := strings.ToLower(s)
+	if !strings.HasPrefix(low, "https://") && !strings.HasPrefix(low, "http://") {
+		return false
+	}
+	u, err := url.Parse(s)
+	return err == nil && u.Host != ""
+}
+
 // CheckSubPage validates a page config (also used for unsaved previews).
 func CheckSubPage(p *SubPage) error {
 	switch p.Theme {
@@ -637,6 +799,13 @@ func CheckSubPage(p *SubPage) error {
 	}
 	if !accentRe.MatchString(p.Accent) {
 		return invalid("«Страница», «Акцентный цвет» %q: нужен цвет вида #39c5bb", p.Accent)
+	}
+	if hasControlRune(p.LogoURL) {
+		return invalid("%s: нужна ссылка вида https://example.com", "logoUrl")
+	}
+	p.LogoURL = strings.TrimSpace(p.LogoURL)
+	if p.LogoURL != "" && !validHTTPSURL(p.LogoURL) {
+		return invalid("%s: нужна ссылка вида https://example.com", "logoUrl")
 	}
 	ids := map[string]bool{}
 	for i := range p.Apps {
@@ -656,8 +825,39 @@ func CheckSubPage(p *SubPage) error {
 		if strings.HasPrefix(link, "javascript:") || strings.HasPrefix(link, "data:") {
 			return invalid("«Приложения», строка %d (%s), «Ссылка «Добавить»»: такие ссылки запрещены", i+1, a.Name)
 		}
-		if d := strings.ToLower(a.Download); d != "" && !strings.HasPrefix(d, "https://") && !strings.HasPrefix(d, "http://") {
+		if hasControlRune(a.Download) {
 			return invalid("«Приложения», строка %d (%s), «Где скачать»: ссылка должна начинаться с https://", i+1, a.Name)
+		}
+		a.Download = strings.TrimSpace(a.Download)
+		if a.Download != "" && !validDownloadURL(a.Download) {
+			return invalid("«Приложения», строка %d (%s), «Где скачать»: ссылка должна начинаться с https://", i+1, a.Name)
+		}
+		if len(a.Downloads) > 0 {
+			clean := make(map[string]string, len(a.Downloads))
+			for k, v := range a.Downloads {
+				osKey := strings.ToLower(strings.TrimSpace(k))
+				if hasControlRune(v) {
+					return invalid("«Приложения», строка %d (%s), «Где скачать»: ссылка должна начинаться с https://", i+1, a.Name)
+				}
+				v = strings.TrimSpace(v)
+				if v == "" {
+					continue
+				}
+				switch osKey {
+				case "ios", "android", "windows", "macos", "linux":
+				default:
+					continue
+				}
+				if !validDownloadURL(v) {
+					return invalid("«Приложения», строка %d (%s), «Где скачать»: ссылка должна начинаться с https://", i+1, a.Name)
+				}
+				clean[osKey] = v
+			}
+			if len(clean) == 0 {
+				a.Downloads = nil
+			} else {
+				a.Downloads = clean
+			}
 		}
 	}
 	return nil
