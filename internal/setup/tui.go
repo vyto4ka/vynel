@@ -36,21 +36,23 @@ import (
 
 // Options is what the script knows before asking.
 type Options struct {
-	Installed string // aio | panel | node | "" (nothing)
-	Version   string // installed vynel version
-	PublicIP  string
-	Country   string
-	Domain    string // prefilled from flags
-	Email     string
-	Token     string
-	Restore   string // prefilled from --restore
-	State     string // file that keeps the answers between runs ("" — do not keep)
+	Installed   string // aio | panel | node | "" (nothing)
+	Version     string // installed vynel version
+	PublicIP    string
+	Country     string
+	Domain      string // prefilled from flags
+	Email       string
+	Token       string
+	Restore     string // prefilled from --restore
+	MigrateFrom string // prefilled from --migrate-from
+	State       string // file that keeps the answers between runs ("" — do not keep)
 }
 
 // Answers go back to the script as shell variables.
 type Answers struct {
 	Mode, Domain, SubDomain, Email, Name, Country, PublicIP, VPNIP, SubIP string
-	GatewayListen, AdminLogin, BotToken, Restore, UsersFile, Token        string
+	GatewayListen, AdminLogin, BotToken, Restore, MigrateFrom, UsersFile  string
+	Token                                                                 string
 	BackupPassword                                                        string `json:"-"`
 	SubPath, PanelPath                                                    string
 	LoginMode, SessionPaths                                               string // password | link | miniapp; "yes" = random path per session
@@ -114,30 +116,161 @@ func validDomain(s string) error {
 	return nil
 }
 
-// dnsCache keeps lookups out of the typing path: each domain is asked once.
-type dnsCache struct {
-	mu sync.Mutex
-	m  map[string]DNSStatus
+const (
+	defaultDNSNegTTL   = 5 * time.Second
+	defaultDNSDebounce = 300 * time.Millisecond
+)
+
+type dnsEntry struct {
+	status    DNSStatus
+	checkedAt time.Time
 }
 
-func (c *dnsCache) check(domain, want string) string {
+// dnsCache keeps DNS lookups out of the typing path: DescriptionFunc reads cached results and
+// schedules a debounced background lookup, while negative results expire quickly so a newly
+// created A record shows up on recheck.
+type dnsCache struct {
+	mu       sync.Mutex
+	m        map[string]dnsEntry
+	pending  map[string]bool
+	latest   map[string]string
+	negTTL   time.Duration
+	debounce time.Duration
+	now      func() time.Time
+	lookup   func(ctx context.Context, domain, want string) DNSStatus
+}
+
+func newDNSCache() *dnsCache {
+	return &dnsCache{
+		m:        map[string]dnsEntry{},
+		pending:  map[string]bool{},
+		latest:   map[string]string{},
+		negTTL:   defaultDNSNegTTL,
+		debounce: defaultDNSDebounce,
+		now:      time.Now,
+		lookup:   CheckDomain,
+	}
+}
+
+func (c *dnsCache) nowTime() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *dnsCache) negExpiry() time.Duration {
+	if c.negTTL > 0 {
+		return c.negTTL
+	}
+	return defaultDNSNegTTL
+}
+
+func (c *dnsCache) doLookup(ctx context.Context, domain, want string) DNSStatus {
+	if c.lookup != nil {
+		return c.lookup(ctx, domain, want)
+	}
+	return CheckDomain(ctx, domain, want)
+}
+
+func (c *dnsCache) freshLocked(key string) (DNSStatus, bool) {
+	e, ok := c.m[key]
+	if !ok {
+		return DNSStatus{}, false
+	}
+	if e.status.OK {
+		return e.status, true
+	}
+	if !e.checkedAt.IsZero() && c.nowTime().Sub(e.checkedAt) < c.negExpiry() {
+		return e.status, true
+	}
+	return DNSStatus{}, false
+}
+
+// peek returns a cached DNS status without blocking the typing loop, triggering a debounced
+// background refresh when no fresh entry exists.
+func (c *dnsCache) peek(domain, want string) string {
 	domain = cleanDomain(domain)
 	if !domainRe.MatchString(domain) || want == "" {
 		return ""
 	}
 	key := domain + "@" + want
 	c.mu.Lock()
-	st, ok := c.m[key]
+	if c.m == nil {
+		c.m = map[string]dnsEntry{}
+	}
+	if c.pending == nil {
+		c.pending = map[string]bool{}
+	}
+	if c.latest == nil {
+		c.latest = map[string]string{}
+	}
+	if st, ok := c.freshLocked(key); ok {
+		c.mu.Unlock()
+		return st.Message
+	}
+	prev, hadPrev := c.m[key]
+	c.latest[want] = domain
+	if !c.pending[key] {
+		c.pending[key] = true
+		wait := c.debounce
+		go func(d, w, k string, delay time.Duration) {
+			if delay > 0 {
+				time.Sleep(delay)
+			}
+			c.mu.Lock()
+			if c.latest[w] != d {
+				delete(c.pending, k)
+				c.mu.Unlock()
+				return
+			}
+			c.mu.Unlock()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			st := c.doLookup(ctx, d, w)
+			cancel()
+
+			c.mu.Lock()
+			c.m[k] = dnsEntry{status: st, checkedAt: c.nowTime()}
+			delete(c.pending, k)
+			c.mu.Unlock()
+		}(domain, want, key, wait)
+	}
+	c.mu.Unlock()
+	if hadPrev {
+		return prev.status.Message
+	}
+	return "… проверка DNS для " + domain
+}
+
+// status performs a synchronous lookup when no fresh entry is cached (used on the summary screen).
+func (c *dnsCache) status(domain, want string) DNSStatus {
+	domain = cleanDomain(domain)
+	if !domainRe.MatchString(domain) || want == "" {
+		return DNSStatus{OK: true}
+	}
+	key := domain + "@" + want
+	c.mu.Lock()
+	if c.m == nil {
+		c.m = map[string]dnsEntry{}
+	}
+	st, ok := c.freshLocked(key)
 	c.mu.Unlock()
 	if !ok {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		st = CheckDomain(ctx, domain, want)
+		st = c.doLookup(ctx, domain, want)
 		cancel()
 		c.mu.Lock()
-		c.m[key] = st
+		c.m[key] = dnsEntry{status: st, checkedAt: c.nowTime()}
 		c.mu.Unlock()
 	}
-	return st.Message
+	return st
+}
+
+func (c *dnsCache) reset() {
+	c.mu.Lock()
+	c.m = map[string]dnsEntry{}
+	c.mu.Unlock()
 }
 
 // localIPs are the interface addresses, the primary first.
@@ -198,7 +331,7 @@ func Run(o Options) (*Answers, error) {
 	// Never ask the terminal for its background colour: some SSH clients do not answer and the
 	// form would hang before it is drawn. Servers are administered from dark terminals anyway.
 	lipgloss.SetHasDarkBackground(true)
-	a := &Answers{Domain: o.Domain, Email: o.Email, Token: o.Token, Restore: o.Restore, PublicIP: o.PublicIP, Country: strings.ToUpper(o.Country),
+	a := &Answers{Domain: o.Domain, Email: o.Email, Token: o.Token, Restore: o.Restore, MigrateFrom: o.MigrateFrom, PublicIP: o.PublicIP, Country: strings.ToUpper(o.Country),
 		AdminLogin: "admin", GatewayListen: ":9443", LoginMode: "password"}
 	nodes := true
 	var sec []string
@@ -250,9 +383,12 @@ func Run(o Options) (*Answers, error) {
 			huh.NewOption("Всё на этом сервере: панель + VPN   · проще всего начать с этого", "aio"),
 			huh.NewOption("Только панель                       · VPN-ноды на других серверах", "panel"),
 			huh.NewOption("Восстановить из бэкапа              · переезд или возврат 1 в 1 (.tar.gz / .age)", "restore"),
+			huh.NewOption("Переезд со старой панели по токену  · перенос одной командой (vynm1.…)", "migrate"),
 			huh.NewOption("Только VPN-нода                     · нужен токен из панели", "node"),
 			huh.NewOption("Нода (ручная)                       · nginx и сеть вы настраиваете сами", "node-manual"))
-		if strings.TrimSpace(o.Restore) != "" {
+		if strings.TrimSpace(o.MigrateFrom) != "" {
+			a.Mode = "migrate"
+		} else if strings.TrimSpace(o.Restore) != "" {
 			a.Mode = "restore"
 		}
 	} else {
@@ -274,7 +410,7 @@ func Run(o Options) (*Answers, error) {
 	if o.Version != "" {
 		header += " · " + o.Version
 	}
-	if saved != nil && saved.Mode != "update" && saved.Mode != "uninstall" && o.Restore == "" {
+	if saved != nil && saved.Mode != "update" && saved.Mode != "uninstall" && o.Restore == "" && o.MigrateFrom == "" {
 		for _, m := range modes {
 			if m.Value == saved.Mode {
 				a.Mode = saved.Mode
@@ -291,7 +427,7 @@ func Run(o Options) (*Answers, error) {
 	// Pre-flight: verify systemd, free disk space and every default port required by the
 	// chosen mode before asking questions or installing packages. Reinstalls are exempt because
 	// vynel itself already holds those ports; manual nodes skip port checks.
-	if (a.Mode == "aio" || a.Mode == "panel" || a.Mode == "restore" || a.Mode == "node" || a.Mode == "node-manual") && !installed {
+	if (a.Mode == "aio" || a.Mode == "panel" || a.Mode == "restore" || a.Mode == "migrate" || a.Mode == "node" || a.Mode == "node-manual") && !installed {
 		if err := CheckPreflight(a.Mode); err != nil {
 			skipSave = true
 			_ = run(huh.NewGroup(
@@ -328,7 +464,7 @@ func Run(o Options) (*Answers, error) {
 		return a, nil
 	}
 
-	cache := &dnsCache{m: map[string]DNSStatus{}}
+	cache := newDNSCache()
 	ips := localIPs()
 	publicOf := func(ip string) string {
 		if ip == "" || isPrivate(ip) {
@@ -457,7 +593,7 @@ func Run(o Options) (*Answers, error) {
 						if a.Domain == "" && found != "" {
 							return domainHelp
 						}
-						if m := cache.check(a.Domain, publicOf(a.VPNIP)); m != "" {
+						if m := cache.peek(a.Domain, publicOf(a.VPNIP)); m != "" {
 							return m
 						}
 						return domainHelp
@@ -473,7 +609,7 @@ func Run(o Options) (*Answers, error) {
 						return validDomain(s)
 					}).
 					DescriptionFunc(func() string {
-						if m := cache.check(a.SubDomain, publicOf(a.SubIP)); m != "" {
+						if m := cache.peek(a.SubDomain, publicOf(a.SubIP)); m != "" {
 							return m
 						}
 						if a.Mode == "panel" {
@@ -491,6 +627,18 @@ func Run(o Options) (*Answers, error) {
 					Description("Enter — оставить подсказку. На него Let's Encrypt пишет о проблемах с сертификатами"))
 			groups = append(groups, huh.NewGroup(fields...).Title("Сервер и домены").
 				Description("Tab / ↓ — следующее поле, Shift+Tab — назад, Enter — дальше"))
+		case "migrate":
+			groups = append(groups, huh.NewGroup(
+				huh.NewInput().Title("Токен переезда со старой панели").Placeholder("vynm1.…").Value(&a.MigrateFrom).
+					Description("На старой панели: «Система → Настройки → Бэкап и переезд» или vynel admin migrate start").
+					Validate(func(s string) error {
+						s = strings.TrimSpace(s)
+						if !strings.HasPrefix(s, "vynm1.") || len(s) <= len("vynm1.") {
+							return errors.New("токен переезда должен начинаться с vynm1")
+						}
+						return nil
+					}),
+			).Title("Переезд со старой панели"))
 		case "node", "node-manual":
 			a.Manual = a.Mode == "node-manual"
 			groups = append(groups, huh.NewGroup(
@@ -705,26 +853,41 @@ func Run(o Options) (*Answers, error) {
 
 		// 5. Summary — run as its own single-select form after answers are finalized so huh never
 		// clips a Note+Confirm pair in small viewports or drops Enter on the final group.
-		action := "install"
-		title, yesLabel := "Проверьте параметры установки", "Установить"
-		if a.Mode == "harden" {
-			title, yesLabel = "Применить защиту сервера?", "Применить"
-		} else if selectedMode == "restore" {
-			title, yesLabel = "Проверьте параметры восстановления 1 в 1", "Восстановить и запустить"
-		}
-		sum := summary(a, domainOf(), nodes, sec, cache, publicOf, restored)
-		if err := run(huh.NewGroup(
-			huh.NewSelect[string]().Title(title).Description(sum).Value(&action).Options(
-				huh.NewOption(yesLabel, "install"),
+		var action string
+		for {
+			action = "install"
+			title, yesLabel := "Проверьте параметры установки", "Установить"
+			switch {
+			case a.Mode == "harden":
+				title, yesLabel = "Применить защиту сервера?", "Применить"
+			case selectedMode == "restore":
+				title, yesLabel = "Проверьте параметры восстановления 1 в 1", "Восстановить и запустить"
+			case selectedMode == "migrate":
+				title, yesLabel = "Проверьте параметры переезда", "Перенести и запустить"
+			}
+			sum, dnsOK := summaryReport(a, domainOf(), nodes, sec, cache, publicOf, restored)
+			opts := []huh.Option[string]{huh.NewOption(yesLabel, "install")}
+			if !dnsOK {
+				opts = append(opts, huh.NewOption("Перепроверить DNS", "recheck"))
+			}
+			opts = append(opts,
 				huh.NewOption("Изменить ответы", "edit"),
 				huh.NewOption("Отмена", "cancel"),
-			),
-		)); err != nil {
-			return nil, err
+			)
+			if err := run(huh.NewGroup(
+				huh.NewSelect[string]().Title(title).Description(sum).Value(&action).Options(opts...),
+			)); err != nil {
+				return nil, err
+			}
+			if action == "recheck" {
+				cache.reset()
+				continue
+			}
+			break
 		}
 		if action == "edit" {
-			if selectedMode == "restore" {
-				a.Mode = "restore"
+			if selectedMode == "restore" || selectedMode == "migrate" {
+				a.Mode = selectedMode
 			}
 			continue
 		}
@@ -738,7 +901,7 @@ func Run(o Options) (*Answers, error) {
 	if a.LoginMode != "link" {
 		a.SessionPaths = ""
 	}
-	if a.Email = strings.TrimSpace(a.Email); a.Email == "" && a.Domain != "" && a.Mode != "node" && a.Mode != "node-manual" {
+	if a.Email = strings.TrimSpace(a.Email); a.Email == "" && a.Domain != "" && a.Mode != "node" && a.Mode != "node-manual" && a.Mode != "migrate" {
 		a.Email = "admin@" + a.Domain
 	}
 	a.Country = strings.ToUpper(a.Country)
@@ -762,8 +925,11 @@ func Run(o Options) (*Answers, error) {
 			a.SSHPort = or(customPort, "random")
 		}
 	}
-	a.BotToken, a.Restore, a.UsersFile, a.Token = strings.TrimSpace(a.BotToken), strings.TrimSpace(a.Restore), strings.TrimSpace(a.UsersFile), strings.TrimSpace(a.Token)
+	a.BotToken, a.Restore, a.MigrateFrom, a.UsersFile, a.Token = strings.TrimSpace(a.BotToken), strings.TrimSpace(a.Restore), strings.TrimSpace(a.MigrateFrom), strings.TrimSpace(a.UsersFile), strings.TrimSpace(a.Token)
 	a.SubPath, a.PanelPath = cleanSubPath(a.SubPath), cleanPath(a.PanelPath)
+	if a.Mode == "migrate" {
+		a.Mode = "restore"
+	}
 	return a, nil
 }
 
@@ -819,7 +985,13 @@ func detectBackupCandidate() string {
 }
 
 func summary(a *Answers, domain string, nodes bool, sec []string, cache *dnsCache, publicOf func(string) string, restored *backup.SetupInfo) string {
+	text, _ := summaryReport(a, domain, nodes, sec, cache, publicOf, restored)
+	return text
+}
+
+func summaryReport(a *Answers, domain string, nodes bool, sec []string, cache *dnsCache, publicOf func(string) string, restored *backup.SetupInfo) (string, bool) {
 	var b strings.Builder
+	dnsOK := true
 	line := func(k, v string) { fmt.Fprintf(&b, "%-12s %s\n", k, v) }
 	switch a.Mode {
 	case "aio", "panel":
@@ -827,10 +999,18 @@ func summary(a *Answers, domain string, nodes bool, sec []string, cache *dnsCach
 		if a.VPNIP != "" || a.SubIP != "" {
 			line("IP", "VPN "+or(a.VPNIP, "все")+", панель "+or(a.SubIP, "все"))
 		}
-		line("Домен", domain+"  "+cache.check(domain, publicOf(a.VPNIP)))
+		domSt := cache.status(domain, publicOf(a.VPNIP))
+		if !domSt.OK {
+			dnsOK = false
+		}
+		line("Домен", domain+"  "+domSt.Message)
 		subDom := cleanDomain(a.SubDomain)
 		if subDom != "" && subDom != domain {
-			line("Домен ссылок", subDom+"  "+cache.check(subDom, publicOf(a.SubIP)))
+			subSt := cache.status(subDom, publicOf(a.SubIP))
+			if !subSt.OK {
+				dnsOK = false
+			}
+			line("Домен ссылок", subDom+"  "+subSt.Message)
 		}
 		if a.Mode == "aio" {
 			line("В клиентах", or(a.Name, countryName(a.Country))+" "+a.Country)
@@ -879,6 +1059,9 @@ func summary(a *Answers, domain string, nodes bool, sec []string, cache *dnsCach
 		if a.UsersFile != "" {
 			line("Пользователи", a.UsersFile)
 		}
+	case "migrate":
+		line("Токен", trim(strings.TrimSpace(a.MigrateFrom), 28))
+		line("Режим", "переезд со старой панели по токену (1 в 1)")
 	case "node", "node-manual":
 		line("Токен", trim(a.Token, 24))
 		if a.Manual {
@@ -894,7 +1077,7 @@ func summary(a *Answers, domain string, nodes bool, sec []string, cache *dnsCach
 		s = append(s, label)
 	}
 	line("Защита", or(strings.Join(s, ", "), map[bool]string{true: "не трогаем (ручная нода)", false: "ничего"}[a.Manual]))
-	return b.String()
+	return b.String(), dnsOK
 }
 
 func or(a, b string) string {
@@ -921,7 +1104,7 @@ func (a *Answers) Shell(w io.Writer) error {
 	vals := map[string]string{
 		"MODE": a.Mode, "DOMAIN": a.Domain, "SUB_DOMAIN": a.SubDomain, "EMAIL": a.Email, "NAME": a.Name, "COUNTRY": a.Country,
 		"PUBLIC_IP": a.PublicIP, "VPN_IP": a.VPNIP, "SUB_IP": a.SubIP, "GATEWAY_LISTEN": a.GatewayListen,
-		"ADMIN_LOGIN": a.AdminLogin, "BOT_TOKEN": a.BotToken, "RESTORE": a.Restore, "USERS_FILE": a.UsersFile, "TOKEN": a.Token,
+		"ADMIN_LOGIN": a.AdminLogin, "BOT_TOKEN": a.BotToken, "RESTORE": a.Restore, "MIGRATE_FROM": a.MigrateFrom, "USERS_FILE": a.UsersFile, "TOKEN": a.Token,
 		"BACKUP_PASSWORD": a.BackupPassword,
 		"FIREWALL":        a.Firewall, "SSH_KEYS_ONLY": a.SSHKeysOnly, "SSH_PORT": a.SSHPort, "PURGE": "0",
 		"MANUAL":   map[bool]string{true: "1", false: "0"}[a.Manual],

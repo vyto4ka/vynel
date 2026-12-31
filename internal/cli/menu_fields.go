@@ -79,7 +79,7 @@ func (m *commandMenu) arguments(cmd *cobra.Command) ([]string, error) {
 		var field huh.Field
 		choices := cmd.ValidArgs
 		if a.name == "KIND" {
-			choices = []string{"profile", "node", "inbound", "all"}
+			choices = []string{"template", "profile", "node", "node_exclude", "inbound", "all"}
 		}
 		if choices == nil {
 			if pickItems := m.entityChoices(cmd, a.name, args); len(pickItems) > 0 {
@@ -141,7 +141,21 @@ func (m *commandMenu) flags(cmd *cobra.Command) ([]string, error) {
 			break
 		}
 	}
-	message := "Откройте параметр, чтобы посмотреть описание и изменить значение.\nИзменения применятся только после выполнения команды."
+	if selected == ":continue" {
+		switch commandKey(cmd) {
+		case "admin user extend":
+			selected = "months"
+		case "admin node apply":
+			selected = "template"
+		}
+	}
+	toggleable := map[string]bool{}
+	for _, f := range flags {
+		if f.Name != "data-dir" && f.Name != "log-level" && f.Value.Type() == "bool" {
+			toggleable[f.Name] = true
+		}
+	}
+	message := "Откройте параметр, чтобы изменить значение (Пробел — быстро переключить флажок).\nИзменения применятся только после выполнения команды."
 	for {
 		items := []menuItem{{menuText{"Продолжить", "проверить параметры и перейти к выполнению"}, ":continue"}}
 		for _, f := range flags {
@@ -163,7 +177,7 @@ func (m *commandMenu) flags(cmd *cobra.Command) ([]string, error) {
 			return m.flagArguments(cmd, flags, values), nil
 		}
 		items = append(items, menuItem{menuText{title: "← Отменить действие"}, ":back"})
-		choice, err := m.pick(commandText(cmd).title+" — параметры", message, items, selected)
+		choice, toggled, err := m.pickToggle(commandText(cmd).title+" — параметры", message, items, selected, toggleable)
 		if err != nil {
 			return nil, err
 		}
@@ -192,6 +206,10 @@ func (m *commandMenu) flags(cmd *cobra.Command) ([]string, error) {
 			current, ok := values[f.Name]
 			if !ok {
 				current = menuDefault(f)
+			}
+			if toggled && f.Value.Type() == "bool" {
+				values[f.Name] = strconv.FormatBool(current != "true")
+				break
 			}
 			value, err := m.flagValue(cmd, f, current)
 			if errors.Is(err, errMenuBack) {
@@ -274,6 +292,35 @@ func (m *commandMenu) flagValue(cmd *cobra.Command, f *pflag.Flag, value string)
 		return strconv.FormatBool(on), nil
 	case f.Name == "scope":
 		return m.scopeValues(value)
+	case f.Name == "group":
+		if pickItems := m.flagEntityChoices(cmd, f.Name); len(pickItems) > 0 {
+			v, manual, err := m.multiEntityValues(t.title, t.description, pickItems, value)
+			if err != nil {
+				return "", err
+			}
+			if !manual {
+				return v, nil
+			}
+		}
+		field = huh.NewText().Title(t.title).Description(t.description + "\nAlt+Enter — новая строка, Enter — дальше").
+			Lines(5).Value(&value).Validate(validate)
+	case f.Name == "node" || f.Name == "profile" || f.Name == "template":
+		if pickItems := m.flagEntityChoices(cmd, f.Name); len(pickItems) > 0 {
+			opts := make([]menuItem, 0, len(pickItems)+2)
+			if !requiredMenuFlag(f) {
+				opts = append(opts, menuItem{menuText{"По умолчанию", "не указывать"}, ""})
+			}
+			opts = append(opts, pickItems...)
+			opts = append(opts, menuItem{menuText{"Ввести вручную…", "набрать значение с клавиатуры"}, ":manual"})
+			picked, err := m.pick(t.title, t.description, opts, value)
+			if err != nil {
+				return "", err
+			}
+			if picked != ":manual" {
+				return picked, nil
+			}
+		}
+		field = huh.NewInput().Title(t.title).Description(t.description).Value(&value).Validate(validate)
 	case len(flagChoices(f.Name)) > 0:
 		opts := []menuItem{}
 		if f.DefValue == "" {
@@ -357,6 +404,8 @@ func flagChoices(name string) []string {
 		return []string{"active", "disabled", "limited", "expired"}
 	case "channel":
 		return []string{"stable", "dev"}
+	case "mode":
+		return []string{"skip", "upsert", "rename"}
 	}
 	return nil
 }
@@ -365,10 +414,11 @@ func choiceLabel(value string) string {
 	labels := map[string]string{
 		"password": "Пароль", "link": "Одноразовые ссылки", "miniapp": "Telegram Mini App",
 		"open": "Открыть всем", "nodes": "Только нодам",
-		"profile": "Весь профиль", "node": "Вся нода", "inbound": "Один инбаунд", "all": "Все серверы",
+		"template": "Шаблон Xray", "profile": "Весь профиль", "node": "Вся нода", "node_exclude": "Исключить ноду", "inbound": "Один инбаунд", "all": "Все серверы",
 		"no": "Без сброса", "day": "Каждый день", "week": "Каждую неделю", "month": "Каждый месяц",
 		"active": "Активные", "disabled": "Отключённые", "limited": "Исчерпали трафик", "expired": "Истёк срок",
 		"stable": "Stable · опубликованные релизы", "dev": "Dev · сборки выбранной ветки",
+		"skip": "Пропустить существующих (skip)", "upsert": "Обновить существующих (upsert)", "rename": "Переименовать при совпадении (rename)",
 	}
 	if label, ok := labels[value]; ok {
 		return label

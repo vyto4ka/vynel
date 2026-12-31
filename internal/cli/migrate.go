@@ -83,7 +83,7 @@ func adminMigrateCmd() *cobra.Command {
 			}
 			w := cmd.OutOrStdout()
 			fmt.Fprintf(w, "token       %s\n", encoded)
-			fmt.Fprintf(w, "valid until %s (15m, single handoff)\n", time.Unix(st.ExpiresAt, 0).Format("15:04:05"))
+			fmt.Fprintf(w, "valid until %s (15m, single handoff)\n", time.Unix(st.ExpiresAt, 0).Format("15:04:05 MST"))
 			fmt.Fprintf(w, "nodes       %s\n", map[bool]string{true: "keep external nodes + CA", false: "exclude external nodes"}[st.KeepRemoteNodes])
 			fmt.Fprintf(w, "certs       %s\n", map[bool]string{true: "pack real TLS certs", false: "skip"}[st.IncludeCerts])
 			fmt.Fprintf(w, "\nRun on the new server:\n  %s --migrate-from '%s'\n", installCmd, encoded)
@@ -140,6 +140,12 @@ func adminMigrateCmd() *cobra.Command {
 	return c
 }
 
+var migrateNow = time.Now
+
+func defaultMigrationOutPath() string {
+	return fmt.Sprintf("vynel-migration-%s.tar.gz", migrateNow().Format("20060102-150405"))
+}
+
 func migrateCmd() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "migrate",
@@ -156,11 +162,12 @@ func migrateCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if strings.TrimSpace(outPath) == "" {
-				return fmt.Errorf("--out is required")
+			dst := strings.TrimSpace(outPath)
+			if dst == "" {
+				dst = defaultMigrationOutPath()
 			}
 			res, err := backup.PullMigration(cmd.Context(), tok, backup.PullOptions{
-				OutPath:  outPath,
+				OutPath:  dst,
 				SourceIP: sourceIP,
 				URL:      overrideURL,
 			})
@@ -179,7 +186,7 @@ func migrateCmd() *cobra.Command {
 			return nil
 		},
 	}
-	pull.Flags().StringVarP(&outPath, "out", "o", "", "destination archive path")
+	pull.Flags().StringVarP(&outPath, "out", "o", "", "destination archive path (default: vynel-migration-<timestamp>.tar.gz)")
 	pull.Flags().StringVar(&sourceIP, "source-ip", "", "connect to this source IP directly (keeps TLS SNI and Host)")
 	pull.Flags().StringVar(&overrideURL, "url", "", "override source panel URL from the token")
 

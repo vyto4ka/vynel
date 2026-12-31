@@ -82,6 +82,7 @@ func (a *Answers) restore(s *Answers, fixed Options) {
 	keep(&a.Email, s.Email, fixed.Email)
 	keep(&a.Token, s.Token, fixed.Token)
 	keep(&a.Restore, s.Restore, fixed.Restore)
+	keep(&a.MigrateFrom, s.MigrateFrom, fixed.MigrateFrom)
 	for _, f := range []struct {
 		dst *string
 		src string

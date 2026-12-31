@@ -60,7 +60,7 @@ func RequiredPorts(mode string) []PortSpec {
 			{Port: 10085, Bind: "127.0.0.1", Role: "Xray API"},
 			{Port: 443, Protocol: "udp", Role: "Hysteria2"},
 		}
-	case "restore":
+	case "restore", "migrate":
 		// Before the backup is unpacked we do not know whether it is aio or panel;
 		// check the common ports here. The installer checks the archived gateway and
 		// mode-specific listeners before applying the restore.

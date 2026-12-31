@@ -74,9 +74,11 @@ func versionCmd() *cobra.Command {
 func installCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "install",
-		Short: "Installer (for now: scripts/install.sh, docs/INSTALL_GUIDE.md)",
-		RunE: func(*cobra.Command, []string) error {
-			return errors.New("use scripts/install.sh for now (menu: all-in-one, panel, node, update, uninstall); the built-in installer is roadmap stage 9")
+		Short: "Print the server installer command",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			fmt.Fprintln(cmd.OutOrStdout(), "Run the installer on the server as root:")
+			fmt.Fprintln(cmd.OutOrStdout(), "  bash <(curl -fsSL https://github.com/vyto4ka/vynel/releases/latest/download/install.sh)")
+			return nil
 		},
 	}
 }

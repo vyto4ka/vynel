@@ -790,4 +790,34 @@ rc=0; out="$(run_port_test "$ss_gw_ipv6" aio "[::1]:9443" 2>&1)" || rc=$?
 got_summary="$(bash -c "$cert_summary_fn; CERT_OK=1 CERT_FAIL_REASON='' ; a=\"\$(cert_summary_text)\"; CERT_OK=0 CERT_FAIL_REASON=nginx; b=\"\$(cert_summary_text)\"; CERT_OK=0 CERT_FAIL_REASON=service; c=\"\$(cert_summary_text)\"; CERT_OK=0 CERT_FAIL_REASON=''; d=\"\$(cert_summary_text)\"; printf '%s|%s|%s|%s' \"\$a\" \"\$b\" \"\$c\" \"\$d\"")"
 [[ "$got_summary" == "выпущен|не выпущен — nginx не запустился"* && "$got_summary" == *"служба vynel не запущена"* && "$got_summary" == *"проверьте DNS и порт 80" ]] || bad "cert_summary_text unexpected: $got_summary"
 
+# ---- --flag=value and missing value errors ----
+rc=0; bash scripts/install.sh --gh-proxy=http://insecure.example/ >/dev/null 2>&1 || rc=$?
+[[ "$rc" == 2 ]] || bad "--gh-proxy=http:// exited with $rc, want 2"
+rc=0; miss_out="$(bash scripts/install.sh --domain 2>&1)" || rc=$?
+[[ "$rc" -ne 0 && "$miss_out" == *"missing value for --domain"* ]] || bad "missing value for --domain not reported (rc=$rc): $miss_out"
+rc=0; miss_out="$(bash scripts/install.sh --mode aio --email 2>&1)" || rc=$?
+[[ "$rc" -ne 0 && "$miss_out" == *"missing value for --email"* ]] || bad "missing value for --email not reported (rc=$rc): $miss_out"
+
+# ---- summary uses safe backup command and prints credentials at the end ----
+if grep -q 'скопировать папку' scripts/install.sh; then
+  bad "install.sh still recommends copying data folder as backup"
+fi
+grep -q 'бэкап: vynel admin backup' scripts/install.sh || bad "install.sh missing 'vynel admin backup' hint"
+grep -q 'wait_active vynel-node 30 ready' scripts/install.sh || bad "do_node does not wait for vynel-node readiness socket"
+
+# ---- wait_cert skips 300s hang when DNS mismatches (even without RESTORE) ----
+wait_cert_fn="$(sed -n '/^wait_cert()/,/^}/p' scripts/install.sh)"
+[[ -n "$wait_cert_fn" ]] || bad "wait_cert not found in install.sh"
+rc=0
+wc_out="$(bash -c "
+  set -euo pipefail
+  RESTORE='' PUBLIC_IP='203.0.113.10' CERT_OK=1
+  pink() { printf '%s\n' \"\$*\"; }
+  resolve() { echo '198.51.100.99'; }
+  info() { exit 99; }
+  $wait_cert_fn
+  wait_cert example.com 203.0.113.10
+" 2>&1)" || rc=$?
+[[ "$rc" -eq 1 && "$wc_out" == *"ожидание сертификата пропущено"* ]] || bad "wait_cert did not skip on DNS mismatch (rc=$rc): $wc_out"
+
 exit $fail

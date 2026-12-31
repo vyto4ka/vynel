@@ -245,13 +245,21 @@ func (m *commandMenu) entityChoices(cmd *cobra.Command, argName string, prev []s
 		for _, u := range us {
 			items = append(items, menuItem{menuText{u.Username, u.Status}, u.Username})
 		}
-	case argName == "CODE" || argName == "NODE" || (argName == "REF" && len(prev) == 2 && prev[1] == "node"):
+	case argName == "CODE" || argName == "NODE" || (argName == "REF" && len(prev) == 2 && (prev[1] == "node" || prev[1] == "node_exclude")):
 		ns, err := svc.NodeStatuses(ctx, nil)
 		if err != nil {
 			return nil
 		}
 		for _, s := range ns {
 			items = append(items, menuItem{menuText{s.Node.Code, s.Node.Name + " · " + s.State()}, s.Node.Code})
+		}
+	case argName == "REF" && len(prev) == 2 && prev[1] == "template":
+		ts, err := svc.XrayTemplates(ctx)
+		if err != nil {
+			return nil
+		}
+		for _, t := range ts {
+			items = append(items, menuItem{menuText{t.ID, t.Title}, t.ID})
 		}
 	case argName == "TAG" || (argName == "REF" && len(prev) == 2 && prev[1] == "inbound"):
 		nis, err := svc.NodeInbounds(ctx, 0)
@@ -292,6 +300,74 @@ func (m *commandMenu) entityChoices(cmd *cobra.Command, argName string, prev []s
 			}
 			id := strconv.FormatInt(t.ID, 10)
 			items = append(items, menuItem{menuText{id + " · " + t.Name, t.Prefix + "…"}, id})
+		}
+	}
+	return items
+}
+
+func (m *commandMenu) flagEntityChoices(cmd *cobra.Command, flagName string) []menuItem {
+	svc, closeFn, err := m.readPanel()
+	if err != nil {
+		return nil
+	}
+	defer closeFn()
+	ctx := m.root.Context()
+	var items []menuItem
+	switch flagName {
+	case "node":
+		ns, err := svc.NodeStatuses(ctx, nil)
+		if err != nil {
+			return nil
+		}
+		for _, s := range ns {
+			items = append(items, menuItem{menuText{s.Node.Code, s.Node.Name + " · " + s.State()}, s.Node.Code})
+		}
+	case "profile":
+		ps, err := svc.Profiles(ctx)
+		if err != nil {
+			return nil
+		}
+		for _, p := range ps {
+			items = append(items, menuItem{menuText{p.Name, p.TemplateID}, p.Name})
+		}
+	case "group":
+		gs, err := svc.Groups(ctx)
+		if err != nil {
+			return nil
+		}
+		for _, g := range gs {
+			items = append(items, menuItem{menuText{title: g.Name}, g.Name})
+		}
+	case "template":
+		switch commandKey(cmd) {
+		case "admin node apply":
+			ts, err := svc.XrayTemplates(ctx)
+			if err != nil {
+				return nil
+			}
+			for _, t := range ts {
+				items = append(items, menuItem{menuText{t.ID, t.Title}, t.ID})
+			}
+		case "admin profile add":
+			ts, err := svc.ProfileTemplates(ctx)
+			if err != nil {
+				return nil
+			}
+			for _, t := range ts {
+				items = append(items, menuItem{menuText{t.ID, t.Title}, t.ID})
+			}
+		case "admin user add":
+			ts, err := svc.UserTemplates(ctx)
+			if err != nil {
+				return nil
+			}
+			for _, t := range ts {
+				desc := fmt.Sprintf("%dm %dd", t.ExpireMonths, t.ExpireDays)
+				if t.IsDefault {
+					desc += " · по умолчанию"
+				}
+				items = append(items, menuItem{menuText{t.Name, desc}, t.Name})
+			}
 		}
 	}
 	return items
