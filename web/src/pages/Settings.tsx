@@ -1,8 +1,10 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { BackupInfo, del, get, MigrationStatus, MigrationTokenResponse, Network, NetRole, post, put, Setting, UpdateInfo } from '../api'
 import { getCacheEntry, invalidateCache, setCacheEntry } from '../cache'
 import { dateTime, fmtVersion } from '../format'
+import { useDemo, useEngineer } from '../mode'
 import { PortCheckStatus, PortSettingKey, usePortCheck } from '../portcheck'
+import { useUnsavedChanges } from '../unsaved'
 import { LogTarget, UpdateChip, UpdateLog, useCheckUpdates, useRunUpdate, useUpdates } from '../updates'
 import { Badge, CopyField, Field, Icon, Info, Loading, Modal, Select, Switch, useAction, useConfirm, useLoad, useToast } from '../ui'
 import { t, Trans } from '../i18n'
@@ -15,8 +17,81 @@ export function Settings() {
   const settings = useLoad(() => get<Setting[]>('settings'), [], 0, { cacheKey: 'settings', staleTimeMs: 30000 })
   const network = useLoad(() => get<Network>('network'), [], 0, { cacheKey: 'network', staleTimeMs: 5 * 60 * 1000 })
   const backupInfo = useLoad(() => get<BackupInfo>('backup/info'), [], 0, { cacheKey: 'backup:info', staleTimeMs: 30000 })
+  const [drafts, setDrafts] = useState<Record<string, string>>({})
+  const [portBlocked, setPortBlocked] = useState<Record<string, boolean>>({})
+  const [savingAll, setSavingAll] = useState(false)
+  const act = useAction()
+  const confirm = useConfirm()
+  const toast = useToast()
+
+  const setDraft = useCallback((key: string, val: string, initial: string) => {
+    setDrafts((prev) => {
+      if (val === initial) {
+        if (!(key in prev)) return prev
+        const next = { ...prev }
+        delete next[key]
+        return next
+      }
+      return { ...prev, [key]: val }
+    })
+  }, [])
+
+  const clearDraft = useCallback((key: string) => {
+    setDrafts((prev) => {
+      if (!(key in prev)) return prev
+      const next = { ...prev }
+      delete next[key]
+      return next
+    })
+  }, [])
+
+  const setRowPortBlocked = useCallback((key: string, blocked: boolean) => {
+    setPortBlocked((prev) => (prev[key] === blocked ? prev : { ...prev, [key]: blocked }))
+  }, [])
+
+  const data = settings.data || []
+  const dirtySettings = data.filter((s) => s.key in drafts && drafts[s.key] !== (s.value ?? ''))
+  const dirtyCount = dirtySettings.length
+  const anyPortBlocked = dirtySettings.some((s) => portBlocked[s.key])
+  useUnsavedChanges(dirtyCount > 0)
+
   if (!settings.data) return <Loading error={settings.error} />
-  const data = settings.data
+
+  const saveAll = async () => {
+    if (savingAll || dirtyCount === 0 || anyPortBlocked) return
+    if (dirtySettings.some((s) => s.movesPanel) && !(await confirm(t('settings.the_panel_will_move_to_2'), t('common.change'), false))) return
+    setSavingAll(true)
+    const ordered = [...dirtySettings].sort((a, b) => Number(Boolean(a.movesPanel)) - Number(Boolean(b.movesPanel)))
+    const savedKeys: string[] = []
+    let touchedPort = false
+    let redirectUrl = ''
+    try {
+      for (const s of ordered) {
+        const r = await act(() => put<{ webUrl: string }>('settings', { key: s.key, value: drafts[s.key] }))
+        if (r === undefined) break
+        savedKeys.push(s.key)
+        if (s.key === 'sub.port' || s.key === 'web.port') touchedPort = true
+        if (s.movesPanel && r.webUrl) redirectUrl = r.webUrl
+      }
+      if (savedKeys.length > 0) {
+        setDrafts((prev) => {
+          const next = { ...prev }
+          savedKeys.forEach((k) => { delete next[k] })
+          return next
+        })
+        if (touchedPort) invalidateCache(['subscription', 'settings', 'network'])
+        toast(t('settings.saved_all', { n: savedKeys.length }))
+        if (redirectUrl && redirectUrl !== location.origin + location.pathname) {
+          location.href = redirectUrl + '#/settings'
+          return
+        }
+        settings.reload()
+      }
+    } finally {
+      setSavingAll(false)
+    }
+  }
+
   const sections = [...new Set(data.map((s) => s.section))]
   const leftSections = sections.filter((_, i) => i % 2 === 0)
   const rightSections = sections.filter((_, i) => i % 2 === 1)
@@ -25,7 +100,17 @@ export function Settings() {
     <div key={sec} className="card">
       <div className="card-head"><h3>{sec}</h3></div>
       <div className="card-pad">
-        {data.filter((s) => s.section === sec).map((s) => <SettingRow key={s.key + (s.value ?? '')} s={s} hasLocalNode={hasLocalNode} onSaved={settings.reload} />)}
+        {data.filter((s) => s.section === sec).map((s) => (
+          <SettingRow
+            key={s.key}
+            s={s}
+            draftValue={s.key in drafts ? drafts[s.key] : undefined}
+            onDraftChange={setDraft}
+            onPortBlockedChange={setRowPortBlocked}
+            hasLocalNode={hasLocalNode}
+            onSaved={() => { clearDraft(s.key); settings.reload() }}
+          />
+        ))}
       </div>
     </div>
   )
@@ -44,6 +129,39 @@ export function Settings() {
       <div className="settings-full">
         <AboutCard />
       </div>
+      {dirtyCount >= 2 && (
+        <div
+          className="settings-full"
+          style={{
+            position: 'sticky',
+            bottom: 16,
+            zIndex: 22,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+            flexWrap: 'wrap',
+            padding: '10px 16px',
+            borderRadius: 'var(--shape-md)',
+            background: 'var(--container-highest)',
+            border: '1px solid color-mix(in srgb, var(--warning) 45%, var(--outline-variant))',
+            boxShadow: 'var(--elev-3)',
+          }}
+        >
+          <span className="amber-text" style={{ fontWeight: 500 }}>
+            {t('settings.unsaved_changes_count', { n: dirtyCount })}
+          </span>
+          <div className="row" style={{ gap: 8 }}>
+            <button type="button" className="btn ghost sm" disabled={savingAll} onClick={() => setDrafts({})}>
+              {t('common.revert')}
+            </button>
+            <button type="button" className="btn primary sm" disabled={savingAll || anyPortBlocked} onClick={saveAll}>
+              {savingAll ? <span className="spinner" /> : null}
+              {t('settings.save_all')}
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   )
 }
@@ -356,6 +474,7 @@ function RoleChips({ roles }: { roles: NetRole[] }) {
 }
 
 function NetworkCard({ data, error, reload }: { data: Network | null; error: string | null; reload: () => void }) {
+  const { demo } = useDemo()
   return (
     <div className="card">
       <div className="card-head">
@@ -369,11 +488,11 @@ function NetworkCard({ data, error, reload }: { data: Network | null; error: str
               {data.domains.map((d) => (
                 <div key={d.name} className="dns-row">
                   <Badge color={d.ok ? 'green' : 'red'} dot>{d.ok ? t('settings.dns_is_fine') : d.error || t('common.error')}</Badge>
-                  <span className="mono">{d.name}</span>
+                  <span className="mono">{demo ? '•••' : d.name}</span>
                   <span className="muted small">{purposeNames[d.purpose]}{d.purpose === 'node' ? ` ${d.node}` : ''}</span>
                   <span className="small text-2" style={{ flex: '1 1 auto', textAlign: 'right' }}>
-                    {d.resolved.length > 0 ? <>→{'\u00a0'}<span className="mono">{d.resolved.join(', ')}</span></> : null}
-                    {!d.ok && d.expected.length > 0 && <>{' '}<Trans k="settings.needs" v={{ join: d.expected.join(t('settings.or')) }} /></>}
+                    {d.resolved.length > 0 ? <>→{'\u00a0'}<span className="mono">{demo ? '•••' : d.resolved.join(', ')}</span></> : null}
+                    {!d.ok && d.expected.length > 0 && <>{' '}<Trans k="settings.needs" v={{ join: demo ? '•••' : d.expected.join(t('settings.or')) }} /></>}
                   </span>
                 </div>
               ))}
@@ -382,7 +501,11 @@ function NetworkCard({ data, error, reload }: { data: Network | null; error: str
           )}
           {data.nodes.map((n) => (
             <div key={n.id} className="net-node">
-              <div className="net-node-head"><b>{n.name}</b> <span className="muted mono small">{n.code}</span> {n.local && <Badge>{t('settings.panel_server')}</Badge>}</div>
+              <div className="net-node-head">
+                <a href={`#/nodes/${n.id}`}><b>{n.name}</b></a>{' '}
+                <span className="muted mono small">{n.code}</span>{' '}
+                {n.local && <Badge>{t('settings.panel_server')}</Badge>}
+              </div>
               {n.allRoles.length > 0 && <div className="small text-2" style={{ margin: '4px 0 8px' }}>{t('settings.on_all_addresses')}{' '}<RoleChips roles={n.allRoles} /></div>}
               {n.addresses.length === 0 ? <div className="muted small">{t('settings.the_node_has_not_reported')}</div> : (
                 <div className="table-wrap">
@@ -390,7 +513,7 @@ function NetworkCard({ data, error, reload }: { data: Network | null; error: str
                     <tbody>
                       {n.addresses.map((a) => (
                         <tr key={a.id}>
-                          <td className="mono nowrap" style={{ width: 170 }}>{a.ip}{a.primary && <span className="muted">{' '}{t('settings.primary')}</span>}</td>
+                          <td className="mono nowrap" style={{ width: 170 }}>{demo ? '•••' : a.ip}{a.primary && <span className="muted">{' '}{t('settings.primary')}</span>}</td>
                           <td className="small muted nowrap" style={{ width: 90 }}>{a.interface || '—'}{!a.onInterface && <div className="pink-text">{t('settings.not_on_the_interface')}</div>}</td>
                           <td><div className="row" style={{ gap: 4 }}><RoleChips roles={a.roles} /></div></td>
                         </tr>
@@ -408,10 +531,25 @@ function NetworkCard({ data, error, reload }: { data: Network | null; error: str
   )
 }
 
-function SettingRow({ s, hasLocalNode, onSaved }: { s: Setting; hasLocalNode: boolean; onSaved: () => void }) {
+function SettingRow({
+  s,
+  draftValue,
+  onDraftChange,
+  onPortBlockedChange,
+  hasLocalNode,
+  onSaved,
+}: {
+  s: Setting
+  draftValue: string | undefined
+  onDraftChange: (key: string, val: string, initial: string) => void
+  onPortBlockedChange: (key: string, blocked: boolean) => void
+  hasLocalNode: boolean
+  onSaved: () => void
+}) {
   const initial = s.value ?? ''
-  const [val, setValue] = useState(initial)
+  const val = draftValue ?? initial
   const [checkedPort, setCheckedPort] = useState(false)
+  const eng = useEngineer()
   const act = useAction()
   const confirm = useConfirm()
   const dirty = val !== initial
@@ -421,6 +559,12 @@ function SettingRow({ s, hasLocalNode, onSaved }: { s: Setting; hasLocalNode: bo
   const portKey: PortSettingKey | null = s.key === 'sub.port' || s.key === 'web.port' ? s.key : null
   const portCheck = usePortCheck(portKey ?? 'sub.port', val, !!portKey && (dirty || checkedPort))
   const portBlocked = !!portKey && dirty && (portCheck.checking || !!portCheck.error || !portCheck.result?.available)
+
+  useEffect(() => {
+    if (portKey) onPortBlockedChange(s.key, portBlocked)
+  }, [portKey, s.key, portBlocked, onPortBlockedChange])
+
+  const setValue = (next: string) => onDraftChange(s.key, next, initial)
 
   const save = async (v: string) => {
     if (portKey && portBlocked) return
@@ -441,7 +585,11 @@ function SettingRow({ s, hasLocalNode, onSaved }: { s: Setting; hasLocalNode: bo
       <div className="field">
         <div className="row between" style={{ flexWrap: 'nowrap' }}>
           <div style={{ minWidth: 0 }}>
-            <div>{s.title}{s.help && <Info>{s.help}</Info>}</div>
+            <div title={eng ? undefined : s.key}>
+              {s.title}
+              {eng && s.title !== s.key && <span className="muted mono small" style={{ marginLeft: 6, fontWeight: 400 }}>{s.key}</span>}
+              {s.help && <Info>{s.help}</Info>}
+            </div>
             {s.hint && <div className="help muted small">{s.hint}</div>}
           </div>
           <Switch checked={on} onChange={(v) => save(v ? 'true' : 'false')} />
@@ -452,7 +600,9 @@ function SettingRow({ s, hasLocalNode, onSaved }: { s: Setting; hasLocalNode: bo
   const defaultLabel = ip ? (s.key === 'web.address' ? t('settings.same_as_subscriptions') : t('common.all_addresses')) : t('common.default_2', { v: s.default ? ` (${s.default})` : '' })
   const label = s.title === s.key
     ? <span className="mono">{s.key}</span>
-    : <><span>{s.title}</span><span className="muted mono" style={{ fontWeight: 400 }}>{s.key}</span></>
+    : eng
+      ? <><span>{s.title}</span><span className="muted mono" style={{ fontWeight: 400 }}>{s.key}</span></>
+      : <span title={s.key}>{s.title}</span>
   const help = decoyLink ? (
     <>
       {s.hint ? <>{s.hint}{' '}</> : null}

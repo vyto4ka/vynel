@@ -106,6 +106,9 @@ export default {
   port_status_shared: 'Shared',
   port_status_busy: 'Unavailable',
   port_invalid_range: 'Port must be a number from 1 to 65535',
+  unsaved_changes_count: 'Unsaved changes ({n})',
+  save_all: 'Save all',
+  saved_all: 'Settings saved: {n}',
 }
 
 

@@ -33,4 +33,5 @@ export default {
   user: 'пользователь',
   user_hwid_model_ip: 'Пользователь, HWID, модель, IP',
   user_or_ip: 'Пользователь или IP',
+  open_user: 'Открыть карточку пользователя',
 }

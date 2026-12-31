@@ -292,7 +292,11 @@ function NodeLoadCard({ n, d }: { n: LoadNodeSeries; d: LoadT }) {
       <div className="card-head">
         <div>
           <h3>
-            <span style={{ fontSize: 18 }}>{n.flag || <Icon name="globe" size={16} />}</span> {n.name} <span className="muted small">{n.code}</span>
+            <a href={`#/nodes/${n.id}`} className="row" style={{ gap: 6, flexWrap: 'nowrap' }}>
+              <span style={{ fontSize: 18 }}>{n.flag || <Icon name="globe" size={16} />}</span>
+              <span>{n.name}</span>
+              <span className="muted small">{n.code}</span>
+            </a>
           </h3>
           {last ? (
             <div className="card-sub load-now">

@@ -1,12 +1,35 @@
-import { useState } from 'react'
-import { del, get, Delivery, Integrations, patch, post, Webhook } from '../api'
+import { Fragment, useState } from 'react'
+import { del, get, Delivery, Integrations, patch, post, RetryFailedDeliveriesResult, Webhook } from '../api'
 import { ago, dateTime } from '../format'
 import { Badge, CopyField, Empty, Field, Icon, Info, Menu, Modal, Switch, useAction, useConfirm, useLoad, useToast } from '../ui'
-import { t, Trans } from '../i18n'
+import { Key, t, Trans } from '../i18n'
 import { SnippetLang, snippetLangs, verifySnippets } from '../apiSnippets'
 
 // Event groups for the checkboxes: «user.*» takes every user event, also the ones added later.
 const groups = ['user.*', 'node.*', 'group.*']
+
+const eventText: Record<string, Key> = {
+  'user.created': 'integrations.ev_user_created',
+  'user.deleted': 'integrations.ev_user_deleted',
+  'user.extended': 'integrations.ev_user_extended',
+  'user.expiry_changed': 'integrations.ev_user_expiry_changed',
+  'user.limit_changed': 'integrations.ev_user_limit_changed',
+  'user.traffic_reset': 'integrations.ev_user_traffic_reset',
+  'user.groups_changed': 'integrations.ev_user_groups_changed',
+  'user.updated': 'integrations.ev_user_updated',
+  'user.credentials_changed': 'integrations.ev_user_credentials_changed',
+  'user.status_changed': 'integrations.ev_user_status_changed',
+  'user.enabled': 'integrations.ev_user_enabled',
+  'user.disabled': 'integrations.ev_user_disabled',
+  'node.created': 'integrations.ev_node_created',
+  'node.updated': 'integrations.ev_node_updated',
+  'node.deleted': 'integrations.ev_node_deleted',
+  'node.online': 'integrations.ev_node_online',
+  'node.offline': 'integrations.ev_node_offline',
+  'group.created': 'integrations.ev_group_created',
+  'group.updated': 'integrations.ev_group_updated',
+  'group.deleted': 'integrations.ev_group_deleted',
+}
 
 export function Webhooks({ d, reload }: { d: Integrations; reload: () => void }) {
   const [form, setForm] = useState<Webhook | 'new' | null>(null)
@@ -20,6 +43,20 @@ export function Webhooks({ d, reload }: { d: Integrations; reload: () => void })
     const r = await act(() => post<Delivery>(`integrations/webhooks/${h.id}/test`))
     if (r) toast(r.state === 'ok' ? t('integrations.test_ok', { status: r.status, ms: r.tookMs }) : t('integrations.test_fail', { error: r.error }), r.state !== 'ok')
     reload()
+  }
+
+  const reenable = async (h: Webhook) => {
+    const r = await act(
+      () => patch<Webhook>(`integrations/webhooks/${h.id}`, {
+        name: h.name,
+        url: h.url,
+        events: h.events,
+        enabled: true,
+        allowPrivate: h.allowPrivate,
+      }),
+      t('integrations.hook_reenabled'),
+    )
+    if (r) reload()
   }
 
   return (
@@ -52,6 +89,11 @@ export function Webhooks({ d, reload }: { d: Integrations; reload: () => void })
                       </div>
                     </td>
                     <td className="nowrap" style={{ textAlign: 'right' }}>
+                      {!h.enabled && h.offReason && (
+                        <>
+                          <button type="button" className="btn sm primary" onClick={() => reenable(h)}>{t('integrations.hook_reenable')}</button>{' '}
+                        </>
+                      )}
                       <button className="btn sm" onClick={() => test(h)}>{t('integrations.send_test')}</button>{' '}
                       <button className="btn sm" onClick={() => setLog(h)}>{t('integrations.deliveries')}</button>{' '}
                       <Menu title={h.name} items={[
@@ -89,22 +131,33 @@ export function Webhooks({ d, reload }: { d: Integrations; reload: () => void })
 }
 
 function HookForm({ d, hook, onClose, onSaved }: { d: Integrations; hook: Webhook | null; onClose: () => void; onSaved: (h?: Webhook) => void }) {
+  const initialAll = !hook || hook.events.length === 0 || hook.events.includes('*')
+  const initialEvents = hook ? hook.events.filter((e) => e !== '*') : []
   const [name, setName] = useState(hook?.name ?? '')
   const [url, setUrl] = useState(hook?.url ?? '')
-  const [events, setEvents] = useState<string[]>(hook ? hook.events.filter((e) => e !== '*') : [])
+  const [allEvents, setAllEvents] = useState(initialAll)
+  const [events, setEvents] = useState<string[]>(initialEvents)
   const [enabled, setEnabled] = useState(hook?.enabled ?? true)
   const [priv, setPriv] = useState(hook?.allowPrivate ?? false)
   const act = useAction()
   const toggle = (e: string, on: boolean) => setEvents(on ? [...events, e] : events.filter((x) => x !== e))
   const covered = (e: string) => events.some((g) => g.endsWith('*') && e.startsWith(g.slice(0, -1)))
+  const dirty =
+    name !== (hook?.name ?? '') ||
+    url !== (hook?.url ?? '') ||
+    allEvents !== initialAll ||
+    enabled !== (hook?.enabled ?? true) ||
+    priv !== (hook?.allowPrivate ?? false) ||
+    JSON.stringify([...events].sort()) !== JSON.stringify([...initialEvents].sort())
+
   const save = async () => {
-    const body = { name, url, events, enabled, allowPrivate: priv }
+    const body = { name, url, events: allEvents ? ['*'] : events, enabled, allowPrivate: priv }
     const r = await act(() => hook ? patch<Webhook>(`integrations/webhooks/${hook.id}`, body) : post<Webhook>('integrations/webhooks', body), hook ? t('integrations.token_saved') : undefined)
     if (r) onSaved(hook ? undefined : r)
   }
   return (
-    <Modal title={hook ? t('integrations.edit_webhook', { name: hook.name }) : t('integrations.add_webhook')} onClose={onClose}
-      footer={<><button className="btn ghost" onClick={onClose}>{t('integrations.cancel')}</button><button className="btn primary" disabled={!name.trim() || !url.trim()} onClick={save}>{hook ? t('integrations.save') : t('integrations.add_webhook')}</button></>}>
+    <Modal title={hook ? t('integrations.edit_webhook', { name: hook.name }) : t('integrations.add_webhook')} onClose={onClose} dirty={dirty}
+      footer={<><button className="btn ghost" onClick={onClose}>{t('integrations.cancel')}</button><button className="btn primary" disabled={!name.trim() || !url.trim() || (!allEvents && events.length === 0)} onClick={save}>{hook ? t('integrations.save') : t('integrations.add_webhook')}</button></>}>
       <Field label={t('integrations.f_name')}>
         <input className="input" value={name} maxLength={64} autoFocus onChange={(e) => setName(e.target.value)} />
       </Field>
@@ -113,19 +166,36 @@ function HookForm({ d, hook, onClose, onSaved }: { d: Integrations; hook: Webhoo
       </Field>
       <Field label={t('integrations.f_events')} info={t('integrations.f_events_info')}>
         <div style={{ display: 'grid', gap: 10 }}>
-          {groups.map((g) => (
-            <div key={g}>
-              <label className="check"><input type="checkbox" checked={events.includes(g)} onChange={(e) => toggle(g, e.target.checked)} /><b className="mono">{g}</b></label>
-              <div className="row" style={{ gap: 4, marginLeft: 28 }}>
-                {d.events.filter((e) => e.startsWith(g.slice(0, -1))).map((e) => (
-                  <label key={e} className="check small" style={{ marginRight: 12, opacity: covered(e) ? 0.5 : 1 }}>
-                    <input type="checkbox" checked={covered(e) || events.includes(e)} disabled={covered(e)} onChange={(x) => toggle(e, x.target.checked)} />
-                    <span className="mono">{e}</span>
-                  </label>
-                ))}
+          <label className="check">
+            <input type="checkbox" checked={allEvents} onChange={(e) => setAllEvents(e.target.checked)} />
+            <b>{t('integrations.f_events_all')}</b>{' '}
+            <span className="mono muted small">(*)</span>
+          </label>
+          <div style={{ display: 'grid', gap: 10, opacity: allEvents ? 0.5 : 1 }}>
+            {groups.map((g) => (
+              <div key={g}>
+                <label className="check">
+                  <input type="checkbox" checked={allEvents || events.includes(g)} disabled={allEvents} onChange={(e) => toggle(g, e.target.checked)} />
+                  <b className="mono">{g}</b>
+                </label>
+                <div style={{ display: 'grid', gap: 2, marginLeft: 26 }}>
+                  {d.events.filter((e) => e.startsWith(g.slice(0, -1))).map((e) => {
+                    const isCovered = allEvents || covered(e)
+                    const desc = eventText[e] ? t(eventText[e]) : ''
+                    return (
+                      <label key={e} className="check small" style={{ opacity: !allEvents && covered(e) ? 0.55 : 1, alignItems: 'baseline' }}>
+                        <input type="checkbox" checked={isCovered || events.includes(e)} disabled={isCovered} onChange={(x) => toggle(e, x.target.checked)} />
+                        <span>
+                          <span className="mono">{e}</span>
+                          {desc && <span className="muted"> — {desc}</span>}
+                        </span>
+                      </label>
+                    )
+                  })}
+                </div>
               </div>
-            </div>
-          ))}
+            ))}
+          </div>
         </div>
       </Field>
       <Field label={<>{t('integrations.f_allow_private')}</>} info={t('integrations.f_allow_private_info')}>
@@ -141,40 +211,89 @@ function HookForm({ d, hook, onClose, onSaved }: { d: Integrations; hook: Webhoo
 
 function Deliveries({ hook, onClose }: { hook: Webhook; onClose: () => void }) {
   const list = useLoad(() => get<Delivery[]>(`integrations/webhooks/${hook.id}/deliveries`), [hook.id], 5000)
-  const [open, setOpen] = useState<Delivery | null>(null)
+  const [openId, setOpenId] = useState<number | null>(null)
+  const [onlyFailed, setOnlyFailed] = useState(false)
+  const [retryingAll, setRetryingAll] = useState(false)
   const act = useAction()
+  const toast = useToast()
+
+  const all = list.data || []
+  const failedCount = all.filter((x) => x.state === 'failed').length
+  const visible = onlyFailed ? all.filter((x) => x.state === 'failed') : all
+
+  const retryAllFailed = async () => {
+    if (retryingAll || failedCount === 0) return
+    setRetryingAll(true)
+    try {
+      const r = await act(() => post<RetryFailedDeliveriesResult>(`integrations/webhooks/${hook.id}/retry-failed`))
+      if (r) {
+        toast(t('integrations.d_retried_failed', { n: r.requeued }))
+        list.reload()
+      }
+    } finally {
+      setRetryingAll(false)
+    }
+  }
+
   return (
     <Modal title={t('integrations.deliveries_title', { name: hook.name })} xl onClose={onClose}>
-      {!list.data ? null : list.data.length === 0 ? <Empty>{t('integrations.deliveries_empty')}</Empty> : (
-        <div className="table-wrap">
-          <table className="table">
-            <thead><tr><th>{t('integrations.d_when')}</th><th>{t('integrations.d_event')}</th><th>{t('integrations.d_result')}</th><th /></tr></thead>
-            <tbody>
-              {list.data.map((x) => (
-                <tr key={x.id} className="click" onClick={() => setOpen(open?.id === x.id ? null : x)}>
-                  <td className="small nowrap">{dateTime(x.createdAt)}</td>
-                  <td className="mono small">{x.type}{x.eventId > 0 && <span className="muted"> · evt_{x.eventId}</span>}</td>
-                  <td className="small">
-                    {x.state === 'ok' && <Badge color="green" dot>{t('integrations.d_ok')}</Badge>}
-                    {x.state === 'failed' && <Badge color="pink" dot>{t('integrations.d_failed')}</Badge>}
-                    {x.state === 'pending' && <Badge color="amber" dot>{t('integrations.d_pending', { n: x.attempts + 1, when: dateTime(x.nextAt) })}</Badge>}
-                    <span className="muted">{' '}{x.status ? `HTTP ${x.status}` : ''}{x.tookMs ? ` · ${x.tookMs} ms` : ''}</span>
-                    {x.error && <div className="pink-text" style={{ wordBreak: 'break-word' }}>{x.error}</div>}
-                  </td>
-                  <td style={{ textAlign: 'right' }} onClick={(e) => e.stopPropagation()}>
-                    <button className="btn sm" title={t('integrations.d_retry_info')} onClick={async () => { await act(() => post(`integrations/webhooks/${hook.id}/deliveries/${x.id}/retry`)); list.reload() }}>{t('integrations.d_retry')}</button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-      {open && (
-        <div style={{ marginTop: 14 }}>
-          <div className="small muted">{t('integrations.d_body')}</div>
-          <pre className="snippet">{prettyBody(open.body)}</pre>
-        </div>
+      {!list.data ? null : all.length === 0 ? <Empty>{t('integrations.deliveries_empty')}</Empty> : (
+        <>
+          <div className="row between" style={{ marginBottom: 12 }}>
+            <label className="check">
+              <input type="checkbox" checked={onlyFailed} onChange={(e) => setOnlyFailed(e.target.checked)} />
+              <span>{t('integrations.d_only_failed')}</span>
+              {failedCount > 0 && <Badge color="pink">{failedCount}</Badge>}
+            </label>
+            <button
+              type="button"
+              className="btn sm"
+              disabled={failedCount === 0 || retryingAll}
+              onClick={retryAllFailed}
+            >
+              {retryingAll ? <span className="spinner" /> : <Icon name="refresh" size={14} />}
+              {' '}{t('integrations.d_retry_all_failed')}
+            </button>
+          </div>
+          {visible.length === 0 ? <Empty>{t('integrations.d_only_failed_empty')}</Empty> : (
+            <div className="table-wrap">
+              <table className="table">
+                <thead><tr><th>{t('integrations.d_when')}</th><th>{t('integrations.d_event')}</th><th>{t('integrations.d_result')}</th><th /></tr></thead>
+                <tbody>
+                  {visible.map((x) => {
+                    const isOpen = openId === x.id
+                    return (
+                      <Fragment key={x.id}>
+                        <tr className="click" onClick={() => setOpenId(isOpen ? null : x.id)}>
+                          <td className="small nowrap">{dateTime(x.createdAt)}</td>
+                          <td className="mono small">{x.type}{x.eventId > 0 && <span className="muted"> · evt_{x.eventId}</span>}</td>
+                          <td className="small">
+                            {x.state === 'ok' && <Badge color="green" dot>{t('integrations.d_ok')}</Badge>}
+                            {x.state === 'failed' && <Badge color="pink" dot>{t('integrations.d_failed')}</Badge>}
+                            {x.state === 'pending' && <Badge color="amber" dot>{t('integrations.d_pending', { n: x.attempts + 1, when: dateTime(x.nextAt) })}</Badge>}
+                            <span className="muted">{' '}{x.status ? `HTTP ${x.status}` : ''}{x.tookMs ? ` · ${x.tookMs} ms` : ''}</span>
+                            {x.error && <div className="pink-text" style={{ wordBreak: 'break-word' }}>{x.error}</div>}
+                          </td>
+                          <td style={{ textAlign: 'right' }} onClick={(e) => e.stopPropagation()}>
+                            <button className="btn sm" title={t('integrations.d_retry_info')} onClick={async () => { await act(() => post(`integrations/webhooks/${hook.id}/deliveries/${x.id}/retry`)); list.reload() }}>{t('integrations.d_retry')}</button>
+                          </td>
+                        </tr>
+                        {isOpen && (
+                          <tr>
+                            <td colSpan={4} style={{ paddingTop: 0, background: 'var(--container-low)' }}>
+                              <div className="small muted" style={{ marginBottom: 4 }}>{t('integrations.d_body')}</div>
+                              <pre className="snippet" style={{ marginTop: 0 }}>{prettyBody(x.body)}</pre>
+                            </td>
+                          </tr>
+                        )}
+                      </Fragment>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
       )}
     </Modal>
   )

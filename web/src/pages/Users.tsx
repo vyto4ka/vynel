@@ -1,10 +1,12 @@
 import { FormEvent, useEffect, useMemo, useRef, useState } from 'react'
-import { del, get, Group, patch, post, Template, User, UserDetails } from '../api'
+import { del, get, Group, patch, post, SubConfig, Template, User, UserDetails } from '../api'
+import { fetchCached, getCacheEntry, invalidateCache, prefetch } from '../cache'
 import { UserExtras } from '../extras'
 import { addMonths, ago, bytes, clientTypes, date, dateTime, fromDateInput, GiB, isOnline, left, resetLabels, statusInfo, toDateInput, toGiBInput } from '../format'
 import { Badge, Bar, ChartLegend, CopyField, copyText, DatePicker, Drawer, Empty, Field, Icon, Info, isEditable, Loading, Menu, Modal, Select, SplitButton, Switch, Tabs, TrafficChart, TrafficLimitInput, useAction, useConfirm, useEscape, useLoad, useRangeSelection, useToast } from '../ui'
 import { t as tr, Trans } from '../i18n'
-import { useEngineer } from '../mode'
+import { scrubDemoText, useDemo, useEngineer } from '../mode'
+import { markSetupLinkCopied } from '../setup'
 
 const pageSize = 200
 
@@ -12,7 +14,7 @@ const pageSize = 200
 type SortKey = 'username' | 'status' | 'traffic' | 'expire' | 'groups' | 'online' | 'created'
 const columns: [SortKey, string, string][] = [
   ['username', tr('users.name'), ''], ['status', tr('users.status'), ''], ['traffic', tr('common.traffic'), 'hide-sm'], ['expire', tr('users.expires'), ''],
-  ['groups', tr('common.groups'), 'hide-sm'], ['online', tr('users.last_online'), 'hide-sm'], ['created', tr('users.created'), 'hide-sm'],
+  ['groups', tr('common.groups'), 'hide-sm'], ['online', tr('users.last_online'), 'hide-sm'], ['created', tr('users.created'), 'hide-lg'],
 ]
 
 function savedSort(): { key: SortKey | ''; desc: boolean } {
@@ -30,39 +32,101 @@ function openId(): number | null {
 
 // Deep-links: #/users/new открывает форму создания, #/users/transfer — перенос.
 function hashAction(): 'new' | 'transfer' | null {
-  if (location.hash.startsWith('#/users/new')) return 'new'
-  if (location.hash.startsWith('#/users/transfer')) return 'transfer'
+  if (/^#\/users\/new($|\?)/.test(location.hash)) return 'new'
+  if (/^#\/users\/transfer($|\?)/.test(location.hash)) return 'transfer'
   return null
 }
 
+type UsersFilters = {
+  q: string
+  status: string
+  group: number
+  online: boolean
+  expiring: number
+}
+
+function isUsersListHash(hash: string): boolean {
+  if (!hash || !hash.startsWith('#/users')) return false
+  const path = hash.split('?')[0]
+  return path === '#/users' || /^#\/users\/\d+$/.test(path)
+}
+
+function parseUsersQuery(): UsersFilters {
+  const raw = location.hash.replace(/^#\/?/, '')
+  const qIdx = raw.indexOf('?')
+  const params = new URLSearchParams(qIdx >= 0 ? raw.slice(qIdx + 1) : '')
+  const q = params.get('q') ?? params.get('search') ?? ''
+  const status = params.get('status') ?? ''
+  const g = Number(params.get('group'))
+  const group = Number.isFinite(g) && g > 0 ? Math.floor(g) : 0
+  const onVal = params.get('online')
+  const online = onVal === '1' || onVal === 'true'
+  const exp = Number(params.get('expiring'))
+  const expiring = Number.isFinite(exp) && exp > 0 ? Math.floor(exp) : 0
+  return { q, status, group, online, expiring }
+}
+
+function buildUsersQuery(f: UsersFilters): string {
+  const qs = new URLSearchParams()
+  if (f.q.trim()) qs.set('q', f.q.trim())
+  if (f.status) qs.set('status', f.status)
+  if (f.group > 0) qs.set('group', String(f.group))
+  if (f.online) qs.set('online', '1')
+  if (f.expiring > 0) qs.set('expiring', String(f.expiring))
+  return qs.toString()
+}
+
 export function Users() {
+  const initFilters = useRef<UsersFilters | null>(null)
+  if (!initFilters.current) initFilters.current = parseUsersQuery()
   const [sort, setSort] = useState(savedSort)
-  const [search, setSearch] = useState('')
-  const [debouncedSearch, setDebouncedSearch] = useState('')
-  const [statusFilter, setStatusFilter] = useState('')
-  const [groupFilter, setGroupFilter] = useState(0)
+  const [search, setSearch] = useState(initFilters.current.q)
+  const [debouncedSearch, setDebouncedSearch] = useState(initFilters.current.q)
+  const [statusFilter, setStatusFilter] = useState(initFilters.current.status)
+  const [groupFilter, setGroupFilter] = useState(initFilters.current.group)
+  const [onlineFilter, setOnlineFilter] = useState(initFilters.current.online)
+  const [expiringFilter, setExpiringFilter] = useState(initFilters.current.expiring)
   const [selected, setSelected] = useState<number[]>([])
   const [creating, setCreating] = useState(hashAction() === 'new')
   const [transfer, setTransfer] = useState(hashAction() === 'transfer')
   const [open, setOpen] = useState<number | null>(openId)
   const [page, setPage] = useState(0)
+  const [hoveredRow, setHoveredRow] = useState<number | null>(null)
+  const [focusedRow, setFocusedRow] = useState<number | null>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   const selectAllRef = useRef<HTMLInputElement>(null)
   const act = useAction()
   const confirm = useConfirm()
   const toast = useToast()
+  const { demo } = useDemo()
   const standard = true
+
   useEffect(() => {
     const timer = setTimeout(() => setDebouncedSearch(search), 220)
     return () => clearTimeout(timer)
   }, [search])
-  useEffect(() => { setPage(0); setSelected([]) }, [sort, debouncedSearch, statusFilter, groupFilter])
+  useEffect(() => { setPage(0); setSelected([]) }, [sort, debouncedSearch, statusFilter, groupFilter, onlineFilter, expiringFilter])
   useEffect(() => {
     try { localStorage.setItem('vynel.users.sort', JSON.stringify(sort)) } catch { /* приватное окно */ }
   }, [sort])
+
+  const currentQuery = useMemo(
+    () => buildUsersQuery({ q: debouncedSearch, status: statusFilter, group: groupFilter, online: onlineFilter, expiring: expiringFilter }),
+    [debouncedSearch, statusFilter, groupFilter, onlineFilter, expiringFilter],
+  )
+
+  useEffect(() => {
+    if (!isUsersListHash(location.hash)) return
+    const base = open ? `#/users/${open}` : '#/users'
+    const next = currentQuery ? `${base}?${currentQuery}` : base
+    if (location.hash !== next) {
+      history.replaceState(history.state, '', next)
+    }
+  }, [currentQuery, open])
+
   // Страницами: с десятками тысяч пользователей весь список разом тормозил и панель, и браузер.
-  const usersPath = `users?search=${encodeURIComponent(debouncedSearch)}&status=${encodeURIComponent(statusFilter)}${groupFilter ? `&group=${groupFilter}` : ''}&sort=${sort.key}&dir=${sort.desc ? 'desc' : 'asc'}&limit=${pageSize}&offset=${page * pageSize}`
-  const list = useLoad(() => get<{ users: User[]; total: number }>(usersPath), [sort, debouncedSearch, statusFilter, groupFilter, page], 20000, { cacheKey: usersPath, staleTimeMs: 8000 })
+  const usersPath = `users?search=${encodeURIComponent(debouncedSearch)}&status=${encodeURIComponent(statusFilter)}${groupFilter ? `&group=${groupFilter}` : ''}${onlineFilter ? '&online=1' : ''}${expiringFilter ? `&expiring=${expiringFilter}` : ''}&sort=${sort.key}&dir=${sort.desc ? 'desc' : 'asc'}&limit=${pageSize}&offset=${page * pageSize}`
+  const list = useLoad(() => get<{ users: User[]; total: number }>(usersPath), [sort, debouncedSearch, statusFilter, groupFilter, onlineFilter, expiringFilter, page], 20000, { cacheKey: usersPath, staleTimeMs: 8000 })
   const users = { ...list, data: list.data?.users }
   const total = list.data?.total ?? 0
   useEffect(() => {
@@ -71,6 +135,7 @@ export function Users() {
     }
   }, [page, total, list.data])
   const groups = useLoad(() => get<Group[]>('groups'), [], 0, { cacheKey: 'groups', staleTimeMs: 20000 })
+  const templates = useLoad(() => get<Template[]>('templates'), [], 0, { cacheKey: 'templates', staleTimeMs: 30000 })
   const groupName = useMemo(() => new Map((groups.data || []).map((g) => [g.id, g.name])), [groups.data])
 
   useEffect(() => {
@@ -79,14 +144,44 @@ export function Users() {
       const a = hashAction()
       if (a === 'new') setCreating(true)
       if (a === 'transfer') setTransfer(true)
+      if (isUsersListHash(location.hash)) {
+        const f = parseUsersQuery()
+        setSearch(f.q)
+        setDebouncedSearch(f.q)
+        setStatusFilter(f.status)
+        setGroupFilter(f.group)
+        setOnlineFilter(f.online)
+        setExpiringFilter(f.expiring)
+      }
     }
     window.addEventListener('hashchange', h)
     return () => window.removeEventListener('hashchange', h)
   }, [])
+
   const show = (id: number | null) => {
-    history.replaceState(history.state, '', id ? `#/users/${id}` : '#/users')
+    const base = id ? `#/users/${id}` : '#/users'
+    const next = currentQuery ? `${base}?${currentQuery}` : base
+    history.replaceState(history.state, '', next)
     setOpen(id)
   }
+
+  const closeModalToList = () => {
+    if (hashAction()) {
+      const next = currentQuery ? `#/users?${currentQuery}` : '#/users'
+      history.replaceState(history.state, '', next)
+    }
+  }
+
+  const hasFilters = Boolean(search || statusFilter || groupFilter || onlineFilter || expiringFilter)
+  const resetFilters = () => {
+    setSearch('')
+    setDebouncedSearch('')
+    setStatusFilter('')
+    setGroupFilter(0)
+    setOnlineFilter(false)
+    setExpiringFilter(0)
+  }
+
   // Первое нажатие — по возрастанию, второе — по убыванию, третье — сброс.
   const toggle = (k: SortKey) => setSort(sort.key !== k ? { key: k, desc: false } : !sort.desc ? { key: k, desc: true } : { key: '', desc: false })
 
@@ -98,7 +193,7 @@ export function Users() {
   }, [somePageSelected, allPageSelected])
 
   const { toggleItem, resetAnchor } = useRangeSelection(pageIds, selected, setSelected)
-  useEffect(() => { resetAnchor() }, [page, sort, debouncedSearch, statusFilter, groupFilter, resetAnchor])
+  useEffect(() => { resetAnchor() }, [page, sort, debouncedSearch, statusFilter, groupFilter, onlineFilter, expiringFilter, resetAnchor])
 
   // В лёгком режиме — короткая таблица без массовых операций.
   const visibleColumns = standard ? columns : columns.filter(([k]) => ['username', 'status', 'expire', 'online'].includes(k))
@@ -108,15 +203,46 @@ export function Users() {
     else setSelected(Array.from(new Set([...selected, ...pageIds])))
   }
 
-  const runBulk = async (body: Record<string, unknown>, confirmText?: string) => {
+  const runBulk = async (body: Record<string, unknown>, confirmText?: string, confirmOk = tr('common.delete'), danger = true) => {
     if (selected.length === 0) return
-    if (confirmText && !(await confirm(confirmText, tr('common.delete')))) return
+    if (confirmText && !(await confirm(confirmText, confirmOk, danger))) return
     const r = await act(() => post<{ done: number; failed: number }>('users/bulk', { ids: selected, ...body }))
     if (r) {
       toast(r.failed ? tr('users.bulk_failed', r) : tr('users.bulk_done', r), r.failed > 0)
+      selected.forEach((id) => invalidateCache(`user:${id}`))
       setSelected([])
       users.reload()
       groups.reload()
+    }
+  }
+
+  const quickCopySubLink = async (u: User) => {
+    const cached = getCacheEntry<UserDetails>(`user:${u.id}`)?.data
+    const details = cached || (await act(() => fetchCached<UserDetails>(`user:${u.id}`, () => get<UserDetails>(`users/${u.id}`))))
+    if (!details) return
+    if (!details.subUrl) {
+      toast(details.subError || tr('users.no_link_short'), true)
+      return
+    }
+    await copyText(details.subUrl)
+    markSetupLinkCopied()
+    toast(tr('ui.copied'))
+  }
+
+  const quickExtendMonth = async (u: User) => {
+    const r = await act(() => post(`users/${u.id}/extend`, { months: 1 }), tr('users.extended_by_mo', { m: 1 }))
+    if (r !== undefined) {
+      invalidateCache(`user:${u.id}`)
+      users.reload()
+    }
+  }
+
+  const quickToggleEnabled = async (u: User) => {
+    const next = !u.enabled
+    const r = await act(() => patch(`users/${u.id}`, { enabled: next }), next ? tr('users.enabled') : tr('users.disabled'))
+    if (r !== undefined) {
+      invalidateCache(`user:${u.id}`)
+      users.reload()
     }
   }
 
@@ -152,9 +278,25 @@ export function Users() {
   return (
     <>
       <div className="toolbar">
-        <div className="grow search-box">
-          <input ref={searchRef} className="input" placeholder={tr('users.search_by_name_or_note')} value={search} onChange={(e) => setSearch(e.target.value)} />
+        <div className="grow search-box" style={{ minWidth: 210 }}>
+          <input
+            ref={searchRef}
+            className="input"
+            style={!search ? { paddingRight: 32 } : undefined}
+            placeholder={tr('users.search_by_name_or_note')}
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
           <span className="muted search-icon"><Icon name="search" size={18} /></span>
+          {!search && (
+            <kbd
+              className="cmdk-kbd hide-sm"
+              aria-hidden
+              style={{ position: 'absolute', right: 9, top: '50%', transform: 'translateY(-50%)', pointerEvents: 'none' }}
+            >
+              /
+            </kbd>
+          )}
         </div>
         {standard && (
           <>
@@ -168,49 +310,127 @@ export function Users() {
                 {groups.data!.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
               </Select>
             )}
+            <button
+              type="button"
+              className={'chip-btn' + (onlineFilter ? ' on' : '')}
+              aria-pressed={onlineFilter}
+              onClick={() => setOnlineFilter((v) => !v)}
+            >
+              <span className="online-dot" />
+              {tr('common.online')}
+            </button>
+            <button
+              type="button"
+              className={'chip-btn' + (expiringFilter > 0 ? ' on' : '')}
+              aria-pressed={expiringFilter > 0}
+              onClick={() => setExpiringFilter((v) => (v > 0 ? 0 : 7))}
+            >
+              {tr('users.filter_expiring')}
+            </button>
+            {hasFilters && (
+              <button type="button" className="btn ghost sm" onClick={resetFilters}>
+                <Icon name="close" size={14} />{' '}{tr('users.reset_filters')}
+              </button>
+            )}
           </>
         )}
-        <div className="grow" />
         {standard && (
           <>
-            <button className="btn ghost" title={tr('users.export_info')} onClick={() => doExport(search, statusFilter, groupFilter, act)}><Icon name="download" /> <span className="hide-sm">{tr('users.export')}</span></button>
-            <button className="btn" onClick={() => setTransfer(true)}><Icon name="move" /> <span className="hide-sm">{tr('users.transfer')}</span></button>
+            <button type="button" className="btn ghost hide-sm nowrap" title={tr('users.export_info')} onClick={() => doExport(search, statusFilter, groupFilter, act)}>
+              <Icon name="download" /> <span>{tr('users.export')}</span>
+            </button>
+            <button type="button" className="btn hide-sm nowrap" onClick={() => setTransfer(true)}>
+              <Icon name="move" /> <span>{tr('users.transfer')}</span>
+            </button>
+            <span className="show-sm">
+              <Menu
+                title={tr('common.more_actions')}
+                items={[
+                  { label: tr('users.export'), icon: 'download', onClick: () => doExport(search, statusFilter, groupFilter, act) },
+                  { label: tr('users.transfer'), icon: 'move', onClick: () => setTransfer(true) },
+                ]}
+              />
+            </span>
           </>
         )}
-        <button className="btn primary" onClick={() => setCreating(true)}><Icon name="plus" /> <span className="hide-sm">{tr('common.user')}</span></button>
+        <button type="button" className="btn primary nowrap" onClick={() => setCreating(true)}>
+          <Icon name="plus" /> <span>{tr('common.user')}</span>
+        </button>
       </div>
 
       {standard && selected.length > 0 && (
         <div className="card card-pad row between" style={{ marginBottom: 12, gap: 8, flexWrap: 'wrap' }}>
           <div className="row" style={{ gap: 8 }}>
             <b>{tr('users.bulk_selected', { n: selected.length })}</b>
-            <button className="btn sm ghost" onClick={() => setSelected([])}>{tr('users.bulk_clear')}</button>
+            <button type="button" className="btn sm ghost" onClick={() => setSelected([])}>{tr('users.bulk_clear')}</button>
           </div>
           <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
-            <button className="btn sm" onClick={() => runBulk({ action: 'extend', months: 1, days: 0 })}>{tr('users.bulk_extend_month')}</button>
-            <button className="btn sm" onClick={() => runBulk({ action: 'reset' })}>{tr('users.bulk_reset_traffic')}</button>
-            <button className="btn sm" onClick={() => runBulk({ action: 'enable' })}>{tr('users.bulk_enable')}</button>
-            <button className="btn sm" onClick={() => runBulk({ action: 'disable' })}>{tr('users.bulk_disable')}</button>
+            <SplitButton
+              label={tr('users.bulk_extend_month')}
+              onClick={() => runBulk({ action: 'extend', months: 1, days: 0 })}
+              items={[
+                { label: tr('users.bulk_extend_days', { d: 7 }), onClick: () => runBulk({ action: 'extend', months: 0, days: 7 }) },
+                { label: <Trans k="users.mo_2" v={{ m: 3 }} />, onClick: () => runBulk({ action: 'extend', months: 3, days: 0 }) },
+                { label: <Trans k="users.mo_2" v={{ m: 6 }} />, onClick: () => runBulk({ action: 'extend', months: 6, days: 0 }) },
+                { label: <Trans k="users.mo_2" v={{ m: 12 }} />, onClick: () => runBulk({ action: 'extend', months: 12, days: 0 }) },
+              ]}
+            />
+            <button type="button" className="btn sm" onClick={() => runBulk({ action: 'reset' })}>{tr('users.bulk_reset_traffic')}</button>
+            <button type="button" className="btn sm" onClick={() => runBulk({ action: 'enable' })}>{tr('users.bulk_enable')}</button>
+            <button type="button" className="btn sm" onClick={() => runBulk({ action: 'disable' })}>{tr('users.bulk_disable')}</button>
             {(groups.data?.length ?? 0) > 0 && (
+              <>
+                <Select className="input sm" style={{ width: 'auto', maxWidth: '100%' }} value="" onChange={(e) => {
+                  const gid = Number(e.target.value)
+                  if (gid > 0) runBulk({ action: 'addGroup', groupId: gid })
+                }}>
+                  <option value="">{tr('users.bulk_add_group')}</option>
+                  {groups.data!.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
+                </Select>
+                <Select className="input sm" style={{ width: 'auto', maxWidth: '100%' }} value="" onChange={(e) => {
+                  const gid = Number(e.target.value)
+                  if (gid > 0) runBulk({ action: 'removeGroup', groupId: gid })
+                }}>
+                  <option value="">{tr('users.bulk_remove_group')}</option>
+                  {groups.data!.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
+                </Select>
+              </>
+            )}
+            {(templates.data?.length ?? 0) > 0 && (
               <Select className="input sm" style={{ width: 'auto', maxWidth: '100%' }} value="" onChange={(e) => {
-                const gid = Number(e.target.value)
-                if (gid > 0) runBulk({ action: 'addGroup', groupId: gid })
+                const tid = Number(e.target.value)
+                const tpl = templates.data?.find((t) => t.id === tid)
+                if (tpl) {
+                  runBulk(
+                    { action: 'applyTemplate', templateId: tid, applyExpiry: false },
+                    tr('users.bulk_apply_template_confirm', { name: tpl.name, n: selected.length }),
+                    tr('users.bulk_apply_template_ok'),
+                    false,
+                  )
+                }
               }}>
-                <option value="">{tr('users.bulk_add_group')}</option>
-                {groups.data!.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
+                <option value="">{tr('users.bulk_apply_template')}</option>
+                {templates.data!.map((tpl) => <option key={tpl.id} value={tpl.id}>{tpl.name}</option>)}
               </Select>
             )}
-            <button className="btn sm danger" onClick={() => runBulk({ action: 'delete' }, tr('users.bulk_delete_confirm', { n: selected.length }))}>{tr('users.bulk_delete')}</button>
+            <button type="button" className="btn sm danger" onClick={() => runBulk({ action: 'delete' }, tr('users.bulk_delete_confirm', { n: selected.length }))}>{tr('users.bulk_delete')}</button>
           </div>
         </div>
       )}
 
       <div className="card">
-        {!users.data ? <Loading error={users.error} /> : users.data.length === 0 ? (
-          <Empty icon="users" action={!(search || statusFilter || groupFilter) && (
-            <button className="btn primary" onClick={() => setCreating(true)}><Icon name="plus" />{' '}{tr('common.user')}</button>
-          )}>
-            {search || statusFilter || groupFilter ? tr('users.nobody_found') : <>{tr('users.no_users_yet')}<br />{tr('users.press_user_a_name_is')}</>}
+        {!users.data ? <Loading error={users.error} onRetry={users.reload} /> : users.data.length === 0 ? (
+          <Empty
+            icon="users"
+            action={hasFilters ? (
+              <button type="button" className="btn sm" onClick={resetFilters}>
+                <Icon name="close" size={14} />{' '}{tr('users.reset_filters')}
+              </button>
+            ) : (
+              <button type="button" className="btn primary" onClick={() => setCreating(true)}><Icon name="plus" />{' '}{tr('common.user')}</button>
+            )}
+          >
+            {hasFilters ? tr('users.nobody_found') : <>{tr('users.no_users_yet')}<br />{tr('users.press_user_a_name_is')}</>}
           </Empty>
         ) : (
           <div className="table-wrap">
@@ -227,16 +447,24 @@ export function Users() {
                       {label}<span className="sort-mark">{sort.key === k ? (sort.desc ? ' ↓' : ' ↑') : ' ↕'}</span>
                     </th>
                   ))}
+                  {standard && <th className="hide-sm" style={{ width: 1 }} />}
                 </tr>
               </thead>
               <tbody>
                 {users.data.map((u) => {
                   const st = statusInfo[u.status]
                   const isSel = selected.includes(u.id)
+                  const groupsText = u.groupIds.map((g) => groupName.get(g)).filter(Boolean).join(', ')
+                  const rowActive = hoveredRow === u.id || focusedRow === u.id
                   return (
                     <tr
                       key={u.id}
                       className={'click' + (open === u.id || isSel ? ' selected' : '')}
+                      onMouseEnter={() => {
+                        setHoveredRow(u.id)
+                        prefetch(`user:${u.id}`, () => get<UserDetails>(`users/${u.id}`), 15000)
+                      }}
+                      onMouseLeave={() => setHoveredRow((cur) => (cur === u.id ? null : cur))}
                       onMouseDown={(e) => { if (e.shiftKey) e.preventDefault() }}
                       onClick={(e) => {
                         if (e.shiftKey || e.ctrlKey || e.metaKey) {
@@ -260,11 +488,18 @@ export function Users() {
                           {isOnline(u.onlineAt) && <span className="online-dot" title={tr('common.online_2')} />}
                           <b>{u.username}</b>
                         </div>
-                        {u.note && <div className="muted small ellipsis" style={{ maxWidth: 220 }}>{u.note}</div>}
+                        {u.note && <div className="muted small ellipsis" style={{ maxWidth: 220 }}>{demo ? scrubDemoText(u.note) : u.note}</div>}
+                        {standard && (
+                          <span className="show-sm muted small">
+                            <br />
+                            {bytes(u.trafficUsed)} / {bytes(u.trafficLimit)}
+                            {groupsText ? ` · ${groupsText}` : ''}
+                          </span>
+                        )}
                       </td>
                       <td><Badge color={st.color} dot>{st.label}</Badge></td>
                       {standard && (
-                        <td className="hide-sm" style={{ minWidth: 150 }}>
+                        <td className="hide-sm" style={{ minWidth: 115 }}>
                           <div className="small text-2">{bytes(u.trafficUsed)} / {bytes(u.trafficLimit)}</div>
                           {u.trafficLimit != null && <Bar value={u.trafficUsed} max={u.trafficLimit} />}
                         </td>
@@ -273,9 +508,48 @@ export function Users() {
                         <div>{u.expireAt ? date(u.expireAt) : '∞'}</div>
                         <div className={'small ' + (u.expireAt && u.expireAt - Date.now() / 1000 < 7 * 86400 ? 'pink-text' : 'muted')}>{left(u.expireAt)}</div>
                       </td>
-                      {standard && <td className="small text-2 hide-sm">{u.groupIds.map((g) => groupName.get(g)).filter(Boolean).join(', ') || '—'}</td>}
+                      {standard && <td className="small text-2 hide-sm">{groupsText || '—'}</td>}
                       <td className="small muted nowrap hide-sm">{isOnline(u.onlineAt) ? <span className="miku-text">{tr('common.now')}</span> : ago(u.onlineAt)}</td>
-                      {standard && <td className="small muted nowrap hide-sm">{date(u.createdAt)}</td>}
+                      {standard && <td className="small muted nowrap hide-lg">{date(u.createdAt)}</td>}
+                      {standard && (
+                        <td
+                          className="hide-sm nowrap"
+                          style={{ textAlign: 'right' }}
+                          onClick={(e) => e.stopPropagation()}
+                          onFocus={() => setFocusedRow(u.id)}
+                          onBlur={() => setFocusedRow((cur) => (cur === u.id ? null : cur))}
+                        >
+                          <div className="row" style={{ gap: 2, flexWrap: 'nowrap', justifyContent: 'flex-end', opacity: rowActive ? 1 : 0.35, transition: 'opacity .14s' }}>
+                            <button
+                              type="button"
+                              className="btn ghost icon sm"
+                              title={tr('users.quick_copy_link')}
+                              aria-label={tr('users.quick_copy_link')}
+                              onClick={() => void quickCopySubLink(u)}
+                            >
+                              <Icon name="copy" size={15} />
+                            </button>
+                            <button
+                              type="button"
+                              className="btn ghost sm"
+                              title={tr('users.quick_extend_month')}
+                              style={{ padding: '0 6px', height: 28 }}
+                              onClick={() => void quickExtendMonth(u)}
+                            >
+                              {tr('users.bulk_extend_month')}
+                            </button>
+                            <button
+                              type="button"
+                              className={'btn ghost icon sm' + (u.enabled ? '' : ' miku-text')}
+                              title={u.enabled ? tr('users.disable') : tr('users.enable')}
+                              aria-label={u.enabled ? tr('users.disable') : tr('users.enable')}
+                              onClick={() => void quickToggleEnabled(u)}
+                            >
+                              <Icon name="power" size={15} />
+                            </button>
+                          </div>
+                        </td>
+                      )}
                     </tr>
                   )
                 })}
@@ -287,15 +561,26 @@ export function Users() {
           <div className="row between card-pad small text-2">
             <span><Trans k="common.of" v={{ v: page * pageSize + 1, min: Math.min(total, (page + 1) * pageSize), total: total }} /></span>
             <div className="row" style={{ gap: 6 }}>
-              <button className="btn sm ghost" disabled={page === 0} onClick={() => setPage(page - 1)}>{tr('common.back')}</button>
-              <button className="btn sm ghost" disabled={(page + 1) * pageSize >= total} onClick={() => setPage(page + 1)}>{tr('common.next')}</button>
+              <button type="button" className="btn sm ghost" disabled={page === 0} onClick={() => setPage(page - 1)}>{tr('common.back')}</button>
+              <button type="button" className="btn sm ghost" disabled={(page + 1) * pageSize >= total} onClick={() => setPage(page + 1)}>{tr('common.next')}</button>
             </div>
           </div>
         )}
       </div>
 
-      {creating && <CreateUser groups={groups.data || []} onClose={() => setCreating(false)} onCreated={(u) => { setCreating(false); users.reload(); show(u.id) }} />}
-      {transfer && <TransferUsers onClose={() => setTransfer(false)} onImported={() => { users.reload(); groups.reload() }} />}
+      {creating && (
+        <CreateUser
+          groups={groups.data || []}
+          onClose={() => { setCreating(false); closeModalToList() }}
+          onCreated={(u) => { setCreating(false); users.reload(); show(u.id) }}
+        />
+      )}
+      {transfer && (
+        <TransferUsers
+          onClose={() => { setTransfer(false); closeModalToList() }}
+          onImported={() => { users.reload(); groups.reload() }}
+        />
+      )}
       {open && <UserDrawer key={open} id={open} groups={groups.data || []} onClose={() => show(null)} onChanged={users.reload} />}
     </>
   )
@@ -461,12 +746,40 @@ function TransferUsers({ onClose, onImported }: { onClose: () => void; onImporte
   )
 }
 
+function formatInviteMessage(u: User, subUrl: string, customTemplate?: string): string {
+  const expires = u.expireAt ? date(u.expireAt) : tr('users.no_expiry')
+  const traffic = u.trafficLimit != null ? bytes(u.trafficLimit) : tr('users.no_limit')
+  const tpl = customTemplate?.trim()
+  if (tpl) {
+    const vars: Record<string, string> = {
+      url: subUrl,
+      link: subUrl,
+      subUrl,
+      username: u.username,
+      user: u.username,
+      expires,
+      expire: expires,
+      traffic,
+    }
+    return tpl.replace(/\{\{?\s*([a-zA-Z0-9_]+)\s*\}?\}/g, (m, k) => (k in vars ? vars[k] : m))
+  }
+  return tr('users.invite_default', { username: u.username, url: subUrl, expires })
+}
+
+function sameIds(a: number[], b: number[]): boolean {
+  if (a.length !== b.length) return false
+  const sa = [...a].sort((x, y) => x - y)
+  const sb = [...b].sort((x, y) => x - y)
+  return sa.every((v, i) => v === sb[i])
+}
+
 function CreateUser({ groups, onClose, onCreated }: { groups: Group[]; onClose: () => void; onCreated: (u: User) => void }) {
   const templates = useLoad(() => get<Template[]>('templates'))
   const standard = true
   const [username, setUsername] = useState('')
   const [templateId, setTemplateId] = useState(0)
   const [note, setNote] = useState('')
+  const [telegramId, setTelegramId] = useState('')
   const [ownGroups, setOwnGroups] = useState<number[] | null>(null)
   const [subToken, setSubToken] = useState('')
   // Пустые поля берутся из шаблона: он показан в них серым.
@@ -485,6 +798,21 @@ function CreateUser({ groups, onClose, onCreated }: { groups: Group[]; onClose: 
   const overrideDays = num(days)
   const needsTemplate = !never && (overrideMonths === null) !== (overrideDays === null)
   const waitingForTemplate = needsTemplate && (!templates.data || !!templates.error)
+  const isDirty = Boolean(
+    username.trim() ||
+    templateId !== 0 ||
+    note.trim() ||
+    telegramId.trim() ||
+    ownGroups !== null ||
+    subToken.trim() ||
+    months !== '' ||
+    days !== '' ||
+    never ||
+    traffic !== '' ||
+    reset !== '' ||
+    hwid !== '' ||
+    ip !== '',
+  )
 
   const submit = async (e: FormEvent) => {
     e.preventDefault()
@@ -500,6 +828,7 @@ function CreateUser({ groups, onClose, onCreated }: { groups: Group[]; onClose: 
     if (reset) body.resetStrategy = reset
     if (num(hwid) != null) body.hwidLimit = num(hwid)
     if (num(ip) != null) body.ipLimit = num(ip)
+    if (telegramId.trim()) body.telegramId = Number(telegramId)
     setBusy(true)
     try {
       const u = await act(() => post<User>('users', body), tr('users.user_created', { username }))
@@ -514,7 +843,7 @@ function CreateUser({ groups, onClose, onCreated }: { groups: Group[]; onClose: 
   // Лёгкий режим: только имя — все параметры из шаблона по умолчанию.
   if (!standard) {
     return (
-      <Modal title={tr('users.new_user')} onClose={onClose}
+      <Modal title={tr('users.new_user')} onClose={onClose} dirty={isDirty}
         footer={<><button className="btn ghost" onClick={onClose}>{tr('common.cancel')}</button><button className="btn primary" form="create-user" disabled={busy || !username.trim()}>{tr('common.create')}</button></>}>
         <form id="create-user" onSubmit={submit}>
           <Field label={tr('users.name')} help={tr('users.latin_letters_digits_and_e')}>
@@ -527,13 +856,13 @@ function CreateUser({ groups, onClose, onCreated }: { groups: Group[]; onClose: 
   }
 
   return (
-    <Modal title={tr('users.new_user')} onClose={onClose}
+    <Modal title={tr('users.new_user')} onClose={onClose} dirty={isDirty}
       footer={<><button className="btn ghost" onClick={onClose}>{tr('common.cancel')}</button><button className="btn primary" form="create-user" disabled={busy || waitingForTemplate || !username.trim()}>{tr('common.create')}</button></>}>
       <form id="create-user" onSubmit={submit}>
         <Field label={tr('users.name')} help={tr('users.latin_letters_digits_and_e')}>
           <input className="input" autoFocus value={username} onChange={(e) => setUsername(e.target.value)} placeholder="vasya" />
         </Field>
-        <Field label={tr('common.template')} help={tr('users.grey_template_values')} info={tr('users.leave_a_field_alone_and')}>
+        <Field label={tr('common.template')} help={tpl ? templateSummary(tpl, groups) : tr('users.grey_template_values')} info={tr('users.leave_a_field_alone_and')}>
           <Select className="input" value={templateId} onChange={(e) => setTemplateId(Number(e.target.value))}>
             <option value={0}><Trans k="common.default_2" v={{ v: templates.data?.find((t) => t.isDefault) ? ` (${templates.data.find((t) => t.isDefault)!.name})` : '' }} /></option>
             {templates.data?.filter((t) => !t.isDefault).map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
@@ -600,6 +929,9 @@ function CreateUser({ groups, onClose, onCreated }: { groups: Group[]; onClose: 
             <Field label={tr('users.note')}>
               <input className="input" value={note} onChange={(e) => setNote(e.target.value)} placeholder={tpl?.note || tr('users.e_g_telegram_vasya')} />
             </Field>
+            <Field label="Telegram ID" help={tr('users.telegram_id_help')}>
+              <input className="input mono" inputMode="numeric" value={telegramId} onChange={(e) => setTelegramId(e.target.value.replace(/\D/g, ''))} placeholder="123456789" />
+            </Field>
             <Field label={tr('users.subscription_link')} help={tr('users.link_help')} info={tr('users.link_info')}>
               <div className="link-input">
                 <span className="mono muted">{session.data?.subBase || '…/s/'}</span>
@@ -617,9 +949,9 @@ export function templateSummary(t: Template, groups: Group[]): string {
   const parts: string[] = []
   if (t.expireMonths || t.expireDays) parts.push(tr('users.term_of', { v: [t.expireMonths && tr('users.mo', { expireMonths: t.expireMonths }), t.expireDays && tr('users.d', { expireDays: t.expireDays })].filter(Boolean).join(' ') }))
   else parts.push(tr('users.no_expiry'))
-  parts.push(t.trafficLimit ? tr('users.reset', { v: bytes(t.trafficLimit), v2: resetLabels[t.resetStrategy] }) : tr('users.unlimited_traffic'))
+  parts.push(t.trafficLimit ? tr('users.reset', { v: bytes(t.trafficLimit), v2: resetLabels[t.resetStrategy] || t.resetStrategy || '' }) : tr('users.unlimited_traffic'))
   if (t.hwidLimit != null) parts.push(tr('users.devices_2', { v: t.hwidLimit || '∞' }))
-  const g = t.groupIds.map((id) => groups.find((x) => x.id === id)?.name).filter(Boolean)
+  const g = (t.groupIds || []).map((id) => groups.find((x) => x.id === id)?.name).filter(Boolean)
   if (g.length) parts.push(tr('users.groups_of', { v: g.join(', ') }))
   if (t.grants?.length) parts.push(tr('users.cascades_and_subscriptions', { length: t.grants.length }))
   return parts.join(' · ')
@@ -627,7 +959,9 @@ export function templateSummary(t: Template, groups: Group[]): string {
 
 function UserDrawer({ id, groups, onClose, onChanged }: { id: number; groups: Group[]; onClose: () => void; onChanged: () => void }) {
   const eng = useEngineer()
-  const { data, error, reload } = useLoad(() => get<UserDetails>(`users/${id}`), [id], 20000)
+  const { demo } = useDemo()
+  const { data, error, reload } = useLoad(() => get<UserDetails>(`users/${id}`), [id], 20000, { cacheKey: `user:${id}`, staleTimeMs: 8000 })
+  const subCfg = useLoad(() => get<SubConfig>('subscription'), [], 0, { cacheKey: 'subscription', staleTimeMs: 30000 })
   const act = useAction()
   const confirm = useConfirm()
   const toast = useToast()
@@ -635,6 +969,9 @@ function UserDrawer({ id, groups, onClose, onChanged }: { id: number; groups: Gr
   const [showQR, setShowQR] = useState(false)
   const [linkEdit, setLinkEdit] = useState<string | null>(null)
   const [tab, setTab] = useState<'access' | 'activity'>('access')
+  const [editingNote, setEditingNote] = useState(false)
+  const [noteDraft, setNoteDraft] = useState('')
+  const [savingNote, setSavingNote] = useState(false)
 
   const run = async (fn: () => Promise<unknown>, ok: string) => {
     const r = await act(fn, ok)
@@ -644,16 +981,36 @@ function UserDrawer({ id, groups, onClose, onChanged }: { id: number; groups: Gr
     }
   }
 
-  if (!data) return <Drawer title="…" onClose={onClose}><Loading error={error} /></Drawer>
+  if (!data) return <Drawer title="…" onClose={onClose}><Loading error={error} onRetry={reload} /></Drawer>
   const u = data.user
   const st = statusInfo[u.status]
+  const displaySubUrl = data.subUrl ? (demo ? scrubDemoText(data.subUrl) : data.subUrl) : ''
 
   const extend = (m: number) => run(() => post(`users/${id}/extend`, { months: m }), tr('users.extended_by_mo', { m }))
 
   const doDelete = async () => {
     if (await confirm(<><Trans k="users.delete_the_user_this_cannot" v={{ username: u.username }} /></>, tr('common.delete'))) {
       const r = await act(() => del(`users/${id}`), tr('users.user_deleted'))
-      if (r !== undefined) { onChanged(); onClose() }
+      if (r !== undefined) {
+        invalidateCache(`user:${id}`)
+        onChanged()
+        onClose()
+      }
+    }
+  }
+
+  const saveInlineNote = async (e: FormEvent) => {
+    e.preventDefault()
+    if (savingNote) return
+    setSavingNote(true)
+    try {
+      const next = noteDraft.trim()
+      if (next !== u.note) {
+        await run(() => patch(`users/${id}`, { note: next }), tr('common.saved'))
+      }
+      setEditingNote(false)
+    } finally {
+      setSavingNote(false)
     }
   }
 
@@ -686,9 +1043,9 @@ function UserDrawer({ id, groups, onClose, onChanged }: { id: number; groups: Gr
         {data.subUrl ? (
           <>
             <div className="url-bar">
-              <code title={data.subUrl}>{data.subUrl}</code>
+              <code title={displaySubUrl}>{displaySubUrl}</code>
               <button className="btn ghost icon sm" title={tr('ui.copy')}
-                onClick={() => copyText(data.subUrl!).then(() => toast(tr('ui.copied')))}>
+                onClick={() => copyText(data.subUrl!).then(() => { markSetupLinkCopied(); toast(tr('ui.copied')) })}>
                 <Icon name="copy" />
               </button>
               <button className={'btn ghost icon sm' + (showQR ? ' on' : '')} title={showQR ? tr('users.hide_qr') : tr('users.show_qr')}
@@ -699,9 +1056,27 @@ function UserDrawer({ id, groups, onClose, onChanged }: { id: number; groups: Gr
                 <Icon name="external" />
               </a>
             </div>
+            <div className="row between" style={{ marginTop: 8, gap: 8, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => {
+                  const msg = formatInviteMessage(u, data.subUrl!, subCfg.data?.page?.inviteTemplate)
+                  copyText(msg).then(() => {
+                    markSetupLinkCopied()
+                    toast(tr('users.invite_copied'))
+                  })
+                }}
+              >
+                <Icon name="copy" size={14} />{' '}{tr('users.copy_invite')}
+              </button>
+              <a className="small" href="#/subscription/test" onClick={onClose}>
+                {tr('users.check_delivery')}
+              </a>
+            </div>
             {linkEdit !== null && (
               <div className="link-input" style={{ marginTop: 10 }}>
-                <span className="mono muted">{data.subUrl.slice(0, data.subUrl.length - (data.subUrl.split('/').pop() || '').length)}</span>
+                <span className="mono muted">{demo ? 'https://•••/s/' : data.subUrl.slice(0, data.subUrl.length - (data.subUrl.split('/').pop() || '').length)}</span>
                 <input className="input mono" autoFocus value={linkEdit} maxLength={64}
                   onChange={(e) => setLinkEdit(e.target.value.replace(/[^A-Za-z0-9_-]/g, ''))} />
                 <button className="btn sm primary" disabled={linkEdit.length < 8} onClick={async () => {
@@ -714,7 +1089,14 @@ function UserDrawer({ id, groups, onClose, onChanged }: { id: number; groups: Gr
             )}
             {showQR && <img className="qr" style={{ marginTop: 12 }} src={`api/qr?text=${encodeURIComponent(data.subUrl)}`} alt="QR" />}
           </>
-        ) : <div className="alert amber"><Trans k="users.no_link_check_subscription" v={{ subError: data.subError }} /></div>}
+        ) : (
+          <>
+            <div className="alert amber"><Trans k="users.no_link_check_subscription" v={{ subError: data.subError }} /></div>
+            <div style={{ marginTop: 8 }}>
+              <a className="small" href="#/subscription/test" onClick={onClose}>{tr('users.check_delivery')}</a>
+            </div>
+          </>
+        )}
       </div>
 
       {/* Две воздушные карточки состояния + единая сплит-кнопка продления */}
@@ -760,7 +1142,70 @@ function UserDrawer({ id, groups, onClose, onChanged }: { id: number; groups: Gr
               <div className="k">{tr('common.online')}</div><div>{isOnline(u.onlineAt) ? <span className="miku-text">{tr('common.now')}</span> : ago(u.onlineAt)}</div>
               <div className="k">{tr('users.subscription_refreshed')}</div><div>{ago(u.subLastAt)} {u.subLastUA && <span className="muted small">· {u.subLastUA}</span>}</div>
               <div className="k">{tr('users.format')}</div><div>{clientTypes[u.clientType] || u.clientType}</div>
-              {u.note && <><div className="k">{tr('users.note')}</div><div>{u.note}</div></>}
+              {u.telegramId != null && (
+                <>
+                  <div className="k">Telegram ID</div>
+                  <div className="mono">{demo ? '••••••' : u.telegramId}</div>
+                </>
+              )}
+              <div className="k">{tr('users.note')}</div>
+              <div>
+                {editingNote ? (
+                  <form className="row" style={{ gap: 6, flexWrap: 'nowrap' }} onSubmit={saveInlineNote}>
+                    <input
+                      className="input sm grow"
+                      autoFocus
+                      value={noteDraft}
+                      onChange={(e) => setNoteDraft(e.target.value)}
+                      placeholder={tr('users.e_g_telegram_vasya')}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape') {
+                          e.stopPropagation()
+                          setEditingNote(false)
+                        }
+                      }}
+                    />
+                    <button type="submit" className="btn primary icon sm" disabled={savingNote} title={tr('common.save')}>
+                      <Icon name="check" size={14} />
+                    </button>
+                    <button type="button" className="btn ghost icon sm" disabled={savingNote} title={tr('common.cancel')} onClick={() => setEditingNote(false)}>
+                      <Icon name="close" size={14} />
+                    </button>
+                  </form>
+                ) : (
+                  <div className="row" style={{ gap: 6, alignItems: 'center' }}>
+                    {u.note ? (
+                      <>
+                        <span
+                          style={{ cursor: 'pointer' }}
+                          title={tr('common.edit')}
+                          onClick={() => { setNoteDraft(u.note); setEditingNote(true) }}
+                        >
+                          {demo ? scrubDemoText(u.note) : u.note}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn ghost icon sm"
+                          title={tr('common.edit')}
+                          style={{ width: 22, height: 22 }}
+                          onClick={() => { setNoteDraft(u.note); setEditingNote(true) }}
+                        >
+                          <Icon name="edit" size={13} />
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn ghost sm"
+                        style={{ padding: '0 6px', height: 24, color: 'var(--muted)' }}
+                        onClick={() => { setNoteDraft(''); setEditingNote(true) }}
+                      >
+                        {tr('users.add_note')}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
               <div className="k">{tr('users.created')}</div><div>{dateTime(u.createdAt)}</div>
               <div className="k">{tr('users.total_over_all_time')}</div><div>{bytes(u.lifetimeUsed)}</div>
             </div>
@@ -775,7 +1220,7 @@ function UserDrawer({ id, groups, onClose, onChanged }: { id: number; groups: Gr
                 data.links.map((l, i) => (
                   <div key={i} style={{ marginBottom: 12 }}>
                     <div className="small text-2" style={{ marginBottom: 5 }}>{l.remark} <span className="muted">· {l.tag}{l.hidden ? tr('users.hidden') : ''}</span></div>
-                    <CopyField value={l.link} />
+                    <CopyField value={demo ? scrubDemoText(l.link) : l.link} />
                   </div>
                 ))}
             </div>
@@ -789,10 +1234,25 @@ function UserDrawer({ id, groups, onClose, onChanged }: { id: number; groups: Gr
                 <h3>{tr('users.devices_hwid')}</h3>
                 <div className="card-sub">{u.hwidOff ? tr('users.the_check_is_off_for') : tr('users.of', { length: data.devices.length, v: (u.hwidLimit ?? data.hwidDefault) || '∞' })}</div>
               </div>
-              <label className="row small text-2" style={{ gap: 8, flexWrap: 'nowrap' }}>
-                <span>{tr('users.check_hwid')}<Info>{tr('users.turn_it_off_for_apps')}</Info></span>
-                <Switch checked={!u.hwidOff} onChange={(v) => run(() => patch(`users/${id}`, { hwidOff: !v }), v ? tr('users.hwid_check_is_on') : tr('users.hwid_is_off_for_this'))} />
-              </label>
+              <div className="row" style={{ gap: 10, flexWrap: 'wrap' }}>
+                {data.devices.length > 1 && (
+                  <button
+                    type="button"
+                    className="btn ghost sm pink-text"
+                    onClick={async () => {
+                      if (await confirm(tr('users.unlink_all_confirm', { n: data.devices.length }), tr('users.unlink_all'))) {
+                        run(() => del(`users/${id}/devices`), tr('users.all_devices_unlinked'))
+                      }
+                    }}
+                  >
+                    {tr('users.unlink_all')}
+                  </button>
+                )}
+                <label className="row small text-2" style={{ gap: 8, flexWrap: 'nowrap' }}>
+                  <span>{tr('users.check_hwid')}<Info>{tr('users.turn_it_off_for_apps')}</Info></span>
+                  <Switch checked={!u.hwidOff} onChange={(v) => run(() => patch(`users/${id}`, { hwidOff: !v }), v ? tr('users.hwid_check_is_on') : tr('users.hwid_is_off_for_this'))} />
+                </label>
+              </div>
             </div>
             {data.devices.length === 0 ? <Empty>{tr('users.devices_appear_after_the_first')}</Empty> : (
               <div className="table-wrap">
@@ -804,7 +1264,7 @@ function UserDrawer({ id, groups, onClose, onChanged }: { id: number; groups: Gr
                           <div>{d.model || tr('users.device')} <span className="muted small">{d.platform} {d.osVersion}</span></div>
                           <div className="muted small ellipsis" style={{ maxWidth: 280 }}>{d.userAgent}</div>
                         </td>
-                        <td className="small muted nowrap">{ago(d.lastSeen)}<br />{d.lastIp}</td>
+                        <td className="small muted nowrap">{ago(d.lastSeen)}<br />{d.lastIp ? (demo ? '•••' : d.lastIp) : ''}</td>
                         <td style={{ width: 36 }}>
                           <button className="btn ghost icon sm" title={tr('common.unlink')} onClick={async () => {
                             if (await confirm(tr('users.unlink_the_device_the_slot'), tr('common.unlink')))
@@ -829,7 +1289,7 @@ function UserDrawer({ id, groups, onClose, onChanged }: { id: number; groups: Gr
                   {data.ips.map((a) => (
                     <span key={a.addr} className={'chip static' + (a.blocked ? ' pink-text' : '')}
                       title={a.blocked ? tr('users.over_the_limit_blocked_on') : a.admitted ? tr('users.connected_from', { v: dateTime(a.since) }) : tr('users.being_checked_short_connections')}>
-                      {a.blocked ? '⛔ ' : a.admitted ? '' : '… '}<span className="mono">{a.addr}</span>
+                      {a.blocked ? '⛔ ' : a.admitted ? '' : '… '}<span className="mono">{demo ? '•••' : a.addr}</span>
                     </span>
                   ))}
                 </div>}
@@ -860,31 +1320,72 @@ function UserDrawer({ id, groups, onClose, onChanged }: { id: number; groups: Gr
 
 function EditUser({ u, hwidDefault, ipDefault, groups, onClose, onSaved }: { u: User; hwidDefault: number; ipDefault: number; groups: Group[]; onClose: () => void; onSaved: () => void }) {
   const original = useRef(u).current
-  const [expire, setExpire] = useState(toDateInput(u.expireAt))
+  const templates = useLoad(() => get<Template[]>('templates'), [], 0, { cacheKey: 'templates', staleTimeMs: 30000 })
+  const originalExpire = toDateInput(original.expireAt)
+  const [expire, setExpire] = useState(originalExpire)
   const originalLimit = toGiBInput(original.trafficLimit)
   const [limitGB, setLimitGB] = useState(originalLimit)
-  const [hwid, setHwid] = useState(u.hwidLimit == null ? '' : String(u.hwidLimit))
-  const [ipLimit, setIPLimit] = useState(u.ipLimit == null ? '' : String(u.ipLimit))
+  const originalHwid = original.hwidLimit == null ? '' : String(original.hwidLimit)
+  const [hwid, setHwid] = useState(originalHwid)
+  const originalIp = original.ipLimit == null ? '' : String(original.ipLimit)
+  const [ipLimit, setIPLimit] = useState(originalIp)
   const [reset, setReset] = useState(u.resetStrategy)
   const [clientType, setClientType] = useState(u.clientType)
   const [note, setNote] = useState(u.note)
+  const originalTg = original.telegramId == null ? '' : String(original.telegramId)
+  const [telegramId, setTelegramId] = useState(originalTg)
   const [groupIds, setGroupIds] = useState(u.groupIds)
   const act = useAction()
+  const toast = useToast()
+
+  const isDirty =
+    expire !== originalExpire ||
+    limitGB !== originalLimit ||
+    hwid !== originalHwid ||
+    ipLimit !== originalIp ||
+    reset !== original.resetStrategy ||
+    clientType !== original.clientType ||
+    note !== original.note ||
+    telegramId !== originalTg ||
+    !sameIds(groupIds, original.groupIds)
+
+  const applyTariff = (tid: number) => {
+    const tpl = templates.data?.find((t) => t.id === tid)
+    if (!tpl) return
+    setLimitGB(toGiBInput(tpl.trafficLimit))
+    setReset(tpl.resetStrategy || 'no')
+    setHwid(tpl.hwidLimit == null ? '' : String(tpl.hwidLimit))
+    setGroupIds([...(tpl.groupIds || [])])
+    if (tpl.clientType) setClientType(tpl.clientType)
+    toast(tr('users.tariff_applied_to_form', { name: tpl.name }))
+  }
+
+  const bumpExpire = (months: number) => {
+    const now = new Date()
+    let base = now
+    if (expire) {
+      const ts = fromDateInput(expire)
+      if (ts && ts * 1000 > now.getTime()) base = new Date(ts * 1000)
+    }
+    const next = addMonths(base, months)
+    setExpire(toDateInput(Math.floor(next.getTime() / 1000)))
+  }
 
   const save = async (e: FormEvent) => {
     e.preventDefault()
     const body: Record<string, unknown> = {}
     if (note !== original.note) body.note = note
+    if (telegramId !== originalTg) body.telegramId = telegramId.trim() === '' ? null : Number(telegramId)
     if (clientType !== original.clientType) body.clientType = clientType
     if (reset !== original.resetStrategy) body.resetStrategy = reset
-    if (groupIds !== original.groupIds) body.groupIds = groupIds
-    if (hwid !== String(original.hwidLimit ?? '')) body.hwidLimit = hwid === '' ? -1 : Number(hwid)
-    if (ipLimit !== String(original.ipLimit ?? '')) body.ipLimit = ipLimit === '' ? -1 : Number(ipLimit)
+    if (!sameIds(groupIds, original.groupIds)) body.groupIds = groupIds
+    if (hwid !== originalHwid) body.hwidLimit = hwid === '' ? -1 : Number(hwid)
+    if (ipLimit !== originalIp) body.ipLimit = ipLimit === '' ? -1 : Number(ipLimit)
     if (limitGB !== originalLimit) {
       body.setTrafficLimit = true
       body.trafficLimit = Math.round(Number(limitGB) * GiB)
     }
-    if (expire !== toDateInput(original.expireAt)) {
+    if (expire !== originalExpire) {
       if (expire) body.expireAt = fromDateInput(expire)
       else body.neverExpires = true
     }
@@ -893,12 +1394,30 @@ function EditUser({ u, hwidDefault, ipDefault, groups, onClose, onSaved }: { u: 
   }
 
   return (
-    <Modal title={tr('users.edit', { username: u.username })} onClose={onClose}
+    <Modal title={tr('users.edit', { username: u.username })} onClose={onClose} dirty={isDirty}
       footer={<><button className="btn ghost" onClick={onClose}>{tr('common.cancel')}</button><button className="btn primary" form="edit-user">{tr('common.save')}</button></>}>
       <form id="edit-user" onSubmit={save}>
+        {(templates.data?.length ?? 0) > 0 && (
+          <Field label={tr('users.apply_tariff')} help={tr('users.apply_tariff_help')}>
+            <Select className="input" value="" onChange={(e) => {
+              const tid = Number(e.target.value)
+              if (tid > 0) applyTariff(tid)
+            }}>
+              <option value="">{tr('users.apply_tariff_placeholder')}</option>
+              {templates.data!.map((tpl) => <option key={tpl.id} value={tpl.id}>{tpl.name}</option>)}
+            </Select>
+          </Field>
+        )}
         <div className="grid2 keep2">
           <Field label={tr('users.valid_until')} help={tr('users.empty_no_expiry')}>
             <DatePicker className="input" value={expire} onChange={(e) => setExpire(e.target.value)} />
+            <div className="row" style={{ gap: 4, marginTop: 6 }}>
+              {[1, 3, 12].map((m) => (
+                <button key={m} type="button" className="btn sm ghost" style={{ padding: '0 8px', height: 26 }} onClick={() => bumpExpire(m)}>
+                  <Trans k="users.mo_2" v={{ m }} />
+                </button>
+              ))}
+            </div>
           </Field>
           <Field label={tr('common.traffic_limit_gb')} help={tr('common.empty_no_limit')}>
             <TrafficLimitInput value={limitGB} onChange={setLimitGB} />
@@ -930,6 +1449,9 @@ function EditUser({ u, hwidDefault, ipDefault, groups, onClose, onSaved }: { u: 
               </label>
             ))}
           </div>
+        </Field>
+        <Field label="Telegram ID" help={tr('users.telegram_id_help')}>
+          <input className="input mono" inputMode="numeric" value={telegramId} onChange={(e) => setTelegramId(e.target.value.replace(/\D/g, ''))} placeholder="123456789" />
         </Field>
         <Field label={tr('users.note')}>
           <input className="input" value={note} onChange={(e) => setNote(e.target.value)} />

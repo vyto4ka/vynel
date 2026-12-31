@@ -30,4 +30,5 @@ export default {
   template_on_all_nodes: 'Шаблон «{name}» — на всех нодах',
   template_inbound_on_all_nodes: 'Вход {tag} («{name}») — на всех нодах',
   only_external_subs: 'своих серверов нет, работают внешние подписки ниже',
+  remove_access_confirm: 'Убрать доступ <b>{rule}</b> из группы <b>{name}</b>? Это затронет {users} польз.',
 }

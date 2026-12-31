@@ -4,7 +4,7 @@ import { del, get, NodeAccessGroup, NodeAccessRuleRef, NodeAccessView, post, put
 import { invalidateCache, setCacheEntry } from '../cache'
 import { date, fromDateInput, isOnline, statusInfo } from '../format'
 import { t, Trans } from '../i18n'
-import { Badge, DatePicker, Empty, Icon, Loading, Switch, useAction, useLoad } from '../ui'
+import { Badge, DatePicker, Empty, Icon, Loading, Switch, useAction, useEscape, useLoad } from '../ui'
 
 interface UsersResp {
   users: User[]
@@ -391,6 +391,8 @@ function UserPicker({ value, onChange }: { value: User | null; onChange: (u: Use
     return () => { active = false }
   }, [open, debounced])
 
+  useEscape(open, () => setOpen(false))
+
   useEffect(() => {
     if (!open) return
     const place = () => {
@@ -402,22 +404,17 @@ function UserPicker({ value, onChange }: { value: User | null; onChange: (u: Use
       setPos({ left: r.left, top, width: r.width })
     }
     place()
-    const onDown = (e: MouseEvent) => {
+    const onDown = (e: PointerEvent) => {
       if (wrapRef.current?.contains(e.target as Node) || popRef.current?.contains(e.target as Node)) return
       setOpen(false)
     }
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false)
-    }
     window.addEventListener('resize', place)
     window.addEventListener('scroll', place, true)
-    document.addEventListener('mousedown', onDown)
-    document.addEventListener('keydown', onKey)
+    document.addEventListener('pointerdown', onDown)
     return () => {
       window.removeEventListener('resize', place)
       window.removeEventListener('scroll', place, true)
-      document.removeEventListener('mousedown', onDown)
-      document.removeEventListener('keydown', onKey)
+      document.removeEventListener('pointerdown', onDown)
     }
   }, [open])
 

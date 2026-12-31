@@ -30,4 +30,5 @@ export default {
   template_on_all_nodes: 'Template “{name}” — on all nodes',
   template_inbound_on_all_nodes: 'Inbound {tag} (“{name}”) — on all nodes',
   only_external_subs: 'no own servers, external subscriptions below apply',
+  remove_access_confirm: 'Remove access <b>{rule}</b> from group <b>{name}</b>? This will affect {users} users.',
 }

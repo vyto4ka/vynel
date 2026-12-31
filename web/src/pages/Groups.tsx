@@ -86,13 +86,21 @@ export function Groups() {
     ),
   ]
 
+  const confirmRemoveAccess = async (g: Group, label: string) => {
+    if (g.users <= 0) return true
+    return confirm(
+      <Trans k="groups.remove_access_confirm" v={{ rule: label, name: g.name, users: g.users }} />,
+      t('common.remove'),
+    )
+  }
+
   return (
     <>
       <div className="toolbar">
         <div className="grow" />
         <button className="btn primary" onClick={() => setEdit('new')}><Icon name="plus" />{' '}{t('groups.group')}</button>
       </div>
-      {!groups.data ? <Loading error={groups.error} /> : groups.data.length === 0 ? <div className="card"><Empty action={
+      {!groups.data ? <Loading error={groups.error} onRetry={groups.reload} /> : groups.data.length === 0 ? <div className="card"><Empty action={
         <button className="btn primary" onClick={() => setEdit('new')}><Icon name="plus" />{' '}{t('groups.group')}</button>
       }>{t('groups.no_groups')}</Empty></div> : (
         <div className="cards cols">
@@ -126,7 +134,10 @@ export function Groups() {
                 <div className="card-head">
                   <div>
                     <h3>{g.name}</h3>
-                    <div className="card-sub"><Trans k="groups.users" v={{ users: g.users, v: g.description && ` · ${g.description}` }} /></div>
+                    <div className="card-sub">
+                      <a href={`#/users?group=${g.id}`}><Trans k="groups.users" v={{ users: g.users, v: '' }} /></a>
+                      {g.description && ` · ${g.description}`}
+                    </div>
                   </div>
                   <div className="row" style={{ gap: 4 }}>
                     <button className="btn ghost icon sm" title={t('groups.rename')} onClick={() => setEdit(g)}><Icon name="edit" /></button>
@@ -151,7 +162,8 @@ export function Groups() {
                         <span className="muted">{kindLabel[r.kind] || r.kind}</span> {r.label}
                         <button
                           title={t('common.remove')}
-                          onClick={() =>
+                          onClick={async () => {
+                            if (!(await confirmRemoveAccess(g, r.label))) return
                             act(
                               () =>
                                 del(
@@ -159,37 +171,50 @@ export function Groups() {
                                 ),
                               t('groups.access_removed'),
                             ).then(() => groups.reload())
-                          }
+                          }}
                         >
                           ×
                         </button>
                       </span>
                     ))}
-                    {cascadeGrants.map((gr) => (
-                      <span key={`cascade:${gr.id}`} className="chip">
-                        <span className="muted">{t('common.cascade')}</span> {extras.name('cascade', gr.refId)}
-                        <button
-                          title={t('common.remove')}
-                          onClick={() => act(() => del(`grants/${gr.id}`), t('groups.access_removed')).then(() => grants.reload())}
-                        >
-                          ×
-                        </button>
-                      </span>
-                    ))}
-                    {balancerGrants.map((gr) => (
-                      <span key={`balancer:${gr.id}`} className="chip">
-                        <span className="muted">{t('extras.balancer_short')}</span> {extras.name('balancer', gr.refId)}
-                        <button
-                          title={t('common.remove')}
-                          onClick={() => act(() => del(`grants/${gr.id}`), t('groups.access_removed')).then(() => grants.reload())}
-                        >
-                          ×
-                        </button>
-                      </span>
-                    ))}
+                    {cascadeGrants.map((gr) => {
+                      const label = extras.name('cascade', gr.refId)
+                      return (
+                        <span key={`cascade:${gr.id}`} className="chip">
+                          <span className="muted">{t('common.cascade')}</span> {label}
+                          <button
+                            title={t('common.remove')}
+                            onClick={async () => {
+                              if (!(await confirmRemoveAccess(g, label))) return
+                              act(() => del(`grants/${gr.id}`), t('groups.access_removed')).then(() => grants.reload())
+                            }}
+                          >
+                            ×
+                          </button>
+                        </span>
+                      )
+                    })}
+                    {balancerGrants.map((gr) => {
+                      const label = extras.name('balancer', gr.refId)
+                      return (
+                        <span key={`balancer:${gr.id}`} className="chip">
+                          <span className="muted">{t('extras.balancer_short')}</span> {label}
+                          <button
+                            title={t('common.remove')}
+                            onClick={async () => {
+                              if (!(await confirmRemoveAccess(g, label))) return
+                              act(() => del(`grants/${gr.id}`), t('groups.access_removed')).then(() => grants.reload())
+                            }}
+                          >
+                            ×
+                          </button>
+                        </span>
+                      )
+                    })}
                   </div>
                   {(availableRules.length > 0 || availableExcludeNodes.length > 0 || availableCascades.length > 0 || availableBalancers.length > 0 || availableExternals.length > 0) && (
                     <Select
+                      searchable
                       className="input"
                       style={{ marginTop: 12 }}
                       value=""
@@ -282,13 +307,14 @@ function GroupForm({ g, onClose, onSaved }: { g: Group | null; onClose: () => vo
   const [name, setName] = useState(g?.name || '')
   const [description, setDescription] = useState(g?.description || '')
   const act = useAction()
+  const isDirty = name !== (g?.name || '') || description !== (g?.description || '')
   const submit = async (e: FormEvent) => {
     e.preventDefault()
     const r = await act(() => (g ? patch(`groups/${g.id}`, { name, description }) : post('groups', { name, description })), t('common.saved'))
     if (r !== undefined) onSaved()
   }
   return (
-    <Modal title={g ? t('groups.group') : t('groups.new_group')} onClose={onClose}
+    <Modal title={g ? t('groups.group') : t('groups.new_group')} onClose={onClose} dirty={isDirty}
       footer={<><button className="btn ghost" onClick={onClose}>{t('common.cancel')}</button><button className="btn primary" form="group-form" disabled={!name.trim()}>{t('common.save')}</button></>}>
       <form id="group-form" onSubmit={submit}>
         <Field label={t('common.name')}><input className="input" autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder={t('groups.e_g_premium')} /></Field>

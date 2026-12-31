@@ -53,7 +53,7 @@ export function Stats() {
     setRangeState(r)
     try { localStorage.setItem('vynel.stats.range', r) } catch { /* ignore */ }
   }
-  const { data, error, loading } = useLoad(() => get<StatsT>(`stats?range=${range}`), [range], 30000, { cacheKey: `stats:${range}`, staleTimeMs: 25000 })
+  const { data, error, loading, reload } = useLoad(() => get<StatsT>(`stats?range=${range}`), [range], 30000, { cacheKey: `stats:${range}`, staleTimeMs: 25000 })
 
   return (
     <>
@@ -61,7 +61,7 @@ export function Stats() {
         <div className="muted small">{data ? <><Trans k="stats.time" v={{ timeZone: data.timeZone }} />{' '}<Info>{t('stats.online_is_kept_for_7')}</Info></> : ' '}</div>
         <Segmented value={range} options={ranges} onChange={setRange} />
       </div>
-      {!data ? <Loading error={error} /> : (
+      {!data ? <Loading error={error} onRetry={reload} /> : (
         <div style={loading || data.range !== range ? { opacity: 0.72, transition: 'opacity .15s' } : undefined}>
           <StatsBody d={data} range={data.range as Range} />
         </div>
@@ -134,7 +134,7 @@ function StatsBody({ d, range }: { d: StatsT; range: Range }) {
           <div className="card-pad">
             {d.nodes.length === 0 ? <Empty>{t('common.no_nodes_yet')}</Empty> : (
               <BarList format={fmtBytes} rows={d.nodes.map((n) => ({ key: n.id, label: `${n.flag} ${n.name}`, sub: n.code, value: n.total, color: nodeColor.get(n.id) }))}
-                onClick={() => (location.hash = '#/nodes')} />
+                onClick={(id) => (location.hash = '#/nodes/' + id)} />
             )}
           </div>
         </div>

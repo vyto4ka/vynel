@@ -81,4 +81,9 @@ export default {
   week: 'week',
   wk: 'wk',
   note: 'Note',
+  extend_confirm: 'Extend “{name}” until {date}?',
+  extend_btn: 'Extend',
+  extended_to: 'Paid until extended to {date}',
+  more_due_soon: '+{n} more due soon',
+  show_due_soon_hint: 'Show all upcoming and overdue payments',
 }

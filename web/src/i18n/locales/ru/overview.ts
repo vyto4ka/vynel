@@ -8,4 +8,6 @@ export default {
   traffic_by_day: 'Трафик по дням',
   traffic_today: 'Трафик сегодня',
   without_access: '{v} без доступа',
+  add_server: 'Добавить сервер',
+  create_user: 'Создать пользователя',
 }
