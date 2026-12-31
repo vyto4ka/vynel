@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 )
 
 // GetSetting returns a setting value; ok is false when unset.
@@ -49,6 +50,87 @@ func AddAudit(ctx context.Context, q DBTX, e AuditEntry) error {
 // ListAudit returns the newest entries first.
 func ListAudit(ctx context.Context, q DBTX, limit int) ([]AuditEntry, error) {
 	rows, err := q.QueryContext(ctx, `SELECT id, ts, actor, actor_id, action, entity, coalesce(entity_id, 0), diff FROM audit_log ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AuditEntry
+	for rows.Next() {
+		var e AuditEntry
+		if err := rows.Scan(&e.ID, &e.TS, &e.Actor, &e.ActorID, &e.Action, &e.Entity, &e.EntityID, &e.Diff); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// AuditFilter narrows ListAuditFiltered and CountAuditFiltered.
+type AuditFilter struct {
+	Query  string
+	Actor  string
+	Action string
+	Entity string
+	Limit  int
+	Offset int
+}
+
+func (f AuditFilter) where() (string, []any) {
+	where, args := []string{"1=1"}, []any{}
+	if q := strings.TrimSpace(f.Query); q != "" {
+		like := "%" + q + "%"
+		where = append(where, "(diff LIKE ? OR action LIKE ? OR entity LIKE ? OR actor LIKE ? OR actor_id LIKE ?)")
+		args = append(args, like, like, like, like, like)
+	}
+	if a := strings.TrimSpace(f.Actor); a != "" {
+		if kind, id, ok := strings.Cut(a, ":"); ok {
+			where = append(where, "actor=? AND actor_id=?")
+			args = append(args, kind, id)
+		} else {
+			where = append(where, "actor=?")
+			args = append(args, a)
+		}
+	}
+	if act := strings.TrimSpace(f.Action); act != "" {
+		if prefix, wild := strings.CutSuffix(act, "*"); wild {
+			where = append(where, "action LIKE ?")
+			args = append(args, prefix+"%")
+		} else if !strings.Contains(act, ".") {
+			where = append(where, "(action=? OR action LIKE ?)")
+			args = append(args, act, act+".%")
+		} else {
+			where = append(where, "action=?")
+			args = append(args, act)
+		}
+	}
+	if ent := strings.TrimSpace(f.Entity); ent != "" {
+		where = append(where, "entity=?")
+		args = append(args, ent)
+	}
+	return strings.Join(where, " AND "), args
+}
+
+// CountAuditFiltered counts audit entries matching f (Limit and Offset ignored).
+func CountAuditFiltered(ctx context.Context, q DBTX, f AuditFilter) (int, error) {
+	whereSQL, args := f.where()
+	var n int
+	err := q.QueryRowContext(ctx, `SELECT count(*) FROM audit_log WHERE `+whereSQL, args...).Scan(&n)
+	return n, err
+}
+
+// ListAuditFiltered returns audit entries matching f, newest first.
+func ListAuditFiltered(ctx context.Context, q DBTX, f AuditFilter) ([]AuditEntry, error) {
+	whereSQL, args := f.where()
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 200
+	}
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	args = append(args, limit, offset)
+	rows, err := q.QueryContext(ctx, `SELECT id, ts, actor, actor_id, action, entity, coalesce(entity_id, 0), diff FROM audit_log WHERE `+whereSQL+` ORDER BY id DESC LIMIT ? OFFSET ?`, args...)
 	if err != nil {
 		return nil, err
 	}

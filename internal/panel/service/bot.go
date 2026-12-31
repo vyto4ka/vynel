@@ -21,19 +21,29 @@ import (
 // Telegram bot settings (docs/ARCHITECTURE.md §10). The bot is admin-only: it answers bound
 // admins and nobody else.
 const (
-	SettingBotToken             = "bot.token"              // BotFather token (secret)
-	SettingBotAdmins            = "bot.admins"             // JSON []BotAdmin
-	settingBotBindCode          = "bot.bind_code"          // "<code>|<unix expiry>" (secret)
-	SettingBotBackupTime        = "bot.backup_time"        // HH:MM, empty = no nightly backups
-	SettingBotTimezone          = "bot.timezone"           // IANA name for times in messages and the backup schedule
-	SettingBotAlerts            = "bot.alerts"             // "false" = no node down/up messages
-	SettingBotAlertDelay        = "bot.alert_delay"        // seconds a node must be away before an alert (default 60)
-	SettingBotAlertState        = "bot.alert_state"        // JSON: messages being edited (survives restarts)
-	SettingBotSummaryTime       = "bot.summary_time"       // HH:MM of the daily summary, "off" = none
-	SettingBotSummaryLast       = "bot.summary_last"       // date of the last summary
-	SettingBotQuickKeys         = "bot.quick_keys"         // JSON {admin id: version} of the quick buttons each admin has
-	SettingBotMiniAppFullscreen = "bot.miniapp_fullscreen" // "true" = request Telegram Mini App fullscreen mode
-	SettingBotPaused            = "bot.paused"             // "true" = bot long-polling paused (e.g. migration standby/handoff)
+	SettingBotToken              = "bot.token"               // BotFather token (secret)
+	SettingBotAdmins             = "bot.admins"              // JSON []BotAdmin
+	settingBotBindCode           = "bot.bind_code"           // "<code>|<unix expiry>" (secret)
+	SettingBotBackupTime         = "bot.backup_time"         // HH:MM, empty = no nightly backups
+	SettingBotTimezone           = "bot.timezone"            // IANA name for times in messages and the backup schedule
+	SettingBotAlerts             = "bot.alerts"              // "false" = no node down/up messages
+	SettingBotAlertDelay         = "bot.alert_delay"         // seconds a node must be away before an alert (default 60)
+	SettingBotAlertState         = "bot.alert_state"         // JSON: messages being edited (survives restarts)
+	SettingBotSummaryTime        = "bot.summary_time"        // HH:MM of the daily summary, "off" = none
+	SettingBotSummaryLast        = "bot.summary_last"        // date of the last summary
+	SettingBotQuickKeys          = "bot.quick_keys"          // JSON {admin id: version} of the quick buttons each admin has
+	SettingBotMiniAppFullscreen  = "bot.miniapp_fullscreen"  // "true" = request Telegram Mini App fullscreen mode
+	SettingBotPaused             = "bot.paused"              // "true" = bot long-polling paused (e.g. migration standby/handoff)
+	SettingBotQuietHours         = "bot.quiet_hours"         // "HH:MM-HH:MM", empty = off
+	SettingBotQuietCritical      = "bot.quiet_critical"      // "true" (default) = critical node alerts still buzz during quiet hours
+	SettingBotNotifyApply        = "bot.notify_apply"        // "true" (default) = node config apply errors/recovery
+	SettingBotNotifyLogin        = "bot.notify_login"        // "true" (default) = panel sign-ins and blocks
+	SettingBotNotifyLoginSelf    = "bot.notify_login_self"   // "false" (default) = notify admin about their own Telegram/link login
+	SettingBotNotifyIPLimit      = "bot.notify_ip_limit"     // "true" (default) = user IP limit violations
+	SettingBotNotifyBilling      = "bot.notify_billing"      // "true" (default) = billing reminders and traffic-limit switches
+	SettingBotNotifyIntegrations = "bot.notify_integrations" // "true" (default) = webhook auto-off and expiring API tokens
+	SettingBotLang               = "bot.lang"                // "ru" (default) | "en"
+	SettingBotTokenWarnLast      = "bot.token_warn_last"     // JSON {tokenID: "YYYY-MM-DD"} for daily expiring-token alerts
 	// SettingBackupPassword encrypts backups (Telegram, download, local copies) when set (secret).
 	SettingBackupPassword = "backup.password"
 )
@@ -43,6 +53,7 @@ const (
 	DefaultBackupTime  = "23:00"
 	DefaultSummaryTime = "10:00"
 	DefaultTimezone    = "Europe/Moscow"
+	DefaultBotLang     = "ru"
 	BindCodeTTL        = 15 * time.Minute
 	LoginLinkTTL       = time.Minute
 )
@@ -88,8 +99,15 @@ func (s *Service) BotPaused(ctx context.Context) bool {
 	return strings.TrimSpace(v) == "true"
 }
 
+func isBotBypassActor(actor Actor) bool {
+	return actor.Kind == "cli" || actor.Kind == "system" || actor.Kind == "migrate"
+}
+
 // SetBotPaused pauses or resumes the Telegram bot without deleting its token or bound admins.
 func (s *Service) SetBotPaused(ctx context.Context, actor Actor, paused bool) error {
+	if paused && s.LoginMode(ctx) == ModeMiniApp && !isBotBypassActor(actor) {
+		return invalid("нельзя поставить бота на паузу в режиме входа «Только Telegram» — сначала переключите режим входа на пароль или ссылку")
+	}
 	val, action := "", "bot.resumed"
 	if paused {
 		val, action = "true", "bot.paused"
@@ -102,6 +120,9 @@ func (s *Service) SetBotPaused(ctx context.Context, actor Actor, paused bool) er
 // SetBotToken stores the token after a format check (the bot checks it with Telegram).
 func (s *Service) SetBotToken(ctx context.Context, actor Actor, token string) error {
 	token = strings.TrimSpace(token)
+	if token == "" && s.LoginMode(ctx) == ModeMiniApp && !isBotBypassActor(actor) {
+		return invalid("нельзя отключить бота в режиме входа «Только Telegram» — сначала переключите режим входа на пароль или ссылку")
+	}
 	if token != "" {
 		id, secret, ok := strings.Cut(token, ":")
 		if _, err := strconv.ParseInt(id, 10, 64); err != nil || !ok || len(secret) < 20 {
@@ -146,7 +167,7 @@ func (s *Service) RemoveBotAdmin(ctx context.Context, actor Actor, id int64) err
 	if err != nil {
 		return err
 	}
-	out := as[:0]
+	out := make([]BotAdmin, 0, len(as))
 	found := false
 	for _, a := range as {
 		if a.ID == id {
@@ -157,6 +178,12 @@ func (s *Service) RemoveBotAdmin(ctx context.Context, actor Actor, id int64) err
 	}
 	if !found {
 		return ErrNotFound
+	}
+	if len(out) == 0 && actor.Kind != "cli" {
+		mode := s.LoginMode(ctx)
+		if mode == ModeMiniApp || mode == ModeLink {
+			return invalid("нельзя отвязать последнего администратора при выключенном входе по паролю — сначала переключите режим входа на пароль")
+		}
 	}
 	return s.saveBotAdmins(ctx, actor, out)
 }
@@ -396,4 +423,215 @@ func (s *Service) BotLocation(ctx context.Context) *time.Location {
 		return loc
 	}
 	return time.UTC
+}
+
+// ValidateQuietHours validates and normalizes a quiet-hours window ("HH:MM-HH:MM" or empty/"off").
+func ValidateQuietHours(v string) (string, error) {
+	v = strings.TrimSpace(v)
+	if v == "" || strings.EqualFold(v, "off") {
+		return "", nil
+	}
+	startStr, endStr, ok := strings.Cut(v, "-")
+	if !ok {
+		return "", invalid("тихие часы — формат ЧЧ:ММ-ЧЧ:ММ, например 23:00-08:00, или пусто")
+	}
+	t1, err1 := time.Parse("15:04", strings.TrimSpace(startStr))
+	t2, err2 := time.Parse("15:04", strings.TrimSpace(endStr))
+	if err1 != nil || err2 != nil {
+		return "", invalid("тихие часы — формат ЧЧ:ММ-ЧЧ:ММ, например 23:00-08:00, или пусто")
+	}
+	if t1.Hour() == t2.Hour() && t1.Minute() == t2.Minute() {
+		return "", invalid("тихие часы: время начала и окончания не должны совпадать")
+	}
+	return t1.Format("15:04") + "-" + t2.Format("15:04"), nil
+}
+
+// ValidateBotLang validates the bot language ("ru" or "en").
+func ValidateBotLang(v string) (string, error) {
+	v = strings.ToLower(strings.TrimSpace(v))
+	if v == "" {
+		return DefaultBotLang, nil
+	}
+	if v != "ru" && v != "en" {
+		return "", invalid("язык бота: ru или en")
+	}
+	return v, nil
+}
+
+// BotQuietHours returns the configured quiet-hours range ("HH:MM-HH:MM" or "" = off).
+func (s *Service) BotQuietHours(ctx context.Context) string {
+	v, _ := s.Setting(ctx, SettingBotQuietHours, "")
+	norm, err := ValidateQuietHours(v)
+	if err != nil {
+		return ""
+	}
+	return norm
+}
+
+// BotQuietCritical reports whether critical node alerts still buzz during quiet hours (default true).
+func (s *Service) BotQuietCritical(ctx context.Context) bool {
+	v, _ := s.Setting(ctx, SettingBotQuietCritical, "true")
+	return v != "false"
+}
+
+// BotNotifyApply reports whether config apply error/recovery alerts are enabled (default true).
+func (s *Service) BotNotifyApply(ctx context.Context) bool {
+	v, _ := s.Setting(ctx, SettingBotNotifyApply, "true")
+	return v != "false"
+}
+
+// BotNotifyLogin reports whether web panel login/block alerts are enabled (default true).
+func (s *Service) BotNotifyLogin(ctx context.Context) bool {
+	v, _ := s.Setting(ctx, SettingBotNotifyLogin, "true")
+	return v != "false"
+}
+
+// BotNotifyLoginSelf reports whether an admin receives alerts for their own Telegram/link login (default false).
+func (s *Service) BotNotifyLoginSelf(ctx context.Context) bool {
+	v, _ := s.Setting(ctx, SettingBotNotifyLoginSelf, "false")
+	return v == "true"
+}
+
+// BotNotifyIPLimit reports whether IP-limit alerts are enabled (default true).
+func (s *Service) BotNotifyIPLimit(ctx context.Context) bool {
+	v, _ := s.Setting(ctx, SettingBotNotifyIPLimit, "true")
+	return v != "false"
+}
+
+// BotNotifyBilling reports whether billing alerts and payment reminders are enabled (default true).
+func (s *Service) BotNotifyBilling(ctx context.Context) bool {
+	v, _ := s.Setting(ctx, SettingBotNotifyBilling, "true")
+	return v != "false"
+}
+
+// BotNotifyIntegrations reports whether webhook auto-off and expiring API token alerts are enabled (default true).
+func (s *Service) BotNotifyIntegrations(ctx context.Context) bool {
+	v, _ := s.Setting(ctx, SettingBotNotifyIntegrations, "true")
+	return v != "false"
+}
+
+// BotLang returns the bot language ("ru" or "en", default "ru").
+func (s *Service) BotLang(ctx context.Context) string {
+	v, _ := s.Setting(ctx, SettingBotLang, DefaultBotLang)
+	if strings.EqualFold(strings.TrimSpace(v), "en") {
+		return "en"
+	}
+	return DefaultBotLang
+}
+
+// BotAdminDisplayName formats a bound Telegram admin as "Name (@username)" with graceful fallbacks.
+func BotAdminDisplayName(a BotAdmin) string {
+	name := strings.TrimSpace(a.Name)
+	user := strings.TrimPrefix(strings.TrimSpace(a.Username), "@")
+	switch {
+	case name != "" && user != "":
+		return fmt.Sprintf("%s (@%s)", name, user)
+	case name != "":
+		return name
+	case user != "":
+		return "@" + user
+	default:
+		return strconv.FormatInt(a.ID, 10)
+	}
+}
+
+// BotAdminLabels returns a map of Telegram admin ID string -> human-readable label.
+func (s *Service) BotAdminLabels(ctx context.Context) map[string]string {
+	admins, _ := s.BotAdmins(ctx)
+	out := make(map[string]string, len(admins))
+	for _, a := range admins {
+		out[strconv.FormatInt(a.ID, 10)] = BotAdminDisplayName(a)
+	}
+	return out
+}
+
+// ResolveBotActorLabel turns "bot:<id>" or raw "<id>" into "Name (@username)" using labels, falling back to raw ID.
+func ResolveBotActorLabel(raw string, labels map[string]string) string {
+	id := strings.TrimPrefix(raw, "bot:")
+	if lbl, ok := labels[id]; ok && lbl != "" {
+		return lbl
+	}
+	if id != "" {
+		return id
+	}
+	return raw
+}
+
+// BotAdminLabel resolves a "bot:<id>" actor string to a readable admin label.
+func (s *Service) BotAdminLabel(ctx context.Context, rawActor string) string {
+	return ResolveBotActorLabel(rawActor, s.BotAdminLabels(ctx))
+}
+
+// AuditFiltered returns filtered audit entries and the total matching count.
+func (s *Service) AuditFiltered(ctx context.Context, f store.AuditFilter) ([]store.AuditEntry, int, error) {
+	items, err := store.ListAuditFiltered(ctx, s.st.DB, f)
+	if err != nil {
+		return nil, 0, err
+	}
+	total, err := store.CountAuditFiltered(ctx, s.st.DB, f)
+	if err != nil {
+		return nil, 0, err
+	}
+	return items, total, nil
+}
+
+// DeleteUserDevices unbinds every registered HWID device of a user in one transaction.
+func (s *Service) DeleteUserDevices(ctx context.Context, actor Actor, userID int64) (int64, error) {
+	var deleted int64
+	diff := map[string]any{}
+	err := s.mutate(ctx, change{actor: actor, action: "device.clear", entity: "user", entityID: func() int64 { return userID }, diff: diff},
+		func(q store.DBTX) error {
+			if _, err := store.GetUser(ctx, q, userID); err != nil {
+				return err
+			}
+			ds, err := store.ListDevices(ctx, q, userID)
+			if err != nil {
+				return err
+			}
+			for _, d := range ds {
+				if err := store.DeleteDevice(ctx, q, userID, d.ID); err != nil {
+					return err
+				}
+				deleted++
+			}
+			diff["deleted"] = deleted
+			return nil
+		})
+	return deleted, err
+}
+
+// ApplyUserTemplate applies traffic limit, reset strategy, HWID limit, client type, groups,
+// and optionally expiry from a user template to an existing user.
+func (s *Service) ApplyUserTemplate(ctx context.Context, actor Actor, userID, templateID int64, applyExpiry bool) (*store.User, error) {
+	if templateID <= 0 {
+		return nil, invalid("укажите шаблон пользователя")
+	}
+	return s.updateUser(ctx, actor, userID, "user.apply_template", map[string]any{"template_id": templateID, "apply_expiry": applyExpiry},
+		func(q store.DBTX, u *store.User) error {
+			tpl, err := store.GetUserTemplate(ctx, q, templateID)
+			if err != nil {
+				return fmt.Errorf("template: %w", err)
+			}
+			u.TrafficLimitBytes = tpl.TrafficLimitBytes
+			u.ResetStrategy = tpl.ResetStrategy
+			u.HWIDLimit = tpl.HWIDLimit
+			if tpl.ClientType != "" {
+				u.ClientType = tpl.ClientType
+			}
+			if applyExpiry {
+				if tpl.ExpireMonths > 0 || tpl.ExpireDays > 0 {
+					exp := addMonthsDays(s.now(), tpl.ExpireMonths, tpl.ExpireDays).Unix()
+					u.ExpireAt = &exp
+				} else {
+					u.ExpireAt = nil
+				}
+			}
+			validGroups := make([]int64, 0, len(tpl.GroupIDs))
+			for _, gid := range tpl.GroupIDs {
+				if _, err := store.GetGroup(ctx, q, gid); err == nil {
+					validGroups = append(validGroups, gid)
+				}
+			}
+			return store.SetUserGroups(ctx, q, u.ID, validGroups)
+		})
 }

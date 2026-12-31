@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
@@ -275,6 +276,29 @@ func (s *Service) RetryDelivery(ctx context.Context, webhookID, deliveryID int64
 	return store.GetDelivery(ctx, s.st.DB, d.ID)
 }
 
+// RetryFailedDeliveries requeues up to limit failed deliveries of a webhook for immediate retry.
+func (s *Service) RetryFailedDeliveries(ctx context.Context, actor Actor, webhookID int64, limit int) (int64, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	var count int64
+	diff := map[string]any{"limit": limit}
+	err := s.mutate(ctx, change{actor: actor, action: "webhook.retry_failed", entity: "webhook", entityID: func() int64 { return webhookID }, diff: diff},
+		func(q store.DBTX) error {
+			if _, err := store.GetWebhook(ctx, q, webhookID); err != nil {
+				return err
+			}
+			var err error
+			count, err = store.RequeueFailedDeliveries(ctx, q, webhookID, limit)
+			if err != nil {
+				return err
+			}
+			diff["requeued"] = count
+			return nil
+		})
+	return count, err
+}
+
 // deliver makes one attempt and records it. final: a failure ends the delivery (no retry).
 func (s *Service) deliver(ctx context.Context, w *store.Webhook, d *store.Delivery, retry bool) error {
 	s.deliveryMu.RLock()
@@ -320,6 +344,7 @@ func (s *Service) deliverLocked(ctx context.Context, w *store.Webhook, d *store.
 
 // switchOffWebhook stops a webhook that nobody answers; an admin turns it on again.
 func (s *Service) switchOffWebhook(ctx context.Context, id int64) {
+	var disabled *store.Webhook
 	_ = s.mutate(ctx, change{actor: ActorSystem, action: "webhook.off", entity: "webhook", entityID: func() int64 { return id }}, func(q store.DBTX) error {
 		w, err := store.GetWebhook(ctx, q, id)
 		if err != nil {
@@ -329,8 +354,22 @@ func (s *Service) switchOffWebhook(ctx context.Context, id int64) {
 			return nil
 		}
 		w.Enabled, w.OffReason = false, OffReasonFailures
-		return store.UpdateWebhook(ctx, q, w)
+		if err := store.UpdateWebhook(ctx, q, w); err != nil {
+			return err
+		}
+		disabled = w
+		return nil
 	})
+	if disabled != nil && s.BotNotifyIntegrations(ctx) {
+		name, urlStr := html.EscapeString(disabled.Name), html.EscapeString(disabled.URL)
+		text := fmt.Sprintf("🔌 <b>Вебхук «%s» отключён автоматически</b>\n%d неудачных доставок подряд (<code>%s</code>).\n\n<i>Проверьте получателя и включите вебхук в разделе «API».</i>",
+			name, disabled.Fails, urlStr)
+		if s.BotLang(ctx) == "en" {
+			text = fmt.Sprintf("🔌 <b>Webhook «%s» was disabled automatically</b>\n%d failed deliveries in a row (<code>%s</code>).\n\n<i>Check the endpoint and re-enable the webhook in the API section.</i>",
+				name, disabled.Fails, urlStr)
+		}
+		s.notify(Notice{Kind: "integrations", Text: text})
+	}
 }
 
 // post sends the body and returns the HTTP status and an error text ("" = a 2xx answer).

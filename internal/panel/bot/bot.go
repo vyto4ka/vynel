@@ -43,12 +43,13 @@ type Bot struct {
 	mu       sync.Mutex
 	status   Status
 	api      *client
-	pending  map[int64]pendingInput // chat -> what the next text message means
-	menuSet  map[int64]string       // chat -> Mini App URL its menu button opens
-	loginMsg map[int64]int64        // chat -> the latest sign-in link message (the older one is deleted)
-	quickMu  sync.Mutex             // one quick-buttons check-and-send at a time
-	backupMu sync.Mutex             // serializes VACUUM INTO and local backup file writes
-	wake     chan struct{}          // immediate re-check of bot.token / bot.paused
+	pending  map[int64]pendingInput  // chat -> what the next text message means
+	userList map[int64]userListState // chat -> current search query and status filter in /users
+	menuSet  map[int64]string        // chat -> Mini App URL its menu button opens
+	loginMsg map[int64]int64         // chat -> the latest sign-in link message (the older one is deleted)
+	quickMu  sync.Mutex              // one quick-buttons check-and-send at a time
+	backupMu sync.Mutex              // serializes VACUUM INTO and local backup file writes
+	wake     chan struct{}           // immediate re-check of bot.token / bot.paused
 
 	alerts  alertState
 	backup  backupState
@@ -56,8 +57,14 @@ type Bot struct {
 }
 
 type pendingInput struct {
-	kind string // "newuser" | "search"
-	msg  int64  // the prompt message, edited when done
+	kind   string // "newuser" | "search" | "note" | "limit"
+	msg    int64  // the prompt message, edited/deleted when done
+	userID int64  // target user for "note" / "limit"
+}
+
+type userListState struct {
+	search string
+	filter string // "" | "online" | "soon" | "limited" | "expired"
 }
 
 // New creates the bot. It does nothing until Run.
@@ -77,7 +84,7 @@ func New(cfg Config) *Bot {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	return &Bot{cfg: cfg, svc: cfg.Service, log: cfg.Log, pending: map[int64]pendingInput{}, wake: make(chan struct{}, 1)}
+	return &Bot{cfg: cfg, svc: cfg.Service, log: cfg.Log, pending: map[int64]pendingInput{}, userList: map[int64]userListState{}, wake: make(chan struct{}, 1)}
 }
 
 // SyncNow triggers an immediate check of bot.token and bot.paused (for migration handoff).
@@ -260,22 +267,23 @@ func sleep(ctx context.Context, d time.Duration) bool {
 }
 
 // watch runs the periodic jobs (node alerts, apply errors, the panel address, the nightly
-// backup, the daily summary) and passes sign-ins on as they happen.
+// backup, the daily summary, expiring API tokens) and passes sign-ins on as they happen.
 func (b *Bot) watch(ctx context.Context) {
 	t := time.NewTicker(b.cfg.Tick)
 	defer t.Stop()
 	for {
 		b.checkNodes(ctx)
 		b.checkApply(ctx)
-		if api := b.client(); api != nil {
+		if api := b.client(); api != nil && b.svc.BotNotifyBilling(ctx) {
 			if err := b.svc.DeliverPayments(ctx, func(chat int64, text string) error {
-				_, err := api.send(ctx, chat, text, nil)
+				_, err := b.sendNotify(ctx, api, chat, text, nil, false)
 				return err
 			}); err != nil {
 				b.log.Warn("payment reminder delivery", "err", err)
 			}
 		}
 		b.checkWebURL(ctx)
+		b.checkExpiringTokens(ctx)
 		b.maybeBackup(ctx)
 		b.maybeSummary(ctx)
 		b.setMenuButtons(ctx)
@@ -304,7 +312,13 @@ func (b *Bot) nextTick(ctx context.Context, tick <-chan time.Time) bool {
 			case n.Kind == "ip-limit":
 				b.onIPLimit(ctx, n)
 			case n.Kind == "billing":
-				b.toAdmins(ctx, n.Text)
+				if b.svc.BotNotifyBilling(ctx) {
+					b.toAdminsNotify(ctx, n.Text, nil, false)
+				}
+			case n.Kind == "integrations":
+				if b.svc.BotNotifyIntegrations(ctx) {
+					b.toAdminsNotify(ctx, n.Text, b.integrationsKB(ctx), false)
+				}
 			case n.Kind == "node-state":
 				b.checkNodes(ctx)
 			}
@@ -323,21 +337,23 @@ func (b *Bot) setMenuButtons(ctx context.Context) {
 		return
 	}
 	admins, _ := b.svc.BotAdmins(ctx)
+	label := b.tr(ctx, "Панель", "Panel")
+	key := url + "|" + label
 	b.mu.Lock()
 	if b.menuSet == nil {
 		b.menuSet = map[int64]string{}
 	}
 	var todo []int64
 	for _, a := range admins {
-		if b.menuSet[a.ID] != url {
+		if b.menuSet[a.ID] != key {
 			todo = append(todo, a.ID)
 		}
 	}
 	b.mu.Unlock()
 	for _, id := range todo {
-		if err := api.setMenuButton(ctx, id, "Панель", url); err == nil {
+		if err := api.setMenuButton(ctx, id, label, url); err == nil {
 			b.mu.Lock()
-			b.menuSet[id] = url
+			b.menuSet[id] = key
 			b.mu.Unlock()
 		}
 	}
@@ -401,9 +417,62 @@ func (b *Bot) onStranger(ctx context.Context, api *client, m *Message) {
 		return
 	}
 	b.log.Info("telegram admin bound", "id", m.From.ID, "username", m.From.Username)
-	_, _ = api.send(ctx, m.Chat.ID, "✅ Готово, <b>"+esc(name)+"</b>: вы администратор панели.\nУведомления о нодах и ночные бэкапы будут приходить сюда.", nil)
+	welcome := b.tr(ctx,
+		"✅ Готово, <b>"+esc(name)+"</b>: вы администратор панели.\nУведомления о нодах и ночные бэкапы будут приходить сюда.",
+		"✅ Done, <b>"+esc(name)+"</b>: you are now a panel administrator.\nNode alerts and nightly backups will be delivered here.")
+	_, _ = api.send(ctx, m.Chat.ID, welcome, nil)
 	b.sendQuickKeys(ctx, api, m.Chat.ID, false)
 	b.sendMenu(ctx, api, m.Chat.ID)
+}
+
+func (b *Bot) isEN(ctx context.Context) bool { return b.svc.BotLang(ctx) == "en" }
+
+func (b *Bot) tr(ctx context.Context, ru, en string) string {
+	if b.isEN(ctx) {
+		return en
+	}
+	return ru
+}
+
+func (b *Bot) isQuiet(ctx context.Context) bool {
+	return inQuietHours(b.cfg.Now(), b.svc.BotQuietHours(ctx), b.loc(ctx))
+}
+
+func (b *Bot) sendNotify(ctx context.Context, api *client, chat int64, text string, kb Keyboard, critical bool) (*Message, error) {
+	silent := b.isQuiet(ctx) && (!critical || !b.svc.BotQuietCritical(ctx))
+	return api.sendOpt(ctx, chat, text, kb, silent)
+}
+
+// SendTestNotification sends a test message to every bound Telegram admin (used by POST /api/bot/test).
+func (b *Bot) SendTestNotification(ctx context.Context) error {
+	api := b.client()
+	if api == nil {
+		return fmt.Errorf("the bot is not running")
+	}
+	admins, err := b.svc.BotAdmins(ctx)
+	if err != nil {
+		return err
+	}
+	if len(admins) == 0 {
+		return fmt.Errorf("no admins are bound to the bot")
+	}
+	nowStr := b.fmtTime(ctx, b.cfg.Now().Unix(), "02.01.2006 15:04:05")
+	qh := b.svc.BotQuietHours(ctx)
+	qhLine := b.tr(ctx, "выключены", "off")
+	if qh != "" {
+		qhLine = qh
+	}
+	text := b.tr(ctx,
+		fmt.Sprintf("🔔 <b>Тестовое уведомление</b>\nБот на связи (%s).\nТихие часы: %s.", nowStr, esc(qhLine)),
+		fmt.Sprintf("🔔 <b>Test notification</b>\nBot is online (%s).\nQuiet hours: %s.", nowStr, esc(qhLine)),
+	)
+	var lastErr error
+	for _, a := range admins {
+		if _, err := api.send(ctx, a.ID, text, Keyboard{row(btn(b.tr(ctx, "☰ Меню", "☰ Menu"), "menu"))}); err != nil {
+			lastErr = err
+		}
+	}
+	return lastErr
 }
 
 func esc(s string) string { return html.EscapeString(s) }

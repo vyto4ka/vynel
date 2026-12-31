@@ -45,6 +45,16 @@ func (s *Service) SetLoginMode(ctx context.Context, actor Actor, mode string) er
 		if s.BotToken(ctx) == "" {
 			return invalid("для входа только через Telegram сначала подключите бота (vynel admin bot token TOKEN) и привяжите себя")
 		}
+		if s.BotPaused(ctx) {
+			return invalid("для входа только через Telegram сначала снимите бота с паузы")
+		}
+		admins, err := s.BotAdmins(ctx)
+		if err != nil {
+			return err
+		}
+		if len(admins) == 0 {
+			return invalid("для входа только через Telegram сначала привяжите хотя бы одного администратора бота")
+		}
 	default:
 		return invalid("режим входа: password, link или miniapp")
 	}

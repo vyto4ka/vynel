@@ -379,7 +379,8 @@ func (s *Server) handle(pattern string, fn apiFunc) {
 		}
 		// Background requests (GET, the page's ping) keep the session alive but are not actions.
 		active := r.Method != http.MethodGet && r.Method != http.MethodHead && !strings.HasSuffix(r.URL.Path, "/api/session/ping")
-		if _, why := s.check(r, c.Value, active); why != "" {
+		sess, why := s.check(r, c.Value, active)
+		if why != "" {
 			msg := "session expired"
 			if why != "bad" {
 				msg = service.EndReasonText(why, s.svc.WebIdleMinutes(r.Context()))
@@ -391,7 +392,9 @@ func (s *Server) handle(pattern string, fn apiFunc) {
 			writeError(w, r, &httpError{http.StatusForbidden, "missing " + csrfHeader + " header"})
 			return
 		}
-		s.respond(w, r.WithContext(context.WithValue(r.Context(), writerKey{}, w)), fn)
+		ctx := context.WithValue(r.Context(), writerKey{}, w)
+		ctx = context.WithValue(ctx, actorKey{}, s.sessionActor(ctx, sess))
+		s.respond(w, r.WithContext(ctx), fn)
 	})
 }
 
@@ -493,7 +496,25 @@ func pathID(r *http.Request, name string) (int64, error) {
 	return id, nil
 }
 
+type actorKey struct{}
+
+func (s *Server) sessionActor(ctx context.Context, sess *session) service.Actor {
+	if sess != nil && sess.ID != "" && s.svc != nil {
+		if wsActor, err := s.svc.WebSessionActor(ctx, sess.ID); err == nil && strings.HasPrefix(wsActor, "bot:") {
+			return service.Actor{Kind: "bot", ID: strings.TrimPrefix(wsActor, "bot:")}
+		}
+	}
+	login := ""
+	if sess != nil {
+		login = sess.Login
+	}
+	return service.Actor{Kind: "admin", ID: login}
+}
+
 func actor(r *http.Request) service.Actor {
+	if a, ok := r.Context().Value(actorKey{}).(service.Actor); ok && a.Kind != "" {
+		return a
+	}
 	return service.Actor{Kind: "admin", ID: current(r).Login}
 }
 
@@ -544,7 +565,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	}
 	if c, err := r.Cookie(cookieName); err == nil {
 		if sess, ok := s.verify(r, c.Value); ok {
-			_ = s.svc.Logout(r.Context(), actor(r), sess.ID)
+			_ = s.svc.Logout(r.Context(), s.sessionActor(r.Context(), sess), sess.ID)
 		}
 	}
 	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: "", Path: basePath(r), MaxAge: -1, HttpOnly: true, Secure: secure(r), SameSite: http.SameSiteStrictMode})

@@ -417,15 +417,18 @@ func GetUserByUUID(ctx context.Context, q DBTX, uuid string) (*User, error) {
 
 // UserFilter narrows ListUsers.
 type UserFilter struct {
-	Status     string  // '' = any
-	Search     string  // substring of username or note
-	GroupID    *int64  // member of this group
-	TelegramID *int64  // exactly this Telegram account
-	ExternalID *string // exactly this id in the other system
-	Sort       string  // a key of userSorts; '' = by id
-	Desc       bool
-	Limit      int
-	Offset     int
+	Status       string  // '' = any
+	Search       string  // substring of username or note
+	GroupID      *int64  // member of this group
+	TelegramID   *int64  // exactly this Telegram account
+	ExternalID   *string // exactly this id in the other system
+	OnlineSince  *int64  // online_at >= this unix timestamp
+	ExpiringFrom *int64  // active users with expire_at > ExpiringFrom (used with ExpiringTo)
+	ExpiringTo   *int64  // active users with expire_at <= ExpiringTo
+	Sort         string  // a key of userSorts; '' = by id
+	Desc         bool
+	Limit        int
+	Offset       int
 }
 
 // userSorts are the columns the users table sorts by. "Never" sorts last going up: no end date
@@ -472,6 +475,18 @@ func (f UserFilter) where() (string, []any) {
 	}
 	if f.ExternalID != nil {
 		where, args = append(where, "external_id=?"), append(args, *f.ExternalID)
+	}
+	if f.OnlineSince != nil {
+		where, args = append(where, "online_at IS NOT NULL AND online_at >= ?"), append(args, *f.OnlineSince)
+	}
+	if f.ExpiringTo != nil {
+		if f.ExpiringFrom != nil {
+			where = append(where, "status=? AND expire_at IS NOT NULL AND expire_at > ? AND expire_at <= ?")
+			args = append(args, StatusActive, *f.ExpiringFrom, *f.ExpiringTo)
+		} else {
+			where = append(where, "status=? AND expire_at IS NOT NULL AND expire_at <= ?")
+			args = append(args, StatusActive, *f.ExpiringTo)
+		}
 	}
 	return strings.Join(where, " AND "), args
 }

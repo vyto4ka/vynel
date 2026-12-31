@@ -17,6 +17,8 @@ func (s *Server) integrationRoutes() {
 	s.handle("GET /api/integrations", s.integrations)
 	s.handle("POST /api/integrations/tokens", s.createToken)
 	s.handle("PATCH /api/integrations/tokens/{id}", s.updateToken)
+	s.handle("POST /api/integrations/tokens/{id}/rotate", s.rotateToken)
+	s.handle("POST /api/tokens/{id}/rotate", s.rotateToken)
 	s.handle("POST /api/integrations/tokens/{id}/revoke", s.revokeToken)
 	s.handle("DELETE /api/integrations/tokens/{id}", s.deleteToken)
 	s.handle("POST /api/integrations/webhooks", s.createWebhook)
@@ -26,6 +28,8 @@ func (s *Server) integrationRoutes() {
 	s.handle("POST /api/integrations/webhooks/{id}/test", s.testWebhook)
 	s.handle("GET /api/integrations/webhooks/{id}/deliveries", s.webhookDeliveries)
 	s.handle("POST /api/integrations/webhooks/{id}/deliveries/{delivery}/retry", s.retryDelivery)
+	s.handle("POST /api/integrations/webhooks/{id}/retry-failed", s.retryFailedDeliveries)
+	s.handle("POST /api/webhooks/{id}/retry-failed", s.retryFailedDeliveries)
 	s.handle("GET /api/integrations/events", s.recentEvents)
 }
 
@@ -181,6 +185,18 @@ func (s *Server) updateToken(r *http.Request) (any, error) {
 	return s.tokenDTO(t), nil
 }
 
+func (s *Server) rotateToken(r *http.Request) (any, error) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return nil, err
+	}
+	t, secret, err := s.svc.RotateAPIToken(r.Context(), actor(r), id)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"token": s.tokenDTO(t), "secret": secret}, nil
+}
+
 func (s *Server) revokeToken(r *http.Request) (any, error) {
 	id, err := pathID(r, "id")
 	if err != nil {
@@ -305,6 +321,22 @@ func (s *Server) retryDelivery(r *http.Request) (any, error) {
 		return nil, err
 	}
 	return deliveryView(d), nil
+}
+
+func (s *Server) retryFailedDeliveries(r *http.Request) (any, error) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return nil, err
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	n, err := s.svc.RetryFailedDeliveries(r.Context(), actor(r), id, limit)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true, "requeued": n}, nil
 }
 
 // recentEvents is the latest events, newest first, to see what a webhook would have received.

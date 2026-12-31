@@ -590,5 +590,21 @@
  "Освобождать неактивные устройства, дней": "Release inactive devices after, days",
  "0 — не удалять автоматически": "0 — do not remove automatically",
  "Если устройство столько дней не обновляло подписку и по нему не было трафика, оно автоматически удаляется из списка HWID и освобождает слот. На лимит одновременных IP это не влияет.": "If a device neither refreshes the subscription nor generates traffic for this many days, it is automatically removed from the HWID list to free its slot. Concurrent IP limits are not affected.",
- "ожидается число дней от 0 до 3650": "expected a number of days from 0 to 3650"
+ "ожидается число дней от 0 до 3650": "expected a number of days from 0 to 3650",
+ "нельзя перевыпустить отозванный токен": "cannot rotate a revoked token",
+ "нельзя перевыпустить истёкший токен": "cannot rotate an expired token",
+ "нельзя поставить бота на паузу в режиме входа «Только Telegram» — сначала переключите режим входа на пароль или ссылку": "cannot pause the bot in Telegram-only login mode — switch login mode to password or link first",
+ "нельзя отключить бота в режиме входа «Только Telegram» — сначала переключите режим входа на пароль или ссылку": "cannot disable the bot in Telegram-only login mode — switch login mode to password or link first",
+ "нельзя отвязать последнего администратора при выключенном входе по паролю — сначала переключите режим входа на пароль": "cannot unlink the last admin while password login is off — switch login mode to password first",
+ "тихие часы — формат ЧЧ:ММ-ЧЧ:ММ, например 23:00-08:00, или пусто": "quiet hours format: HH:MM-HH:MM (for example 23:00-08:00) or empty",
+ "тихие часы: время начала и окончания не должны совпадать": "quiet hours: start and end times must differ",
+ "язык бота: ru или en": "bot language: ru or en",
+ "укажите шаблон пользователя": "specify a user template",
+ "Нет HWID: включите в настройках приложения или используйте Happ / KeqDroid / v2RayTun": "Missing HWID: enable it in app settings or use Happ / KeqDroid / v2RayTun",
+ "Лимит устройств (%d/%d): удалите старое на странице подписки": "Device limit (%d/%d): remove an old device on the subscription page",
+ "для входа только через Telegram сначала снимите бота с паузы": "resume the bot first before enabling Telegram-only login",
+ "для входа только через Telegram сначала привяжите хотя бы одного администратора бота": "link at least one bot admin first before enabling Telegram-only login",
+ "🔌 <b>Вебхук «%s» отключён автоматически</b>\n%d неудачных доставок подряд (<code>%s</code>).\n\n<i>Проверьте получателя и включите вебхук в разделе «API».</i>": "🔌 <b>Webhook \"%s\" disabled automatically</b>\n%d consecutive failed deliveries (<code>%s</code>).\n\n<i>Check the receiver and re-enable the webhook in the API section.</i>",
+ "telegramId: ожидается целое число или null": "telegramId: expected an integer or null"
 }
+

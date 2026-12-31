@@ -14,16 +14,19 @@ import (
 // gets no user data from Telegram, so it cannot sign in.)
 
 const (
-	keyLogin = "🔑 Вход"
-	keyMenu  = "☰ Меню"
+	keyLogin   = "🔑 Вход"
+	keyMenu    = "☰ Меню"
+	keyLoginEN = "🔑 Sign in"
+	keyMenuEN  = "☰ Menu"
 	// quickKeysVersion changes when the buttons do: every admin gets them again.
 	quickKeysVersion = "1"
 )
 
-var quickKeys = [][]string{{keyLogin, keyMenu}}
-
-const quickKeysText = "⌨️ Внизу закреплены кнопки: <b>" + keyLogin + "</b> — ссылка входа в панель, <b>" + keyMenu +
+const quickKeysTextRU = "⌨️ Внизу закреплены кнопки: <b>" + keyLogin + "</b> — ссылка входа в панель, <b>" + keyMenu +
 	"</b> — главное меню. Нажатие не оставляет сообщений в чате.\n\nБез всяких сообщений: кнопка «Панель» слева от поля ввода → «Открыть в браузере»."
+
+const quickKeysTextEN = "⌨️ Pinned buttons below: <b>" + keyLoginEN + "</b> — panel sign-in link, <b>" + keyMenuEN +
+	"</b> — main menu. Tapping them leaves no messages in chat.\n\nWithout messages: tap the «Panel» button next to the input field."
 
 // sendQuickKeys gives an admin the quick buttons and remembers it: again when force (/start),
 // else only if the admin does not have this version yet. The check, the message and the note
@@ -36,7 +39,15 @@ func (b *Bot) sendQuickKeys(ctx context.Context, api *client, chat int64, force 
 	if !force && sent[id] == quickKeysVersion {
 		return
 	}
-	if _, err := api.sendQuickKeys(ctx, chat, quickKeysText, quickKeys, "Имя пользователя — найти"); err != nil {
+	keys := [][]string{{keyLogin, keyMenu}}
+	text := quickKeysTextRU
+	placeholder := "Имя пользователя — найти"
+	if b.isEN(ctx) {
+		keys = [][]string{{keyLoginEN, keyMenuEN}}
+		text = quickKeysTextEN
+		placeholder = "Username — search"
+	}
+	if _, err := api.sendQuickKeys(ctx, chat, text, keys, placeholder); err != nil {
 		return
 	}
 	sent[id] = quickKeysVersion
@@ -66,14 +77,16 @@ func (b *Bot) ensureQuickKeys(ctx context.Context) {
 
 // onQuickKey handles a quick button: the message it sent goes, the action is done.
 func (b *Bot) onQuickKey(ctx context.Context, api *client, m *Message) bool {
-	if m.Text != keyLogin && m.Text != keyMenu {
+	isLogin := m.Text == keyLogin || m.Text == keyLoginEN
+	isMenu := m.Text == keyMenu || m.Text == keyMenuEN
+	if !isLogin && !isMenu {
 		return false
 	}
 	_ = api.deleteMessage(ctx, m.Chat.ID, m.MessageID)
 	b.mu.Lock()
 	delete(b.pending, m.Chat.ID)
 	b.mu.Unlock()
-	if m.Text == keyLogin {
+	if isLogin {
 		b.sendLoginLink(ctx, api, m.From.ID, m.Chat.ID)
 	} else {
 		b.sendMenu(ctx, api, m.Chat.ID)

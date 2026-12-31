@@ -51,8 +51,10 @@ func (s *Server) routes() {
 	s.handle("POST /api/users/bulk", s.usersBulk)
 	s.handle("GET /api/users/{id}", s.user)
 	s.handle("PATCH /api/users/{id}", s.updateUser)
+	s.handle("PUT /api/users/{id}", s.updateUser)
 	s.handle("POST /api/users/{id}/{action}", s.userAction)
 	s.handle("DELETE /api/users/{id}", s.deleteUser)
+	s.handle("DELETE /api/users/{id}/devices", s.deleteAllDevices)
 	s.handle("DELETE /api/users/{id}/devices/{device}", s.deleteDevice)
 
 	s.handle("GET /api/groups", s.groups)
@@ -141,6 +143,7 @@ type User struct {
 	IPLimit       *int64  `json:"ipLimit"`
 	ClientType    string  `json:"clientType"`
 	Note          string  `json:"note"`
+	TelegramID    *int64  `json:"telegramId"`
 	OnlineAt      *int64  `json:"onlineAt"`
 	CreatedAt     int64   `json:"createdAt"`
 	SubLastAt     *int64  `json:"subLastAt"`
@@ -155,7 +158,7 @@ func userDTO(u *store.User, groups []int64) User {
 	}
 	return User{ID: u.ID, Username: u.Username, Status: u.Status, Enabled: !u.Disabled, ExpireAt: u.ExpireAt,
 		TrafficLimit: u.TrafficLimitBytes, TrafficUsed: u.TrafficUsedBytes, LifetimeUsed: u.LifetimeUsedBytes,
-		ResetStrategy: u.ResetStrategy, HWIDLimit: u.HWIDLimit, HWIDOff: u.HWIDOff, IPLimit: u.IPLimit, ClientType: u.ClientType, Note: u.Note, OnlineAt: u.OnlineAt,
+		ResetStrategy: u.ResetStrategy, HWIDLimit: u.HWIDLimit, HWIDOff: u.HWIDOff, IPLimit: u.IPLimit, ClientType: u.ClientType, Note: u.Note, TelegramID: u.TelegramID, OnlineAt: u.OnlineAt,
 		CreatedAt: u.CreatedAt, SubLastAt: u.SubLastAt, SubLastUA: u.SubLastUA, GroupIDs: groups, TemplateID: u.TemplateID}
 }
 
@@ -268,7 +271,7 @@ func (s *Server) session(r *http.Request) (any, error) {
 	hwidDefault, _ := strconv.Atoi(hwid)
 	miniAppFS, _ := s.svc.Setting(ctx, service.SettingBotMiniAppFullscreen, "false")
 	showWelcome, _ := s.svc.ShowWelcome(ctx)
-	return map[string]any{"login": login, "method": s.svc.WebSessionMethod(ctx, current(r).ID), "version": s.cfg.Version, "commit": s.panelCommit(), "webUrl": url, "passwordLogin": s.svc.PasswordLoginEnabled(ctx), "subBase": subBase,
+	return map[string]any{"login": login, "method": s.svc.WebSessionMethod(ctx, current(r).ID), "loginMode": s.svc.LoginMode(ctx), "version": s.cfg.Version, "commit": s.panelCommit(), "webUrl": url, "passwordLogin": s.svc.PasswordLoginEnabled(ctx), "subBase": subBase,
 		"ipDefault": s.svc.IPLimitOf(ctx, &store.User{}), "hwidDefault": hwidDefault, "miniAppFullscreen": miniAppFS == "true", "showWelcome": showWelcome}, nil
 }
 
@@ -392,18 +395,48 @@ func (s *Server) qr(r *http.Request) (any, error) {
 }
 
 func (s *Server) audit(r *http.Request) (any, error) {
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	ctx := r.Context()
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
 	if limit <= 0 || limit > 1000 {
 		limit = 200
 	}
-	es, err := s.svc.Audit(r.Context(), limit)
+	offset, _ := strconv.Atoi(q.Get("offset"))
+	if offset < 0 {
+		offset = 0
+	}
+	f := store.AuditFilter{
+		Query:  q.Get("q"),
+		Actor:  q.Get("actor"),
+		Action: q.Get("action"),
+		Entity: q.Get("entity"),
+		Limit:  limit,
+		Offset: offset,
+	}
+	es, total, err := s.svc.AuditFiltered(ctx, f)
 	if err != nil {
 		return nil, err
 	}
+	labels := s.svc.BotAdminLabels(ctx)
 	out := make([]map[string]any, 0, len(es))
 	for _, e := range es {
-		out = append(out, map[string]any{"id": e.ID, "ts": e.TS, "actor": e.Actor, "actorId": e.ActorID, "action": e.Action,
-			"entity": e.Entity, "entityId": e.EntityID, "diff": e.Diff})
+		actorLabel := e.ActorID
+		switch {
+		case e.Actor == "bot":
+			actorLabel = service.ResolveBotActorLabel(e.ActorID, labels)
+		case e.Actor == "web" && strings.HasPrefix(e.ActorID, "bot:"):
+			actorLabel = service.ResolveBotActorLabel(e.ActorID, labels)
+		case actorLabel == "":
+			actorLabel = e.Actor
+		}
+		out = append(out, map[string]any{"id": e.ID, "ts": e.TS, "actor": e.Actor, "actorId": e.ActorID, "actorLabel": actorLabel,
+			"action": e.Action, "entity": e.Entity, "entityId": e.EntityID, "diff": e.Diff})
+	}
+	if w, ok := ctx.Value(writerKey{}).(http.ResponseWriter); ok && w != nil {
+		w.Header().Set("X-Total-Count", strconv.Itoa(total))
+	}
+	if p := q.Get("paged"); p == "1" || p == "true" {
+		return map[string]any{"items": out, "total": total, "hasMore": offset+len(out) < total}, nil
 	}
 	return out, nil
 }
@@ -418,6 +451,17 @@ func (s *Server) users(r *http.Request) (any, error) {
 	f := store.UserFilter{Status: q.Get("status"), Search: q.Get("search"), Sort: q.Get("sort"), Desc: q.Get("dir") == "desc"}
 	if g, err := strconv.ParseInt(q.Get("group"), 10, 64); err == nil && g > 0 {
 		f.GroupID = &g
+	}
+	if on := q.Get("online"); on == "1" || on == "true" {
+		since := s.svc.Now().Add(-service.OnlineWindow).Unix()
+		f.OnlineSince = &since
+	}
+	if days, err := strconv.Atoi(q.Get("expiring")); err == nil && days > 0 {
+		now := s.svc.Now()
+		from := now.Unix()
+		to := now.AddDate(0, 0, days).Unix()
+		f.ExpiringFrom = &from
+		f.ExpiringTo = &to
 	}
 	limit, _ := strconv.Atoi(q.Get("limit"))
 	if limit > 0 {
@@ -452,6 +496,7 @@ func (s *Server) createUser(r *http.Request) (any, error) {
 		TemplateID   int64   `json:"templateId"`
 		GroupIDs     []int64 `json:"groupIds"`
 		Note         string  `json:"note"`
+		TelegramID   *int64  `json:"telegramId"`
 		ExpireAt     *int64  `json:"expireAt"`
 		NeverExpires bool    `json:"neverExpires"`
 		TrafficLimit *int64  `json:"trafficLimit"`
@@ -463,7 +508,11 @@ func (s *Server) createUser(r *http.Request) (any, error) {
 	if err := decode(r, &in); err != nil {
 		return nil, err
 	}
-	ci := service.CreateUserInput{Username: in.Username, TemplateID: in.TemplateID, GroupIDs: in.GroupIDs, Note: in.Note,
+	var tgID *int64
+	if in.TelegramID != nil && *in.TelegramID != 0 {
+		tgID = in.TelegramID
+	}
+	ci := service.CreateUserInput{Username: in.Username, TemplateID: in.TemplateID, GroupIDs: in.GroupIDs, Note: in.Note, TelegramID: tgID,
 		NeverExpires: in.NeverExpires, TrafficLimitBytes: in.TrafficLimit, ResetStrategy: in.Reset, HWIDLimit: in.HWIDLimit, IPLimit: in.IPLimit,
 		SubToken: in.SubToken}
 	if in.ExpireAt != nil {
@@ -564,14 +613,15 @@ func (s *Server) updateUser(r *http.Request) (any, error) {
 		return nil, err
 	}
 	var in struct {
-		Note          *string `json:"note"`
-		HWIDLimit     *int64  `json:"hwidLimit"`
-		HWIDOff       *bool   `json:"hwidOff"`
-		IPLimit       *int64  `json:"ipLimit"`
-		ClientType    *string `json:"clientType"`
-		ResetStrategy *string `json:"resetStrategy"`
-		Enabled       *bool   `json:"enabled"`
-		GroupIDs      []int64 `json:"groupIds"`
+		Note          *string         `json:"note"`
+		TelegramID    json.RawMessage `json:"telegramId"`
+		HWIDLimit     *int64          `json:"hwidLimit"`
+		HWIDOff       *bool           `json:"hwidOff"`
+		IPLimit       *int64          `json:"ipLimit"`
+		ClientType    *string         `json:"clientType"`
+		ResetStrategy *string         `json:"resetStrategy"`
+		Enabled       *bool           `json:"enabled"`
+		GroupIDs      []int64         `json:"groupIds"`
 		// Expiry: set expireAt, or neverExpires.
 		ExpireAt     *int64 `json:"expireAt"`
 		NeverExpires bool   `json:"neverExpires"`
@@ -587,6 +637,21 @@ func (s *Server) updateUser(r *http.Request) (any, error) {
 	if in.Note != nil || in.HWIDLimit != nil || in.HWIDOff != nil || in.IPLimit != nil || in.ClientType != nil || in.ResetStrategy != nil {
 		if u, err = s.svc.SetUserDetails(ctx, a, id, service.UserDetailsInput{Note: in.Note, HWIDLimit: in.HWIDLimit, HWIDOff: in.HWIDOff, IPLimit: in.IPLimit,
 			ClientType: in.ClientType, ResetStrategy: in.ResetStrategy}); err != nil {
+			return nil, err
+		}
+	}
+	if rawTG := bytes.TrimSpace(in.TelegramID); len(rawTG) > 0 {
+		var tgPtr *int64
+		if string(rawTG) != "null" {
+			var v int64
+			if err := json.Unmarshal(rawTG, &v); err != nil {
+				return nil, badRequest("telegramId: ожидается целое число или null")
+			}
+			if v != 0 {
+				tgPtr = &v
+			}
+		}
+		if u, err = s.svc.SetUserIdentity(ctx, a, id, service.UserIdentityInput{SetTelegramID: true, TelegramID: tgPtr}); err != nil {
 			return nil, err
 		}
 	}
@@ -674,6 +739,18 @@ func (s *Server) deleteUser(r *http.Request) (any, error) {
 		return nil, err
 	}
 	return nil, s.svc.DeleteUser(r.Context(), actor(r), id)
+}
+
+func (s *Server) deleteAllDevices(r *http.Request) (any, error) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return nil, err
+	}
+	n, err := s.svc.DeleteUserDevices(r.Context(), actor(r), id)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true, "deleted": n}, nil
 }
 
 func (s *Server) deleteDevice(r *http.Request) (any, error) {
@@ -1969,15 +2046,20 @@ func (s *Server) runUsersImport(r *http.Request, f *usertransfer.ExportFile, opt
 // usersBulk applies a batch action to a list of user IDs.
 func (s *Server) usersBulk(r *http.Request) (any, error) {
 	var in struct {
-		IDs      []int64 `json:"ids"`
-		Action   string  `json:"action"` // extend, reset, enable, disable, addGroup, setGroups, delete
-		Months   int     `json:"months"`
-		Days     int     `json:"days"`
-		GroupID  int64   `json:"groupId"`
-		GroupIDs []int64 `json:"groupIds"`
+		IDs         []int64 `json:"ids"`
+		Action      string  `json:"action"` // extend, reset, enable, disable, addGroup, removeGroup, setGroups, applyTemplate, delete
+		Months      int     `json:"months"`
+		Days        int     `json:"days"`
+		GroupID     int64   `json:"groupId"`
+		GroupIDs    []int64 `json:"groupIds"`
+		TemplateID  int64   `json:"templateId"`
+		ApplyExpiry bool    `json:"applyExpiry"`
 	}
 	if err := decode(r, &in); err != nil {
 		return nil, err
+	}
+	if in.Action == "applyTemplate" && in.TemplateID <= 0 {
+		return nil, badRequest("укажите шаблон пользователя")
 	}
 	ctx, a := r.Context(), actor(r)
 	done, failed := 0, 0
@@ -2002,8 +2084,23 @@ func (s *Server) usersBulk(r *http.Request) (any, error) {
 				cur = append(cur, in.GroupID)
 			}
 			_, err = s.svc.SetUserGroups(ctx, a, id, cur)
+		case "removeGroup":
+			cur, gerr := s.svc.UserGroupIDs(ctx, id)
+			if gerr != nil {
+				err = gerr
+				break
+			}
+			next := make([]int64, 0, len(cur))
+			for _, gid := range cur {
+				if gid != in.GroupID {
+					next = append(next, gid)
+				}
+			}
+			_, err = s.svc.SetUserGroups(ctx, a, id, next)
 		case "setGroups":
 			_, err = s.svc.SetUserGroups(ctx, a, id, in.GroupIDs)
+		case "applyTemplate":
+			_, err = s.svc.ApplyUserTemplate(ctx, a, id, in.TemplateID, in.ApplyExpiry)
 		case "delete":
 			err = s.svc.DeleteUser(ctx, a, id)
 		default:
